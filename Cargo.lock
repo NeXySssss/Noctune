@@ -6432,8 +6432,11 @@ dependencies = [
 name = "noctune-ytmusic"
 version = "0.8.7"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "dirs",
+ "flate2",
  "futures-util",
  "hex",
  "hmac 0.12.1",
@@ -6443,6 +6446,7 @@ dependencies = [
  "hyper-util",
  "parking_lot",
  "reqwest 0.12.28",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6451,6 +6455,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
  "zeroize",
 ]
 

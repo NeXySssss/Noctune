@@ -1496,6 +1496,93 @@ impl PlayerCore {
         }
     }
 
+    /// Import the signed-in user's YouTube Music liked songs (`LM`) and personal library
+    /// playlists into Noctune's hybrid playlist collection.
+    pub async fn yt_import_personal_library(
+        self: &Arc<Self>,
+    ) -> std::result::Result<usize, String> {
+        let is_authed = {
+            let st = self.state.read();
+            st.settings.yt_music.enabled
+                && (!st.settings.yt_music.cookie_header.trim().is_empty()
+                    || !st.settings.yt_music.oauth_token.trim().is_empty())
+        };
+        if !is_authed {
+            let msg = "Сначала войди в аккаунт YouTube Music".to_string();
+            self.emit(CoreNotification::Toast(msg.clone()));
+            return Err(msg);
+        }
+
+        let mut imported_count = 0usize;
+        let mut last_err: Option<String> = None;
+
+        // 1. Liked Music ("LM")
+        match self.yt.client().get_playlist("LM").await {
+            Ok(mut liked_pl) if !liked_pl.tracks.is_empty() => {
+                if liked_pl.title.trim().is_empty()
+                    || liked_pl.title.eq_ignore_ascii_case("YouTube Playlist")
+                {
+                    liked_pl.title = "Мне нравится · YouTube Music".to_string();
+                }
+                let rec = crate::ytmusic::yt_playlist_to_hybrid_record(&liked_pl);
+                if let Ok(saved) = self.cache.save_hybrid_playlist(&rec) {
+                    let pl = saved.to_playlist();
+                    let mut st = self.state.write();
+                    st.playlists
+                        .retain(|p| !(p.owner_uid() == 0 && p.kind == pl.kind));
+                    st.playlists.insert(0, pl);
+                    imported_count += 1;
+                }
+            }
+            Ok(_) => {}
+            Err(e) => last_err = Some(e.to_string()),
+        }
+
+        // 2. Personal library playlists (up to 15 playlists per sync)
+        match self.yt.client().get_library_playlists().await {
+            Ok(summaries) => {
+                for summary in summaries.into_iter().take(15) {
+                    if summary.playlist_id.is_empty() || summary.playlist_id == "LM" {
+                        continue;
+                    }
+                    if let Ok(full_pl) = self.yt.client().get_playlist(&summary.playlist_id).await {
+                        let rec = crate::ytmusic::yt_playlist_to_hybrid_record(&full_pl);
+                        if let Ok(saved) = self.cache.save_hybrid_playlist(&rec) {
+                            let pl = saved.to_playlist();
+                            let mut st = self.state.write();
+                            st.playlists
+                                .retain(|p| !(p.owner_uid() == 0 && p.kind == pl.kind));
+                            st.playlists.insert(0, pl);
+                            imported_count += 1;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(e.to_string());
+                }
+            }
+        }
+
+        if imported_count > 0 {
+            self.mark_sync_dirty();
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(format!(
+                "Медиатека YouTube Music загружена: {imported_count} плейлист(ов)"
+            )));
+            Ok(imported_count)
+        } else {
+            let msg = match last_err {
+                Some(e) => format!("Не удалось загрузить медиатеку YouTube Music: {e}"),
+                None => "Личные плейлисты YouTube Music не найдены".to_string(),
+            };
+            self.emit(CoreNotification::Toast(msg.clone()));
+            Err(msg)
+        }
+    }
+
     pub async fn fetch_lyrics(self: &Arc<Self>, track_id: String) {
         self.load_lyrics(track_id).await;
     }

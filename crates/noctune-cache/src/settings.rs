@@ -210,6 +210,10 @@ pub struct YouTubeMusicSettings {
     pub yt_dlp_fallback: bool,
     pub cookie_header: String,
     pub oauth_token: String,
+    pub account_name: String,
+    pub account_handle: String,
+    pub account_avatar_url: String,
+    pub account_is_premium: bool,
 }
 
 impl std::fmt::Debug for YouTubeMusicSettings {
@@ -248,6 +252,9 @@ impl std::fmt::Debug for YouTubeMusicSettings {
                     "<redacted>"
                 },
             )
+            .field("account_name", &self.account_name)
+            .field("account_handle", &self.account_handle)
+            .field("account_is_premium", &self.account_is_premium)
             .finish()
     }
 }
@@ -267,6 +274,10 @@ impl Default for YouTubeMusicSettings {
             yt_dlp_fallback: false,
             cookie_header: String::new(),
             oauth_token: String::new(),
+            account_name: String::new(),
+            account_handle: String::new(),
+            account_avatar_url: String::new(),
+            account_is_premium: false,
         }
     }
 }

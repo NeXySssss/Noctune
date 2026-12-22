@@ -2082,11 +2082,37 @@ impl NoctuneApp {
         let has_cookie = !yt.cookie_header.trim().is_empty();
         let has_oauth = !yt.oauth_token.trim().is_empty();
         let auth_configured = has_cookie || has_oauth;
-        let auth_status_label = match (has_cookie, has_oauth) {
-            (true, true) => "Авторизация: Cookies + OAuth настроены",
-            (true, false) => "Авторизация: Cookies настроены",
-            (false, true) => "Авторизация: OAuth-токен настроен",
-            (false, false) => "Гостевой режим (без входа)",
+        let yt_display_name = if !yt.account_name.trim().is_empty() {
+            yt.account_name.trim().to_string()
+        } else if auth_configured {
+            "Аккаунт YouTube Music".to_string()
+        } else {
+            "Гостевой режим".to_string()
+        };
+        let yt_handle = yt.account_handle.trim().to_string();
+        let yt_avatar_url = (!yt.account_avatar_url.trim().is_empty())
+            .then(|| yt.account_avatar_url.trim().to_string());
+        let yt_is_premium = yt.account_is_premium;
+        let auth_status_label = if auth_configured {
+            if yt_is_premium {
+                "YouTube Premium".to_string()
+            } else {
+                "Авторизован".to_string()
+            }
+        } else {
+            "Гостевой режим".to_string()
+        };
+        let yt_qr_uri = if auth_configured && has_cookie {
+            self.core.yt_auth_qr_uri().ok()
+        } else {
+            None
+        };
+        let yt_qr_matrix = if self.yt_auth_show_qr {
+            yt_qr_uri
+                .as_deref()
+                .and_then(noctune_api::auth::encode_qr_matrix)
+        } else {
+            None
         };
         let cookie_masked = if self.yt_cookie_buf.is_empty() {
             String::new()
@@ -2094,11 +2120,7 @@ impl NoctuneApp {
             let char_len = self.yt_cookie_buf.chars().count();
             format!("{} ({char_len} симв.)", "•".repeat(char_len.min(20)))
         };
-        let cookie_placeholder = if auth_configured {
-            "Секрет сохранён (вставь новый для замены)"
-        } else {
-            "Вставь Cookie (SAPISID=...) или Bearer <token>"
-        };
+        let cookie_placeholder = "Вставь Copy as cURL, заголовки, cookies.txt или код noctune-ytauth://...";
 
         type SettingsClickFn =
             Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static>;
@@ -2529,7 +2551,7 @@ impl NoctuneApp {
                 .border_color(theme::hairline())
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_2p5()
                 .child(
                     div()
                         .flex()
@@ -2542,7 +2564,7 @@ impl NoctuneApp {
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_primary())
-                                .child("Аккаунт YouTube Music (Cookies / OAuth, опционально)"),
+                                .child("Аккаунт YouTube Music"),
                         )
                         .child(
                             div()
@@ -2551,7 +2573,11 @@ impl NoctuneApp {
                                 .rounded_full()
                                 .bg(theme::with_alpha(
                                     if auth_configured {
-                                        theme::badge_green()
+                                        if yt_is_premium {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::badge_green()
+                                        }
                                     } else {
                                         theme::text_muted()
                                     },
@@ -2560,49 +2586,349 @@ impl NoctuneApp {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if auth_configured {
-                                    theme::badge_green()
+                                    if yt_is_premium {
+                                        theme::accent_gold()
+                                    } else {
+                                        theme::badge_green()
+                                    }
                                 } else {
                                     theme::text_secondary()
                                 })
                                 .child(auth_status_label),
                         ),
                 )
-                .child(
-                    div()
+                .when(auth_configured, |section| {
+                    let initial = yt_display_name
+                        .chars()
+                        .next()
+                        .unwrap_or('Y')
+                        .to_uppercase()
+                        .to_string();
+                    let qr_uri_copy = yt_qr_uri.clone();
+                    section
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(theme::bg_recessed())
+                                .border_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_3()
+                                        .min_w_0()
+                                        .child(if let Some(ref url) = yt_avatar_url {
+                                            self.cover_img(Some(url.clone()), 38.0, 19.0)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .size(px(38.))
+                                                .rounded_full()
+                                                .bg(theme::with_alpha(theme::badge_green(), 0.22))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::badge_green())
+                                                .child(initial)
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(theme::white())
+                                                        .truncate()
+                                                        .child(yt_display_name.clone()),
+                                                )
+                                                .when(!yt_handle.is_empty(), |col| {
+                                                    col.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme::text_secondary())
+                                                            .truncate()
+                                                            .child(yt_handle.clone()),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("set_yt_import_lib")
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_full()
+                                                .bg(theme::accent_gold())
+                                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(theme::text_on_accent())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.yt_import_personal_library(cx);
+                                                }))
+                                                .child(if self.yt_library_sync_busy {
+                                                    "Загружаю…"
+                                                } else {
+                                                    "Загрузить медиатеку YT"
+                                                }),
+                                        )
+                                        .when(yt_qr_uri.is_some(), |row| {
+                                            row.child(self.action_chip(
+                                                "set_yt_auth_qr_btn",
+                                                if self.yt_auth_show_qr {
+                                                    "Скрыть QR"
+                                                } else {
+                                                    "QR для телефона"
+                                                },
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.yt_auth_show_qr = !this.yt_auth_show_qr;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(self.action_chip(
+                                            "set_yt_auth_verify",
+                                            if self.yt_auth_busy {
+                                                "Проверяю…"
+                                            } else {
+                                                "Проверить"
+                                            },
+                                            cx.listener(|this, _, _, cx| {
+                                                this.yt_verify_account(cx);
+                                            }),
+                                        ))
+                                        .child(self.action_chip(
+                                            "set_yt_cookie_clear",
+                                            "Выйти",
+                                            cx.listener(|this, _, _, cx| {
+                                                this.clear_yt_cookies(cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .when_some(yt_qr_matrix, |panel, (side, modules)| {
+                            let uri_for_copy = qr_uri_copy.unwrap_or_default();
+                            panel.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(10.))
+                                    .bg(theme::bg_recessed())
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .flex()
+                                    .items_center()
+                                    .gap_4()
+                                    .child(
+                                        div()
+                                            .w(px(184.))
+                                            .h(px(184.))
+                                            .p(px(10.))
+                                            .rounded(px(10.))
+                                            .bg(gpui::rgb(0xffffff))
+                                            .flex_shrink_0()
+                                            .child(super::auth::render_qr_canvas(
+                                                side,
+                                                std::sync::Arc::new(modules),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .child("Вход в YouTube Music на телефоне"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_secondary())
+                                                    .child("Открой на iPhone / Android: Настройки → YouTube Music → Аккаунт → «Войти по QR с ПК» и наведи камеру. Сессия передаётся напрямую по QR и не уходит в облако."),
+                                            )
+                                            .child(
+                                                div().mt_1().flex().child(self.action_chip(
+                                                    "set_yt_copy_qr_uri",
+                                                    "Копировать код переноса",
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                uri_for_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            "Код переноса YouTube скопирован",
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                            ),
+                                    ),
+                            )
+                        })
+                })
+                .when(!auth_configured, |section| {
+                    let browsers = self.yt_detected_browsers.clone();
+                    let mut browser_row = div()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap_2()
-                        .child(div().flex_1().min_w(self.spx(240.)).child(
-                            self.render_input_box(
-                                "set_yt_cookie_in",
-                                ActiveField::YtCookieImport,
-                                &cookie_masked,
-                                cookie_placeholder,
-                                cx,
-                            ),
-                        ))
+                        .child(
+                            div()
+                                .id("set_yt_login_auto_browser")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text_on_accent())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.yt_login_from_browser(None, cx);
+                                }))
+                                .child(if self.yt_auth_busy {
+                                    "Подключаю браузер…"
+                                } else {
+                                    "Войти из браузера (1 клик)"
+                                }),
+                        );
+
+                    for b in browsers {
+                        let kind = b.kind;
+                        let chip_id =
+                            SharedString::from(format!("set_yt_login_browser_{kind:?}"));
+                        let chip_lbl = if b.profile_count > 1 {
+                            format!("{} ({})", b.label, b.profile_count)
+                        } else {
+                            b.label
+                        };
+                        browser_row = browser_row.child(
+                            div()
+                                .id(chip_id)
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(theme::bg_chip())
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .active(|s| s.opacity(0.72))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::white())
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.yt_login_from_browser(Some(kind), cx);
+                                }))
+                                .child(chip_lbl),
+                        );
+                    }
+
+                    browser_row = browser_row
                         .child(self.action_chip(
-                            "set_yt_cookie_import",
-                            "Импорт",
+                            "set_yt_open_web",
+                            "Открыть music.youtube.com",
                             cx.listener(|this, _, _, cx| {
-                                let val = this.yt_cookie_buf.clone();
-                                this.save_yt_cookies(val, cx);
+                                let _ = open::that("https://music.youtube.com");
+                                this.show_toast(
+                                    "Войди в Google на music.youtube.com, затем нажми «Войти из браузера»",
+                                );
+                                cx.notify();
                             }),
                         ))
                         .child(self.action_chip(
-                            "set_yt_cookie_clear",
-                            "Очистить",
+                            "set_yt_toggle_manual_auth",
+                            if self.yt_auth_show_manual {
+                                "Скрыть ручной ввод"
+                            } else {
+                                "Вручную (cURL / Код)"
+                            },
                             cx.listener(|this, _, _, cx| {
-                                this.clear_yt_cookies(cx);
+                                this.yt_auth_show_manual = !this.yt_auth_show_manual;
+                                cx.notify();
                             }),
-                        )),
-                )
+                        ));
+
+                    section
+                        .child(browser_row)
+                        .when(self.yt_auth_show_manual, |col| {
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().min_w(self.spx(240.)).child(
+                                        self.render_input_box(
+                                            "set_yt_cookie_in",
+                                            ActiveField::YtCookieImport,
+                                            &cookie_masked,
+                                            cookie_placeholder,
+                                            cx,
+                                        ),
+                                    ))
+                                    .child(self.action_chip(
+                                        "set_yt_cookie_import",
+                                        if self.yt_auth_busy {
+                                            "Проверяю…"
+                                        } else {
+                                            "Войти"
+                                        },
+                                        cx.listener(|this, _, _, cx| {
+                                            let val = this.yt_cookie_buf.clone();
+                                            this.save_yt_cookies(val, cx);
+                                        }),
+                                    )),
+                            )
+                        })
+                })
+                .when_some(self.yt_auth_status_msg.clone(), |col, msg| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::badge_green())
+                            .child(msg),
+                    )
+                })
+                .when_some(self.yt_auth_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::danger_red())
+                            .child(err),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Без входа поиск и воспроизведение работают в гостевом режиме. Cookies / OAuth нужны только для личной медиатеки и потоков 256 кбит/с Premium; секрет хранится локально и не отображается открытым текстом."),
+                        .child("Вход подхватывает активную сессию music.youtube.com из твоего браузера (Zen, Firefox, Brave, Chrome и др.) и проверяет профиль напрямую. Нужен для личных плейлистов, лайков и 256 кбит/с Premium; без входа поиск и стриминг работают в гостевом режиме."),
                 ),
         )
     }

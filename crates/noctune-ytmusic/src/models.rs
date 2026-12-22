@@ -234,6 +234,14 @@ impl YtAudioFormat {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtAccountInfo {
+    pub name: String,
+    pub handle: Option<String>,
+    pub avatar_url: Option<String>,
+    pub is_premium: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct YtResolvedStream {
     pub video_id: String,

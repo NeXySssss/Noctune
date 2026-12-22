@@ -10,8 +10,8 @@ use url::Url;
 
 use crate::error::{Result, YtMusicError};
 use crate::models::{
-    InnerTubeClientKind, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef, YtPlaylist,
-    YtSearchResults, YtTrack, YtTrackCategory,
+    InnerTubeClientKind, YtAccountInfo, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef,
+    YtPlaylist, YtSearchResults, YtTrack, YtTrackCategory,
 };
 use crate::transport::YtGatewayRouter;
 
@@ -83,6 +83,38 @@ pub fn compute_sapisidhash(sapisid: &str, origin: &str, timestamp_secs: i64) -> 
     format!("SAPISIDHASH {timestamp_secs}_{digest}")
 }
 
+pub fn compute_sapisid_authorization(
+    raw_cookie: &str,
+    sapisid_override: Option<&str>,
+    origin: &str,
+    timestamp_secs: i64,
+) -> Option<String> {
+    let sapisid = sapisid_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| extract_named_cookie(raw_cookie, "SAPISID"));
+    let s1p = extract_named_cookie(raw_cookie, "__Secure-1PAPISID");
+    let s3p = extract_named_cookie(raw_cookie, "__Secure-3PAPISID");
+
+    let primary = sapisid
+        .as_deref()
+        .or(s3p.as_deref())
+        .or(s1p.as_deref())?;
+
+    let mut parts = Vec::with_capacity(3);
+    parts.push(compute_sapisidhash(primary, origin, timestamp_secs));
+    if let Some(ref v1p) = s1p {
+        let digest = sha1_hex(format!("{timestamp_secs} {v1p} {origin}").as_bytes());
+        parts.push(format!("SAPISID1PHASH {timestamp_secs}_{digest}"));
+    }
+    if let Some(ref v3p) = s3p {
+        let digest = sha1_hex(format!("{timestamp_secs} {v3p} {origin}").as_bytes());
+        parts.push(format!("SAPISID3PHASH {timestamp_secs}_{digest}"));
+    }
+    Some(parts.join(" "))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct YtCookieAuth {
     pub raw_cookie: String,
@@ -123,43 +155,38 @@ impl YtCookieAuth {
                 "Authorization".to_string(),
                 format!("Bearer {}", bearer.trim()),
             ));
-        } else if let Some(sid) = self
-            .sapisid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| extract_sapisid_from_cookie(&self.raw_cookie))
-        {
-            headers.push((
-                "Authorization".to_string(),
-                compute_sapisidhash(&sid, origin, timestamp_secs),
-            ));
+        } else if let Some(auth_val) = compute_sapisid_authorization(
+            &self.raw_cookie,
+            self.sapisid.as_deref(),
+            origin,
+            timestamp_secs,
+        ) {
+            headers.push(("Authorization".to_string(), auth_val));
             headers.push(("X-Goog-AuthUser".to_string(), "0".to_string()));
         }
         headers
     }
 }
 
-pub fn extract_sapisid_from_cookie(raw_cookie: &str) -> Option<String> {
-    let mut fallback: Option<String> = None;
+pub fn extract_named_cookie(raw_cookie: &str, target: &str) -> Option<String> {
     for part in raw_cookie.split(';') {
         let Some((name, val)) = part.trim().split_once('=') else {
             continue;
         };
-        let key = name.trim();
-        let value = val.trim();
-        if value.is_empty() {
-            continue;
-        }
-        if key == "SAPISID" {
-            return Some(value.to_string());
-        }
-        if (key == "__Secure-3PAPISID" || key == "__Secure-1PAPISID") && fallback.is_none() {
-            fallback = Some(value.to_string());
+        if name.trim() == target {
+            let value = val.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
         }
     }
-    fallback
+    None
+}
+
+pub fn extract_sapisid_from_cookie(raw_cookie: &str) -> Option<String> {
+    extract_named_cookie(raw_cookie, "SAPISID")
+        .or_else(|| extract_named_cookie(raw_cookie, "__Secure-3PAPISID"))
+        .or_else(|| extract_named_cookie(raw_cookie, "__Secure-1PAPISID"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,8 +389,20 @@ impl YtMusicClient {
     async fn post_innertube(
         &self,
         endpoint: &str,
+        payload: Value,
+        visitor_override: Option<&str>,
+    ) -> Result<Value> {
+        let auth = self.auth.read().clone();
+        self.post_innertube_with_auth(endpoint, payload, visitor_override, auth.as_ref())
+            .await
+    }
+
+    async fn post_innertube_with_auth(
+        &self,
+        endpoint: &str,
         mut payload: Value,
         visitor_override: Option<&str>,
+        auth_override: Option<&YtCookieAuth>,
     ) -> Result<Value> {
         let vd = match visitor_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(v) => Some(v.to_string()),
@@ -394,7 +433,9 @@ impl YtMusicClient {
             endpoint.trim_start_matches('/')
         );
 
-        let val = self.post_raw(&url, &payload, vd.as_deref()).await?;
+        let val = self
+            .post_raw_with_auth(&url, &payload, vd.as_deref(), auth_override)
+            .await?;
         if let Some(new_vd) = val
             .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
@@ -410,6 +451,18 @@ impl YtMusicClient {
         url: &str,
         payload: &Value,
         visitor_data: Option<&str>,
+    ) -> Result<Value> {
+        let auth = self.auth.read().clone();
+        self.post_raw_with_auth(url, payload, visitor_data, auth.as_ref())
+            .await
+    }
+
+    async fn post_raw_with_auth(
+        &self,
+        url: &str,
+        payload: &Value,
+        visitor_data: Option<&str>,
+        auth_override: Option<&YtCookieAuth>,
     ) -> Result<Value> {
         let origin = self.endpoints.music_base_url.trim_end_matches('/');
         let mut headers = vec![
@@ -439,7 +492,7 @@ impl YtMusicClient {
             headers.push(("X-Goog-Visitor-Id".to_string(), vd.to_string()));
         }
 
-        if let Some(auth) = self.auth.read().clone() {
+        if let Some(auth) = auth_override {
             headers.extend(auth.build_auth_headers(origin, Utc::now().timestamp()));
         }
 
@@ -639,6 +692,35 @@ impl YtMusicClient {
             .post_innertube("browse", json!({ "browseId": "FEmusic_liked_playlists" }), None)
             .await?;
         Ok(parse_library_playlists(&val))
+    }
+
+    /// Verify the currently configured session and fetch the Google / YouTube Music profile.
+    pub async fn get_account_info(&self) -> Result<YtAccountInfo> {
+        let auth = self
+            .auth
+            .read()
+            .clone()
+            .filter(YtCookieAuth::is_authenticated)
+            .ok_or_else(|| YtMusicError::Unauthorized("YouTube Music session is not configured".into()))?;
+        self.get_account_info_with_auth(&auth).await
+    }
+
+    /// Verify an arbitrary candidate session against `account/account_menu` without mutating
+    /// the active client credentials.
+    pub async fn get_account_info_with_auth(&self, auth: &YtCookieAuth) -> Result<YtAccountInfo> {
+        if !auth.is_authenticated() {
+            return Err(YtMusicError::Unauthorized(
+                "empty YouTube Music credentials".into(),
+            ));
+        }
+        let val = self
+            .post_innertube_with_auth("account/account_menu", json!({}), None, Some(auth))
+            .await?;
+        parse_account_menu(&val).ok_or_else(|| {
+            YtMusicError::Unauthorized(
+                "Сессия YouTube Music не авторизована или устарела".into(),
+            )
+        })
     }
 }
 
@@ -1541,4 +1623,85 @@ fn parse_library_playlists(val: &Value) -> Vec<YtPlaylist> {
 
     walk(val, &mut playlists, &mut seen);
     playlists
+}
+
+pub fn parse_account_menu(val: &Value) -> Option<YtAccountInfo> {
+    let mut header_node: Option<&Value> = None;
+    let mut saw_upsell_premium = false;
+    let mut saw_paid_membership = false;
+
+    fn walk<'a>(
+        node: &'a Value,
+        header_node: &mut Option<&'a Value>,
+        saw_upsell: &mut bool,
+        saw_paid: &mut bool,
+    ) {
+        match node {
+            Value::Object(map) => {
+                if header_node.is_none()
+                    && let Some(hdr) = map.get("activeAccountHeaderRenderer")
+                {
+                    *header_node = Some(hdr);
+                }
+                if let Some(link) = map.get("compactLinkRenderer") {
+                    let icon_type = link
+                        .pointer("/icon/iconType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let title = link
+                        .get("title")
+                        .map(join_runs_text)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if icon_type == "UNLIMITED"
+                        && (title.contains("оформить")
+                            || title.contains("get music premium")
+                            || title.contains("try")
+                            || title.contains("upgrade"))
+                    {
+                        *saw_upsell = true;
+                    } else if icon_type == "MONETIZATION_ON"
+                        || title.contains("платные подписки")
+                        || title.contains("paid memberships")
+                        || title.contains("управление подпиской")
+                    {
+                        *saw_paid = true;
+                    }
+                }
+                for child in map.values() {
+                    walk(child, header_node, saw_upsell, saw_paid);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, header_node, saw_upsell, saw_paid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk(val, &mut header_node, &mut saw_upsell_premium, &mut saw_paid_membership);
+
+    let hdr = header_node?;
+    let name = hdr
+        .get("accountName")
+        .map(join_runs_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let handle = hdr
+        .get("channelHandle")
+        .or_else(|| hdr.get("email"))
+        .map(join_runs_text)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let avatar_url = hdr.get("accountPhoto").and_then(best_thumbnail_url);
+    let is_premium = saw_paid_membership && !saw_upsell_premium;
+
+    Some(YtAccountInfo {
+        name,
+        handle,
+        avatar_url,
+        is_premium,
+    })
 }

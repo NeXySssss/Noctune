@@ -394,6 +394,13 @@ pub struct NoctuneApp {
     pub(crate) yt_gateway_port_buf: String,
     pub(crate) yt_check_busy: bool,
     pub(crate) yt_status_text: String,
+    pub(crate) yt_detected_browsers: Vec<noctune_core::DetectedBrowser>,
+    pub(crate) yt_auth_busy: bool,
+    pub(crate) yt_auth_status_msg: Option<String>,
+    pub(crate) yt_auth_error: Option<String>,
+    pub(crate) yt_auth_show_manual: bool,
+    pub(crate) yt_auth_show_qr: bool,
+    pub(crate) yt_library_sync_busy: bool,
     pub(crate) unified_search: Option<UnifiedSearchResponse>,
 }
 
@@ -730,6 +737,13 @@ impl NoctuneApp {
             yt_gateway_port_buf: init_yt_port,
             yt_check_busy: false,
             yt_status_text: init_yt_status,
+            yt_detected_browsers: noctune_core::detect_installed_browsers(),
+            yt_auth_busy: false,
+            yt_auth_status_msg: None,
+            yt_auth_error: None,
+            yt_auth_show_manual: false,
+            yt_auth_show_qr: false,
+            yt_library_sync_busy: false,
             unified_search: init_unified_search,
         };
 

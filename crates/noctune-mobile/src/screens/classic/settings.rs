@@ -298,7 +298,7 @@ script_mod! {
                     settings_div_yt_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_yt_wave_mix := ClassicPreference{ row.name.text: "Доля YT в Супер-Волне" row.value.width: Fit row.value.text: "25%" press_pad.a11y_name: "Доля треков YouTube Music в Супер-Волне" }
                     settings_div_yt_6 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_yt_auth := ClassicPreference{ row.name.text: "Аккаунт YouTube (Cookie)" row.value.width: Fit row.value.text: "Гость" press_pad.a11y_name: "Аккаунт YouTube Music и cookie" }
+                    pref_yt_auth := ClassicPreference{ row.name.text: "Аккаунт YouTube Music" row.value.width: Fit row.value.text: "Гость" press_pad.a11y_name: "Аккаунт YouTube Music" }
                 }
                 View{
                     width: Fill height: Fit
@@ -451,16 +451,19 @@ pub(crate) fn sync_preferences(
         .set_text(cx, &yt_proxy_label);
     ui.label(cx, ids!(pref_yt_wave_mix.value))
         .set_text(cx, &format!("{}%", s.yt_music.super_wave_yt_percent.min(100)));
-    ui.label(cx, ids!(pref_yt_auth.value)).set_text(
-        cx,
-        if !s.yt_music.cookie_header.trim().is_empty()
-            || !s.yt_music.oauth_token.trim().is_empty()
-        {
-            "Авторизован"
+    let yt_auth_val = if !s.yt_music.cookie_header.trim().is_empty()
+        || !s.yt_music.oauth_token.trim().is_empty()
+    {
+        if !s.yt_music.account_name.trim().is_empty() {
+            crate::uncensor_ui::truncate_chars(s.yt_music.account_name.trim(), 20)
         } else {
-            "Гость"
-        },
-    );
+            "Авторизован".to_owned()
+        }
+    } else {
+        "Гость".to_owned()
+    };
+    ui.label(cx, ids!(pref_yt_auth.value))
+        .set_text(cx, &yt_auth_val);
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 

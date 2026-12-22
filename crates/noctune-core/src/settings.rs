@@ -522,11 +522,191 @@ impl PlayerCore {
         ));
     }
 
+    pub fn yt_apply_authenticated_session(
+        &self,
+        cookie_header: String,
+        oauth_token: Option<String>,
+        info: &noctune_ytmusic::YtAccountInfo,
+    ) {
+        let clean_cookie = cookie_header.trim().to_string();
+        let clean_oauth = oauth_token
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        {
+            let mut st = self.state.write();
+            st.settings.yt_music.enabled = true;
+            st.settings.yt_music.cookie_header = clean_cookie;
+            st.settings.yt_music.oauth_token = clean_oauth;
+            st.settings.yt_music.account_name = info.name.clone();
+            st.settings.yt_music.account_handle = info.handle.clone().unwrap_or_default();
+            st.settings.yt_music.account_avatar_url = info.avatar_url.clone().unwrap_or_default();
+            st.settings.yt_music.account_is_premium = info.is_premium;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.sync_yt_service_from_settings();
+        self.yt.bump_network_generation();
+        self.yt.clear_stream_cache();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub async fn yt_login_from_browser(
+        self: &Arc<Self>,
+        browser: Option<noctune_ytmusic::BrowserKind>,
+    ) -> std::result::Result<noctune_ytmusic::YtAccountInfo, String> {
+        let proxy_url = {
+            let st = self.state.read();
+            let raw = st.settings.yt_music.proxy_url.trim().to_string();
+            if raw.is_empty() {
+                None
+            } else {
+                noctune_ytmusic::normalize_yt_proxy_url(&raw).ok()
+            }
+        };
+
+        let candidates =
+            noctune_ytmusic::extract_browser_candidates(browser, proxy_url.as_deref()).await;
+        if candidates.is_empty() {
+            let msg = match browser {
+                Some(b) if !b.is_gecko() => format!(
+                    "Не удалось извлечь сессию YouTube из {}. Убедись, что выполнен вход на music.youtube.com (для Chromium-браузеров также может потребоваться yt-dlp).",
+                    b.label()
+                ),
+                Some(b) => format!(
+                    "В {} не найдена активная сессия YouTube. Открой music.youtube.com в браузере, войди в Google и нажми кнопку снова.",
+                    b.label()
+                ),
+                None => "В установленных браузерах не найдена сессия YouTube. Открой music.youtube.com, войди в Google и попробуй снова.".to_string(),
+            };
+            self.emit(CoreNotification::Toast(msg.clone()));
+            return Err(msg);
+        }
+
+        let mut last_network_err: Option<String> = None;
+        for cand in candidates {
+            let auth = noctune_ytmusic::YtCookieAuth::from_cookie_str(&cand.cookie_header);
+            match self.yt.client().get_account_info_with_auth(&auth).await {
+                Ok(info) => {
+                    self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                    let badge = if info.is_premium { " (Premium)" } else { "" };
+                    self.emit(CoreNotification::Toast(format!(
+                        "YouTube Music: вход через {} — {}{badge}",
+                        cand.browser.label(),
+                        info.name
+                    )));
+                    return Ok(info);
+                }
+                Err(noctune_ytmusic::YtMusicError::Unauthorized(_)) => {
+                    continue;
+                }
+                Err(e) => {
+                    last_network_err = Some(e.to_string());
+                }
+            }
+        }
+
+        let msg = if let Some(net_err) = last_network_err {
+            format!(
+                "Нет связи с music.youtube.com ({net_err}). Проверь SOCKS5 прокси или LAN-шлюз."
+            )
+        } else {
+            "Найденные в браузере профили YouTube не авторизованы. Открой music.youtube.com, войди в Google и повтори вход.".to_string()
+        };
+        self.emit(CoreNotification::Toast(msg.clone()));
+        Err(msg)
+    }
+
+    pub async fn yt_login_with_input(
+        self: &Arc<Self>,
+        raw: String,
+    ) -> std::result::Result<noctune_ytmusic::YtAccountInfo, String> {
+        let Some(parsed) = noctune_ytmusic::parse_flexible_yt_auth(&raw) else {
+            let msg = "Не удалось распознать данные входа (поддерживаются QR-код переноса, Copy as cURL, заголовки DevTools, cookies.txt или Cookie)".to_string();
+            self.emit(CoreNotification::Toast(msg.clone()));
+            return Err(msg);
+        };
+
+        let mut auth = noctune_ytmusic::YtCookieAuth::from_cookie_str(&parsed.cookie_header);
+        if let Some(ref tok) = parsed.oauth_token {
+            auth = auth.with_oauth_bearer(tok.clone());
+        }
+        if !auth.is_authenticated() {
+            let msg = "В переданных данных нет токена или cookie YouTube Music".to_string();
+            self.emit(CoreNotification::Toast(msg.clone()));
+            return Err(msg);
+        }
+
+        match self.yt.client().get_account_info_with_auth(&auth).await {
+            Ok(info) => {
+                self.yt_apply_authenticated_session(
+                    parsed.cookie_header,
+                    parsed.oauth_token,
+                    &info,
+                );
+                let badge = if info.is_premium { " (Premium)" } else { "" };
+                self.emit(CoreNotification::Toast(format!(
+                    "YouTube Music: вошли как {}{badge}",
+                    info.name
+                )));
+                Ok(info)
+            }
+            Err(noctune_ytmusic::YtMusicError::Unauthorized(e)) => {
+                let msg = format!("Сессия отклонена YouTube: {e}");
+                self.emit(CoreNotification::Toast(msg.clone()));
+                Err(msg)
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Не удалось проверить аккаунт YouTube ({e}). Проверь прокси или LAN-шлюз."
+                );
+                self.emit(CoreNotification::Toast(msg.clone()));
+                Err(msg)
+            }
+        }
+    }
+
+    pub async fn yt_verify_account(
+        self: &Arc<Self>,
+    ) -> std::result::Result<noctune_ytmusic::YtAccountInfo, String> {
+        match self.yt.client().get_account_info().await {
+            Ok(info) => {
+                {
+                    let mut st = self.state.write();
+                    st.settings.yt_music.account_name = info.name.clone();
+                    st.settings.yt_music.account_handle = info.handle.clone().unwrap_or_default();
+                    st.settings.yt_music.account_avatar_url =
+                        info.avatar_url.clone().unwrap_or_default();
+                    st.settings.yt_music.account_is_premium = info.is_premium;
+                    self.save_settings_if_persistent(&st.settings);
+                }
+                self.emit(CoreNotification::LibraryUpdated);
+                self.emit(CoreNotification::Toast(format!(
+                    "Сессия YouTube Music активна: {}",
+                    info.name
+                )));
+                Ok(info)
+            }
+            Err(e) => {
+                let msg = format!("Проверка аккаунта YouTube: {e}");
+                self.emit(CoreNotification::Toast(msg.clone()));
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn yt_auth_qr_uri(&self) -> std::result::Result<String, String> {
+        let cookie = self.state.read().settings.yt_music.cookie_header.clone();
+        noctune_ytmusic::encode_yt_auth_qr_uri(&cookie).map_err(|e| e.to_string())
+    }
+
     pub fn clear_yt_cookies(&self) {
         {
             let mut st = self.state.write();
             st.settings.yt_music.cookie_header.clear();
             st.settings.yt_music.oauth_token.clear();
+            st.settings.yt_music.account_name.clear();
+            st.settings.yt_music.account_handle.clear();
+            st.settings.yt_music.account_avatar_url.clear();
+            st.settings.yt_music.account_is_premium = false;
             self.save_settings_if_persistent(&st.settings);
         }
         self.sync_yt_service_from_settings();
@@ -534,7 +714,7 @@ impl PlayerCore {
         self.yt.clear_stream_cache();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(
-            "Данные аккаунта YouTube Music очищены".into(),
+            "Выход из аккаунта YouTube Music выполнен".into(),
         ));
     }
 }

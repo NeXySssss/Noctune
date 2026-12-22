@@ -2283,73 +2283,68 @@ impl NoctuneApp {
                     })
                     .child(
                         div()
+                            .id("top_profile_btn")
                             .h(btn_sz)
+                            .pl(px(4.0))
+                            .pr(px(if narrow { 6.0 } else { 10.0 }))
                             .rounded_full()
-                            .bg(rgba(0xffffff10))
-                            .overflow_hidden()
+                            .bg(if profile_active {
+                                theme::with_alpha(accent, 0.22)
+                            } else {
+                                rgba(0xffffff10).into()
+                            })
+                            .hover(|s| s.bg(rgba(0xffffff20)))
+                            .cursor_pointer()
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .id("top_profile_btn")
-                                    .h_full()
-                                    .pl(px(4.0))
-                                    .pr(px(if narrow { 6.0 } else { 10.0 }))
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(profile_active, |d| {
-                                        d.bg(theme::with_alpha(accent, 0.20))
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.navigate(Page::Profile, cx);
-                                    }))
-                                    .child(self.user_avatar_el(24.0))
-                                    .when(!narrow, |d| {
-                                        d.child(
-                                            div()
-                                                .max_w(self.spx(110.0))
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if profile_active {
-                                                    accent
-                                                } else {
-                                                    theme::white()
-                                                })
-                                                .child(login),
-                                        )
-                                    }),
-                            )
-                            .child(div().w(px(1.0)).h(self.spx(16.0)).bg(rgba(0xffffff16)))
-                            .child(
-                                div()
-                                    .id("top_settings_btn")
-                                    .h_full()
-                                    .px_2p5()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(settings_active, |d| {
-                                        d.bg(theme::with_alpha(accent, 0.20))
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff18)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.navigate(Page::Settings, cx);
-                                    }))
-                                    .child(icon(
-                                        Icon::Settings,
-                                        self.s(15.0),
-                                        if settings_active {
+                            .gap_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Profile, cx);
+                            }))
+                            .child(self.user_avatar_el(24.0))
+                            .when(!narrow, |d| {
+                                d.child(
+                                    div()
+                                        .max_w(self.spx(110.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if profile_active {
                                             accent
                                         } else {
-                                            fg_secondary
-                                        },
-                                    )),
-                            ),
+                                            theme::white()
+                                        })
+                                        .child(login),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("top_settings_btn")
+                            .size(btn_sz)
+                            .rounded_full()
+                            .bg(if settings_active {
+                                theme::with_alpha(accent, 0.22)
+                            } else {
+                                rgba(0xffffff10).into()
+                            })
+                            .hover(|s| s.bg(rgba(0xffffff20)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate(Page::Settings, cx);
+                            }))
+                            .child(icon(
+                                Icon::Settings,
+                                self.s(15.0),
+                                if settings_active {
+                                    accent
+                                } else {
+                                    fg_secondary
+                                },
+                            )),
                     )
                     .child(
                         div()

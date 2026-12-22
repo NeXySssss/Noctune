@@ -2238,23 +2238,56 @@ impl App {
                 core.set_yt_super_wave_percent(pct);
                 self.show_toast(cx, &format!("Доля YT в Супер-Волне: {pct}%"));
             }
+            ChoiceValue::YtAuthScanQr => {
+                self.dispatch_actions(cx, vec![UiAction::OpenQrScanner]);
+                return;
+            }
             ChoiceValue::YtAuthPaste => {
                 if let Some(clip) = Self::read_platform_clipboard()
                     && !clip.trim().is_empty()
                 {
-                    core.import_yt_cookies(clip.trim().to_owned(), None);
+                    let raw = clip.trim().to_owned();
+                    let core_bg = core.clone();
+                    runtime::spawn(async move {
+                        let _ = core_bg.yt_login_with_input(raw).await;
+                    });
+                    self.show_toast(cx, "Проверяем вход YouTube Music…");
                 } else {
-                    let cur = core.state.read().settings.yt_music.cookie_header.clone();
                     screens::overlays::open_yt_input_sheet(
                         &self.ui,
                         cx,
                         &mut self.state,
                         &mut self.sheet_driver,
                         YtInputModalKind::Cookie,
-                        &cur,
+                        "",
                     );
                     return;
                 }
+            }
+            ChoiceValue::YtAuthManualSheet => {
+                screens::overlays::open_yt_input_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                    YtInputModalKind::Cookie,
+                    "",
+                );
+                return;
+            }
+            ChoiceValue::YtAuthVerify => {
+                let core_bg = core.clone();
+                runtime::spawn(async move {
+                    let _ = core_bg.yt_verify_account().await;
+                });
+                self.show_toast(cx, "Проверяем сессию YouTube Music…");
+            }
+            ChoiceValue::YtAuthImportLibrary => {
+                let core_bg = core.clone();
+                runtime::spawn(async move {
+                    let _ = core_bg.yt_import_personal_library().await;
+                });
+                self.show_toast(cx, "Загружаем медиатеку YouTube Music…");
             }
             ChoiceValue::YtAuthClear => {
                 core.clear_yt_cookies();
@@ -3277,16 +3310,77 @@ impl App {
                     );
                 }
                 UiAction::YtOpenAuthSheet => {
-                    let cur = runtime::get_core()
-                        .map(|core| core.state.read().settings.yt_music.cookie_header.clone())
-                        .unwrap_or_default();
-                    screens::overlays::open_yt_input_sheet(
-                        &self.ui,
+                    let (authed, acc_label) = runtime::get_core()
+                        .map(|core| {
+                            let yt = &core.state.read().settings.yt_music;
+                            let ok = !yt.cookie_header.trim().is_empty()
+                                || !yt.oauth_token.trim().is_empty();
+                            let lbl = if !yt.account_name.trim().is_empty() {
+                                if yt.account_handle.trim().is_empty() {
+                                    yt.account_name.trim().to_string()
+                                } else {
+                                    format!(
+                                        "{} ({})",
+                                        yt.account_name.trim(),
+                                        yt.account_handle.trim()
+                                    )
+                                }
+                            } else {
+                                "Авторизован".to_string()
+                            };
+                            (ok, lbl)
+                        })
+                        .unwrap_or((false, String::new()));
+
+                    let mut options = Vec::new();
+                    if authed {
+                        options.push(ChoiceEntry {
+                            value: ChoiceValue::YtAuthImportLibrary,
+                            label: "Загрузить мою медиатеку YT".to_owned(),
+                            current: false,
+                        });
+                        options.push(ChoiceEntry {
+                            value: ChoiceValue::YtAuthVerify,
+                            label: "Проверить сессию".to_owned(),
+                            current: false,
+                        });
+                    }
+                    options.push(ChoiceEntry {
+                        value: ChoiceValue::YtAuthScanQr,
+                        label: "Войти по QR с ПК".to_owned(),
+                        current: false,
+                    });
+                    options.push(ChoiceEntry {
+                        value: ChoiceValue::YtAuthPaste,
+                        label: "Вставить код / cURL из буфера".to_owned(),
+                        current: false,
+                    });
+                    options.push(ChoiceEntry {
+                        value: ChoiceValue::YtAuthManualSheet,
+                        label: "Ввести вручную".to_owned(),
+                        current: false,
+                    });
+                    if authed {
+                        options.push(ChoiceEntry {
+                            value: ChoiceValue::YtAuthClear,
+                            label: "Выйти из аккаунта YouTube".to_owned(),
+                            current: false,
+                        });
+                    }
+                    let hint = if authed {
+                        format!(
+                            "Текущий аккаунт: {acc_label}. Можно загрузить личные плейлисты или сменить аккаунт по QR с ПК."
+                        )
+                    } else {
+                        "На ПК: Настройки → YouTube Music → Войти из браузера → «QR для телефона», затем отсканируйте камерой.".to_owned()
+                    };
+                    self.dispatch_actions(
                         cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        YtInputModalKind::Cookie,
-                        &cur,
+                        vec![UiAction::OpenChoices {
+                            title: "Аккаунт YouTube Music".to_owned(),
+                            hint,
+                            options,
+                        }],
                     );
                 }
                 UiAction::YtPasteModalInput => {
@@ -3367,7 +3461,7 @@ impl App {
                         }
                         Some(YtInputModalKind::Cookie) => {
                             if trimmed.is_empty() {
-                                self.show_toast(cx, "Вставьте cookie или нажмите «Выйти»");
+                                self.show_toast(cx, "Вставьте код переноса, cURL или cookie");
                             } else {
                                 screens::overlays::close_choices(
                                     &self.ui,
@@ -3375,7 +3469,11 @@ impl App {
                                     &mut self.state,
                                     &mut self.sheet_driver,
                                 );
-                                core.import_yt_cookies(trimmed, None);
+                                let core_bg = core.clone();
+                                runtime::spawn(async move {
+                                    let _ = core_bg.yt_login_with_input(trimmed).await;
+                                });
+                                self.show_toast(cx, "Проверяем вход YouTube Music…");
                                 self.sync_ui(cx);
                             }
                         }
@@ -3547,10 +3645,17 @@ impl App {
                     }
                 }
             }
+            Some(crate::qr_scan::QrPayload::YtAuth(uri)) => {
+                let core_bg = core.clone();
+                runtime::spawn(async move {
+                    let _ = core_bg.yt_login_with_input(uri).await;
+                });
+                self.show_toast(cx, "Подключаем аккаунт YouTube Music по QR…");
+            }
             None => {
                 self.show_toast(
                     cx,
-                    "Код не распознан. Откройте QR синхронизации, Connect или Jam.",
+                    "Код не распознан. Откройте QR синхронизации, Connect, YouTube или Jam.",
                 );
             }
         }

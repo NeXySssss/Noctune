@@ -1699,37 +1699,180 @@ impl NoctuneApp {
         cx.notify();
     }
 
+    pub(crate) fn yt_login_from_browser(
+        &mut self,
+        browser: Option<noctune_core::BrowserKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.yt_auth_busy {
+            return;
+        }
+        let target_label = browser.map_or("браузерах", |b| b.label());
+        self.yt_auth_busy = true;
+        self.yt_auth_error = None;
+        self.yt_auth_status_msg = Some(format!(
+            "Ищу активную сессию YouTube в {target_label} и проверяю аккаунт…"
+        ));
+        let core = self.core.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = core.yt_login_from_browser(browser).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.yt_auth_busy = false;
+                    this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
+                    match res {
+                        Ok(info) => {
+                            this.yt_auth_error = None;
+                            this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
+                            this.yt_auth_show_manual = false;
+                            this.yt_cookie_buf.clear();
+                        }
+                        Err(err) => {
+                            this.yt_auth_status_msg = None;
+                            this.yt_auth_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn yt_verify_account(&mut self, cx: &mut Context<Self>) {
+        if self.yt_auth_busy {
+            return;
+        }
+        self.yt_auth_busy = true;
+        self.yt_auth_error = None;
+        self.yt_auth_status_msg = Some("Проверяю сессию YouTube Music…".to_string());
+        let core = self.core.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = core.yt_verify_account().await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.yt_auth_busy = false;
+                    this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
+                    match res {
+                        Ok(info) => {
+                            this.yt_auth_error = None;
+                            this.yt_auth_status_msg =
+                                Some(format!("Сессия активна: {}", info.name));
+                        }
+                        Err(err) => {
+                            this.yt_auth_status_msg = None;
+                            this.yt_auth_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn yt_import_personal_library(&mut self, cx: &mut Context<Self>) {
+        if self.yt_library_sync_busy {
+            return;
+        }
+        self.yt_library_sync_busy = true;
+        self.yt_auth_error = None;
+        self.yt_auth_status_msg =
+            Some("Загружаю «Мне нравится» и личные плейлисты YouTube Music…".to_string());
+        let core = self.core.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = core.yt_import_personal_library().await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.yt_library_sync_busy = false;
+                    match res {
+                        Ok(cnt) => {
+                            this.yt_auth_error = None;
+                            this.yt_auth_status_msg = Some(format!(
+                                "Импортировано {cnt} плейлист(ов) в Коллекцию"
+                            ));
+                        }
+                        Err(err) => {
+                            this.yt_auth_status_msg = None;
+                            this.yt_auth_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn save_yt_cookies(&mut self, raw: String, cx: &mut Context<Self>) {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             self.clear_yt_cookies(cx);
             return;
         }
-        let stripped = trimmed
-            .strip_prefix("Cookie:")
-            .or_else(|| trimmed.strip_prefix("cookie:"))
-            .unwrap_or(trimmed)
-            .trim();
-        if let Some(tok) = stripped
-            .strip_prefix("Bearer ")
-            .or_else(|| stripped.strip_prefix("bearer "))
-        {
-            self.yt_cookie_buf = stripped.to_string();
-            self.core
-                .import_yt_cookies(String::new(), Some(tok.trim().to_string()));
-        } else {
-            self.yt_cookie_buf = stripped.to_string();
-            self.core.import_yt_cookies(stripped.to_string(), None);
+        if self.yt_auth_busy {
+            return;
         }
+        self.yt_auth_busy = true;
+        self.yt_auth_error = None;
+        self.yt_auth_status_msg = Some("Проверяю данные входа YouTube Music…".to_string());
         if self.active_field == ActiveField::YtCookieImport {
             self.active_field = ActiveField::None;
         }
+        let core = self.core.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let res = core.yt_login_with_input(trimmed).await;
+            let _ = tx.send(res);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.yt_auth_busy = false;
+                    this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
+                    match res {
+                        Ok(info) => {
+                            this.yt_auth_error = None;
+                            this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
+                            this.yt_auth_show_manual = false;
+                            this.yt_cookie_buf.clear();
+                        }
+                        Err(err) => {
+                            this.yt_auth_status_msg = None;
+                            this.yt_auth_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
     pub(crate) fn clear_yt_cookies(&mut self, cx: &mut Context<Self>) {
         self.yt_cookie_buf.clear();
+        self.yt_auth_busy = false;
+        self.yt_auth_error = None;
+        self.yt_auth_status_msg = None;
+        self.yt_auth_show_qr = false;
         self.core.clear_yt_cookies();
+        self.ui.settings.yt_music = self.core.state.read().settings.yt_music.clone();
         if self.active_field == ActiveField::YtCookieImport {
             self.active_field = ActiveField::None;
         }

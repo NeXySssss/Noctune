@@ -11,6 +11,7 @@ pub enum QrPayload {
     Sync(CloudSyncConfig),
     Jam(String),
     Connect(ConnectPairingUri),
+    YtAuth(String),
 }
 
 #[derive(Debug, Clone)]
@@ -37,9 +38,12 @@ pub fn drain_platform_events() -> Vec<PlatformEvent> {
     PLATFORM_EVENTS.lock().drain(..).collect()
 }
 
-/// Classify a decoded QR string into a supported Noctune action (Connect, Cloud Sync, or Noctune Jam).
+/// Classify a decoded QR string into a supported Noctune action (Connect, YouTube Auth, Cloud Sync, or Noctune Jam).
 pub fn classify_qr_payload(raw: &str) -> Option<QrPayload> {
     let trimmed = raw.trim();
+    if noctune_ytmusic::decode_yt_auth_qr_uri(trimmed).is_some() {
+        return Some(QrPayload::YtAuth(trimmed.to_string()));
+    }
     // Check Connect URI before CloudSyncConfig::from_pairing_input so invalid
     // `noctune-connect://...` strings are never misclassified as legacy Nostr sync keys.
     if trimmed.len() >= "noctune-connect://".len()

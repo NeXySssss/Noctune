@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod error;
 pub mod gateway;
 pub mod innertube;
@@ -5,6 +6,12 @@ pub mod models;
 pub mod resolver;
 pub mod transport;
 
+pub use auth::{
+    BrowserCookieCandidate, BrowserKind, DetectedBrowser, ParsedYtAuth, YT_AUTH_QR_PREFIX,
+    compact_yt_cookie_header, decode_yt_auth_qr_uri, detect_installed_browsers,
+    encode_yt_auth_qr_uri, extract_browser_candidates, parse_flexible_yt_auth,
+    parse_netscape_cookies_str,
+};
 pub use error::{Result, YtMusicError};
 pub use gateway::{
     YT_GATEWAY_DEFAULT_PORT, YT_GATEWAY_HEADERS_HEADER, derive_yt_gateway_token, get_lan_addrs,
@@ -14,12 +21,13 @@ pub use gateway::{
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use gateway::{YtLanGatewayConfig, YtLanGatewayServer};
 pub use innertube::{
-    YtCookieAuth, YtEndpointConfig, YtMusicClient, YtSearchFilter, compute_sapisidhash,
-    extract_sapisid_from_cookie, parse_playlist_id, sha1_hex,
+    YtCookieAuth, YtEndpointConfig, YtMusicClient, YtSearchFilter, compute_sapisid_authorization,
+    compute_sapisidhash, extract_named_cookie, extract_sapisid_from_cookie, parse_account_menu,
+    parse_playlist_id, sha1_hex,
 };
 pub use models::{
-    InnerTubeClientKind, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef, YtAudioFormat,
-    YtPlaylist, YtResolvedStream, YtSearchResults, YtTrack, YtTrackCategory,
+    InnerTubeClientKind, YtAccountInfo, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef,
+    YtAudioFormat, YtPlaylist, YtResolvedStream, YtSearchResults, YtTrack, YtTrackCategory,
 };
 pub use resolver::{
     ChainedYtStreamResolver, NativeYtStreamResolver, YtResolverFuture, YtStreamResolver,
