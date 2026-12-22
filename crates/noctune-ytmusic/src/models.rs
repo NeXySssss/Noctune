@@ -31,23 +31,23 @@ impl InnerTubeClientKind {
 
     pub const fn client_version(self) -> &'static str {
         match self {
-            Self::WebRemix => "1.20241201.01.00",
-            Self::AndroidVr => "1.60.19",
-            Self::Ios => "19.45.4",
-            Self::Tv => "7.20241201.18.00",
+            Self::WebRemix => "1.20250312.01.00",
+            Self::AndroidVr => "1.61.48",
+            Self::Ios => "20.10.4",
+            Self::Tv => "7.20250312.16.00",
         }
     }
 
     pub const fn user_agent(self) -> &'static str {
         match self {
             Self::WebRemix => {
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
             }
             Self::AndroidVr => {
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+                "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             }
             Self::Ios => {
-                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)"
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             }
             Self::Tv => {
                 "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"

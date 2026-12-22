@@ -23,7 +23,15 @@ pub(crate) fn infer_playback_origin(
         PlaybackOrigin::YtFallback
     } else if uncensor_badge == Some("YT UNCUT") || badge == "YT UNCUT" {
         PlaybackOrigin::YtUncut
-    } else if track.is_youtube() || badge == "YT" {
+    } else if badge.starts_with("YM")
+        || badge.contains("FLAC")
+        || badge.contains("MP3")
+        || badge.contains("AAC")
+        || uncensor_badge == Some("ORIGINAL")
+        || uncensor_badge == Some("UNCENSOR")
+    {
+        PlaybackOrigin::YmFlac
+    } else if track.is_youtube() || badge == "YT" || badge.starts_with("YT ") {
         PlaybackOrigin::Yt
     } else {
         PlaybackOrigin::YmFlac
@@ -70,7 +78,176 @@ pub(crate) fn is_transient_load_error(raw: &str) -> bool {
         || raw.contains("HTTP 401")
         || raw.contains("HTTP 403")
         || raw.contains("HTTP 404")
-        || raw.contains("HTTP 451"))
+        || raw.contains("HTTP 451")
+        || raw.contains("playability=UNPLAYABLE")
+        || raw.contains("playability=LOGIN_REQUIRED")
+        || raw.contains("playability=ERROR")
+        || raw.contains("playability=AGE_CHECK_REQUIRED")
+        || raw.contains("playability=CONTENT_CHECK_REQUIRED")
+        || raw.contains("no playable audio streams")
+        || raw.contains("no playable YT audio format")
+        || raw.contains("YouTube Music отключён")
+        || raw.contains("Пустой YouTube video_id"))
+}
+
+pub(crate) fn clean_yt_artist_for_ym(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [" - Topic", " – Topic", " — Topic", " - topic", " VEVO", " vevo"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    s
+}
+
+pub(crate) fn clean_yt_title_for_ym(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for noise in [
+        "(Official Music Video)",
+        "(Official Video)",
+        "(Official Audio)",
+        "(Official Lyric Video)",
+        "(Lyric Video)",
+        "(Lyrics)",
+        "(Audio)",
+        "(Music Video)",
+        "(Visualizer)",
+        "(Official Visualizer)",
+        "[Official Music Video]",
+        "[Official Video]",
+        "[Official Audio]",
+        "[Lyrics]",
+        "(HD)",
+        "(4K)",
+    ] {
+        let lower = s.to_lowercase();
+        let needle = noise.to_lowercase();
+        if let Some(pos) = lower.find(&needle) {
+            let end = pos + noise.len();
+            if end <= s.len() && s.is_char_boundary(pos) && s.is_char_boundary(end) {
+                s.replace_range(pos..end, " ");
+            }
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn yt_ym_variant_flags(text: &str) -> u16 {
+    let l = text.to_lowercase();
+    let mut flags = 0u16;
+    if l.contains("remix")
+        || l.contains("rework")
+        || l.contains("bootleg")
+        || l.contains("ремикс")
+    {
+        flags |= 1 << 0;
+    }
+    if l.contains("slowed") || l.contains("reverb") || l.contains("замедл") {
+        flags |= 1 << 1;
+    }
+    if l.contains("sped up")
+        || l.contains("speed up")
+        || l.contains("nightcore")
+        || l.contains("ускор")
+    {
+        flags |= 1 << 2;
+    }
+    if l.contains("acoustic") || l.contains("unplugged") || l.contains("акустик") {
+        flags |= 1 << 3;
+    }
+    if l.contains(" live")
+        || l.contains("(live")
+        || l.contains("[live")
+        || l.contains("концерт")
+        || l.contains("лайв")
+    {
+        flags |= 1 << 4;
+    }
+    if l.contains("instrumental")
+        || l.contains("минус")
+        || l.contains("karaoke")
+        || l.contains("караоке")
+    {
+        flags |= 1 << 5;
+    }
+    if l.contains("cover") || l.contains("кавер") {
+        flags |= 1 << 6;
+    }
+    if l.contains("8d") || l.contains("bass boosted") {
+        flags |= 1 << 7;
+    }
+    flags
+}
+
+pub(crate) fn score_ym_candidate_for_yt(yt: &Track, cand: &Track) -> Option<i32> {
+    if !cand.available || cand.id.is_empty() || cand.is_youtube() {
+        return None;
+    }
+    let yt_artist = clean_yt_artist_for_ym(&yt.artist_names());
+    let yt_title = clean_yt_title_for_ym(&yt.display_title());
+    let ym_artist = cand.artist_names();
+    let ym_title = cand.display_title();
+    if yt_title.is_empty() || ym_title.is_empty() {
+        return None;
+    }
+    if yt_ym_variant_flags(&yt_title) != yt_ym_variant_flags(&ym_title) {
+        return None;
+    }
+    if yt.duration_ms > 0
+        && cand.duration_ms > 0
+        && yt.duration_ms.abs_diff(cand.duration_ms) > 15_000
+    {
+        return None;
+    }
+    let exact_canonical = noctune_cache::is_canonical_track_match(
+        &ym_artist,
+        &ym_title,
+        cand.duration_ms,
+        None,
+        &yt_artist,
+        &yt_title,
+        yt.duration_ms,
+        None,
+    );
+    let relaxed_canonical = exact_canonical
+        || noctune_cache::is_canonical_track_match(
+            &ym_artist,
+            &ym_title,
+            0,
+            None,
+            &yt_artist,
+            &yt_title,
+            0,
+            None,
+        );
+    if !relaxed_canonical {
+        return None;
+    }
+    let mut score = if exact_canonical { 60 } else { 30 };
+    if noctune_cache::normalize_match_text(&ym_title)
+        == noctune_cache::normalize_match_text(&yt_title)
+    {
+        score += 30;
+    }
+    if yt.duration_ms > 0 && cand.duration_ms > 0 {
+        let diff = yt.duration_ms.abs_diff(cand.duration_ms);
+        if diff <= 3_000 {
+            score += 25;
+        } else if diff <= 8_000 {
+            score += 10;
+        }
+    }
+    if !cand.is_clean_version() {
+        score += 40;
+    }
+    if cand
+        .content_warning
+        .as_deref()
+        .is_some_and(|w| w.eq_ignore_ascii_case("explicit"))
+    {
+        score += 15;
+    }
+    Some(score)
 }
 
 impl PlayerCore {
@@ -710,8 +887,44 @@ impl PlayerCore {
             ));
         }
 
-        // 2a. YouTube Music tracks resolve directly via YtService WITHOUT requiring Yandex Music login!
+        // 2a. YouTube Music tracks: when Yandex Music is logged in, try matching & playing
+        // the track in Yandex Music (FLAC/AAC) FIRST, and fall back to YouTube Music audio
+        // only when YM has no match or cannot stream it!
         if let Some(vid) = track.youtube_video_id() {
+            let mut matched_ym: Option<Track> = None;
+            let mut tried_ym = false;
+            let mut yt_uncut_preferred = false;
+            if let Some(cli) = self.client()
+                && let Some(ym_match) = self.find_matching_ym_track_for_yt(&cli, track, vid).await
+            {
+                let linked_as_uncut = self
+                    .cache
+                    .get_canonical_link_for_yt(vid)
+                    .is_some_and(|l| l.link_kind == CanonicalLinkKind::Uncut);
+                let ym_censored = ym_match.is_clean_version() || linked_as_uncut;
+                let want_yt_uncut_first =
+                    auto_uncensor && yt_settings.enabled && yt_settings.auto_uncensor && ym_censored;
+                yt_uncut_preferred = want_yt_uncut_first;
+                if !want_yt_uncut_first {
+                    tried_ym = true;
+                    if let Ok(res) = self
+                        .resolve_ym_stream_for_yt_track(
+                            &cli,
+                            track,
+                            &ym_match,
+                            auto_uncensor,
+                            effective_quality,
+                            start_playing,
+                            cached_dj.clone(),
+                        )
+                        .await
+                    {
+                        return Ok(res);
+                    }
+                }
+                matched_ym = Some(ym_match);
+            }
+
             if !yt_settings.enabled {
                 let yt_key = crate::stream_cache::yt_stream_cache_key(vid);
                 if let Some(cached) = self.stream_cache.get_any_fallback(&yt_key) {
@@ -736,10 +949,42 @@ impl PlayerCore {
                 }
                 anyhow::bail!("YouTube Music отключён в настройках");
             }
-            let (req, badge, unc, _) = self
-                .resolve_yt_stream_with_meta(track, vid, "YT", None, start_playing, cached_dj)
-                .await?;
-            return Ok((req, badge, unc));
+            let yt_uncensor_tag = yt_uncut_preferred.then_some("YT UNCUT");
+            match self
+                .resolve_yt_stream_with_meta(
+                    track,
+                    vid,
+                    "YT",
+                    yt_uncensor_tag,
+                    start_playing,
+                    cached_dj.clone(),
+                )
+                .await
+            {
+                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
+                Err(yt_err) => {
+                    // If YM had a clean/censored match that we skipped for YT Uncut, fall back to it
+                    // rather than leaving the user with a dead track!
+                    if !tried_ym
+                        && let Some(ym_match) = matched_ym
+                        && let Some(cli) = self.client()
+                        && let Ok(res) = self
+                            .resolve_ym_stream_for_yt_track(
+                                &cli,
+                                track,
+                                &ym_match,
+                                auto_uncensor,
+                                effective_quality,
+                                start_playing,
+                                cached_dj,
+                            )
+                            .await
+                    {
+                        return Ok(res);
+                    }
+                    return Err(yt_err);
+                }
+            }
         }
 
         // 2aa. Pinned manual YouTube version (`pin_yt_version`) takes priority over YM default when active
@@ -1137,8 +1382,194 @@ impl PlayerCore {
     }
 
 
-    pub(super) async fn play_current_index(self: &Arc<Self>, start_playing: bool) {
-        self.play_current_index_at(start_playing, 0.0).await;
+    async fn find_matching_ym_track_for_yt(
+        &self,
+        cli: &NoctuneApiClient,
+        yt_track: &Track,
+        vid: &str,
+    ) -> Option<Track> {
+        if let Some(cached) = self.yt_to_ym_cache.read().get(vid).cloned() {
+            return cached;
+        }
+        // Check persisted canonical link first (zero network latency!).
+        if let Some(link) = self.cache.get_canonical_link_for_yt(vid)
+            && !link.ym_track_id.is_empty()
+            && !link.ym_track_id.starts_with(noctune_api::YT_ID_PREFIX)
+        {
+            if let Some(tr) = self.cache.get_track(&link.ym_track_id)
+                && tr.available
+            {
+                self.yt_to_ym_cache
+                    .write()
+                    .insert(vid.to_string(), Some(tr.clone()));
+                return Some(tr);
+            }
+            if let Ok(Ok(fetched)) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                cli.get_tracks(std::slice::from_ref(&link.ym_track_id)),
+            )
+            .await
+                && let Some(tr) = fetched.into_iter().next()
+                && tr.available
+            {
+                let _ = self.cache.upsert_tracks(std::slice::from_ref(&tr));
+                self.yt_to_ym_cache
+                    .write()
+                    .insert(vid.to_string(), Some(tr.clone()));
+                return Some(tr);
+            }
+        }
+
+        let clean_artist = clean_yt_artist_for_ym(&yt_track.artist_names());
+        let clean_title = clean_yt_title_for_ym(&yt_track.display_title());
+        let query = if clean_artist.is_empty() || clean_artist == "Неизвестный исполнитель" {
+            clean_title.clone()
+        } else {
+            format!("{clean_artist} {clean_title}")
+        };
+        if query.trim().is_empty() {
+            self.yt_to_ym_cache.write().insert(vid.to_string(), None);
+            return None;
+        }
+
+        let search_res = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            cli.search(&query, "track", 0),
+        )
+        .await;
+        let Ok(Ok(resp)) = search_res else {
+            return None;
+        };
+        let candidates = resp.tracks.map(|t| t.results).unwrap_or_default();
+        let best = {
+            let st = self.state.read();
+            candidates
+                .into_iter()
+                .filter(|c| !Self::is_track_blocked_in_state(&st, c))
+                .filter_map(|c| score_ym_candidate_for_yt(yt_track, &c).map(|sc| (sc, c)))
+                .max_by_key(|(sc, _)| *sc)
+                .map(|(_, c)| c)
+        };
+        if let Some(ref ym) = best {
+            let _ = self.cache.upsert_tracks(std::slice::from_ref(ym));
+            if self.cache.get_canonical_link_for_yt(vid).is_none() {
+                let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
+                    ym_track_id: ym.id.clone(),
+                    yt_video_id: vid.to_string(),
+                    isrc: None,
+                    norm_artist: noctune_cache::normalize_match_text(&clean_artist),
+                    norm_title: noctune_cache::normalize_match_text(&clean_title),
+                    ym_duration_ms: ym.duration_ms,
+                    yt_duration_ms: yt_track.duration_ms,
+                    link_kind: CanonicalLinkKind::Version,
+                    yt_codec: None,
+                    yt_bitrate_kbps: None,
+                    updated_at: chrono::Utc::now().timestamp(),
+                });
+            }
+            tracing::info!(
+                yt_vid = %vid,
+                ym_id = %ym.id,
+                title = %ym.display_title(),
+                "Matched YouTube track to Yandex Music catalog (YM-first)"
+            );
+        }
+        let mut cache = self.yt_to_ym_cache.write();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(vid.to_string(), best.clone());
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_ym_stream_for_yt_track(
+        &self,
+        cli: &NoctuneApiClient,
+        yt_track: &Track,
+        ym_track: &Track,
+        auto_uncensor: bool,
+        effective_quality: AudioQuality,
+        start_playing: bool,
+        cached_dj: Option<noctune_audio::TrackDjAnalysis>,
+    ) -> Result<(PlayTrackRequest, String, Option<String>)> {
+        let (stream_track_id, uncensor_badge) = if auto_uncensor {
+            let (resolved, tag) =
+                crate::uncensor::resolve_original_track(cli, ym_track, &self.uncensor_cache).await;
+            (resolved.id, tag.map(|s| s.to_uppercase()))
+        } else {
+            (ym_track.id.clone(), None)
+        };
+        if let Some(cached) = self
+            .stream_cache
+            .get_exact(&stream_track_id, effective_quality)
+        {
+            let badge = format!("CACHE {}", cached.codec.to_uppercase());
+            return Ok((
+                PlayTrackRequest {
+                    track_id: yt_track.id.clone(),
+                    media: TrackMediaInput::LocalFile {
+                        path: cached.path,
+                        codec_hint: Some(cached.codec),
+                    },
+                    duration_ms: if ym_track.duration_ms > 0 {
+                        ym_track.duration_ms
+                    } else {
+                        yt_track.duration_ms
+                    },
+                    r128_lufs: ym_track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
+                    r128_peak: ym_track.r128.as_ref().map(|r| r.tp),
+                    start_playing,
+                    start_position_secs: 0.0,
+                    dj_analysis: cached_dj,
+                },
+                badge,
+                uncensor_badge,
+            ));
+        }
+
+        let info = self
+            .fetch_file_info_resilient(cli, &stream_track_id, effective_quality)
+            .await?;
+        let url = info
+            .best_url()
+            .ok_or_else(|| anyhow::anyhow!("Пустой URL аудиопотока"))?
+            .to_string();
+        let badge = info.badge();
+        let key_hex = if info.transport == "encraw" {
+            info.key.clone()
+        } else {
+            None
+        };
+        Ok((
+            PlayTrackRequest {
+                track_id: yt_track.id.clone(),
+                media: TrackMediaInput::EncrawUrl {
+                    url,
+                    key_hex,
+                    codec_hint: Some(info.codec.clone()),
+                },
+                duration_ms: if ym_track.duration_ms > 0 {
+                    ym_track.duration_ms
+                } else {
+                    yt_track.duration_ms
+                },
+                r128_lufs: ym_track.r128.as_ref().map(|r| r.i),
+                r128_peak: ym_track.r128.as_ref().map(|r| r.tp),
+                start_playing,
+                start_position_secs: 0.0,
+                dj_analysis: cached_dj,
+            },
+            badge,
+            uncensor_badge,
+        ))
+    }
+
+    pub(super) fn play_current_index<'a>(
+        self: &'a Arc<Self>,
+        start_playing: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.play_current_index_at(start_playing, 0.0))
     }
 
     pub(super) async fn play_current_index_at(
@@ -1327,6 +1758,9 @@ impl PlayerCore {
                     }
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
                     st.current_track = Some(track.clone());
+                    if req.duration_ms > 0 {
+                        st.duration_secs = req.duration_ms as f64 / 1000.0;
+                    }
                     st.current_playback_origin =
                         infer_playback_origin(&track, &badge, uncensor_badge.as_deref());
                     st.quality_badge = badge;
@@ -1343,6 +1777,8 @@ impl PlayerCore {
                 if !self.audio.load_track_for_switch(req, audio_load_gen) {
                     return;
                 }
+                self.wave_consecutive_err_skips
+                    .store(0, std::sync::atomic::Ordering::Release);
                 self.current_track_gen
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 self.kill_neural_worker();
@@ -1410,17 +1846,44 @@ impl PlayerCore {
                     "track_load_err",
                     format!("id={} err={raw}", track.id),
                 );
-                {
+                let is_wave_active = {
                     let mut st = self.state.write();
-                    if is_no_rights && has_plus {
+                    if (is_no_rights && has_plus) || (!transient_err && st.wave_active) {
                         st.unavailable_track_ids.insert(track.id.clone());
                     }
                     st.is_buffering = false;
                     st.is_playing = false;
                     st.last_error = Some(msg.clone());
-                }
+                    st.wave_active
+                };
                 self.tick_wake.notify_one();
                 self.publish_connect_state();
+                if effective_start_playing && !transient_err && is_wave_active {
+                    let skips = self
+                        .wave_consecutive_err_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    if skips <= 5 {
+                        tracing::warn!(
+                            track_id = %track.id,
+                            skips,
+                            "Skipping unplayable Wave track automatically"
+                        );
+                        let me_skip = self.clone();
+                        self.rt_handle.spawn(async move {
+                            if me_skip
+                                .load_generation
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                == my_load_gen
+                            {
+                                me_skip.advance_track_local(true).await;
+                            }
+                        });
+                        return;
+                    }
+                    self.wave_consecutive_err_skips
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
                 self.emit(CoreNotification::Toast(msg));
                 if effective_start_playing && transient_err {
                     noctune_audio::record_network_issue();
@@ -1498,6 +1961,44 @@ impl PlayerCore {
                     continue;
                 }
                 if let Some(vid) = target.youtube_video_id() {
+                    // Prefer Yandex Music match for YT Wave tracks when YM is logged in!
+                    if let Some(ref cli) = cli_opt
+                        && let Some(ym_match) = me.find_matching_ym_track_for_yt(cli, &target, vid).await
+                    {
+                        let (effective_q, _) = select_effective_quality(
+                            configured_q,
+                            adaptive_q,
+                            noctune_audio::estimated_bandwidth_bps(),
+                            noctune_audio::had_recent_network_issue(120),
+                        );
+                        if me.stream_cache.get_exact(&ym_match.id, effective_q).is_none()
+                            && let Ok(info) = me
+                                .fetch_file_info_resilient(cli, &ym_match.id, effective_q)
+                                .await
+                            && me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) == my_gen
+                            && let Some(url) = info.best_url().map(str::to_string)
+                        {
+                            let key_hex = if info.transport == "encraw" {
+                                info.key.as_deref()
+                            } else {
+                                None
+                            };
+                            let _ = me
+                                .stream_cache
+                                .download_to_cache(
+                                    &me.stream_http,
+                                    &ym_match.id,
+                                    effective_q,
+                                    &url,
+                                    key_hex,
+                                    &info.codec,
+                                    &cancel,
+                                    cur_track_id.as_deref(),
+                                )
+                                .await;
+                        }
+                        continue;
+                    }
                     if !yt_enabled {
                         continue;
                     }
@@ -2194,7 +2695,9 @@ impl PlayerCore {
                 let mut f = None;
                 let start = (st.queue_index + 1).min(st.queue.len());
                 for idx in start..st.queue.len() {
-                    if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                    if !Self::is_track_blocked_in_state(&st, &st.queue[idx])
+                        && (!is_rotor_wave || !st.unavailable_track_ids.contains(&st.queue[idx].id))
+                    {
                         f = Some(idx);
                         break;
                     }
@@ -2216,7 +2719,9 @@ impl PlayerCore {
             let st = self.state.read();
             let start = (st.queue_index + 1).min(st.queue.len());
             for idx in start..st.queue.len() {
-                if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
+                if !Self::is_track_blocked_in_state(&st, &st.queue[idx])
+                    && !st.unavailable_track_ids.contains(&st.queue[idx].id)
+                {
                     next_idx = Some(idx);
                     break;
                 }
@@ -2582,6 +3087,100 @@ mod tests {
         assert!(!is_transient_load_error("Yandex API HTTP 403: Forbidden"));
         assert!(!is_transient_load_error("Yandex API HTTP 404: Not Found"));
         assert!(!is_transient_load_error("Yandex API HTTP 451: Unavailable"));
+        assert!(!is_transient_load_error(
+            "YouTube stream extraction failed: WEB_REMIX playability=UNPLAYABLE: Необходимо перезагрузить страницу."
+        ));
+        assert!(!is_transient_load_error(
+            "YouTube stream extraction failed: ANDROID_VR playability=LOGIN_REQUIRED: Войдите в аккаунт"
+        ));
+        assert!(!is_transient_load_error("no playable audio streams"));
+        assert!(!is_transient_load_error("YouTube Music отключён в настройках"));
+    }
+
+    #[test]
+    fn yt_to_ym_matcher_cleans_topic_noise_enforces_variant_parity_and_prefers_intact_ym() {
+        assert_eq!(
+            clean_yt_artist_for_ym("Три дня дождя - Topic"),
+            "Три дня дождя"
+        );
+        assert_eq!(clean_yt_artist_for_ym("Linkin Park VEVO"), "Linkin Park");
+        assert_eq!(
+            clean_yt_title_for_ym("Отрицание (Official Video) [HD]"),
+            "Отрицание [HD]"
+        );
+        assert_eq!(
+            clean_yt_title_for_ym("Отрицание (Official Music Video)"),
+            "Отрицание"
+        );
+
+        let yt_track = Track::from_youtube(
+            "uFfZzHKiT4Y",
+            "Отрицание (Official Audio)".into(),
+            vec![noctune_api::Artist {
+                id: "yt_a1".into(),
+                name: "Три дня дождя - Topic".into(),
+                ..Default::default()
+            }],
+            None,
+            185_000,
+            None,
+            false,
+        );
+        let ym_intact = Track {
+            id: "1001".into(),
+            title: "Отрицание".into(),
+            artists: vec![noctune_api::Artist {
+                id: "a1".into(),
+                name: "Три дня дождя".into(),
+                ..Default::default()
+            }],
+            duration_ms: 184_500,
+            available: true,
+            content_warning: Some("explicit".into()),
+            ..Default::default()
+        };
+        let ym_clean = Track {
+            id: "1002".into(),
+            version: Some("clean".into()),
+            content_warning: Some("clean".into()),
+            ..ym_intact.clone()
+        };
+        let ym_slowed = Track {
+            id: "1003".into(),
+            title: "Отрицание (Slowed + Reverb)".into(),
+            ..ym_intact.clone()
+        };
+        let ym_long = Track {
+            id: "1004".into(),
+            duration_ms: 230_000,
+            ..ym_intact.clone()
+        };
+        let ym_unavail = Track {
+            id: "1005".into(),
+            available: false,
+            ..ym_intact.clone()
+        };
+
+        let s_intact = score_ym_candidate_for_yt(&yt_track, &ym_intact);
+        let s_clean = score_ym_candidate_for_yt(&yt_track, &ym_clean);
+        assert!(s_intact.is_some());
+        assert!(s_clean.is_some());
+        assert!(s_intact > s_clean, "intact YM track must outscore clean version");
+        assert!(score_ym_candidate_for_yt(&yt_track, &ym_slowed).is_none());
+        assert!(score_ym_candidate_for_yt(&yt_track, &ym_long).is_none());
+        assert!(score_ym_candidate_for_yt(&yt_track, &ym_unavail).is_none());
+        assert_eq!(
+            infer_playback_origin(&yt_track, "FLAC", None),
+            PlaybackOrigin::YmFlac
+        );
+        assert_eq!(
+            infer_playback_origin(&yt_track, "CACHE FLAC", None),
+            PlaybackOrigin::YmFlac
+        );
+        assert_eq!(
+            infer_playback_origin(&yt_track, "AAC 320", None),
+            PlaybackOrigin::YmFlac
+        );
     }
 
     #[test]

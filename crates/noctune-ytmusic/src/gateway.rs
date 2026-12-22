@@ -57,6 +57,7 @@ pub fn verify_gateway_bearer(auth_header: Option<&str>, expected_token: &str) ->
 
 /// Strict YouTube-only host allowlist:
 /// - `music.youtube.com`
+/// - `www.youtube.com`
 /// - `youtubei.googleapis.com`
 /// - `*.googlevideo.com` (and `googlevideo.com`)
 /// - `*.ytimg.com` (and `ytimg.com`)
@@ -81,6 +82,7 @@ pub fn is_allowed_yt_host(host: &str) -> bool {
     }
     let lower = h.to_ascii_lowercase();
     lower == "music.youtube.com"
+        || lower == "www.youtube.com"
         || lower == "youtubei.googleapis.com"
         || lower == "lh3.googleusercontent.com"
         || lower == "googlevideo.com"

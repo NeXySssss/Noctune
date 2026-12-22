@@ -118,10 +118,11 @@ impl YtService {
         );
         svc.apply_auth_from_settings(settings);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Some(ref proxy) = effective_proxy
-            && let Ok(dlp) = YtDlpStreamResolver::new(Some(proxy.clone()), None)
-        {
-            svc.chained_resolver.set_yt_dlp_resolver(Some(dlp));
+        if let Ok(dlp) = YtDlpStreamResolver::new(effective_proxy, None) {
+            let cookie = (!settings.cookie_header.trim().is_empty())
+                .then(|| settings.cookie_header.trim().to_string());
+            svc.chained_resolver
+                .set_yt_dlp_resolver(Some(dlp.with_cookie_header(cookie)));
         }
         Ok(svc)
     }
@@ -247,7 +248,10 @@ impl YtService {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             if let Ok(dlp) = YtDlpStreamResolver::new(effective_proxy, None) {
-                self.chained_resolver.set_yt_dlp_resolver(Some(dlp));
+                let cookie = (!settings.cookie_header.trim().is_empty())
+                    .then(|| settings.cookie_header.trim().to_string());
+                self.chained_resolver
+                    .set_yt_dlp_resolver(Some(dlp.with_cookie_header(cookie)));
             }
         }
         Ok(())

@@ -110,7 +110,7 @@ impl NativeYtStreamResolver {
                 client_obj.insert("deviceMake".to_string(), json!("Apple"));
                 client_obj.insert("deviceModel".to_string(), json!("iPhone16,2"));
                 client_obj.insert("osName".to_string(), json!("iPhone"));
-                client_obj.insert("osVersion".to_string(), json!("18.1.0.22B83"));
+                client_obj.insert("osVersion".to_string(), json!("18.3.2.22D82"));
             }
             InnerTubeClientKind::Tv | InnerTubeClientKind::WebRemix => {}
         }
@@ -125,12 +125,21 @@ impl NativeYtStreamResolver {
             }
         });
 
-        let url = format!(
-            "{}/youtubei/v1/player?prettyPrint=false",
-            self.endpoints.youtubei_base_url.trim_end_matches('/')
-        );
+        let configured_base = self.endpoints.youtubei_base_url.trim_end_matches('/');
+        let base_url = if client_kind != InnerTubeClientKind::WebRemix
+            && configured_base.eq_ignore_ascii_case("https://music.youtube.com")
+        {
+            "https://www.youtube.com"
+        } else {
+            configured_base
+        };
+        let url = format!("{base_url}/youtubei/v1/player?prettyPrint=false");
 
-        let origin = self.endpoints.music_base_url.trim_end_matches('/');
+        let origin = if client_kind == InnerTubeClientKind::WebRemix {
+            self.endpoints.music_base_url.trim_end_matches('/')
+        } else {
+            base_url
+        };
         let mut headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             (
@@ -148,13 +157,15 @@ impl NativeYtStreamResolver {
                     _ => client_kind.client_version().to_string(),
                 },
             ),
-            ("Origin".to_string(), origin.to_string()),
         ];
+        if matches!(client_kind, InnerTubeClientKind::WebRemix | InnerTubeClientKind::Tv) {
+            headers.push(("Origin".to_string(), origin.to_string()));
+        }
 
         if let Some(ref v) = vd {
             headers.push(("X-Goog-Visitor-Id".to_string(), v.clone()));
         }
-        if client_kind == InnerTubeClientKind::WebRemix
+        if matches!(client_kind, InnerTubeClientKind::WebRemix | InnerTubeClientKind::Tv)
             && let Some(auth) = self.auth.read().clone()
         {
             headers.extend(auth.build_auth_headers(origin, Utc::now().timestamp()));
@@ -421,6 +432,7 @@ pub struct YtDlpStreamResolver {
     pub binary_path: String,
     pub proxy_url: Option<String>,
     pub cookies_file: Option<PathBuf>,
+    pub cookie_header: Option<String>,
     pub timeout: Duration,
 }
 
@@ -431,6 +443,7 @@ impl Default for YtDlpStreamResolver {
             binary_path: "yt-dlp".to_string(),
             proxy_url: None,
             cookies_file: None,
+            cookie_header: None,
             timeout: Duration::from_secs(15),
         }
     }
@@ -447,9 +460,74 @@ impl YtDlpStreamResolver {
             binary_path: "yt-dlp".to_string(),
             proxy_url: normalized_proxy,
             cookies_file,
+            cookie_header: None,
             timeout: Duration::from_secs(15),
         })
     }
+
+    pub fn with_cookie_header(mut self, raw_cookie: Option<String>) -> Self {
+        self.cookie_header = raw_cookie
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+struct TempCookieFileGuard(PathBuf);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl Drop for TempCookieFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn write_temp_netscape_cookies(raw_cookie: &str) -> Option<TempCookieFileGuard> {
+    let mut out = String::from("# Netscape HTTP Cookie File\n");
+    let mut count = 0usize;
+    for part in raw_cookie.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || key.contains(['\t', '\r', '\n']) || val.contains(['\r', '\n']) {
+            continue;
+        }
+        out.push_str(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t");
+        out.push_str(key);
+        out.push('\t');
+        out.push_str(val);
+        out.push('\n');
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    let path = std::env::temp_dir().join(format!(
+        "noctune-ytc-{}-{}.txt",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .ok()?;
+        f.write_all(out.as_bytes()).ok()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, out.as_bytes()).ok()?;
+    }
+    Some(TempCookieFileGuard(path))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -459,6 +537,14 @@ impl YtStreamResolver for YtDlpStreamResolver {
             validate_video_id(video_id)?;
             let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
 
+            let temp_cookies = if self.cookies_file.is_none() {
+                self.cookie_header
+                    .as_deref()
+                    .and_then(write_temp_netscape_cookies)
+            } else {
+                None
+            };
+
             let mut cmd = tokio::process::Command::new(&self.binary_path);
             cmd.args(["-j", "--no-playlist", "--no-warnings"]);
             if let Some(ref proxy) = self.proxy_url {
@@ -466,6 +552,8 @@ impl YtStreamResolver for YtDlpStreamResolver {
             }
             if let Some(ref cookies) = self.cookies_file {
                 cmd.arg("--cookies").arg(cookies);
+            } else if let Some(ref temp) = temp_cookies {
+                cmd.arg("--cookies").arg(&temp.0);
             }
             cmd.arg(&watch_url);
             cmd.kill_on_drop(true);

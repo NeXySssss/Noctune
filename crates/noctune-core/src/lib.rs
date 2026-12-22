@@ -249,6 +249,8 @@ pub struct PlayerCore {
     pub(crate) yt_proxy_override: Option<String>,
     pub(crate) yt_lan_gateway_override: Option<bool>,
     pub(crate) yt_lan_gateway_port_override: Option<u16>,
+    pub(crate) yt_to_ym_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
+    pub(crate) wave_consecutive_err_skips: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 
@@ -755,6 +757,8 @@ impl PlayerCore {
             yt_proxy_override,
             yt_lan_gateway_override,
             yt_lan_gateway_port_override,
+            yt_to_ym_cache: Arc::new(RwLock::new(HashMap::new())),
+            wave_consecutive_err_skips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
 
         // Background task 0b: Preload configured replacement manifests if uncensor is enabled

@@ -152,6 +152,7 @@ fn playlist_id_parsing_and_host_allowlist_rules() {
     assert!(parse_playlist_id("   ").is_none());
 
     assert!(is_allowed_yt_host("music.youtube.com"));
+    assert!(is_allowed_yt_host("www.youtube.com"));
     assert!(is_allowed_yt_host("youtubei.googleapis.com"));
     assert!(is_allowed_yt_host("rr1---sn-4g5e6ns7.googlevideo.com"));
     assert!(is_allowed_yt_host("i.ytimg.com"));
