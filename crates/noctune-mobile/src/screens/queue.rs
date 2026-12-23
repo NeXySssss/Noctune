@@ -24,8 +24,7 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.QueuePage = View{
-        visible: false
+    mod.widgets.QueuePageContent = View{
         width: Fill height: Fill
         flow: Down spacing: 0
 
@@ -249,7 +248,13 @@ script_mod! {
                 }
             }
         }
+    }
 
+    mod.widgets.QueuePage = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Down spacing: 0
+        mod.widgets.QueuePageContent{}
         queue_rail := PlayerRail{}
     }
 }

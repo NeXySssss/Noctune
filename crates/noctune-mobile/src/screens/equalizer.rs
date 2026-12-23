@@ -45,8 +45,7 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.EqualizerPage = View{
-        visible: false
+    mod.widgets.EqualizerPageContent = View{
         width: Fill height: Fill
         flow: Down spacing: 0
 
@@ -193,7 +192,13 @@ script_mod! {
                 }
             }
         }
+    }
 
+    mod.widgets.EqualizerPage = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Down spacing: 0
+        mod.widgets.EqualizerPageContent{}
         eq_rail := PlayerRail{}
     }
 }

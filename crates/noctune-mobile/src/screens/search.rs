@@ -308,6 +308,11 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(search_tabs_baseline)),
         palette.hairline,
     );
+    let mut input = ui.widget(cx, ids!(search_field.input));
+    script_apply_eval!(cx, input, {
+        draw_text +: { color: #(palette.ivory), color_empty: #(palette.text_muted) }
+        draw_cursor +: { color: #(palette.accent_primary) }
+    });
     for id in [
         ids!(filter_0),
         ids!(filter_1),

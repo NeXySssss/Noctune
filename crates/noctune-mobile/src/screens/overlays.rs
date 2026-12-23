@@ -1456,7 +1456,6 @@ pub(crate) fn show_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, m
     ui.label(cx, ids!(toast_label)).set_text(cx, msg);
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(toast_bar))
             .clear_held_snapshot();
         ui.view(cx, ids!(toast_layer)).set_visible(cx, true);
@@ -2011,7 +2010,6 @@ pub(crate) fn open_track_actions(
     state.pending_track = Some((track, slot));
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(track_actions_panel))
             .clear_held_snapshot();
     }
@@ -2109,11 +2107,17 @@ fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
     walk.margin.bottom = -offset;
     crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
-    tint(
-        cx,
-        ui.widget(cx, ids!(choice_scrim)),
-        vec4f(0.031, 0.031, 0.039, scrim_alpha),
-    );
+    if crate::screens::is_liquid_glass(ui, cx) {
+        let scrim_col = vec4f(0.0, 0.0, 0.0, scrim_alpha);
+        tint(cx, ui.widget(cx, ids!(choice_scrim)), scrim_col);
+        tint(cx, ui.widget(cx, ids!(choice_panel_scrim)), scrim_col);
+    } else {
+        tint(
+            cx,
+            ui.widget(cx, ids!(choice_scrim)),
+            vec4f(0.031, 0.031, 0.039, scrim_alpha),
+        );
+    }
     ui.redraw(cx);
 }
 
@@ -2198,7 +2202,6 @@ pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobile
     ui.label(cx, ids!(choice_hint)).set_visible(cx, has_hint);
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(choice_panel))
             .clear_held_snapshot();
     }
@@ -2244,7 +2247,6 @@ pub(crate) fn open_choices(
 
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(choice_panel))
             .clear_held_snapshot();
     }
@@ -2337,7 +2339,6 @@ pub(crate) fn open_yt_input_sheet(
     apply_open_choice_geometry(ui, cx, state, height);
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(choice_panel))
             .clear_held_snapshot();
     }
@@ -2523,11 +2524,17 @@ fn place_connect_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f3
     walk.margin.bottom = -offset;
     crate::screens::set_panel_walk(ui, cx, ids!(connect_panel), walk);
 
-    tint(
-        cx,
-        ui.widget(cx, ids!(connect_scrim)),
-        vec4f(0.031, 0.031, 0.039, scrim_alpha),
-    );
+    if crate::screens::is_liquid_glass(ui, cx) {
+        let scrim_col = vec4f(0.0, 0.0, 0.0, scrim_alpha);
+        tint(cx, ui.widget(cx, ids!(connect_scrim)), scrim_col);
+        tint(cx, ui.widget(cx, ids!(connect_panel_scrim)), scrim_col);
+    } else {
+        tint(
+            cx,
+            ui.widget(cx, ids!(connect_scrim)),
+            vec4f(0.031, 0.031, 0.039, scrim_alpha),
+        );
+    }
     ui.redraw(cx);
 }
 
@@ -2615,7 +2622,6 @@ pub(crate) fn open_connect_sheet(
     if !already_open {
         if crate::screens::is_liquid_glass(ui, cx) {
             use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-            crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
             ui.noctune_glass_pane(cx, ids!(connect_panel))
                 .clear_held_snapshot();
         }
@@ -2649,7 +2655,6 @@ pub(crate) fn resync_open_connect(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobil
     }
     if crate::screens::is_liquid_glass(ui, cx) {
         use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.noctune_glass_pane(cx, ids!(connect_panel))
             .clear_held_snapshot();
     }
@@ -3197,7 +3202,6 @@ pub(crate) fn sync(
 ) {
     let has_toast = state.toast_ticks > 0 && state.toast_message.is_some();
     if crate::screens::is_liquid_glass(ui, cx) {
-        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
         ui.view(cx, ids!(toast_layer)).set_visible(cx, has_toast);
     }
     crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), has_toast);
@@ -3244,13 +3248,13 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
         let glass = palette.glass_palette();
         ui.noctune_glass_pane(cx, ids!(toast_bar))
-            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Sheet);
         ui.noctune_glass_pane(cx, ids!(choice_panel))
-            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Sheet);
         ui.noctune_glass_pane(cx, ids!(track_actions_panel))
-            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Sheet);
         ui.noctune_glass_pane(cx, ids!(connect_panel))
-            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Sheet);
     } else {
         tint_with_border(
             cx,
@@ -3291,8 +3295,13 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(choice_cancel.label))
         .set_text_color(cx, palette.ivory);
 
-    let mut scrim_bg = palette.bg_outer;
-    scrim_bg.w = 0.85;
+    let scrim_bg = if is_lg {
+        vec4f(0.0, 0.0, 0.0, 140.0 / 255.0)
+    } else {
+        let mut bg = palette.bg_outer;
+        bg.w = 0.85;
+        bg
+    };
     tint(cx, ui.widget(cx, ids!(track_actions)), scrim_bg);
     ui.label(cx, ids!(action_title))
         .set_text_color(cx, palette.ivory);
@@ -3400,6 +3409,16 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(yt_input_field.underline)),
         palette.hairline_hi,
     );
+    for input_id in [
+        ids!(connect_input_field.input) as &[LiveId],
+        ids!(yt_input_field.input),
+    ] {
+        let mut input = ui.widget(cx, input_id);
+        script_apply_eval!(cx, input, {
+            draw_text +: { color: #(palette.ivory), color_empty: #(palette.text_muted) }
+            draw_cursor +: { color: #(palette.accent_primary) }
+        });
+    }
     for cta_id in [
         ids!(btn_connect_open_pair) as &[LiveId],
         ids!(btn_connect_submit),

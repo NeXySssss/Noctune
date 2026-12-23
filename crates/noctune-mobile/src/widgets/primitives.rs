@@ -77,6 +77,25 @@ pub fn apply_player_rail_palette(
     palette: &ThemePalette,
 ) {
     let rail = ui.widget(cx, rail_id);
+    if let Some(mut pane) = rail.borrow_mut::<crate::widgets::NoctuneGlassPane>() {
+        let glass = palette.glass_palette();
+        pane.apply_glass_palette(cx, &glass, crate::widgets::GlassMaterialRole::Regular);
+        drop(pane);
+        for (item_id, _) in PLAYER_RAIL_ITEMS {
+            let item = rail.widget(cx, item_id);
+            tint_with_border(
+                cx,
+                item.widget(cx, ids!(selected.pill)),
+                glass.active_pill_bg,
+                glass.active_pill_border,
+            );
+            item.label(cx, ids!(selected.pill.caption))
+                .set_text_color(cx, palette.text_primary);
+            item.label(cx, ids!(idle.caption))
+                .set_text_color(cx, glass.inactive_caption);
+        }
+        return;
+    }
     tint(cx, rail.clone(), palette.bg_outer);
     tint(cx, rail.widget(cx, ids!(rail_hairline)), palette.hairline);
     for (item_id, _) in PLAYER_RAIL_ITEMS {
@@ -252,6 +271,93 @@ script_mod! {
         height: 28
     }
 
+    // ===== DYNAMIC ACCENT VECTOR & MOTIF WIDGETS =====
+    mod.widgets.AccentVectorBase = #(AccentVector::register_widget(vm))
+    mod.widgets.AccentVector = set_type_default() do mod.widgets.AccentVectorBase{
+        width: Fit
+        height: Fit
+    }
+
+    set_type_default() do #(DrawVinylRecord::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        accent: #xff6b2c
+        bg: #x08080a
+        pixel: fn() {
+            let p = (self.pos - vec2(0.5, 0.5)) * 2.0
+            let r = length(p)
+            let px = 2.0 / max(min(self.rect_size.x, self.rect_size.y), 1.0)
+            let outer = 1.0 - smoothstep(0.96 - px, 0.99, r)
+            let rim = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.95))) * 0.14
+            let groove1 = (1.0 - smoothstep(0.0, px * 1.3, abs(r - 0.72))) * 0.08
+            let groove2 = (1.0 - smoothstep(0.0, px * 1.3, abs(r - 0.56))) * 0.06
+            let vinyl_col = vec3(0.075, 0.075, 0.090) + vec3(rim + groove1 + groove2)
+            let label_mask = 1.0 - smoothstep(0.33 - px, 0.33 + px, r)
+            let hole_mask = 1.0 - smoothstep(0.085 - px, 0.085 + px, r)
+            let col = mix(vinyl_col, self.accent.rgb, label_mask)
+            let final_col = mix(col, self.bg.rgb, hole_mask)
+            return vec4(final_col * outer, outer)
+        }
+    }
+    mod.widgets.VinylRecordBase = #(VinylRecord::register_widget(vm))
+    mod.widgets.VinylRecord = set_type_default() do mod.widgets.VinylRecordBase{
+        width: 44
+        height: 44
+    }
+
+    set_type_default() do #(DrawArtVinyl::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        accent: #xff6b2c
+        bg: #x08080a
+        pixel: fn() {
+            let p = (self.pos - vec2(0.5, 0.5)) * self.rect_size / max(min(self.rect_size.x, self.rect_size.y), 1.0)
+            let r = length(p)
+            let angle = atan2(p.y, p.x)
+            let edge = 0.445 + 0.018 * cos(12.0 * angle)
+            let vinyl = vec3(0.067, 0.067, 0.078)
+            let grooves = (0.5 + 0.5 * cos(r * 240.0)) * 0.032
+            let disc = vinyl + vec3(grooves) * (1.0 - smoothstep(0.38, 0.39, r))
+            let label = mix(self.accent.rgb, disc, smoothstep(0.141, 0.147, r))
+            let alpha = 1.0 - smoothstep(edge, edge + 0.006, r)
+            return vec4(mix(self.bg.rgb, label, smoothstep(0.023, 0.029, r)) * alpha, alpha)
+        }
+    }
+    mod.widgets.ArtVinylBase = #(ArtVinyl::register_widget(vm))
+    mod.widgets.ArtVinyl = set_type_default() do mod.widgets.ArtVinylBase{
+        width: Fill
+        height: Fill
+    }
+
+    set_type_default() do #(DrawHorizonMotif::script_shader(vm)){
+        ..mod.draw.DrawQuad
+        accent: #xff6b2c
+        sky: #x18181c
+        hill_far: #x9c9891
+        hill_near: #x111114
+        pixel: fn() {
+            let sdf = Sdf2d.viewport(self.pos * self.rect_size)
+            let r = min(self.rect_size.x, self.rect_size.y) * 0.11
+            sdf.box(0.0, 0.0, self.rect_size.x, self.rect_size.y, r)
+            let uv = self.pos
+            let px = 1.0 / max(min(self.rect_size.x, self.rect_size.y), 1.0)
+            let sun_d = length(uv - vec2(0.58, 0.38))
+            let sun = 1.0 - smoothstep(0.25 - px, 0.25 + px, sun_d)
+            let y_far = 0.48 + 0.16 * sin((uv.x - 0.15) * 3.14159)
+            let far_m = smoothstep(y_far - px, y_far + px, uv.y)
+            let y_near = 0.72 - 0.20 * sin(uv.x * 2.4)
+            let near_m = smoothstep(y_near - px, y_near + px, uv.y)
+            let c0 = mix(self.sky.rgb, self.accent.rgb, sun)
+            let c1 = mix(c0, self.hill_far.rgb, far_m)
+            let c2 = mix(c1, self.hill_near.rgb, near_m)
+            sdf.fill(vec4(c2, 1.0))
+            return sdf.result
+        }
+    }
+    mod.widgets.HorizonMotifBase = #(HorizonMotif::register_widget(vm))
+    mod.widgets.HorizonMotif = set_type_default() do mod.widgets.HorizonMotifBase{
+        width: 44
+        height: 44
+    }
+
     // ===== CRISP MINIMALIST VECTOR ICONS (ZERO EMOJI / ZERO TOFU) =====
     mod.widgets.IconPlayDark = Vector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
@@ -275,7 +381,7 @@ script_mod! {
         width: 24 height: 24 viewbox: vec4(0 0 24 24)
         Path{d: "M7.5 4.5L19.8 12L7.5 19.5Z" fill: #xf3efe8 stroke: false}
     }
-    mod.widgets.IconEqGold = Vector{
+    mod.widgets.IconEqGold = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M4 13h3v7H4zM10.5 5h3v15h-3zM17 9h3v11h-3z" fill: #xff6b2c stroke: false}
     }
@@ -294,7 +400,7 @@ script_mod! {
             fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconHeartFilled = Vector{
+    mod.widgets.IconHeartFilled = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{
             d: "M12 20.4l-1.45-1.32C5.4 14.36 2 11.28 2 7.5 2 4.42 4.42 2 7.5 2c1.74 0 3.41.81 4.5 2.09C13.09 2.81 14.76 2 16.5 2 19.58 2 22 4.42 22 7.5c0 3.78-3.4 6.86-8.55 11.54L12 20.4z"
@@ -303,7 +409,7 @@ script_mod! {
     }
     mod.widgets.IconHeart = mod.widgets.IconHeartOutline
 
-    mod.widgets.IconFolder = Vector{
+    mod.widgets.IconFolder = mod.widgets.AccentVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M3 6a2 2 0 0 1 2-2h4.5l2 2.2H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"
@@ -311,7 +417,7 @@ script_mod! {
         }
     }
 
-    mod.widgets.IconStats = Vector{
+    mod.widgets.IconStats = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M4 20V13M10 20V5M16 20V9M21 20V15" fill: false stroke: #xff6b2c stroke_width: 2.3 stroke_linecap: "round" }
     }
@@ -329,18 +435,18 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7Z" fill: #x08080a stroke: false }
     }
-    mod.widgets.IconSparkAmber = Vector{
+    mod.widgets.IconSparkAmber = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7Z" fill: #xff6b2c stroke: false }
     }
     mod.widgets.IconSparkle = mod.widgets.IconSparkAmber
 
-    mod.widgets.IconWave = Vector{
+    mod.widgets.IconWave = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M3 10v4M7.5 6.5v11M12 3.5v17M16.5 7v10M21 10.5v3" fill: false stroke: #xff6b2c stroke_width: 2.2 stroke_linecap: "round" }
     }
 
-    mod.widgets.IconCopy = Vector{
+    mod.widgets.IconCopy = mod.widgets.AccentVector{
         width: 17 height: 17 viewbox: vec4(0 0 24 24)
         Path{
             d: "M9 9h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"
@@ -379,7 +485,7 @@ script_mod! {
             fill: false stroke: #x8a8680 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconSearchOn = Vector{
+    mod.widgets.IconSearchOn = mod.widgets.AccentVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4.2-4.2"
@@ -428,7 +534,7 @@ script_mod! {
             fill: false stroke: #xf3efe8 stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconDjGold = Vector{
+    mod.widgets.IconDjGold = mod.widgets.AccentVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z"
@@ -455,7 +561,7 @@ script_mod! {
         width: 15 height: 15 viewbox: vec4(0 0 24 24)
         Path{d: "M9 6l6 6l-6 6" fill: false stroke: #x8a8680 stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconChevronRightAmber = Vector{
+    mod.widgets.IconChevronRightAmber = mod.widgets.AccentVector{
         width: 15 height: 15 viewbox: vec4(0 0 24 24)
         Path{d: "M9 6l6 6l-6 6" fill: false stroke: #xff6b2c stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -467,7 +573,7 @@ script_mod! {
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{d: "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3zM7 9h10M7 13h6" fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconLyricsOn = Vector{
+    mod.widgets.IconLyricsOn = mod.widgets.AccentVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{d: "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3zM7 9h10M7 13h6" fill: false stroke: #xff6b2c stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -477,7 +583,7 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconShuffleOn = Vector{
+    mod.widgets.IconShuffleOn = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill: false stroke: #xff6b2c stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -491,7 +597,7 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M17 2l4 4l-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4l4-4M21 13v2a4 4 0 0 1-4 4H3" fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconRepeatOn = Vector{
+    mod.widgets.IconRepeatOn = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M17 2l4 4l-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4l4-4M21 13v2a4 4 0 0 1-4 4H3" fill: false stroke: #xff6b2c stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -527,7 +633,7 @@ script_mod! {
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{d: "M4 12h16M13 5l7 7-7 7" fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconArrowUp = Vector{
+    mod.widgets.IconArrowUp = mod.widgets.AccentVector{
         width: 16 height: 16 viewbox: vec4(0 0 24 24)
         Path{d: "M12 19V5M6 11l6-6 6 6" fill: false stroke: #xff6b2c stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -535,7 +641,7 @@ script_mod! {
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M6 6L18 18M6 18L18 6" fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round"}
     }
-    mod.widgets.IconCheck = Vector{
+    mod.widgets.IconCheck = mod.widgets.AccentVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M5 12.5l4.5 4.5L19 7.5" fill: false stroke: #xff6b2c stroke_width: 2.2 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -547,7 +653,7 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" fill: false stroke: #xf06a6a stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconArtwork = Vector{
+    mod.widgets.IconArtwork = mod.widgets.AccentVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{d: "M9 17V5l11-2v12M9 17a3 3 0 1 1-3-2a3 3 0 0 1 3 2zM20 15a3 3 0 1 1-3-2a3 3 0 0 1 3 2z" fill: false stroke: #xff6b2c stroke_width: 1.6 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -562,21 +668,9 @@ script_mod! {
             fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.Record = Vector{
-        width: 44 height: 44 viewbox: vec4(0 0 120 120)
-        Path{d: "M60 2a58 58 0 1 0 0 116a58 58 0 1 0 0-116Z" fill: #x131317 stroke: #xffffff1a stroke_width: 1.5}
-        Path{d: "M18 60A42 42 0 0 1 48 20M102 60A42 42 0 0 1 72 100M27 60A33 33 0 0 1 48 30M93 60A33 33 0 0 1 72 90" fill: false stroke: #xffffff14 stroke_width: 2 stroke_linecap: "round"}
-        Path{d: "M60 40a20 20 0 1 0 0 40a20 20 0 1 0 0-40Z" fill: #xff6b2c stroke: false}
-        Path{d: "M60 55a5 5 0 1 0 0 10a5 5 0 1 0 0-10Z" fill: #x08080a stroke: false}
-    }
+    mod.widgets.Record = mod.widgets.VinylRecord
     mod.widgets.IconRecord = mod.widgets.Record
-    mod.widgets.Horizon = Vector{
-        width: 44 height: 44 viewbox: vec4(0 0 48 48)
-        Path{d: "M10 0H38Q48 0 48 10V38Q48 48 38 48H10Q0 48 0 38V10Q0 0 10 0Z" fill: #x18181c stroke: false}
-        Path{d: "M28 6a13 13 0 1 0 0 26a13 13 0 1 0 0-26Z" fill: #xff6b2c stroke: false}
-        Path{d: "M0 15Q12 14 23 25T48 32V38Q48 48 38 48H10Q0 48 0 38Z" fill: #x9c9891 stroke: false}
-        Path{d: "M0 37Q14 39 28 28T48 20V38Q48 48 38 48H10Q0 48 0 38Z" fill: #x111114 stroke: false}
-    }
+    mod.widgets.Horizon = mod.widgets.HorizonMotif
     mod.widgets.Pulse = Vector{
         width: 44 height: 44 viewbox: vec4(0 0 48 48)
         Path{d: "M10 0H38Q48 0 48 10V38Q48 48 38 48H10Q0 48 0 38V10Q0 0 10 0Z" fill: #x111114 stroke: false}
@@ -992,27 +1086,8 @@ script_mod! {
                 vinyl_peek := View{
                     width: 162 height: 136
                     padding: Inset{left: 22 top: 4}
-                    disc := View{
+                    disc := mod.widgets.VinylRecord{
                         width: 128 height: 128
-                        show_bg: true
-                        draw_bg +: {
-                            accent: #xff6b2c
-                            bg: #x08080a
-                            pixel: fn() {
-                                let p = (self.pos - vec2(0.5, 0.5)) * 2.0
-                                let r = length(p)
-                                let px = 2.0 / max(min(self.rect_size.x, self.rect_size.y), 1.0)
-                                let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
-                                let rim = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
-                                let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.72))) * 0.07
-                                let vinyl_col = vec3(0.075, 0.075, 0.090) + vec3(rim + groove)
-                                let label_mask = 1.0 - smoothstep(0.32 - px, 0.32 + px, r)
-                                let hole_mask = 1.0 - smoothstep(0.06 - px, 0.06 + px, r)
-                                let col = mix(vinyl_col, self.accent.rgb, label_mask)
-                                let final_col = mix(col, self.bg.rgb, hole_mask)
-                                return vec4(final_col * outer, outer)
-                            }
-                        }
                     }
                 }
                 art_wrap := RoundedView{
@@ -1259,7 +1334,7 @@ script_mod! {
 
     mod.widgets.LyricsRow = View{
         width: Fill height: Fit flow: Overlay
-        padding: Inset{left: 24 right: 28 top: 10 bottom: 10}
+        padding: Inset{left: 24 right: 16 top: 10 bottom: 10}
         align: Align{x: 0.0 y: 0.5}
         show_bg: true
         draw_bg +: {
@@ -1723,21 +1798,7 @@ script_mod! {
             draw_bg.border_color: #x00000000
             np_placeholder := View{
                 width: Fill height: Fill align: Center flow: Overlay
-                show_bg: true
-                draw_bg +: {
-                    pixel: fn() {
-                        let p = (self.pos - vec2(0.5, 0.5)) * self.rect_size / max(min(self.rect_size.x, self.rect_size.y), 1.0)
-                        let r = length(p)
-                        let angle = atan2(p.y, p.x)
-                        let edge = 0.445 + 0.018 * cos(12.0 * angle)
-                        let vinyl = vec3(0.067, 0.067, 0.078)
-                        let grooves = (0.5 + 0.5 * cos(r * 240.0)) * 0.032
-                        let disc = vinyl + vec3(grooves) * (1.0 - smoothstep(0.38, 0.39, r))
-                        let label = mix(vec3(1.0, 0.420, 0.173), disc, smoothstep(0.141, 0.147, r))
-                        let alpha = 1.0 - smoothstep(edge, edge + 0.006, r)
-                        return vec4(mix(vec3(0.031, 0.031, 0.039), label, smoothstep(0.023, 0.029, r)) * alpha, alpha)
-                    }
-                }
+                mod.widgets.ArtVinyl{}
             }
             np_cover := Image{
                 visible: false
@@ -1765,6 +1826,191 @@ script_mod! {
             draw_text.color: #x9c9891
             draw_text.text_style: theme.font_regular{font_size: 11.25}
         }
+    }
+}
+
+#[derive(Script, Widget)]
+pub struct AccentVector {
+    #[deref]
+    vector: makepad_widgets::vector::Vector,
+    #[rust]
+    applied_accent: Option<Vec4f>,
+}
+
+impl ScriptHook for AccentVector {
+    fn on_before_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        scope: &mut Scope,
+        value: ScriptValue,
+    ) {
+        self.vector.on_before_apply(vm, apply, scope, value);
+        if !apply.is_eval() {
+            self.applied_accent = None;
+        }
+    }
+
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        scope: &mut Scope,
+        value: ScriptValue,
+    ) {
+        self.vector.on_after_apply(vm, apply, scope, value);
+    }
+}
+
+impl Widget for AccentVector {
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.vector.handle_event(cx, event, scope);
+    }
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let accent = render_snapshot().read().palette.accent_primary;
+        if self.applied_accent != Some(accent) {
+            self.applied_accent = Some(accent);
+            script_apply_eval!(cx, self.vector, {
+                draw_svg +: { color: #(accent) }
+            });
+        }
+        self.vector.draw_walk(cx, scope, walk)
+    }
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawVinylRecord {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    accent: Vec4f,
+    #[live]
+    bg: Vec4f,
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct VinylRecord {
+    #[uid]
+    uid: WidgetUid,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[redraw]
+    #[live]
+    draw_bg: DrawVinylRecord,
+    #[rust]
+    area: Area,
+}
+
+impl Widget for VinylRecord {
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let palette = render_snapshot().read().palette;
+        self.draw_bg.accent = palette.accent_primary;
+        self.draw_bg.bg = palette.bg_outer;
+        cx.begin_turtle(walk, self.layout);
+        let rect = cx.turtle().rect();
+        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+            self.draw_bg.draw_abs(cx, rect);
+        }
+        cx.end_turtle_with_area(&mut self.area);
+        DrawStep::done()
+    }
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawArtVinyl {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    accent: Vec4f,
+    #[live]
+    bg: Vec4f,
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ArtVinyl {
+    #[uid]
+    uid: WidgetUid,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[redraw]
+    #[live]
+    draw_bg: DrawArtVinyl,
+    #[rust]
+    area: Area,
+}
+
+impl Widget for ArtVinyl {
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let palette = render_snapshot().read().palette;
+        self.draw_bg.accent = palette.accent_primary;
+        self.draw_bg.bg = palette.bg_outer;
+        cx.begin_turtle(walk, self.layout);
+        let rect = cx.turtle().rect();
+        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+            self.draw_bg.draw_abs(cx, rect);
+        }
+        cx.end_turtle_with_area(&mut self.area);
+        DrawStep::done()
+    }
+}
+
+#[derive(Script, ScriptHook)]
+#[repr(C)]
+pub struct DrawHorizonMotif {
+    #[deref]
+    draw_super: DrawQuad,
+    #[live]
+    accent: Vec4f,
+    #[live]
+    sky: Vec4f,
+    #[live]
+    hill_far: Vec4f,
+    #[live]
+    hill_near: Vec4f,
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct HorizonMotif {
+    #[uid]
+    uid: WidgetUid,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[redraw]
+    #[live]
+    draw_bg: DrawHorizonMotif,
+    #[rust]
+    area: Area,
+}
+
+impl Widget for HorizonMotif {
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        let palette = render_snapshot().read().palette;
+        self.draw_bg.accent = palette.accent_primary;
+        self.draw_bg.sky = palette.bg_hover;
+        self.draw_bg.hill_far = palette.text_secondary;
+        self.draw_bg.hill_near = palette.bg_card;
+        cx.begin_turtle(walk, self.layout);
+        let rect = cx.turtle().rect();
+        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+            self.draw_bg.draw_abs(cx, rect);
+        }
+        cx.end_turtle_with_area(&mut self.area);
+        DrawStep::done()
     }
 }
 

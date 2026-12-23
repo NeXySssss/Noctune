@@ -41,8 +41,7 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
-    mod.widgets.DjPage = View{
-        visible: false
+    mod.widgets.DjPageContent = View{
         width: Fill height: Fill
         flow: Down spacing: 0
 
@@ -58,6 +57,7 @@ script_mod! {
         dj_stage := View{
             width: Fill height: Fill
             flow: Overlay
+            clip_x: true clip_y: true
 
             dj_guest_help := Note{
                 visible: false
@@ -68,9 +68,10 @@ script_mod! {
 
             dj_body := ScrollYView{
                 width: Fill height: Fill flow: Down
+                clip_x: true clip_y: true
                 View{
-                    width: Fill height: Fit flow: Down spacing: 8
-                    padding: Inset{left: 24 right: 24 top: 0 bottom: 20}
+                    width: Fill height: Fit flow: Down spacing: 5
+                    padding: Inset{left: 24 right: 24 top: 0 bottom: 24}
 
                     dj_title := Label{
                         width: Fill padding: 0
@@ -79,13 +80,13 @@ script_mod! {
                         draw_text.text_style: theme.font_bold{font_size: 19.5}
                     }
                     dj_subtitle := Label{
-                        width: Fill padding: Inset{bottom: 6}
+                        width: Fill padding: Inset{bottom: 2}
                         text: "Настройте, как один трек переходит в другой"
                         draw_text.color: #x9c9891
                         draw_text.text_style: theme.font_regular{font_size: 9.5}
                     }
 
-                    dj_curve := mod.widgets.DjCurveView{}
+                    dj_curve := mod.widgets.DjCurveView{ height: 86 }
 
                     btn_dj_toggle := DjSwitchRow{
                         pref_col.row.title_col.name.text: "Автосведение"
@@ -93,7 +94,7 @@ script_mod! {
                     }
 
                     dj_kicker_style := SectionTitle{
-                        padding: Inset{top: 8 bottom: 0}
+                        padding: Inset{top: 4 bottom: 0}
                         text: "ТИП ПЕРЕХОДА"
                     }
                     View{
@@ -154,7 +155,7 @@ script_mod! {
                     }
 
                     dj_kicker_mode := SectionTitle{
-                        padding: Inset{top: 8 bottom: 0}
+                        padding: Inset{top: 4 bottom: 0}
                         text: "КОГДА НАЧИНАТЬ ПЕРЕХОД"
                     }
                     View{
@@ -182,7 +183,7 @@ script_mod! {
                     }
 
                     dj_kicker_dur := SectionTitle{
-                        padding: Inset{top: 8 bottom: 0}
+                        padding: Inset{top: 4 bottom: 0}
                         text: "ДЛИТЕЛЬНОСТЬ"
                     }
                     View{
@@ -246,7 +247,13 @@ script_mod! {
                 }
             }
         }
+    }
 
+    mod.widgets.DjPage = View{
+        visible: false
+        width: Fill height: Fill
+        flow: Down spacing: 0
+        mod.widgets.DjPageContent{}
         dj_rail := PlayerRail{}
     }
 }

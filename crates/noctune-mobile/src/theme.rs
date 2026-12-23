@@ -148,6 +148,9 @@ pub struct MobileGlassPalette {
     pub solid_border_hex: u32,
     pub solid_border: Vec4f,
     pub active_pill_bg: Vec4f,
+    pub active_pill_border: Vec4f,
+    pub inactive_caption_hex: u32,
+    pub inactive_caption: Vec4f,
     pub divider_hairline: Vec4f,
     pub rim_top_alpha: f32,
     pub rim_bottom_alpha: f32,
@@ -398,14 +401,16 @@ impl ThemePalette {
     pub fn glass_palette(&self) -> MobileGlassPalette {
         let island_hex = vec4_to_rgb_hex(self.bg_island);
         // Deep neutral-tinted glass backing calibrated so even over pure #FFFFFF album art,
-        // Regular glass keeps primary text >= 7.0:1 and secondary text >= 4.5:1.
+        // Regular glass keeps primary text >= 7.0:1 and secondary / inactive tab text >= 4.5:1.
         let regular_tint_hex = mix_hex(island_hex, 0x0a0c12, 0.35);
-        let regular_tint_alpha = 0.82_f32;
+        let regular_tint_alpha = 0.78_f32;
         let clear_scrim_hex = 0x000000;
         let clear_scrim_alpha = 0.38_f32;
         let solid_bg_hex = mix_hex(island_hex, 0xffffff, 0.05);
         let solid_border_hex = mix_hex(solid_bg_hex, 0xffffff, 0.14);
-        let rim_top_alpha = 0.12_f32;
+        let worst_regular_bg = composite_srgb(regular_tint_hex, regular_tint_alpha, 0xffffff);
+        let inactive_caption_hex = ensure_contrast_aa(0xb8b4ae, worst_regular_bg, 4.6);
+        let rim_top_alpha = 0.14_f32;
         let rim_bottom_alpha = 0.04_f32;
 
         MobileGlassPalette {
@@ -419,7 +424,10 @@ impl ThemePalette {
             solid_bg: srgb(solid_bg_hex),
             solid_border_hex,
             solid_border: srgb(solid_border_hex),
-            active_pill_bg: srgba(0xffffff, 0.14),
+            active_pill_bg: srgba(0xffffff, 0x22 as f32 / 255.0),
+            active_pill_border: srgba(0xffffff, 0x26 as f32 / 255.0),
+            inactive_caption_hex,
+            inactive_caption: srgb(inactive_caption_hex),
             divider_hairline: srgba(0xffffff, 0.10),
             rim_top_alpha,
             rim_bottom_alpha,
@@ -689,6 +697,8 @@ mod tests {
                 let primary_on_white = wcag_contrast_ratio(vec4_to_rgb(p.text_primary), worst_bg);
                 let secondary_on_white =
                     wcag_contrast_ratio(vec4_to_rgb(p.text_secondary), worst_bg);
+                let inactive_on_white =
+                    wcag_contrast_ratio(glass.inactive_caption_hex, worst_bg);
                 assert!(
                     primary_on_white >= 7.0,
                     "LG {}/{} text_primary on white-backed Regular ({worst_bg:#08x}) ratio {primary_on_white:.2} < 7.0",
@@ -698,6 +708,12 @@ mod tests {
                 assert!(
                     secondary_on_white >= 4.5,
                     "LG {}/{} text_secondary on white-backed Regular ({worst_bg:#08x}) ratio {secondary_on_white:.2} < 4.5",
+                    accent.id,
+                    bg.id
+                );
+                assert!(
+                    inactive_on_white >= 4.5,
+                    "LG {}/{} inactive_caption on white-backed Regular ({worst_bg:#08x}) ratio {inactive_on_white:.2} < 4.5",
                     accent.id,
                     bg.id
                 );

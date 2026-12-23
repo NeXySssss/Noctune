@@ -511,12 +511,15 @@ pub(crate) fn active_interface(ui: &WidgetRef, cx: &mut Cx) -> Option<MobileInte
     }
 }
 
-pub(crate) const LIQUID_GLASS_PANES: [&[LiveId]; 9] = [
+pub(crate) const LIQUID_GLASS_PANES: [&[LiveId]; 12] = [
     ids!(liquid_glass_deck),
     ids!(np_pill_close),
     ids!(np_pill_quality),
-    ids!(np_pill_more),
+    ids!(np_pill_actions),
     ids!(np_rail),
+    ids!(queue_rail),
+    ids!(dj_rail),
+    ids!(eq_rail),
     ids!(track_actions_panel),
     ids!(choice_panel),
     ids!(connect_panel),
@@ -790,27 +793,6 @@ pub(crate) fn set_panel_visible(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], visi
     }
 }
 
-pub(crate) fn sync_liquid_glass_sheet_sampling(
-    ui: &WidgetRef,
-    cx: &mut Cx,
-    now_playing_open: bool,
-) {
-    if !is_liquid_glass(ui, cx) {
-        return;
-    }
-    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-    let sample = !now_playing_open;
-    for pane_id in [
-        ids!(track_actions_panel) as &[LiveId],
-        ids!(choice_panel),
-        ids!(connect_panel),
-        ids!(toast_bar),
-    ] {
-        ui.noctune_glass_pane(cx, pane_id)
-            .set_sample_backdrop(cx, sample);
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn panel_visible(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> bool {
     use crate::widgets::NoctuneGlassPane;
@@ -872,6 +854,10 @@ pub(crate) fn apply_liquid_glass_deck_palette(
     use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
     let glass = palette.glass_palette();
     tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
+    let mut scrim = ui.widget(cx, ids!(dock_bottom_scrim));
+    script_apply_eval!(cx, scrim, {
+        draw_bg +: { bg_color: #(palette.bg_outer) }
+    });
     ui.noctune_glass_pane(cx, ids!(liquid_glass_deck))
         .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
     tint(
@@ -885,12 +871,12 @@ pub(crate) fn apply_liquid_glass_deck_palette(
             cx,
             item.widget(cx, ids!(selected.pill)),
             glass.active_pill_bg,
-            Vec4f::default(),
+            glass.active_pill_border,
         );
         item.label(cx, ids!(selected.pill.caption))
             .set_text_color(cx, palette.text_primary);
         item.label(cx, ids!(idle.caption))
-            .set_text_color(cx, palette.text_muted);
+            .set_text_color(cx, glass.inactive_caption);
     }
     clear_liquid_glass_held_snapshots(ui, cx);
 }
@@ -1154,7 +1140,8 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     let has_track = runtime::get_core()
         .map(|c| c.state.read().current_track.is_some())
         .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-    if !transitioning {
+    let pop_to_deck_visible = stage.is_pop_transition() && deck_visibility(route, has_track).2;
+    if !transitioning || pop_to_deck_visible {
         match state.interface {
             MobileInterface::Classic => {
                 let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
@@ -1164,7 +1151,10 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
                 apply_monolith_deck_visibility(ui, cx, route, has_track);
             }
             MobileInterface::LiquidGlass => {
-                let hidden_by_overlay = state.now_playing_open || state.auth_visible;
+                let hidden_by_overlay = state.now_playing_open
+                    || state.auth_visible
+                    || state.player_slide.is_some()
+                    || state.pull_height.is_some();
                 apply_liquid_glass_deck_visibility(ui, cx, route, has_track, hidden_by_overlay);
             }
         }

@@ -221,10 +221,15 @@ pub(crate) fn apply_queue_preview_fixture(
     dj::sync_state(ui, cx, state, &st);
 
     let (default_accent, default_bg) = AppSettings::mobile_theme_defaults();
+    let accent_override = std::env::var("NOCTUNE_TEST_ACCENT")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let accent_id = accent_override.as_deref().unwrap_or(default_accent);
     let palette = match preview_interface {
-        MobileInterface::Classic => ThemePalette::classic(default_accent, default_bg),
-        MobileInterface::Monolith => ThemePalette::resolve(default_accent, default_bg),
-        MobileInterface::LiquidGlass => ThemePalette::liquid_glass(default_accent, "graphite"),
+        MobileInterface::Classic => ThemePalette::classic(accent_id, default_bg),
+        MobileInterface::Monolith => ThemePalette::resolve(accent_id, default_bg),
+        MobileInterface::LiquidGlass => ThemePalette::liquid_glass(accent_id, "graphite"),
     };
     state.palette = palette;
     state.palette_key = Some(palette.key());
@@ -444,16 +449,22 @@ pub(crate) fn apply_queue_preview_fixture(
             apply_route_visibility(ui, cx, state);
             overlays::show_auth_overlay(ui, cx, state, true, true);
         }
-        "connect" => {
+        "connect" | "connect_player" => {
+            let over_player = scene == "connect_player";
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
                 core_st.current_track = Some(tracks[0].clone());
+                core_st.duration_secs = 218.0;
+                core_st.position_secs = 83.0;
                 core_st.is_playing = true;
                 core_st.settings.mobile_interface = preview_interface;
                 core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
             }
             state.route = NavRoute::Home;
+            state.now_playing_open = over_player;
             render_snapshot().write().current_track_id = Some(tracks[0].id.clone());
             apply_route_visibility(ui, cx, state);
             home::sync(ui, cx, state, runtime::get_core().as_deref());
@@ -467,12 +478,15 @@ pub(crate) fn apply_queue_preview_fixture(
                 runtime::get_core().as_deref(),
             );
         }
-        "actions" => {
+        "actions" | "actions_player" => {
+            let over_player = scene == "actions_player";
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
                 core_st.current_track = Some(tracks[0].clone());
                 core_st.liked_tracks = tracks.clone();
+                core_st.duration_secs = 218.0;
+                core_st.position_secs = 83.0;
                 core_st.is_playing = true;
                 core_st.settings.mobile_interface = preview_interface;
                 core_st.settings.mobile_reduce_transparency = reduce_transparency;
@@ -480,6 +494,7 @@ pub(crate) fn apply_queue_preview_fixture(
                 core_st.settings.theme_bg = palette.bg_id.into();
             }
             state.route = NavRoute::Library;
+            state.now_playing_open = over_player;
             if let Some(core) = runtime::get_core() {
                 let core_st = core.state.read();
                 state.rebuild_lists(&core_st);

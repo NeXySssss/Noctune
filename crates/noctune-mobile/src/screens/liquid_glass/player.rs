@@ -104,8 +104,10 @@ script_mod! {
         }
     }
 
-    // Floating `PlayerRail` capsule inside the full-screen player (`Regular` role,
-    // `sample_backdrop: false` because `shell_view` is hidden while player is open).
+    // Floating `PlayerRail` capsule shared across Now Playing, Lyrics, Queue, DJ, and Equalizer.
+    // On `NowPlayingOverlay`, `np_rail` overrides `overlay_under: true, sample_backdrop: true`
+    // to refract the player's ambient backdrop live; on `Queue`/`DJ`/`EQ` pages it renders inline
+    // so horizontal iOS `RouteStage` swipe-back slides the rail seamlessly with the page.
     mod.widgets.LiquidGlassPlayerRail = mod.widgets.LiquidGlassRailPane{
         width: Fill height: 54
         margin: Inset{top: 2 bottom: 2}
@@ -113,6 +115,7 @@ script_mod! {
         flow: Right spacing: 2
         align: Align{y: 0.5}
         solid_mode: true
+        overlay_under: false
         sample_backdrop: false
 
         rail_player := mod.widgets.TabItem{
@@ -122,7 +125,7 @@ script_mod! {
                 caption := Label{
                     width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                     text: "Плеер"
-                    draw_text.color: #xa4a09a
+                    draw_text.color: #xb8b4ae
                     draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
@@ -131,9 +134,10 @@ script_mod! {
                 pill := RoundedView{
                     width: Fill height: 42
                     align: Center
-                    draw_bg.color: #xffffff24
-                    draw_bg.border_radius: 10.0
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 10.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff26
                     caption := Label{
                         width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                         text: "Плеер"
@@ -142,7 +146,7 @@ script_mod! {
                     }
                 }
             }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.0 a11y_name: "Плеер" }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Плеер" }
         }
         rail_lyrics := mod.widgets.TabItem{
             width: Fill height: 48
@@ -151,7 +155,7 @@ script_mod! {
                 caption := Label{
                     width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                     text: "Текст"
-                    draw_text.color: #xa4a09a
+                    draw_text.color: #xb8b4ae
                     draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
@@ -160,9 +164,10 @@ script_mod! {
                 pill := RoundedView{
                     width: Fill height: 42
                     align: Center
-                    draw_bg.color: #xffffff24
-                    draw_bg.border_radius: 10.0
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 10.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff26
                     caption := Label{
                         width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                         text: "Текст"
@@ -171,7 +176,7 @@ script_mod! {
                     }
                 }
             }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.0 a11y_name: "Текст" }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Текст" }
         }
         rail_queue := mod.widgets.TabItem{
             width: Fill height: 48
@@ -180,7 +185,7 @@ script_mod! {
                 caption := Label{
                     width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                     text: "Очередь"
-                    draw_text.color: #xa4a09a
+                    draw_text.color: #xb8b4ae
                     draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
@@ -189,9 +194,10 @@ script_mod! {
                 pill := RoundedView{
                     width: Fill height: 42
                     align: Center
-                    draw_bg.color: #xffffff24
-                    draw_bg.border_radius: 10.0
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 10.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff26
                     caption := Label{
                         width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                         text: "Очередь"
@@ -200,7 +206,7 @@ script_mod! {
                     }
                 }
             }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.0 a11y_name: "Очередь" }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Очередь" }
         }
         rail_dj := mod.widgets.TabItem{
             width: Fill height: 48
@@ -209,7 +215,7 @@ script_mod! {
                 caption := Label{
                     width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                     text: "DJ"
-                    draw_text.color: #xa4a09a
+                    draw_text.color: #xb8b4ae
                     draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
@@ -218,9 +224,10 @@ script_mod! {
                 pill := RoundedView{
                     width: Fill height: 42
                     align: Center
-                    draw_bg.color: #xffffff24
-                    draw_bg.border_radius: 10.0
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 10.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff26
                     caption := Label{
                         width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                         text: "DJ"
@@ -229,7 +236,7 @@ script_mod! {
                     }
                 }
             }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.0 a11y_name: "DJ-сведение" }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "DJ-сведение" }
         }
         rail_eq := mod.widgets.TabItem{
             width: Fill height: 48
@@ -238,7 +245,7 @@ script_mod! {
                 caption := Label{
                     width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                     text: "EQ"
-                    draw_text.color: #xa4a09a
+                    draw_text.color: #xb8b4ae
                     draw_text.text_style: theme.font_regular{font_size: 8.75}
                 }
             }
@@ -247,9 +254,10 @@ script_mod! {
                 pill := RoundedView{
                     width: Fill height: 42
                     align: Center
-                    draw_bg.color: #xffffff24
-                    draw_bg.border_radius: 10.0
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 10.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff26
                     caption := Label{
                         width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
                         text: "EQ"
@@ -258,7 +266,7 @@ script_mod! {
                     }
                 }
             }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.0 a11y_name: "Эквалайзер" }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Эквалайзер" }
         }
     }
 
@@ -280,40 +288,45 @@ script_mod! {
             RoundedView{ width: 36 height: 4 draw_bg.color: #xffffff55 draw_bg.border_radius: 1.0 }
         }
 
-        // Top controls bar with `Clear` Liquid Glass capsules (`sample_backdrop: false`).
+        // Top controls bar with Apple HIG grouped `Clear` Liquid Glass capsules
+        // (`overlay_under: true, sample_backdrop: true` refracting the player ambient backdrop).
         np_top_bar := View{
             width: Fill height: 48
             flow: Right spacing: 6
             align: Align{y: 0.5}
 
-            np_pill_close := mod.widgets.LiquidGlassClearPill{
+            btn_np_close := View{
+                flow: Overlay
                 width: 48 height: 48
-                solid_mode: true
-                sample_backdrop: false
                 align: Center
-                btn_np_close := View{
-                    flow: Overlay
-                    width: 48 height: 48
+                cursor: MouseCursor.Hand
+                np_pill_close := mod.widgets.LiquidGlassClearPill{
+                    width: 44 height: 44
+                    solid_mode: true
+                    overlay_under: true
+                    sample_backdrop: true
                     align: Center
-                    cursor: MouseCursor.Hand
-                    mod.widgets.IconChevronDown{ width: 22 height: 22 }
-                    press_pad := mod.widgets.TouchPad{ radius: 12.0 a11y_name: "Свернуть плеер" }
+                    draw_bg.corner_radius: 11.0
+                    mod.widgets.IconChevronDown{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
                 }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 12.0 press_feedback: false a11y_name: "Свернуть плеер" }
             }
 
             View{
                 width: Fill height: 48
                 align: Center
                 clip_x: true
-                np_pill_quality := mod.widgets.LiquidGlassClearPill{
+                np_quality_pill := mod.widgets.TabItem{
                     width: Fit height: 48
-                    solid_mode: true
-                    sample_backdrop: false
-                    align: Center
-                    np_quality_pill := mod.widgets.TabItem{
-                        width: Fit height: 48
+                    np_pill_quality := mod.widgets.LiquidGlassClearPill{
+                        width: Fit height: 44
+                        solid_mode: true
+                        overlay_under: true
+                        sample_backdrop: true
+                        align: Center
+                        draw_bg.corner_radius: 11.0
                         pill := View{
-                            width: Fit height: 28
+                            width: Fit height: 44
                             padding: Inset{left: 12 right: 12}
                             flow: Right spacing: 6
                             align: Center
@@ -330,56 +343,61 @@ script_mod! {
                                 draw_text.text_style: theme.font_code{font_size: 8.25}
                             }
                         }
-                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 12.0 a11y_name: "Источник и версии с YouTube" }
                     }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 11.0 press_feedback: false a11y_name: "Источник и версии с YouTube" }
                 }
             }
 
-            np_eq := mod.widgets.TabItem{
-                width: 48 height: 48
-                View{
-                    width: Fit height: Fit
-                    flow: Right spacing: 4 align: Center
-                    label := Label{
-                        padding: 0
-                        text: "EQ"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_code{font_size: 8.75}
-                    }
-                    np_eq_dot := RoundedView{
-                        visible: false
-                        width: 4 height: 4
-                        draw_bg.color: #xff6b2c
-                        draw_bg.border_radius: 1.0
-                    }
-                }
-                press_pad := mod.widgets.TouchPad{ radius: 12.0 a11y_name: "Эквалайзер" }
-            }
-
-            btn_np_devices := mod.widgets.TabItem{
-                width: 48 height: 48
-                View{
-                    width: Fit height: Fit flow: Right spacing: 3 align: Center
-                    mod.widgets.IconDevices{ width: 20 height: 20 }
-                    np_devices_dot := RoundedView{
-                        visible: false
-                        width: 5 height: 5
-                        draw_bg.color: #xff6b2c
-                        draw_bg.border_radius: 1.25
-                    }
-                }
-                press_pad := mod.widgets.TouchPad{ radius: 12.0 a11y_name: "Устройства Noctune Connect" }
-            }
-
-            np_pill_more := mod.widgets.LiquidGlassClearPill{
-                width: 48 height: 48
+            np_pill_actions := mod.widgets.LiquidGlassClearPill{
+                width: Fit height: 44
+                padding: Inset{left: 2 right: 2}
+                flow: Right spacing: 0
+                align: Align{y: 0.5}
                 solid_mode: true
-                sample_backdrop: false
-                align: Center
+                overlay_under: true
+                sample_backdrop: true
+                draw_bg.corner_radius: 11.0
+
+                np_eq := mod.widgets.TabItem{
+                    width: 44 height: 48
+                    View{
+                        width: Fit height: Fit
+                        flow: Right spacing: 4 align: Center
+                        label := Label{
+                            padding: 0
+                            text: "EQ"
+                            draw_text.color: #xf5f3ee
+                            draw_text.text_style: theme.font_code{font_size: 8.75}
+                        }
+                        np_eq_dot := RoundedView{
+                            visible: false
+                            width: 4 height: 4
+                            draw_bg.color: #xff6b2c
+                            draw_bg.border_radius: 1.0
+                        }
+                    }
+                    press_pad := mod.widgets.TouchPad{ radius: 10.0 a11y_name: "Эквалайзер" }
+                }
+
+                btn_np_devices := mod.widgets.TabItem{
+                    width: 44 height: 48
+                    View{
+                        width: Fit height: Fit flow: Right spacing: 3 align: Center
+                        mod.widgets.IconDevices{ width: 20 height: 20 }
+                        np_devices_dot := RoundedView{
+                            visible: false
+                            width: 5 height: 5
+                            draw_bg.color: #xff6b2c
+                            draw_bg.border_radius: 1.25
+                        }
+                    }
+                    press_pad := mod.widgets.TouchPad{ radius: 10.0 a11y_name: "Устройства Noctune Connect" }
+                }
+
                 btn_np_more := mod.widgets.HeaderIcon{
-                    width: 48 height: 48
-                    mod.widgets.IconMoreDots{ width: 20 height: 20 }
-                    press_pad.radius: 12.0
+                    width: 44 height: 48
+                    mod.widgets.IconMoreDots{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
+                    press_pad.radius: 10.0
                     press_pad.a11y_name: "Действия с треком"
                 }
             }
@@ -522,7 +540,7 @@ script_mod! {
 
                     View{
                         width: Fill height: Fill
-                        flow: Right spacing: 4
+                        flow: Right spacing: 10
                         lyrics_list := mod.widgets.LyricsList{ width: Fill height: Fill }
                         lyrics_v_rail := mod.widgets.LyricsVRail{}
                     }
@@ -703,7 +721,10 @@ script_mod! {
             }
         }
 
-        np_rail := mod.widgets.LiquidGlassPlayerRail{}
+        np_rail := mod.widgets.LiquidGlassPlayerRail{
+            overlay_under: true
+            sample_backdrop: true
+        }
     }
 
     mod.widgets.LiquidGlassNowPlayingOverlay = View{

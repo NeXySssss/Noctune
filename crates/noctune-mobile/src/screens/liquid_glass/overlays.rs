@@ -12,7 +12,7 @@ script_mod! {
         visible: false
         width: Fill height: Fill
         flow: Overlay
-        draw_bg.color: #x0b0c10cc
+        draw_bg.color: #x0000008c
         align: Align{y: 1.0}
 
         actions_scrim := View{
@@ -215,11 +215,15 @@ script_mod! {
 
         choice_scrim := SolidView{
             width: Fill height: Fill flow: Overlay
-            draw_bg.color: #x00000000
+            draw_bg.color: #x000000a6
             press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть выбор" }
         }
 
-        choice_panel := mod.widgets.LiquidGlassSheetPane{
+        choice_panel_scrim := SolidView{
+            width: Fill height: Fit
+            draw_bg.color: #x000000a6
+
+            choice_panel := mod.widgets.LiquidGlassSheetPane{
             width: Fill height: 420
             solid_mode: true
             margin: Inset{
@@ -302,6 +306,7 @@ script_mod! {
                 press_pad := mod.widgets.TouchPad{ pull_player: true a11y_name: "Потяните вниз, чтобы закрыть" }
             }
         }
+        }
     }
 
     mod.widgets.LiquidGlassConnectSheet = View{
@@ -311,11 +316,15 @@ script_mod! {
 
         connect_scrim := SolidView{
             width: Fill height: Fill flow: Overlay
-            draw_bg.color: #x00000000
+            draw_bg.color: #x000000a6
             press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть панель устройств" }
         }
 
-        connect_panel := mod.widgets.LiquidGlassSheetPane{
+        connect_panel_scrim := SolidView{
+            width: Fill height: Fit
+            draw_bg.color: #x000000a6
+
+            connect_panel := mod.widgets.LiquidGlassSheetPane{
             width: Fill height: 540
             solid_mode: true
             margin: Inset{
@@ -617,6 +626,7 @@ script_mod! {
                 RoundedView{ width: 36 height: 4 draw_bg.color: #xffffff45 draw_bg.border_radius: 1.0 }
                 press_pad := mod.widgets.TouchPad{ pull_player: true a11y_name: "Потяните вниз, чтобы закрыть" }
             }
+        }
         }
     }
 }

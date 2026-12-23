@@ -88,6 +88,8 @@ pub enum RouteStageAction {
     InteractiveBackCancelled,
     /// Interactive back gesture committed and finished sliding off the right edge.
     InteractiveBackCommitted { intra_page: bool },
+    /// A non-interactive animated route transition (`Push`, `Pop`, or `IntraPopReveal`) completed.
+    TransitionFinished,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,6 +389,11 @@ impl RouteStage {
     }
 
     #[cfg(test)]
+    pub(crate) fn active_next_frame_for_test(&self) -> Option<NextFrame> {
+        self.transition.as_ref().map(|tr| tr.next_frame)
+    }
+
+    #[cfg(test)]
     pub(crate) fn debug_gpu_state_for_test(&self, cx: &Cx) -> Option<DebugGpuState> {
         let layers = self.gpu_layers.as_ref()?;
         let under = &cx.draw_lists[layers.under_list.id()];
@@ -522,6 +529,10 @@ impl RouteStage {
     }
 
     fn finish_transition_now(&mut self, cx: &mut Cx) {
+        self.finish_transition_inner(cx, true);
+    }
+
+    fn finish_transition_inner(&mut self, cx: &mut Cx, emit_finished: bool) {
         let Some(tr) = self.transition.take() else {
             return;
         };
@@ -579,6 +590,12 @@ impl RouteStage {
                 self.active_page = Some(tr.top_page);
             }
         }
+        if emit_finished {
+            cx.widget_action(
+                self.view.widget_uid(),
+                RouteStageAction::TransitionFinished,
+            );
+        }
         self.redraw(cx);
     }
 
@@ -589,7 +606,7 @@ impl RouteStage {
         outgoing: Option<LiveId>,
         reduce_motion: bool,
     ) {
-        self.finish_transition_now(cx);
+        self.finish_transition_inner(cx, false);
         self.active_page = Some(incoming);
         let under = outgoing.filter(|&id| id != incoming);
         let width = self.stage_width(cx);
@@ -626,7 +643,7 @@ impl RouteStage {
         incoming: Option<LiveId>,
         reduce_motion: bool,
     ) {
-        self.finish_transition_now(cx);
+        self.finish_transition_inner(cx, false);
         let under = incoming.filter(|&id| id != outgoing);
         if let Some(u) = under {
             self.active_page = Some(u);
@@ -663,7 +680,7 @@ impl RouteStage {
     }
 
     fn start_intra_pop_reveal(&mut self, cx: &mut Cx, page: LiveId, reduce_motion: bool) {
-        self.finish_transition_now(cx);
+        self.finish_transition_inner(cx, false);
         self.active_page = Some(page);
         let width = self.stage_width(cx);
         self.set_child_visible(cx, page, true);
@@ -1254,12 +1271,21 @@ impl RouteStageRef {
 
     pub fn finish_immediately(&self, cx: &mut Cx) {
         if let Some(mut inner) = self.borrow_mut() {
-            inner.finish_transition_now(cx);
+            inner.finish_transition_inner(cx, false);
         }
     }
 
     pub fn is_transitioning(&self) -> bool {
         self.borrow().is_some_and(|inner| inner.transition.is_some())
+    }
+
+    pub fn is_pop_transition(&self) -> bool {
+        self.borrow().is_some_and(|inner| {
+            inner
+                .transition
+                .as_ref()
+                .is_some_and(|t| t.motion.kind == RouteSlideKind::Pop)
+        })
     }
 
     pub fn is_back_gesture_active(&self) -> bool {

@@ -125,7 +125,7 @@ script_mod! {
         list := PortalList{
             width: Fill height: Fill
             spacing: 2
-            scroll_bar: ScrollBar{}
+            scroll_bar: ScrollBar{ show_handle: false }
             Line := mod.widgets.LyricsRow{}
             ActiveLine := mod.widgets.LyricsRow{
                 draw_bg.active: 1.0
@@ -585,7 +585,12 @@ fn draw_flat_list(
                     let proj = project_flat_row_for_mode(entry, row_width, provider_mode);
                     let item = list.item(cx, item_id, tmpl);
 
-                    item.view(cx, ids!(lead_bar)).set_visible(cx, active);
+                    let lead = item.view(cx, ids!(lead_bar));
+                    lead.set_visible(cx, active);
+                    if active {
+                        let lead_w = item.widget(cx, ids!(lead_bar));
+                        tint(cx, lead_w, palette.accent_primary);
+                    }
                     let show_num = numbered
                         && (entry.can_like
                             || !matches!(

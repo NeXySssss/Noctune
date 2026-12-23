@@ -403,7 +403,7 @@ script_mod! {
 
                     View{
                         width: Fill height: Fill
-                        flow: Right spacing: 4
+                        flow: Right spacing: 10
                         lyrics_list := mod.widgets.LyricsList{ width: Fill height: Fill }
                         lyrics_v_rail := mod.widgets.LyricsVRail{}
                     }
@@ -1263,7 +1263,8 @@ pub(crate) fn finish_slide(
         .set_visible(cx, !state.now_playing_open);
     ui.view(cx, ids!(now_playing_overlay))
         .set_visible(cx, state.now_playing_open);
-    crate::screens::sync_route_stage_config(ui, cx, state);
+    crate::screens::apply_route_visibility(ui, cx, state);
+    crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
     ui.redraw(cx);
 }
 
@@ -1320,6 +1321,13 @@ fn settle_player(
     let motion = PlayerSlideMotion::start(opening, from, height, reduce_motion);
     move_player(ui, cx, motion.offset(), motion.scrim_alpha());
     state.player_slide = Some(motion);
+    if state.interface == crate::state::MobileInterface::LiquidGlass {
+        let has_track = runtime::get_core()
+            .map(|c| c.state.read().current_track.is_some())
+            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+        crate::screens::apply_liquid_glass_deck_visibility(ui, cx, state.route, has_track, true);
+        crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
+    }
     crate::screens::sync_route_stage_config(ui, cx, state);
     driver.slide_frame = Some(cx.new_next_frame());
 }
@@ -1360,6 +1368,19 @@ pub(crate) fn pull_player(
             ui.view(cx, ids!(shell_view)).set_visible(cx, true);
             ui.view(cx, ids!(player_shade)).set_visible(cx, true);
             ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
+            if state.interface == crate::state::MobileInterface::LiquidGlass {
+                let has_track = runtime::get_core()
+                    .map(|c| c.state.read().current_track.is_some())
+                    .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+                crate::screens::apply_liquid_glass_deck_visibility(
+                    ui,
+                    cx,
+                    state.route,
+                    has_track,
+                    true,
+                );
+                crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
+            }
             crate::screens::sync_route_stage_config(ui, cx, state);
             h
         }
@@ -1772,6 +1793,7 @@ pub(crate) fn sync(
     core: Option<&PlayerCore>,
 ) {
     if state.player_slide.is_none() && state.pull_height.is_none() {
+        let prev_np_visible = ui.view(cx, ids!(now_playing_overlay)).visible();
         ui.view(cx, ids!(player_shade)).set_visible(cx, false);
         ui.view(cx, ids!(shell_view))
             .set_visible(cx, !state.now_playing_open);
@@ -1788,7 +1810,9 @@ pub(crate) fn sync(
                 has_track,
                 state.now_playing_open || state.auth_visible,
             );
-            crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+            if prev_np_visible != state.now_playing_open {
+                crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
+            }
         }
     }
     if state.interface == crate::state::MobileInterface::Classic {
@@ -1849,6 +1873,18 @@ pub(crate) fn sync(
         .set_visible(cx, devices_active);
     ui.view(cx, ids!(np_devices_dot))
         .set_visible(cx, devices_active);
+    if devices_active {
+        tint(
+            cx,
+            ui.widget(cx, ids!(mini_devices_dot)),
+            state.palette.accent_primary,
+        );
+        tint(
+            cx,
+            ui.widget(cx, ids!(np_devices_dot)),
+            state.palette.accent_primary,
+        );
+    }
     ui.view(cx, ids!(np_remote_banner))
         .set_visible(cx, !lyrics_open && state.connect.is_remote);
     if state.connect.is_remote {
@@ -2186,30 +2222,13 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         for pill_id in [
             ids!(np_pill_close) as &[LiveId],
             ids!(np_pill_quality),
-            ids!(np_pill_more),
+            ids!(np_pill_actions),
         ] {
             ui.noctune_glass_pane(cx, pill_id)
                 .apply_glass_palette(cx, &glass, GlassMaterialRole::Clear);
         }
-        ui.noctune_glass_pane(cx, ids!(np_rail))
-            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
-        let rail = ui.widget(cx, ids!(np_rail));
-        for (item_id, _) in crate::widgets::primitives::PLAYER_RAIL_ITEMS {
-            let item = rail.widget(cx, item_id);
-            tint_with_border(
-                cx,
-                item.widget(cx, ids!(selected.pill)),
-                glass.active_pill_bg,
-                Vec4f::default(),
-            );
-            item.label(cx, ids!(selected.pill.caption))
-                .set_text_color(cx, palette.text_primary);
-            item.label(cx, ids!(idle.caption))
-                .set_text_color(cx, palette.text_muted);
-        }
-    } else {
-        crate::screens::apply_player_rail_palette(ui, cx, ids!(np_rail), palette);
     }
+    crate::screens::apply_player_rail_palette(ui, cx, ids!(np_rail), palette);
 
     ui.widget(cx, ids!(mini_progress)).redraw(cx);
     ui.widget(cx, ids!(np_seek)).redraw(cx);

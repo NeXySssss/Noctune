@@ -8,19 +8,22 @@
 //! requested it (`request_window_gauss` / `request_window_gauss_held`) or armed the first frame
 //! (`arm_gauss_capture`). Overlay draw lists composite in strict tier order:
 //!
-//! 1. **Body pass** (`shell_view` / `content_area`): scrollable feeds, artwork, track rows.
-//!    Captured into `GaussStack` when live glass is visible.
+//! 1. **Body pass** (`shell_view` / `content_area`, and `player_shade` / `now_playing_overlay`
+//!    when the full-screen player is open): scrollable feeds, artwork, track rows, and player
+//!    backdrop. Captured into `GaussStack` when live glass is visible.
 //! 2. **`OverlayTier::Under`** (`NoctuneGlassPane { overlay_under: true }`, e.g.
-//!    `LiquidGlassDockPane`): floating bottom dock + mini-player capsule. Paints ABOVE scrolling
-//!    body content (refracting it live) while staying strictly BELOW all plain overlays.
+//!    `LiquidGlassDockPane` and `NowPlayingOverlay` controls `np_top_bar` / `np_rail`): floating
+//!    bottom dock + mini-player capsule and player chrome. Paints ABOVE body content (refracting
+//!    it live) while staying strictly BELOW all transient overlays in `NoctuneOverlayHost`.
 //! 3. **`OverlayTier::Content`** (`NoctuneOverlayHost` via `begin_overlay_reuse`): wraps the
-//!    modal/sheet/player stack (`player_shade`, `now_playing_overlay`, `track_actions`,
-//!    `connect_sheet`, `toast_layer`, `auth_overlay`, `choice_sheet`). Opens an overlay ONLY when
-//!    at least one child is visible; otherwise returns `DrawStep::done()` immediately at zero
-//!    cost and passes 100% of touches through to `shell_view`.
+//!    transient modal/sheet/toast/auth stack (`track_actions`, `connect_sheet`, `toast_layer`,
+//!    `auth_overlay`, `choice_sheet`). Opens an overlay ONLY when at least one child is visible;
+//!    otherwise returns `DrawStep::done()` immediately at zero cost and passes 100% of touches
+//!    through to the body pass (`shell_view` or `now_playing_overlay`).
 //!    - Any `NoctuneGlassPane` placed INSIDE `NoctuneOverlayHost` sees
 //!      `cx.is_drawing_overlay() == true` and paints inline in exact child order while still
-//!      sampling `request_window_gauss_held` (`static_backdrop: true`) or `request_window_gauss`.
+//!      sampling `request_window_gauss_held` (`static_backdrop: true`) of whichever body-pass
+//!      screen is active (`shell_view` OR `now_playing_overlay`).
 //!
 //! # Performance & Accessibility Invariants
 //!
@@ -49,21 +52,29 @@ const PRESS_FADE_SECS: f32 = 0.11;
 /// Material tier for Noctune Mobile Liquid Glass surfaces (`docs/LIQUID_GLASS.md` §2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlassMaterialRole {
-    /// Primary Liquid Glass surface for floating bottom dock + mini-player capsule,
-    /// full-player rail capsule, compact menus, and device/Connect sheets.
+    /// Primary Liquid Glass surface for floating bottom dock + mini-player capsule and
+    /// floating `LiquidGlassPlayerRail` capsules.
     ///
-    /// Live bicubic B-spline backdrop blur (`blur_level ~ 2.6`), subtle edge optical lensing
-    /// (`8.0dp` band, `2.4dp` peak displacement), dark-adaptive readability scrim (`>= 4.5:1`
-    /// WCAG AA even over pure `#FFFFFF` artwork), directional top-lit Fresnel rim (`12%` top,
-    /// `3.5%` bottom), faint lower inner shadow, soft elevation shadow, and `0.5dp` hairline seal.
+    /// Live bicubic B-spline backdrop blur (`blur_level = 3.6`, `edge_blur_level = 0.85`),
+    /// subtle edge optical lensing (`8.0dp` band, `2.4dp` peak displacement), dark-adaptive
+    /// readability scrim (`tint_alpha = 0.62`, `+0.16` over bright covers, `>= 4.5:1` WCAG AA),
+    /// directional top-lit Fresnel rim (`14%` top, `4%` bottom), faint lower inner shadow,
+    /// soft elevation shadow, and `0.5dp` hairline seal.
     #[default]
     Regular,
+    /// Dense iOS 26 dark frosted sheet surface for transient modals and sheets
+    /// (`TrackActionsSheet`, `ChoiceSheet`, `ConnectSheet`, `ToastBar`).
+    ///
+    /// Stronger diffusion blur (`blur_level = 4.0`, `edge_blur_level = 1.2`) and denser dark
+    /// frosted tint (`tint_alpha = 0.78`, `adaptive_scrim_boost = 0.14`) so sharp album art
+    /// and waveforms behind a sheet dissolve into a soft ambient glow with crisp readable text.
+    Sheet,
     /// Compact translucent control pill floating over rich full-bleed cover artwork or backdrop
-    /// (e.g. Now Playing / Lyrics top-bar actions).
+    /// (e.g. Now Playing top-bar actions).
     ///
     /// Lighter blur (`1.4` interior / `0.35` edge), clean edge lensing (`7.0dp` band, `2.5dp`
-    /// displacement), local `35%` dark contrast scrim with white-backdrop adaptive boost so
-    /// bright foreground icons remain crisp.
+    /// displacement), local `38%` dark contrast scrim with white-backdrop adaptive boost, and
+    /// crisp visible top Fresnel rim (`0.24`) + hairline seal (`0.16`).
     Clear,
     /// Reduce Transparency / fallback surface (`mobile_reduce_transparency`, `MAKEPAD_NO_GAUSS`,
     /// suspended, or no captured backdrop).
@@ -132,19 +143,19 @@ impl GlassMaterialRole {
     pub const fn params(self) -> GlassOpticalParams {
         match self {
             Self::Regular => GlassOpticalParams {
-                blur_level: 2.6,
-                edge_blur_level: 0.65,
+                blur_level: 3.6,
+                edge_blur_level: 0.85,
                 lensing_width: 8.0,
                 lensing_strength: 2.4,
                 tint_color: srgb(0x0f0f13),
-                tint_alpha: 0.56,
-                adaptive_scrim_boost: 0.30,
-                rim_top_alpha: 0.12,
-                rim_bottom_alpha: 0.035,
+                tint_alpha: 0.62,
+                adaptive_scrim_boost: 0.16,
+                rim_top_alpha: 0.14,
+                rim_bottom_alpha: 0.04,
                 rim_width: 1.25,
                 inner_shadow_alpha: 0.09,
                 inner_shadow_band: 2.5,
-                seal_alpha: 0.05,
+                seal_alpha: 0.06,
                 seal_width: 0.5,
                 shadow_color: Vec4f {
                     x: 0.0,
@@ -158,26 +169,53 @@ impl GlassMaterialRole {
                 shadow_offset: Vec2f { x: 0.0, y: 5.0 },
                 opaque: false,
             },
+            Self::Sheet => GlassOpticalParams {
+                blur_level: 4.0,
+                edge_blur_level: 1.2,
+                lensing_width: 8.0,
+                lensing_strength: 2.0,
+                tint_color: srgb(0x0f0f13),
+                tint_alpha: 0.78,
+                adaptive_scrim_boost: 0.14,
+                rim_top_alpha: 0.14,
+                rim_bottom_alpha: 0.035,
+                rim_width: 1.25,
+                inner_shadow_alpha: 0.09,
+                inner_shadow_band: 2.5,
+                seal_alpha: 0.06,
+                seal_width: 0.5,
+                shadow_color: Vec4f {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 0.32,
+                },
+                shadow_alpha: 1.0,
+                shadow_radius: 18.0,
+                shadow_sigma: 7.0,
+                shadow_offset: Vec2f { x: 0.0, y: 6.0 },
+                opaque: false,
+            },
             Self::Clear => GlassOpticalParams {
                 blur_level: 1.4,
                 edge_blur_level: 0.35,
                 lensing_width: 7.0,
                 lensing_strength: 2.5,
                 tint_color: srgb(0x0c0c10),
-                tint_alpha: 0.35,
-                adaptive_scrim_boost: 0.26,
-                rim_top_alpha: 0.13,
-                rim_bottom_alpha: 0.04,
-                rim_width: 1.15,
+                tint_alpha: 0.38,
+                adaptive_scrim_boost: 0.24,
+                rim_top_alpha: 0.24,
+                rim_bottom_alpha: 0.06,
+                rim_width: 1.25,
                 inner_shadow_alpha: 0.07,
                 inner_shadow_band: 2.0,
-                seal_alpha: 0.045,
+                seal_alpha: 0.16,
                 seal_width: 0.5,
                 shadow_color: Vec4f {
                     x: 0.0,
                     y: 0.0,
                     z: 0.0,
-                    w: 0.22,
+                    w: 0.24,
                 },
                 shadow_alpha: 1.0,
                 shadow_radius: 12.0,
@@ -406,8 +444,8 @@ script_mod! {
             source_y_flip: uniform(0.0)
 
             // Regular profile defaults (pyramid levels 0..6, edge lensing in logical dp)
-            blur_level: uniform(2.6)
-            edge_blur_level: uniform(0.65)
+            blur_level: uniform(3.6)
+            edge_blur_level: uniform(0.85)
             lensing_width: uniform(8.0)
             lensing_strength: uniform(2.4)
 
@@ -426,8 +464,8 @@ script_mod! {
 
             // Dark-adaptive readability scrim for live glass
             tint_color: uniform(#x0f0f13)
-            tint_alpha: uniform(0.56)
-            adaptive_scrim_boost: uniform(0.30)
+            tint_alpha: uniform(0.62)
+            adaptive_scrim_boost: uniform(0.16)
 
             // Opaque Solid / fallback surface + crisp hairline border
             solid_color: uniform(#x141418)
@@ -435,12 +473,12 @@ script_mod! {
 
             // 0.5dp hairline seal for live glass edges
             border_color: uniform(#xffffff)
-            border_alpha: uniform(0.05)
+            border_alpha: uniform(0.06)
             border_width: uniform(0.5)
 
-            // Directional top-lit Fresnel rim (10-13% upper arc, 3-4% lower arc)
-            rim_top_alpha: uniform(0.12)
-            rim_bottom_alpha: uniform(0.035)
+            // Directional top-lit Fresnel rim
+            rim_top_alpha: uniform(0.14)
+            rim_bottom_alpha: uniform(0.04)
             rim_width: uniform(1.25)
 
             // Faint lower inner shadow for glass thickness
@@ -737,19 +775,19 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 14.0
-            blur_level: 2.6
-            edge_blur_level: 0.65
+            blur_level: 3.6
+            edge_blur_level: 0.85
             lensing_width: 8.0
             lensing_strength: 2.4
             tint_color: #x0f0f13
-            tint_alpha: 0.56
-            adaptive_scrim_boost: 0.30
-            rim_top_alpha: 0.12
+            tint_alpha: 0.62
+            adaptive_scrim_boost: 0.16
+            rim_top_alpha: 0.14
             rim_bottom_alpha: 0.04
             rim_width: 1.25
             inner_shadow_alpha: 0.09
             inner_shadow_band: 2.5
-            border_alpha: 0.05
+            border_alpha: 0.06
             border_width: 0.5
             shadow_color: #x00000047
             shadow_radius: 16.0
@@ -759,7 +797,7 @@ script_mod! {
     }
 
     // Compact menus & modal sheets (`ConnectSheet`, `TrackActionsSheet`, `ChoiceSheet`):
-    // `Regular` role with `static_backdrop: true` (`request_window_gauss_held`) so the background
+    // `Sheet` role with `static_backdrop: true` (`request_window_gauss_held`) so the background
     // is captured ONCE on open and NOT re-captured on every tap/drag inside the sheet.
     mod.widgets.LiquidGlassSheetPane = mod.widgets.NoctuneGlassPane{
         overlay_under: false
@@ -767,19 +805,19 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 12.0
-            blur_level: 2.8
-            edge_blur_level: 0.70
+            blur_level: 4.0
+            edge_blur_level: 1.2
             lensing_width: 8.0
             lensing_strength: 2.0
             tint_color: #x0f0f13
-            tint_alpha: 0.60
-            adaptive_scrim_boost: 0.28
-            rim_top_alpha: 0.11
-            rim_bottom_alpha: 0.03
+            tint_alpha: 0.78
+            adaptive_scrim_boost: 0.14
+            rim_top_alpha: 0.14
+            rim_bottom_alpha: 0.035
             rim_width: 1.25
             inner_shadow_alpha: 0.09
             inner_shadow_band: 2.5
-            border_alpha: 0.05
+            border_alpha: 0.06
             border_width: 0.5
             shadow_color: #x00000052
             shadow_radius: 18.0
@@ -789,30 +827,30 @@ script_mod! {
     }
 
     // Compact control pill over rich full-bleed cover/backdrop (`Clear` role: lighter blur,
-    // clean edge lensing, 35% dark local contrast scrim for bright icons).
+    // clean edge lensing, crisp visible Fresnel rim 0.24 & seal 0.16 for bright icons).
     mod.widgets.LiquidGlassClearPill = mod.widgets.NoctuneGlassPane{
         width: Fit
-        height: 48
+        height: 44
         overlay_under: false
         static_backdrop: false
         sample_backdrop: true
         draw_bg +: {
-            corner_radius: 12.0
+            corner_radius: 11.0
             blur_level: 1.4
             edge_blur_level: 0.35
             lensing_width: 7.0
             lensing_strength: 2.5
             tint_color: #x0c0c10
-            tint_alpha: 0.35
-            adaptive_scrim_boost: 0.26
-            rim_top_alpha: 0.13
-            rim_bottom_alpha: 0.04
-            rim_width: 1.15
+            tint_alpha: 0.38
+            adaptive_scrim_boost: 0.24
+            rim_top_alpha: 0.24
+            rim_bottom_alpha: 0.06
+            rim_width: 1.25
             inner_shadow_alpha: 0.07
             inner_shadow_band: 2.0
-            border_alpha: 0.045
+            border_alpha: 0.16
             border_width: 0.5
-            shadow_color: #x00000038
+            shadow_color: #x0000003d
             shadow_radius: 12.0
             shadow_sigma: 4.5
             shadow_offset: vec2(0.0, 3.0)
@@ -826,19 +864,19 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 13.0
-            blur_level: 2.6
-            edge_blur_level: 0.65
+            blur_level: 3.6
+            edge_blur_level: 0.85
             lensing_width: 8.0
             lensing_strength: 2.4
             tint_color: #x0f0f13
-            tint_alpha: 0.56
-            adaptive_scrim_boost: 0.30
-            rim_top_alpha: 0.12
-            rim_bottom_alpha: 0.035
+            tint_alpha: 0.62
+            adaptive_scrim_boost: 0.16
+            rim_top_alpha: 0.14
+            rim_bottom_alpha: 0.04
             rim_width: 1.25
             inner_shadow_alpha: 0.09
             inner_shadow_band: 2.5
-            border_alpha: 0.05
+            border_alpha: 0.06
             border_width: 0.5
             shadow_color: #x00000042
             shadow_radius: 14.0
@@ -1115,6 +1153,7 @@ impl NoctuneGlassPane {
         role: GlassMaterialRole,
     ) {
         self.set_glass_role(cx, role);
+        let role_params = role.params();
         let (tint, tint_alpha) = match role {
             GlassMaterialRole::Clear => (
                 srgb(palette.clear_scrim_hex),
@@ -1122,15 +1161,23 @@ impl NoctuneGlassPane {
             ),
             GlassMaterialRole::Regular => (
                 srgb(palette.regular_tint_hex),
-                // Keep Regular translucent over dark/colorful backdrops while shader adaptive_scrim_boost
-                // automatically lifts density up to >= 0.86 over pure #FFFFFF covers.
-                (palette.regular_tint_alpha - 0.24).clamp(0.48, 0.66),
+                role_params.tint_alpha,
+            ),
+            GlassMaterialRole::Sheet => (
+                srgb(palette.regular_tint_hex),
+                role_params.tint_alpha,
             ),
             GlassMaterialRole::Solid => (palette.solid_bg, 1.0),
         };
         self.set_tint_and_solid(cx, tint, tint_alpha, palette.solid_bg, palette.solid_border);
-        if !role.is_solid() {
-            self.set_rim_alphas(cx, palette.rim_top_alpha, palette.rim_bottom_alpha);
+        match role {
+            GlassMaterialRole::Regular => {
+                self.set_rim_alphas(cx, palette.rim_top_alpha, palette.rim_bottom_alpha);
+            }
+            GlassMaterialRole::Sheet | GlassMaterialRole::Clear => {
+                self.set_rim_alphas(cx, role_params.rim_top_alpha, role_params.rim_bottom_alpha);
+            }
+            GlassMaterialRole::Solid => {}
         }
     }
 
@@ -1307,6 +1354,18 @@ impl NoctuneGlassPaneRef {
     #[must_use]
     pub fn is_solid_mode(&self) -> bool {
         self.borrow().is_some_and(|i| i.is_effective_solid())
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn sample_backdrop(&self) -> bool {
+        self.borrow().is_some_and(|i| i.sample_backdrop)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn overlay_under(&self) -> bool {
+        self.borrow().is_some_and(|i| i.overlay_under)
     }
 
     pub fn set_visible(&self, cx: &mut Cx, visible: bool) {
@@ -1716,30 +1775,43 @@ mod tests {
     #[test]
     fn glass_material_role_optical_parameters_obey_mobile_spec() {
         let regular = GlassMaterialRole::Regular.params();
+        let sheet = GlassMaterialRole::Sheet.params();
         let clear = GlassMaterialRole::Clear.params();
         let solid = GlassMaterialRole::Solid.params();
 
-        // Regular: live diffusion blur, subtle lensing, directional Fresnel rim (never uniform white)
+        // Regular: deeper frosted diffusion blur (3.6), calibrated dark tint (0.62 + 0.16),
+        // subtle lensing, directional Fresnel rim (never uniform white)
         assert!(!regular.opaque);
-        assert!((2.4..=2.8).contains(&regular.blur_level));
+        assert!((3.4..=3.8).contains(&regular.blur_level));
+        assert!((0.75..=0.95).contains(&regular.edge_blur_level));
         assert!(regular.edge_blur_level < regular.blur_level);
         assert!((6.0..=10.0).contains(&regular.lensing_width));
         assert!((1.5..=3.0).contains(&regular.lensing_strength));
+        assert!((0.60..=0.66).contains(&regular.tint_alpha));
         assert!((0.08..=0.14).contains(&regular.rim_top_alpha));
         assert!((0.02..=0.05).contains(&regular.rim_bottom_alpha));
         assert!(regular.rim_top_alpha > regular.rim_bottom_alpha * 2.0);
         assert!((regular.seal_width - 0.5).abs() < 1e-4);
 
-        // Clear: lighter blur over full-bleed cover, ~35% base dark scrim, clean edge lensing
+        // Sheet: denser iOS 26 dark frosted sheet readability (blur 4.0, edge 1.2, tint 0.78 + 0.14)
+        assert!(!sheet.opaque);
+        assert!(sheet.blur_level >= regular.blur_level);
+        assert!((3.8..=4.2).contains(&sheet.blur_level));
+        assert!((1.0..=1.4).contains(&sheet.edge_blur_level));
+        assert!((0.75..=0.82).contains(&sheet.tint_alpha));
+        assert!((0.12..=0.16).contains(&sheet.adaptive_scrim_boost));
+
+        // Clear: lighter blur over full-bleed cover, ~38% base dark scrim, crisp Fresnel rim 0.24 / seal 0.16
         assert!(!clear.opaque);
         assert!(clear.blur_level < regular.blur_level);
         assert!((1.0..=1.8).contains(&clear.blur_level));
         assert!((0.2..=0.5).contains(&clear.edge_blur_level));
         assert!((6.0..=10.0).contains(&clear.lensing_width));
         assert!((1.5..=3.0).contains(&clear.lensing_strength));
-        assert!((0.30..=0.40).contains(&clear.tint_alpha));
-        assert!((0.08..=0.14).contains(&clear.rim_top_alpha));
-        assert!((0.02..=0.05).contains(&clear.rim_bottom_alpha));
+        assert!((0.35..=0.42).contains(&clear.tint_alpha));
+        assert!((0.20..=0.28).contains(&clear.rim_top_alpha));
+        assert!((0.04..=0.08).contains(&clear.rim_bottom_alpha));
+        assert!((0.14..=0.18).contains(&clear.seal_alpha));
         assert!(clear.rim_top_alpha > clear.rim_bottom_alpha * 2.0);
 
         // Solid: opaque fallback, zero optical displacement, zero blur, zero Fresnel rim
@@ -1754,42 +1826,60 @@ mod tests {
 
     #[test]
     fn worst_case_contrast_and_adaptive_scrim_meet_wcag_aa() {
-        const TEXT_PRIMARY: u32 = 0xf3efe8;
-        const TEXT_SECONDARY: u32 = 0x9c9891;
+        const TEXT_PRIMARY: u32 = 0xf5f3ee;
+        const TEXT_SECONDARY: u32 = 0xc4c0ba;
+        const TEXT_INACTIVE: u32 = 0xb8b4ae;
         const WHITE_COVER: u32 = 0xffffff;
         const DARK_COVER: u32 = 0x101218;
 
         let regular = GlassMaterialRole::Regular.params();
+        let sheet = GlassMaterialRole::Sheet.params();
         let clear = GlassMaterialRole::Clear.params();
 
         // Dark-adaptive scrim stays translucent over dark art and ramps up over pure white
         let reg_dark_alpha = effective_scrim_alpha(&regular, DARK_COVER);
         let reg_white_alpha = effective_scrim_alpha(&regular, WHITE_COVER);
         assert!(
-            reg_dark_alpha < 0.62,
+            reg_dark_alpha <= 0.64,
             "Regular over dark art should stay visibly translucent, got {reg_dark_alpha}"
         );
         assert!(
-            reg_white_alpha > reg_dark_alpha + 0.20,
+            reg_white_alpha > reg_dark_alpha + 0.12,
             "Regular over pure white should boost scrim density: dark={reg_dark_alpha}, white={reg_white_alpha}"
         );
 
+        let sheet_dark_alpha = effective_scrim_alpha(&sheet, DARK_COVER);
+        let sheet_white_alpha = effective_scrim_alpha(&sheet, WHITE_COVER);
+        assert!((sheet_dark_alpha - 0.78).abs() < 0.02);
+        assert!(sheet_white_alpha >= 0.90);
+
         let clear_dark_alpha = effective_scrim_alpha(&clear, DARK_COVER);
         let clear_white_alpha = effective_scrim_alpha(&clear, WHITE_COVER);
-        assert!((clear_dark_alpha - 0.35).abs() < 0.02);
+        assert!((clear_dark_alpha - 0.38).abs() < 0.02);
         assert!(clear_white_alpha > clear_dark_alpha + 0.15);
 
-        // Regular guarantees >= 4.5:1 for BOTH primary and secondary text even over #FFFFFF
+        // Regular guarantees >= 4.5:1 for primary, secondary, and inactive dock captions even over #FFFFFF
         let reg_primary = worst_case_glass_contrast(GlassMaterialRole::Regular, TEXT_PRIMARY);
         let reg_secondary = worst_case_glass_contrast(GlassMaterialRole::Regular, TEXT_SECONDARY);
+        let reg_inactive = worst_case_glass_contrast(GlassMaterialRole::Regular, TEXT_INACTIVE);
         assert!(
-            reg_primary >= 9.0,
+            reg_primary >= 8.0,
             "Regular primary contrast over worst backdrop must easily clear AA: {reg_primary:.2}"
         );
         assert!(
             reg_secondary >= 4.5,
             "Regular secondary contrast over #FFFFFF must meet >= 4.5:1 AA: {reg_secondary:.2}"
         );
+        assert!(
+            reg_inactive >= 4.5,
+            "Regular inactive caption contrast over #FFFFFF must meet >= 4.5:1 AA: {reg_inactive:.2}"
+        );
+
+        // Sheet guarantees razor-sharp readability even over #FFFFFF
+        let sheet_primary = worst_case_glass_contrast(GlassMaterialRole::Sheet, TEXT_PRIMARY);
+        let sheet_secondary = worst_case_glass_contrast(GlassMaterialRole::Sheet, TEXT_SECONDARY);
+        assert!(sheet_primary >= 13.0, "Sheet primary: {sheet_primary:.2}");
+        assert!(sheet_secondary >= 8.0, "Sheet secondary: {sheet_secondary:.2}");
 
         // Clear guarantees >= 4.5:1 for bright foreground icons/glyphs over #FFFFFF
         let clear_icon = worst_case_glass_contrast(GlassMaterialRole::Clear, TEXT_PRIMARY);
@@ -1805,10 +1895,10 @@ mod tests {
         assert!(solid_secondary >= 6.0, "Solid secondary: {solid_secondary:.2}");
 
         // Binary-searched minimum scrim density satisfies the requested target contrast
-        let req_alpha = min_scrim_alpha_for_contrast(TEXT_SECONDARY, 0x0f0f13, WHITE_COVER, 4.5);
+        let req_alpha = min_scrim_alpha_for_contrast(0x9c9891, 0x0f0f13, WHITE_COVER, 4.5);
         assert!((0.80..=0.90).contains(&req_alpha), "req_alpha={req_alpha}");
         let achieved = wcag_contrast_ratio(
-            TEXT_SECONDARY,
+            0x9c9891,
             blend_srgb_rgb(WHITE_COVER, 0x0f0f13, req_alpha),
         );
         assert!(achieved >= 4.5, "achieved contrast={achieved:.3}");

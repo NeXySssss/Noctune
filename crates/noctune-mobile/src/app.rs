@@ -5471,6 +5471,13 @@ impl MatchEvent for App {
                 self.set_lyrics_open(cx, false, false);
                 return;
             }
+            RouteStageAction::TransitionFinished => {
+                if !self.ui.route_stage(cx, ids!(np_stage_wrap)).is_transitioning() {
+                    self.sync_ui(cx);
+                    self.ui.redraw(cx);
+                }
+                return;
+            }
         }
 
         match self.ui.route_stage(cx, ids!(content_area)).action(actions) {
@@ -5489,12 +5496,22 @@ impl MatchEvent for App {
                 return;
             }
             RouteStageAction::InteractiveBackCancelled => {
+                render_snapshot().write().route_transitioning = false;
                 screens::apply_route_visibility(&self.ui, cx, &self.state);
                 self.ui.redraw(cx);
                 return;
             }
             RouteStageAction::InteractiveBackCommitted { intra_page } => {
                 let _ = self.go_back_inner(cx, Some(intra_page));
+                return;
+            }
+            RouteStageAction::TransitionFinished => {
+                if !self.ui.route_stage(cx, ids!(content_area)).is_transitioning() {
+                    render_snapshot().write().route_transitioning = false;
+                    screens::apply_route_visibility(&self.ui, cx, &self.state);
+                    self.sync_ui(cx);
+                    self.ui.redraw(cx);
+                }
                 return;
             }
         }
@@ -7094,7 +7111,7 @@ mod tests {
         assert!(!app.ui.view(&mut cx, ids!(toast_layer)).visible());
         assert!(!app.ui.noctune_overlay_host(&cx, ids!(modals_host)).has_visible_child());
 
-        // 5. Reduce transparency switches ALL 9 Liquid Glass panes into Solid mode.
+        // 5. Reduce transparency switches ALL 12 Liquid Glass panes into Solid mode.
         screens::sync_liquid_glass_runtime(&app.ui, &mut cx, true);
         for pane_id in screens::LIQUID_GLASS_PANES {
             assert!(
@@ -9338,6 +9355,381 @@ mod tests {
         );
 
         render_snapshot().write().provider_mode = MusicProviderMode::Hybrid;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn paused_pop_and_player_dismiss_restore_dock_in_monolith_and_liquid_glass() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        render_snapshot().write().current_track_id = Some("paused-track-1".into());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        let drive_stage_until_idle =
+            |cx: &mut Cx, app: &mut App, pass: &DrawPass, list: &mut DrawList2d| -> bool {
+                let mut saw_finished = false;
+                let mut t = 10.0;
+                for frame in 0..120 {
+                    draw_frame(cx, app, pass, list);
+                    let Some(nf) = app
+                        .ui
+                        .route_stage(cx, ids!(content_area))
+                        .borrow()
+                        .and_then(|s| s.active_next_frame_for_test())
+                    else {
+                        break;
+                    };
+                    let ev = Event::NextFrame(NextFrameEvent {
+                        set: std::iter::once(nf).collect(),
+                        time: t,
+                        frame,
+                    });
+                    // Deliver NextFrame directly to active shell (exact App::handle_event path)
+                    // WITHOUT calling tick_playback (playback is paused).
+                    let actions = cx.capture_actions(|cx| {
+                        let host = app.ui.widget(cx, ids!(interface_host));
+                        host.handle_event(cx, &ev, &mut Scope::empty());
+                    });
+                    if matches!(
+                        app.ui.route_stage(cx, ids!(content_area)).action(&actions),
+                        RouteStageAction::TransitionFinished
+                    ) {
+                        saw_finished = true;
+                    }
+                    app.handle_actions(cx, &actions);
+                    t += 0.016;
+                    if !app.ui.route_stage(cx, ids!(content_area)).is_transitioning() {
+                        break;
+                    }
+                }
+                saw_finished
+            };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::LiquidGlass,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.state.now_playing_open = false;
+            app.state.auth_visible = false;
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            let assert_dock_visible = |cx: &mut Cx, app: &App, expected: bool, ctx: &str| {
+                if iface == crate::state::MobileInterface::LiquidGlass {
+                    assert_eq!(
+                        app.ui.view(cx, ids!(liquid_glass_deck_wrap)).visible(),
+                        expected,
+                        "liquid_glass_deck_wrap visibility mismatch ({ctx})"
+                    );
+                    assert_eq!(
+                        screens::panel_visible(&app.ui, cx, ids!(liquid_glass_deck)),
+                        expected,
+                        "liquid_glass_deck panel visibility mismatch ({ctx})"
+                    );
+                } else {
+                    assert_eq!(
+                        app.ui.view(cx, ids!(monolith_deck)).visible(),
+                        expected,
+                        "monolith_deck visibility mismatch ({ctx})"
+                    );
+                }
+            };
+
+            assert_dock_visible(&mut cx, &app, true, "initial Search");
+
+            // Test BOTH Search -> Equalizer -> Pop AND Search -> Queue -> Pop while paused.
+            for hidden_route in [NavRoute::Equalizer, NavRoute::Queue] {
+                if hidden_route == NavRoute::Equalizer {
+                    app.state.eq_origin = Some(NavRoute::Search);
+                } else {
+                    app.state.queue_origin = Some(NavRoute::Search);
+                }
+                app.state.rail_origin = Some(NavRoute::Search);
+                app.navigate(&mut cx, hidden_route);
+                assert!(
+                    app.ui.route_stage(&cx, ids!(content_area)).is_transitioning(),
+                    "Push Search -> {hidden_route:?} should animate in {iface:?}"
+                );
+                let push_finished = drive_stage_until_idle(&mut cx, &mut app, &pass, &mut draw_list);
+                assert!(push_finished, "Push to {hidden_route:?} must emit TransitionFinished");
+                assert!(!app.ui.route_stage(&cx, ids!(content_area)).is_transitioning());
+                assert_dock_visible(&mut cx, &app, false, "settled on non-deck route");
+
+                // Now Pop back to Search while playback is PAUSED (zero ticks).
+                assert!(app.go_back(&mut cx), "go_back from {hidden_route:?} must succeed");
+                assert_eq!(app.state.route, NavRoute::Search);
+                assert!(
+                    app.ui.route_stage(&cx, ids!(content_area)).is_transitioning(),
+                    "Pop {hidden_route:?} -> Search should animate in {iface:?}"
+                );
+                let pop_finished = drive_stage_until_idle(&mut cx, &mut app, &pass, &mut draw_list);
+                assert!(pop_finished, "Pop from {hidden_route:?} -> Search must emit TransitionFinished");
+                assert!(!app.ui.route_stage(&cx, ids!(content_area)).is_transitioning());
+                assert!(!render_snapshot().read().route_transitioning);
+                assert_dock_visible(
+                    &mut cx,
+                    &app,
+                    true,
+                    "after paused Pop back to Search (user must NEVER be trapped)",
+                );
+            }
+        }
+
+        // Also verify dismissing NowPlayingOverlay while paused restores the LiquidGlass dock!
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        screens::player::slide_player(&app.ui, &mut cx, &mut app.state, &mut app.player_driver, true);
+        let mut t = 20.0;
+        for frame in 0..120 {
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            if let Some(nf) = app.player_driver.slide_frame {
+                let ne = NextFrameEvent {
+                    set: std::iter::once(nf).collect(),
+                    time: t,
+                    frame,
+                };
+                screens::player::on_next_frame(
+                    &app.ui,
+                    &mut cx,
+                    &ne,
+                    &mut app.state,
+                    &mut app.player_driver,
+                    None,
+                );
+            }
+            t += 0.016;
+            if app.state.player_slide.is_none() {
+                break;
+            }
+        }
+        assert!(app.state.now_playing_open);
+        assert!(!app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible());
+
+        screens::player::slide_player(&app.ui, &mut cx, &mut app.state, &mut app.player_driver, false);
+        for frame in 0..120 {
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            if let Some(nf) = app.player_driver.slide_frame {
+                let ne = NextFrameEvent {
+                    set: std::iter::once(nf).collect(),
+                    time: t,
+                    frame,
+                };
+                screens::player::on_next_frame(
+                    &app.ui,
+                    &mut cx,
+                    &ne,
+                    &mut app.state,
+                    &mut app.player_driver,
+                    None,
+                );
+            }
+            t += 0.016;
+            if app.state.player_slide.is_none() {
+                break;
+            }
+        }
+        assert!(!app.state.now_playing_open);
+        assert!(
+            app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible(),
+            "liquid_glass_deck_wrap must restore after paused player dismiss"
+        );
+        assert!(
+            screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+            "liquid_glass_deck must restore after paused player dismiss"
+        );
+
+        render_snapshot().write().current_track_id = None;
+    }
+
+    #[test]
+    fn liquid_glass_hotfix_architecture_rails_dj_layout_and_accent_propagation() {
+        use crate::widgets::{NoctuneGlassPaneWidgetRefExt, NoctuneOverlayHostWidgetRefExt};
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        render_snapshot().write().current_track_id = Some("lg-hotfix-track".into());
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        screens::sync_liquid_glass_runtime(&app.ui, &mut cx, false);
+
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        // Defect #2: NowPlayingOverlay lives in the body pass (NOT modals_host), so
+        // sheets over NowPlayingOverlay ALWAYS keep sample_backdrop == true and refract it!
+        app.state.now_playing_open = true;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        assert!(app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
+        assert!(
+            !app.ui.noctune_overlay_host(&cx, ids!(modals_host)).has_visible_child(),
+            "now_playing_overlay must live in body pass, NOT inside modals_host"
+        );
+        for sheet_id in [
+            ids!(track_actions_panel) as &[LiveId],
+            ids!(choice_panel),
+            ids!(connect_panel),
+            ids!(toast_bar),
+        ] {
+            assert!(
+                app.ui.noctune_glass_pane(&cx, sheet_id).sample_backdrop(),
+                "sheet {sheet_id:?} must keep sample_backdrop=true over NowPlayingOverlay"
+            );
+        }
+        // Defect #5: Unified top-bar glass capsules + np_rail use overlay_under + sample_backdrop.
+        for np_glass_id in [
+            ids!(np_pill_close) as &[LiveId],
+            ids!(np_pill_quality),
+            ids!(np_pill_actions),
+            ids!(np_rail),
+        ] {
+            let pane = app.ui.noctune_glass_pane(&cx, np_glass_id);
+            assert!(
+                pane.overlay_under() && pane.sample_backdrop(),
+                "player glass {np_glass_id:?} must use overlay_under + sample_backdrop"
+            );
+        }
+        // Grouped right capsule owns EQ, Devices, and More buttons cleanly.
+        let right_pill = app.ui.widget(&cx, ids!(np_pill_actions));
+        assert_ne!(right_pill.widget(&cx, ids!(np_eq)).widget_uid(), WidgetUid(0));
+        assert_ne!(right_pill.widget(&cx, ids!(btn_np_devices)).widget_uid(), WidgetUid(0));
+        assert_ne!(right_pill.widget(&cx, ids!(btn_np_more)).widget_uid(), WidgetUid(0));
+
+        // Defect #3: Unified LiquidGlassPlayerRail across Queue / DJ / Equalizer (all 12 panes).
+        assert_eq!(screens::LIQUID_GLASS_PANES.len(), 12);
+        for rail_id in [
+            ids!(np_rail) as &[LiveId],
+            ids!(queue_rail),
+            ids!(dj_rail),
+            ids!(eq_rail),
+        ] {
+            assert_ne!(
+                app.ui.noctune_glass_pane(&cx, rail_id).widget_uid(),
+                WidgetUid(0),
+                "{rail_id:?} must be a NoctuneGlassPane in LiquidGlass"
+            );
+        }
+
+        // Defect #3b: DJ page `btn_dj_mix_now` fits completely unclipped above `dj_rail` on 390x844!
+        app.state.now_playing_open = false;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        app.navigate_with(&mut cx, NavRoute::DjMix, NavTransition::Instant);
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let mix_rect = app.ui.widget(&cx, ids!(btn_dj_mix_now)).area().rect(&cx);
+        let rail_rect = app.ui.widget(&cx, ids!(dj_rail)).area().rect(&cx);
+        assert!(
+            mix_rect.size.y >= 44.0,
+            "btn_dj_mix_now height too small / collapsed: {mix_rect:?}"
+        );
+        assert!(
+            mix_rect.pos.y + mix_rect.size.y <= rail_rect.pos.y + 1.0,
+            "btn_dj_mix_now clipped or overlapping dj_rail: mix={mix_rect:?}, rail={rail_rect:?}"
+        );
+
+        // Defect #4: Bottom fade scrim sits inside liquid_glass_deck_wrap.
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let scrim_rect = app.ui.widget(&cx, ids!(dock_bottom_scrim)).area().rect(&cx);
+        assert!(scrim_rect.size.y >= 24.0, "dock_bottom_scrim missing or zero-height: {scrim_rect:?}");
+
+        // Defect #6: Crimson accent propagates to mini_devices_dot, np_devices_dot, and AccentVectors!
+        assert!(app.state.apply_palette("crimson", "graphite"));
+        screens::apply_palette_all(&app.ui, &mut cx, &app.state.palette);
+        app.state.connect.connected = true;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        let expected_accent = app.state.palette.accent_primary;
+        let mut mini_dot_rgba = [0.0f32; 4];
+        app.ui
+            .view(&mut cx, ids!(mini_devices_dot))
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .draw_vars
+            .get_instance(&mut cx, id!(color), &mut mini_dot_rgba);
+        assert!(
+            (mini_dot_rgba[0] - expected_accent.x).abs() < 0.02
+                && (mini_dot_rgba[1] - expected_accent.y).abs() < 0.02
+                && (mini_dot_rgba[2] - expected_accent.z).abs() < 0.02,
+            "mini_devices_dot did not adopt crimson accent: got {mini_dot_rgba:?}, expected {expected_accent:?}"
+        );
+        let mut np_dot_rgba = [0.0f32; 4];
+        app.ui
+            .view(&mut cx, ids!(np_devices_dot))
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .draw_vars
+            .get_instance(&mut cx, id!(color), &mut np_dot_rgba);
+        assert!(
+            (np_dot_rgba[0] - expected_accent.x).abs() < 0.02
+                && (np_dot_rgba[1] - expected_accent.y).abs() < 0.02
+                && (np_dot_rgba[2] - expected_accent.z).abs() < 0.02,
+            "np_devices_dot did not adopt crimson accent: got {np_dot_rgba:?}, expected {expected_accent:?}"
+        );
+
+        // Draw Home, Search, and Player with crimson accent -> 0 shader errors.
+        for route in [NavRoute::Home, NavRoute::Search] {
+            app.navigate_with(&mut cx, route, NavTransition::Instant);
+            draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        }
+        app.state.now_playing_open = true;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+        let err = makepad_platform::shader_error::take();
+        assert!(err.is_none(), "shader error in LiquidGlass hotfix test: {err:?}");
+        render_snapshot().write().current_track_id = None;
         render_snapshot().write().reduce_motion = false;
     }
 }
