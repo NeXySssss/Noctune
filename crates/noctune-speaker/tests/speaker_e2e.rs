@@ -1641,3 +1641,253 @@ async fn yt_proxy_lan_gateway_advertisement_and_hybrid_queue_playback() {
     peer_core.shutdown_gracefully().await;
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn local_relay_command_round_trip_latency_is_sub_100ms() {
+    let dir = TempDirGuard::new("noctune-e2e-latency");
+    let wav_path = dir.path().join("tone.wav");
+    write_test_wav(&wav_path, 15.0);
+
+    let relay = spawn_test_relay().await;
+    let room = RoomIdentity::generate().expect("room");
+    let peer_id = DeviceIdentity::generate().expect("peer id");
+    let spk_id_keys = DeviceIdentity::generate().expect("spk id");
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let peer_cert = room
+        .sign_device_cert(peer_id.device_pk, now_ms)
+        .expect("peer cert");
+    let spk_cert = room
+        .sign_device_cert(spk_id_keys.device_pk, now_ms)
+        .expect("spk cert");
+    let gk = room.initial_group_key().expect("gk");
+    let manifest = RoomManifest::new_signed(
+        &room,
+        vec![
+            TrustedDeviceEntry {
+                device_pk: peer_id.device_pk,
+                device_name: "Controller".into(),
+                device_kind: DeviceKind::Desktop,
+                cert: peer_cert.clone(),
+                added_at_ms: now_ms,
+            },
+            TrustedDeviceEntry {
+                device_pk: spk_id_keys.device_pk,
+                device_name: "Latency Speaker".into(),
+                device_kind: DeviceKind::Speaker,
+                cert: spk_cert.clone(),
+                added_at_ms: now_ms,
+            },
+        ],
+        now_ms,
+    )
+    .expect("manifest");
+
+    let peer_dir = dir.path().join("peer");
+    let spk_dir = dir.path().join("spk");
+    let spk_cfg_dir = spk_dir.join("config");
+    std::fs::create_dir_all(&peer_dir).expect("peer dir");
+    std::fs::create_dir_all(&spk_cfg_dir).expect("spk cfg dir");
+
+    let mut peer_secrets = ConnectSecretsBlob::default();
+    peer_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&peer_id);
+    peer_secrets.set_room_secret(room.room_secret());
+    peer_secrets.device_cert = Some(peer_cert);
+    peer_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+    peer_secrets.room_manifest = Some(manifest.clone());
+
+    let mut spk_secrets = ConnectSecretsBlob::default();
+    spk_secrets.device_identity = StoredDeviceIdentity::from_device_identity(&spk_id_keys);
+    spk_secrets.set_room_secret(room.room_secret());
+    spk_secrets.device_cert = Some(spk_cert);
+    spk_secrets.upsert_group_key(gk.key_epoch, &gk.key);
+    spk_secrets.room_manifest = Some(manifest);
+    noctune_cache::save_connect_secrets_to_path(
+        &spk_cfg_dir.join("connect_secrets.json"),
+        &spk_secrets,
+    )
+    .expect("save spk secrets");
+
+    ConnectConfig {
+        enabled: true,
+        device_id: spk_id_keys.device_id.clone(),
+        device_name: "Latency Speaker".into(),
+        relay_mode: ConnectRelayMode::Private,
+        private_relay_url: relay.http_url().to_string(),
+        ..Default::default()
+    }
+    .save_to_path(&spk_cfg_dir.join("connect_config.json"))
+    .expect("save spk config");
+
+    let (peer_core, _peer_rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+        headless_audio: true,
+        isolated_dir: Some(peer_dir),
+        connect_override: Some(PlayerCoreConnectOverride {
+            config: ConnectConfig {
+                enabled: true,
+                device_id: peer_id.device_id.clone(),
+                device_name: "Controller".into(),
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                ..Default::default()
+            },
+            secrets: peer_secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+        }),
+        bus_suffix: Some(format!("lat_peer_{}", Uuid::new_v4().simple())),
+        ..Default::default()
+    })
+    .await
+    .expect("start peer");
+
+    let spk_daemon = SpeakerDaemon::start(SpeakerDaemonOptions {
+        config: ResolvedRunConfig {
+            name: Some("Latency Speaker".into()),
+            volume: 70,
+            max_volume: 100,
+            idle_release_secs: 0,
+            headless_audio: true,
+            relay_mode: Some(SpeakerRelayMode::Private),
+            relay_url: Some(relay.http_url().to_string()),
+            ..Default::default()
+        },
+        isolated_dir: Some(spk_dir),
+        coordinator_pk_override: Some(relay.relay_pk()),
+        allow_unauthenticated: true,
+        bus_suffix: Some(format!("lat_spk_{}", Uuid::new_v4().simple())),
+    })
+    .await
+    .unwrap();
+    let spk_core = Arc::clone(spk_daemon.core());
+    let spk_id = spk_core.connect_engine().self_device_id().to_string();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_task = tokio::spawn(async move {
+        spk_daemon
+            .run_until_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    wait_for_condition(Duration::from_secs(5), "mutual presence", || {
+        let snap = peer_core.connect_snapshot();
+        snap.connected && snap.devices.iter().any(|d| d.device_id == spk_id && d.online)
+    })
+    .await;
+
+    let track = noctune_api::Track {
+        id: "track-lat-1".into(),
+        title: "Latency Tone".into(),
+        duration_ms: 15_000,
+        available: true,
+        ..Default::default()
+    };
+    peer_core.set_local_audio_override("track-lat-1".into(), wav_path.display().to_string());
+    spk_core.set_local_audio_override("track-lat-1".into(), wav_path.display().to_string());
+
+    peer_core.play_queue(vec![track], 0, false).await;
+    wait_for_condition(Duration::from_secs(5), "peer playing", || {
+        peer_core.state.read().is_playing
+    })
+    .await;
+    peer_core.connect_transfer_to(spk_id.clone());
+    wait_for_condition(Duration::from_secs(5), "speaker active", || {
+        spk_core.playback_target().is_local()
+            && spk_core.state.read().is_playing
+            && peer_core.playback_target().is_remote()
+    })
+    .await;
+
+    // Wait 120ms so initial transfer state settles cleanly.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Measure TRUE controller -> relay -> speaker -> relay -> controller round-trip latency
+    // by sending raw RemotePlaybackCmd frames with ZERO local optimistic mutation on peer_core.
+    async fn wait_fast<F: Fn() -> bool>(label: &str, cond: F) -> Duration {
+        let t0 = std::time::Instant::now();
+        while !cond() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "{label} timed out after {:?}",
+                t0.elapsed()
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        t0.elapsed()
+    }
+
+    // 1. Pause (speaker applies + real StateSnapshot returns to controller)
+    let t_pause = std::time::Instant::now();
+    peer_core
+        .connect_engine()
+        .send_remote_command(noctune_connect_proto::RemotePlaybackCmd::Pause);
+    let _ = wait_fast("speaker pause", || !spk_core.state.read().is_playing).await;
+    let pause_spk = t_pause.elapsed();
+    let _ = wait_fast("controller receives speaker Paused snapshot", || {
+        !peer_core.state.read().is_playing
+    })
+    .await;
+    let pause_rtt = t_pause.elapsed();
+
+    // 2. Play
+    let t_play = std::time::Instant::now();
+    peer_core
+        .connect_engine()
+        .send_remote_command(noctune_connect_proto::RemotePlaybackCmd::Play);
+    let _ = wait_fast("speaker play", || spk_core.state.read().is_playing).await;
+    let play_spk = t_play.elapsed();
+    let _ = wait_fast("controller receives speaker Playing snapshot", || {
+        peer_core.state.read().is_playing
+    })
+    .await;
+    let play_rtt = t_play.elapsed();
+
+    // 3. Seek
+    let t_seek = std::time::Instant::now();
+    peer_core
+        .connect_engine()
+        .send_remote_command(noctune_connect_proto::RemotePlaybackCmd::Seek {
+            position_ms: 6_500,
+        });
+    let _ = wait_fast("speaker seek", || {
+        (spk_core.state.read().position_secs - 6.5).abs() < 0.75
+    })
+    .await;
+    let seek_spk = t_seek.elapsed();
+    let _ = wait_fast("controller receives speaker Seek snapshot", || {
+        (peer_core.state.read().position_secs - 6.5).abs() < 0.75
+    })
+    .await;
+    let seek_rtt = t_seek.elapsed();
+
+    // 4. SetVolume
+    let t_vol = std::time::Instant::now();
+    peer_core
+        .connect_engine()
+        .send_remote_command(noctune_connect_proto::RemotePlaybackCmd::SetVolume { volume: 0.35 });
+    let _ = wait_fast("speaker volume", || {
+        (spk_core.state.read().volume - 0.35).abs() < 0.02
+    })
+    .await;
+    let vol_spk = t_vol.elapsed();
+    let _ = wait_fast("controller receives speaker SetVolume snapshot", || {
+        (peer_core.state.read().connect.active_device_volume - 0.35).abs() < 0.02
+    })
+    .await;
+    let vol_rtt = t_vol.elapsed();
+
+    eprintln!(
+        "[connect_rtt_true] pause={pause_spk:?}->{pause_rtt:?} play={play_spk:?}->{play_rtt:?} seek={seek_spk:?}->{seek_rtt:?} vol={vol_spk:?}->{vol_rtt:?}"
+    );
+    assert!(pause_rtt < Duration::from_millis(100), "pause_rtt={pause_rtt:?}");
+    assert!(play_rtt < Duration::from_millis(100), "play_rtt={play_rtt:?}");
+    assert!(seek_rtt < Duration::from_millis(100), "seek_rtt={seek_rtt:?}");
+    assert!(vol_rtt < Duration::from_millis(100), "vol_rtt={vol_rtt:?}");
+
+    let _ = shutdown_tx.send(());
+    let _ = daemon_task.await;
+    peer_core.shutdown_gracefully().await;
+    relay.shutdown().await;
+}

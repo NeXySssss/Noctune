@@ -121,15 +121,8 @@ impl NoctuneApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (_, _, rp_w) = self.effective_pane_widths();
-        let inner_w = (rp_w - self.s(36.0).max(36.0)).max(96.0);
-        let avail_unscaled = (inner_w / self.ui_scale)
-            .min(316.0)
-            .max(96.0 / self.ui_scale);
-        let cover_sz = if hub_mode {
-            avail_unscaled.min(288.0)
-        } else {
-            avail_unscaled.min(300.0)
-        };
+        let cover_sz = super::right_panel::compute_right_panel_cover_unscaled(rp_w, self.ui_scale);
+        let cover_rendered_px = cover_sz * self.ui_scale;
         let cur = self.ui.current_track.as_ref();
         let has_track = cur.is_some();
         let dur = self.ui.duration_secs.max(0.001);
@@ -498,8 +491,8 @@ impl NoctuneApp {
             );
         }
 
-        // 1. Hero Artwork (centered square cover, click -> Fullscreen)
-        let cover_url = cur.and_then(|t| t.cover_url(400));
+        // 1. Hero Artwork (full-width square cover matching right panel width, click -> Fullscreen)
+        let cover_url = cur.and_then(|t| self.best_right_panel_cover_url(t, cover_rendered_px));
         let cover_wrap = div().w_full().flex().justify_center().child(
             div()
                 .id("mp_cover_fs")
@@ -1849,29 +1842,35 @@ impl NoctuneApp {
                     .items_center()
                     .gap_1p5()
                     .when(self.is_yt_ui_enabled(), |d| {
-                        let (yt_dot_col, yt_lbl) = match &self.ui.yt_transport_status {
+                        let yt_status = match &self.ui.yt_transport_status {
                             noctune_core::YtTransportStatus::Socks5 { .. }
                             | noctune_core::YtTransportStatus::HttpProxy { .. } => {
-                                (theme::badge_green(), "YT")
+                                Some((theme::badge_green(), "YT Proxy"))
                             }
-                            noctune_core::YtTransportStatus::LanGateway { .. } => (accent, "YT"),
-                            noctune_core::YtTransportStatus::Direct => {
-                                (theme::text_secondary(), "YT")
+                            noctune_core::YtTransportStatus::LanGateway { .. } => {
+                                Some((accent, "YT LAN"))
                             }
+                            noctune_core::YtTransportStatus::Direct => None,
                             noctune_core::YtTransportStatus::Unavailable { .. } => {
-                                (theme::danger_red(), "YT !")
+                                Some((theme::danger_red(), "YT !"))
                             }
                         };
+                        let Some((yt_tint, yt_lbl)) = yt_status else {
+                            return d;
+                        };
+                        let yt_bg = theme::with_alpha(yt_tint, 0.14);
+                        let yt_hover = theme::with_alpha(yt_tint, 0.24);
+                        let yt_border = theme::with_alpha(yt_tint, 0.28);
                         d.child(
                             div()
                                 .id("mh_menu_yt_status")
                                 .h(px(30.))
                                 .px_2()
                                 .rounded(px(8.))
-                                .bg(theme::bg_chip())
+                                .bg(yt_bg)
                                 .border_1()
-                                .border_color(theme::hairline())
-                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .border_color(yt_border)
+                                .hover(move |s| s.bg(yt_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -1879,12 +1878,13 @@ impl NoctuneApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Settings, cx);
                                 }))
-                                .child(div().size(px(6.5)).rounded_full().bg(yt_dot_col))
+                                .child(div().size(px(6.5)).rounded_full().bg(yt_tint))
                                 .child(
                                     div()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme::white())
+                                        .whitespace_nowrap()
                                         .child(yt_lbl),
                                 ),
                         )

@@ -18,6 +18,9 @@ pub struct GlassLens {
     pub button: bool,
     pub finish: GlassFinish,
     pub group_edge: GlassGroupEdge,
+    // NOCTUNE: allow app theme dark/light polarity to drive the glass shader even when the OS
+    // desktop portal reports Light appearance on Linux X11/Wayland.
+    pub dark_override: Option<bool>,
 }
 
 impl Default for GlassLens {
@@ -36,6 +39,7 @@ impl Default for GlassLens {
             button: false,
             finish: GlassFinish::default(),
             group_edge: GlassGroupEdge::default(),
+            dark_override: None,
         }
     }
 }
@@ -68,6 +72,7 @@ impl GlassLens {
                 ..GlassFinish::default()
             },
             group_edge: GlassGroupEdge::default(),
+            dark_override: None,
         }
     }
 }

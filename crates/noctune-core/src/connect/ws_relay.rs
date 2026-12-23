@@ -31,7 +31,9 @@ use zeroize::Zeroizing;
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(35);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
 const PAIR_HTTP_TIMEOUT: Duration = Duration::from_secs(18);
 
 /// Active host-side 2-round SPAKE2 pairing session created via `POST /v1/pair`.
@@ -626,7 +628,7 @@ impl ConnectTransport for WsRelayTransport {
 
             let (ws_stream, _) = tokio::time::timeout(
                 WS_CONNECT_TIMEOUT,
-                tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_config), false),
+                tokio_tungstenite::connect_async_with_config(&ws_url, Some(ws_config), true),
             )
             .await
             .map_err(|_| {
@@ -846,140 +848,313 @@ impl Drop for ClosedSignalGuard {
     }
 }
 
-async fn send_wire_to_ws_sink<SinkT>(ws_sink: &mut SinkT, msg: WireMessage) -> Result<(), ()>
+#[derive(Default)]
+struct OutboundPriorityQueue {
+    /// Strict FIFO lane for all non-bulk frames (`CommandCritical`, `StateRealtime`,
+    /// `Transfer*`, `DeviceSleep`, `Ping`, etc.) so protocol ordering invariants like
+    /// `StateSnapshot` -> `TransferBegin` are preserved 100%.
+    fast: std::collections::VecDeque<WireMessage>,
+    /// Lower-priority FIFO lane for chunked `BulkTransfer` manifests/windows so large
+    /// queue transfers never head-of-line block interactive controls.
+    bulk: std::collections::VecDeque<WireMessage>,
+}
+
+impl OutboundPriorityQueue {
+    fn push(&mut self, msg: WireMessage) {
+        match msg {
+            WireMessage::BulkTransfer(_) => self.bulk.push_back(msg),
+            _ => self.fast.push_back(msg),
+        }
+    }
+
+    fn drain_from(&mut self, rx: &mut mpsc::Receiver<WireMessage>) {
+        while let Ok(msg) = rx.try_recv() {
+            self.push(msg);
+        }
+    }
+
+    fn pop(&mut self) -> Option<WireMessage> {
+        self.fast.pop_front().or_else(|| self.bulk.pop_front())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fast.is_empty() && self.bulk.is_empty()
+    }
+}
+
+async fn send_wire_to_ws_sink<SinkT>(
+    ws_sink: &mut SinkT,
+    msg: WireMessage,
+    send_timeout: Duration,
+) -> Result<(), ()>
 where
     SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    match msg.to_frame_bytes() {
+    let frame = match msg.to_frame_bytes() {
         Ok(bytes) => match String::from_utf8(bytes) {
-            Ok(txt) => ws_sink.send(Message::Text(txt.into())).await.map_err(|_| ()),
-            Err(err) => {
-                let raw = err.into_bytes();
-                ws_sink.send(Message::Binary(raw.into())).await.map_err(|_| ())
-            }
+            Ok(txt) => Message::Text(txt.into()),
+            Err(err) => Message::Binary(err.into_bytes().into()),
         },
         Err(err) => {
             tracing::warn!(error = %err, "Dropping oversized/unserializable outbound WireMessage");
-            Ok(())
+            return Ok(());
         }
-    }
+    };
+    tokio::time::timeout(send_timeout, ws_sink.send(frame))
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
 }
 
 async fn drain_outbound_and_close_ws<SinkT>(
     ws_sink: &mut SinkT,
     outbound_rx: &mut mpsc::Receiver<WireMessage>,
+    pq: &mut OutboundPriorityQueue,
+    send_timeout: Duration,
 ) where
     SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    while let Ok(msg) = outbound_rx.try_recv() {
-        if send_wire_to_ws_sink(ws_sink, msg).await.is_err() {
+    pq.drain_from(outbound_rx);
+    while let Some(msg) = pq.pop() {
+        if send_wire_to_ws_sink(ws_sink, msg, send_timeout)
+            .await
+            .is_err()
+        {
             return;
         }
+        pq.drain_from(outbound_rx);
     }
-    let _ = ws_sink.flush().await;
-    let _ = ws_sink.send(Message::Close(None)).await;
-    let _ = ws_sink.flush().await;
+    let _ = tokio::time::timeout(send_timeout, ws_sink.flush()).await;
+    let _ = tokio::time::timeout(send_timeout, ws_sink.send(Message::Close(None))).await;
+    let _ = tokio::time::timeout(send_timeout, ws_sink.flush()).await;
+}
+
+#[derive(Clone, Copy)]
+struct WsSessionTimeouts {
+    ping_period: Duration,
+    pong_timeout: Duration,
+    send_timeout: Duration,
+}
+
+impl Default for WsSessionTimeouts {
+    fn default() -> Self {
+        Self {
+            ping_period: WS_PING_INTERVAL,
+            pong_timeout: WS_PONG_TIMEOUT,
+            send_timeout: WS_SEND_TIMEOUT,
+        }
+    }
 }
 
 async fn run_ws_session_loop<SinkT, StreamT>(
-    mut ws_sink: SinkT,
-    mut ws_rx: StreamT,
-    mut outbound_rx: mpsc::Receiver<WireMessage>,
+    ws_sink: SinkT,
+    ws_rx: StreamT,
+    outbound_rx: mpsc::Receiver<WireMessage>,
     inbound_tx: mpsc::Sender<TransportEvent>,
-    mut close_rx: watch::Receiver<bool>,
+    close_rx: watch::Receiver<bool>,
     closed_tx: watch::Sender<bool>,
 ) where
     SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     StreamT: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
+    run_ws_session_loop_with_timeouts(
+        ws_sink,
+        ws_rx,
+        outbound_rx,
+        inbound_tx,
+        close_rx,
+        closed_tx,
+        WsSessionTimeouts::default(),
+    )
+    .await;
+}
+
+async fn run_ws_session_loop_with_timeouts<SinkT, StreamT>(
+    mut ws_sink: SinkT,
+    mut ws_rx: StreamT,
+    mut outbound_rx: mpsc::Receiver<WireMessage>,
+    inbound_tx: mpsc::Sender<TransportEvent>,
+    mut close_rx: watch::Receiver<bool>,
+    closed_tx: watch::Sender<bool>,
+    timeouts: WsSessionTimeouts,
+) where
+    SinkT: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    StreamT: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let WsSessionTimeouts {
+        ping_period,
+        pong_timeout,
+        send_timeout,
+    } = timeouts;
     let mut closed_guard = ClosedSignalGuard(Some(closed_tx));
-    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Skip immediate first tick at t=0
-    ping_interval.tick().await;
+    let session_start = Instant::now();
+    let last_inbound_ms = std::sync::atomic::AtomicU64::new(0);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<bytes::Bytes>(16);
+    let mut close_rx_writer = close_rx.clone();
 
-    let close_reason: String = loop {
-        if *close_rx.borrow() {
-            drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx).await;
-            break "local_close".to_string();
-        }
+    // Run writer and reader concurrently via `tokio::select!` on this task so slow or
+    // backpressured `BulkTransfer` sends NEVER starve inbound Pause/Seek/Volume/Skip
+    // commands, WS `Pong`s, or heartbeat timeout checks.
+    let writer_fut = async {
+        let mut ping_interval = tokio::time::interval(ping_period);
+        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip immediate first tick at t=0
+        ping_interval.tick().await;
+        let mut pq = OutboundPriorityQueue::default();
 
-        tokio::select! {
-            changed = close_rx.changed() => {
-                if *close_rx.borrow() || changed.is_err() {
-                    drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx).await;
-                    break "local_close".to_string();
-                }
+        loop {
+            if *close_rx_writer.borrow() {
+                drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx, &mut pq, send_timeout)
+                    .await;
+                break "local_close".to_string();
             }
-            _ = ping_interval.tick() => {
-                let ping = WireMessage::Ping {
-                    client_ms: Utc::now().timestamp_millis(),
-                };
-                if let Ok(json) = serde_json::to_string(&ping)
-                    && ws_sink.send(Message::Text(json.into())).await.is_err()
+
+            // Always answer peer WS Pings immediately before outbound data/bulk frames.
+            if let Ok(payload) = pong_rx.try_recv() {
+                if !matches!(
+                    tokio::time::timeout(send_timeout, ws_sink.send(Message::Pong(payload))).await,
+                    Ok(Ok(()))
+                ) {
+                    break "pong_send_failed".to_string();
+                }
+                continue;
+            }
+
+            // Pull all queued outbound frames so `CommandCritical` and `StateRealtime` always jump
+            // ahead of queued `BulkTransfer` manifest chunks without blocking reads.
+            pq.drain_from(&mut outbound_rx);
+            if let Some(msg) = pq.pop() {
+                if send_wire_to_ws_sink(&mut ws_sink, msg, send_timeout)
+                    .await
+                    .is_err()
                 {
-                    break "ping_send_failed".to_string();
-                }
-            }
-            maybe_out = outbound_rx.recv() => {
-                let Some(msg) = maybe_out else {
-                    let _ = ws_sink.flush().await;
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = ws_sink.flush().await;
-                    break "outbound_dropped".to_string();
-                };
-                if send_wire_to_ws_sink(&mut ws_sink, msg).await.is_err() {
                     break "ws_send_failed".to_string();
                 }
+                if !pq.is_empty() {
+                    continue;
+                }
             }
-            maybe_in = ws_rx.next() => {
-                let Some(frame_res) = maybe_in else {
-                    break "ws_eof".to_string();
-                };
-                let frame = match frame_res {
-                    Ok(f) => f,
-                    Err(err) => {
-                        break format!("ws_read_error: {err}");
+
+            tokio::select! {
+                biased;
+                changed = close_rx_writer.changed() => {
+                    if *close_rx_writer.borrow() || changed.is_err() {
+                        drain_outbound_and_close_ws(&mut ws_sink, &mut outbound_rx, &mut pq, send_timeout).await;
+                        break "local_close".to_string();
                     }
-                };
-                match frame {
-                    Message::Text(txt) => {
-                        match WireMessage::from_frame_bytes(txt.as_bytes()) {
-                            Ok(msg) => {
-                                if inbound_tx.send(TransportEvent::Message(Box::new(msg))).await.is_err() {
-                                    break "engine_dropped".to_string();
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(error = %err, "Ignoring invalid WireMessage text frame");
-                            }
-                        }
+                }
+                maybe_pong = pong_rx.recv() => {
+                    if let Some(payload) = maybe_pong
+                        && !matches!(
+                            tokio::time::timeout(send_timeout, ws_sink.send(Message::Pong(payload))).await,
+                            Ok(Ok(()))
+                        )
+                    {
+                        break "pong_send_failed".to_string();
                     }
-                    Message::Binary(bin) => {
-                        match WireMessage::from_frame_bytes(&bin) {
-                            Ok(msg) => {
-                                if inbound_tx.send(TransportEvent::Message(Box::new(msg))).await.is_err() {
-                                    break "engine_dropped".to_string();
-                                }
-                            }
-                            Err(err) => {
-                                tracing::debug!(error = %err, "Ignoring invalid WireMessage binary frame");
-                            }
-                        }
+                }
+                _ = ping_interval.tick() => {
+                    let elapsed_ms = session_start.elapsed().as_millis() as u64;
+                    let since_in_ms = elapsed_ms.saturating_sub(
+                        last_inbound_ms.load(std::sync::atomic::Ordering::Acquire),
+                    );
+                    if Duration::from_millis(since_in_ms) >= pong_timeout {
+                        break "pong_timeout".to_string();
                     }
-                    Message::Ping(payload) => {
-                        if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                            break "pong_send_failed".to_string();
-                        }
+                    let ping = WireMessage::Ping {
+                        client_ms: Utc::now().timestamp_millis(),
+                    };
+                    if send_wire_to_ws_sink(&mut ws_sink, ping, send_timeout).await.is_err() {
+                        break "ping_send_failed".to_string();
                     }
-                    Message::Pong(_) => {}
-                    Message::Close(_) | Message::Frame(_) => {
-                        break "ws_remote_close".to_string();
+                }
+                maybe_out = outbound_rx.recv() => {
+                    let Some(msg) = maybe_out else {
+                        let _ = tokio::time::timeout(send_timeout, ws_sink.flush()).await;
+                        let _ = tokio::time::timeout(send_timeout, ws_sink.send(Message::Close(None))).await;
+                        let _ = tokio::time::timeout(send_timeout, ws_sink.flush()).await;
+                        break "outbound_dropped".to_string();
+                    };
+                    pq.push(msg);
+                    pq.drain_from(&mut outbound_rx);
+                    if let Some(first) = pq.pop()
+                        && send_wire_to_ws_sink(&mut ws_sink, first, send_timeout).await.is_err()
+                    {
+                        break "ws_send_failed".to_string();
                     }
                 }
             }
         }
+    };
+
+    let reader_fut = async {
+        loop {
+            tokio::select! {
+                biased;
+                changed = close_rx.changed() => {
+                    if *close_rx.borrow() || changed.is_err() {
+                        // Let writer_fut drain outbound frames and send WS Close cleanly.
+                        std::future::pending::<()>().await;
+                    }
+                }
+                maybe_in = ws_rx.next() => {
+                    let Some(frame_res) = maybe_in else {
+                        break "ws_eof".to_string();
+                    };
+                    let frame = match frame_res {
+                        Ok(f) => f,
+                        Err(err) => {
+                            break format!("ws_read_error: {err}");
+                        }
+                    };
+                    last_inbound_ms.store(
+                        session_start.elapsed().as_millis() as u64,
+                        std::sync::atomic::Ordering::Release,
+                    );
+                    match frame {
+                        Message::Text(txt) => {
+                            match WireMessage::from_frame_bytes(txt.as_bytes()) {
+                                Ok(msg) => {
+                                    if inbound_tx.send(TransportEvent::Message(Box::new(msg))).await.is_err() {
+                                        break "engine_dropped".to_string();
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(error = %err, "Ignoring invalid WireMessage text frame");
+                                }
+                            }
+                        }
+                        Message::Binary(bin) => {
+                            match WireMessage::from_frame_bytes(&bin) {
+                                Ok(msg) => {
+                                    if inbound_tx.send(TransportEvent::Message(Box::new(msg))).await.is_err() {
+                                        break "engine_dropped".to_string();
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::debug!(error = %err, "Ignoring invalid WireMessage binary frame");
+                                }
+                            }
+                        }
+                        Message::Ping(payload) => {
+                            // Never block reader if writer is backpressured.
+                            let _ = pong_tx.try_send(payload);
+                        }
+                        Message::Pong(_) => {}
+                        Message::Close(_) | Message::Frame(_) => {
+                            break "ws_remote_close".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let close_reason: String = tokio::select! {
+        r = writer_fut => r,
+        r = reader_fut => r,
     };
 
     closed_guard.mark_closed();
@@ -1063,6 +1238,218 @@ mod tests {
                 [WireMessage::DeviceSleep { device_pk: pk }] if *pk == dev_pk
             ),
             "DeviceSleep must be drained & flushed before WS Close: {received:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_session_loop_disconnects_on_pong_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Silent peer that accepts WS and never replies to Ping.
+        let _silent_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (_sink, mut rx) = ws.split();
+            while let Some(Ok(_)) = rx.next().await {}
+        });
+
+        let (client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (ws_sink, ws_rx) = client_ws.split();
+        let (_outbound_tx, outbound_rx) = mpsc::channel::<WireMessage>(8);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<TransportEvent>(8);
+        let (_close_tx, close_rx) = watch::channel(false);
+        let (closed_tx, _closed_rx) = watch::channel(false);
+
+        tokio::spawn(run_ws_session_loop_with_timeouts(
+            ws_sink,
+            ws_rx,
+            outbound_rx,
+            inbound_tx,
+            close_rx,
+            closed_tx,
+            WsSessionTimeouts {
+                ping_period: Duration::from_millis(20),
+                pong_timeout: Duration::from_millis(55),
+                send_timeout: Duration::from_secs(2),
+            },
+        ));
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), inbound_rx.recv())
+            .await
+            .expect("must time out silent peer quickly")
+            .expect("must emit Closed event");
+        match ev {
+            TransportEvent::Closed { reason } => {
+                assert_eq!(reason, "pong_timeout");
+            }
+            other => panic!("expected Closed(pong_timeout), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn outbound_priority_queue_sends_critical_and_realtime_ahead_of_bulk() {
+        use noctune_connect_proto::{E2eEnvelope, E2ePayload, GroupKey, RoomId};
+
+        let key = GroupKey::from_bytes(1, [7u8; 32]);
+        let pk = PubKey32([9u8; 32]);
+        let room = RoomId::from_pubkey(pk);
+        let mk_env = |seq: u64| {
+            E2eEnvelope::seal(
+                room,
+                &key,
+                pk,
+                1,
+                seq,
+                &E2ePayload::RequestQueueManifest {
+                    cmd_id: [seq as u8; 16],
+                    expected_rev: seq,
+                },
+            )
+            .unwrap()
+        };
+
+        let mut pq = OutboundPriorityQueue::default();
+        pq.push(WireMessage::BulkTransfer(mk_env(1)));
+        pq.push(WireMessage::BulkTransfer(mk_env(2)));
+        pq.push(WireMessage::StateRealtime(mk_env(3)));
+        pq.push(WireMessage::CommandCritical(mk_env(4)));
+
+        // Fast lane preserves strict FIFO between StateRealtime and CommandCritical while
+        // jumping ahead of queued BulkTransfer manifest chunks.
+        assert!(matches!(pq.pop(), Some(WireMessage::StateRealtime(_))));
+        assert!(matches!(pq.pop(), Some(WireMessage::CommandCritical(_))));
+        assert!(matches!(pq.pop(), Some(WireMessage::BulkTransfer(e)) if e.sender_seq == 1));
+        assert!(matches!(pq.pop(), Some(WireMessage::BulkTransfer(e)) if e.sender_seq == 2));
+        assert!(pq.pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn ws_session_loop_receives_inbound_while_bulk_sink_is_stalled() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct StalledSink {
+            release: std::sync::Arc<tokio::sync::Notify>,
+            entered: std::sync::Arc<tokio::sync::Notify>,
+            did_stall: bool,
+        }
+
+        impl futures_util::Sink<Message> for StalledSink {
+            type Error = tokio_tungstenite::tungstenite::Error;
+
+            fn poll_ready(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                if !self.did_stall {
+                    self.did_stall = true;
+                    self.entered.notify_one();
+                }
+                let _ = &self.release;
+                Poll::Pending
+            }
+
+            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sink = StalledSink {
+            entered: entered.clone(),
+            release: release.clone(),
+            did_stall: false,
+        };
+        let (ws_in_tx, ws_in_rx) =
+            mpsc::channel::<Result<Message, tokio_tungstenite::tungstenite::Error>>(4);
+        let ws_rx = futures_util::stream::unfold(ws_in_rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let ws_rx = Box::pin(ws_rx);
+
+        let (outbound_tx, outbound_rx) = mpsc::channel::<WireMessage>(8);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<TransportEvent>(8);
+        let (_close_tx, close_rx) = watch::channel(false);
+        let (closed_tx, _closed_rx) = watch::channel(false);
+
+        tokio::spawn(run_ws_session_loop_with_timeouts(
+            sink,
+            ws_rx,
+            outbound_rx,
+            inbound_tx,
+            close_rx,
+            closed_tx,
+            WsSessionTimeouts {
+                ping_period: Duration::from_secs(30),
+                pong_timeout: Duration::from_secs(60),
+                send_timeout: Duration::from_secs(10),
+            },
+        ));
+
+        // Queue a bulk frame that permanently stalls `ws_sink.send`.
+        let key = noctune_connect_proto::GroupKey::from_bytes(1, [3u8; 32]);
+        let pk = PubKey32([4u8; 32]);
+        let env = noctune_connect_proto::E2eEnvelope::seal(
+            noctune_connect_proto::RoomId::from_pubkey(pk),
+            &key,
+            pk,
+            1,
+            1,
+            &noctune_connect_proto::E2ePayload::RequestQueueManifest {
+                cmd_id: [1u8; 16],
+                expected_rev: 1,
+            },
+        )
+        .unwrap();
+        outbound_tx
+            .send(WireMessage::BulkTransfer(env))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("writer must enter stalled sink");
+
+        // Now deliver an inbound frame — reader MUST receive it immediately (<100ms).
+        let pong_json = serde_json::to_string(&WireMessage::Pong {
+            client_ms: 1,
+            server_ms: 2,
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        ws_in_tx
+            .send(Ok(Message::Text(pong_json.into())))
+            .await
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_millis(200), inbound_rx.recv())
+            .await
+            .expect("inbound must NOT starve behind stalled bulk send")
+            .expect("event expected");
+        assert!(matches!(
+            ev,
+            TransportEvent::Message(ref m) if matches!(m.as_ref(), WireMessage::Pong { .. })
+        ));
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "inbound delivery took {:?}",
+            t0.elapsed()
         );
     }
 }

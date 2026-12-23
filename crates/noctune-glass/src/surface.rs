@@ -2,7 +2,8 @@ use gpui::{
     AbsoluteLength, AnyElement, App, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Display,
     Edges, Element, ElementId, Fill, GlobalElementId, GlassGroupEdge, GlassLens, HitboxBehavior,
     Hsla, InspectorElementId, LayoutId, ParentElement, Pixels, Refineable, Style,
-    StyleRefinement, Styled, Window, hsla, point, px, quad, transparent_black,
+    StyleRefinement, Styled, Window, hsla, linear_color_stop, linear_gradient, point, px, quad,
+    transparent_black,
 };
 use smallvec::SmallVec;
 
@@ -752,15 +753,23 @@ fn paint_glass_chrome_and_children(
         })
         .collect();
     if elevated && drop_shadows.is_empty() {
+        // Two-stage elevation shadow: broad soft ambient lift + crisp contact shadow.
         drop_shadows.push(BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.30 } else { 0.12 }).opacity(chrome_opacity),
-            offset: point(px(0.0), px(8.0)),
-            blur_radius: px(22.0),
+            color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.38 } else { 0.14 }).opacity(chrome_opacity),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(30.0),
+            spread_radius: px(-2.0),
+            inset: false,
+        });
+        drop_shadows.push(BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.24 } else { 0.08 }).opacity(chrome_opacity),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(8.0),
             spread_radius: px(0.0),
             inset: false,
         });
     }
-    let inset_shadows: Vec<BoxShadow> = style
+    let mut inset_shadows: Vec<BoxShadow> = style
         .box_shadow
         .iter()
         .cloned()
@@ -773,26 +782,80 @@ fn paint_glass_chrome_and_children(
     if let Some(_scope_guard) = GlassScope::try_enter() {
         window.paint_drop_shadows(bounds, corner_radii, &drop_shadows);
 
+        lens.dark_override = Some(dark_mode);
         let gpu_glass = !solid_override && window.try_paint_glass_surface(bounds, lens);
         if gpu_glass {
-            let scrim = params
-                .scrim_color(dark_mode, increased_contrast)
+            // Layer 3: Translucent smoked/frosted optical body letting live refraction & blur breathe.
+            let body = params
+                .gpu_body_color(dark_mode, increased_contrast)
                 .opacity(chrome_opacity);
-            if scrim.a > 0.0 {
+            if body.a > 0.0 {
                 window.paint_quad(quad(
                     bounds,
                     corner_radii,
-                    scrim,
+                    body,
                     Edges::default(),
                     transparent_black(),
                     BorderStyle::Solid,
                 ));
             }
             paint_optional_style_background(bounds, corner_radii, style, chrome_opacity, window);
-            // GPU shader renders shape-following directional specular reflection;
-            // never paint a decorative full-perimeter white outline unless caller
-            // explicitly configured a border in `Style`.
-            paint_explicit_style_border(bounds, corner_radii, style, chrome_opacity, window);
+            // Layer 4: Vertical internal lens sheen giving physical curved-glass depth.
+            if !increased_contrast {
+                let (sheen_top, sheen_bottom) = params.gpu_sheen_colors(dark_mode);
+                window.paint_quad(quad(
+                    bounds,
+                    corner_radii,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(sheen_top.opacity(chrome_opacity), 0.0),
+                        linear_color_stop(sheen_bottom.opacity(chrome_opacity), 1.0),
+                    ),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+                // Layer 5: Specular top meniscus catch + bottom glass thickness inset shadows.
+                let is_clear = params.scrim_alpha_dark <= 0.80;
+                inset_shadows.push(BoxShadow {
+                    color: hsla(
+                        0.0,
+                        0.0,
+                        1.0,
+                        if dark_mode {
+                            if is_clear { 0.24 } else { 0.17 }
+                        } else if is_clear {
+                            0.55
+                        } else {
+                            0.42
+                        },
+                    )
+                    .opacity(chrome_opacity),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(1.5),
+                    spread_radius: px(0.0),
+                    inset: true,
+                });
+                inset_shadows.push(BoxShadow {
+                    color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.22 } else { 0.07 })
+                        .opacity(chrome_opacity),
+                    offset: point(px(0.0), px(-1.0)),
+                    blur_radius: px(2.0),
+                    spread_radius: px(0.0),
+                    inset: true,
+                });
+            }
+            // Crisp optical specular bevel painted *after* the body tint (unless caller overrides).
+            paint_rim_or_border(
+                bounds,
+                corner_radii,
+                style,
+                params
+                    .gpu_optical_rim_color(dark_mode, increased_contrast)
+                    .opacity(chrome_opacity),
+                chrome_opacity,
+                window,
+            );
         } else {
             paint_solid_fallback(
                 bounds,
@@ -914,32 +977,6 @@ fn paint_optional_style_background(
             bg.opacity(chrome_opacity),
             Edges::default(),
             transparent_black(),
-            style.border_style,
-        ));
-    }
-}
-
-fn paint_explicit_style_border(
-    bounds: Bounds<Pixels>,
-    corner_radii: Corners<Pixels>,
-    style: &Style,
-    chrome_opacity: f32,
-    window: &mut Window,
-) {
-    let has_custom_border = style
-        .border_color
-        .is_some_and(|color| !color.is_transparent())
-        && style.border_widths != Edges::default();
-
-    if has_custom_border {
-        let border_widths = style.border_widths.to_pixels(window.rem_size());
-        let border_color = style.border_color.unwrap_or_default().opacity(chrome_opacity);
-        window.paint_quad(quad(
-            bounds,
-            corner_radii,
-            transparent_black(),
-            border_widths,
-            border_color,
             style.border_style,
         ));
     }

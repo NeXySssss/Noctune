@@ -700,11 +700,15 @@ impl NoctuneApp {
                     ) {
                         let liked = self.ui.liked_ids.contains(&cur.id);
                         let tr_like = cur.clone();
-                        let (_, _, eff_rp_w) = self.effective_pane_widths();
-                        let inner_w = (eff_rp_w - self.s(36.0).max(40.0)).max(96.0);
-                        let np_cover = (inner_w / self.ui_scale)
-                            .min(320.0)
-                            .max(96.0 / self.ui_scale);
+                        let eff_rp_w = if mode == noctune_cache::LayoutMode::LiquidGlass {
+                            self.liquid_glass_geometry().right_w
+                        } else {
+                            self.effective_pane_widths().2
+                        };
+                        let np_cover =
+                            compute_right_panel_cover_unscaled(eff_rp_w, self.ui_scale);
+                        let inner_w_px = np_cover * self.ui_scale;
+                        let np_cover_url = self.best_right_panel_cover_url(cur, inner_w_px);
                         let np_origin_pill = self.track_origin_badge(cur, Some(cur.id.as_str()));
                         let np_album_id = cur
                             .albums
@@ -763,7 +767,7 @@ impl NoctuneApp {
                                                 this.ensure_lyrics_for_current();
                                                 cx.notify();
                                             }))
-                                            .child(self.cover_img(cur.cover_url(300), np_cover, 10.0)),
+                                            .child(self.cover_img(np_cover_url, np_cover, 10.0)),
                                     ),
                             )
                             .child(
@@ -1054,6 +1058,7 @@ impl NoctuneApp {
                                 | noctune_cache::LayoutMode::LiquidGlass
                         )
                     {
+                        let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                         col = col.child(
                             div()
                                 .id("np_seamless_wave_btn")
@@ -1061,10 +1066,20 @@ impl NoctuneApp {
                                 .py_1p5()
                                 .px_3()
                                 .rounded(px(8.))
-                                .bg(theme::bg_card())
+                                .bg(if is_lg {
+                                    rgba(0xffffff0d).into()
+                                } else {
+                                    theme::bg_card()
+                                })
                                 .border_1()
                                 .border_color(rgba(0xffffff14))
-                                .hover(|s| s.bg(theme::bg_card_hover()))
+                                .hover(move |s| {
+                                    s.bg(if is_lg {
+                                        rgba(0xffffff18).into()
+                                    } else {
+                                        theme::bg_card_hover()
+                                    })
+                                })
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -1519,6 +1534,7 @@ impl NoctuneApp {
                                 .map(|t| (self.ui.queue_index + 1, t, "Далее в очереди")),
                         };
                     if let Some((next_idx, next_tr, next_heading)) = next_entry {
+                        let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                         let next_tr_rmb = next_tr.clone();
                         let next_origin_pill =
                             self.track_origin_badge(next_tr, Some(cur.id.as_str()));
@@ -1526,7 +1542,12 @@ impl NoctuneApp {
                             div()
                                 .p_3()
                                 .rounded(px(10.))
-                                .bg(theme::bg_card())
+                                .bg(if is_lg {
+                                    rgba(0xffffff0d).into()
+                                } else {
+                                    theme::bg_card()
+                                })
+                                .when(is_lg, |d| d.border_1().border_color(rgba(0xffffff12)))
                                 .flex()
                                 .flex_col()
                                 .gap_2p5()
@@ -1695,12 +1716,15 @@ impl NoctuneApp {
                 };
                 let dj_settings_open = DJ_SETTINGS_OPEN.with(std::cell::Cell::get);
 
+                let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                 let mut dj_card = div()
                     .mb_2()
                     .p_3()
                     .rounded(px(10.))
                     .bg(if dj_on {
                         theme::with_alpha(theme::accent_gold(), 0.08)
+                    } else if is_lg {
+                        rgba(0xffffff0d).into()
                     } else {
                         theme::bg_card()
                     })
@@ -2770,13 +2794,18 @@ impl NoctuneApp {
                 }
 
                 // Mini 32-band frequency curve + live RTA spectrum backdrop right inside the side panel
+                let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                 let mut curve_bars = div()
                     .relative()
                     .h(px(52.))
                     .px_2()
                     .py_1p5()
                     .rounded(px(8.))
-                    .bg(theme::bg_card())
+                    .bg(if is_lg {
+                        rgba(0x0000002c).into()
+                    } else {
+                        theme::bg_card()
+                    })
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -3278,6 +3307,43 @@ impl NoctuneApp {
         }
     }
 
+    /// Picks a crisp 600px cover when the right-panel artwork exceeds 300px wide, seamlessly
+    /// displaying the already-cached 300/400px image while the 600px image fetches so widening
+    /// the right panel never flashes blank.
+    pub(super) fn best_right_panel_cover_url(
+        &self,
+        track: &noctune_api::Track,
+        rendered_px: f32,
+    ) -> Option<String> {
+        if rendered_px > 300.0
+            && let Some(u600) = track.cover_url(600)
+        {
+            if self.cover_paths.contains_key(&u600) {
+                return Some(u600);
+            }
+            if self.requested_covers.borrow_mut().insert(u600.clone()) {
+                self.pending_covers.borrow_mut().push(u600);
+            }
+        }
+        track
+            .cover_url(400)
+            .filter(|u| self.cover_paths.contains_key(u))
+            .or_else(|| track.cover_url(300))
+            .or_else(|| track.cover_url(400))
+    }
+}
+
+/// Computes the unscaled square cover size for the right-panel "Сейчас" artwork so it fills
+/// the full available inner width (`panel_w - 32px * ui_scale` for `.px_4()`) across all themes
+/// without an artificial 300–320px ceiling.
+pub(super) fn compute_right_panel_cover_unscaled(panel_w: f32, ui_scale: f32) -> f32 {
+    let scale = if ui_scale.is_finite() && ui_scale > 0.1 {
+        ui_scale
+    } else {
+        1.0
+    };
+    let inner_w = (panel_w - 32.0 * scale).max(96.0);
+    inner_w / scale
 }
 
 #[cfg(test)]
@@ -3380,5 +3446,16 @@ mod tests {
             mixed.reorder_overlay_right_offset(),
             QUEUE_ROW_PX_W + mixed.right_cluster_width() + QUEUE_REORD_GAP_W
         );
+    }
+
+    #[test]
+    fn right_panel_cover_scales_to_full_inner_width_without_artificial_cap() {
+        // Container padding is `.px_4()` = `32px * ui_scale` total; cover must fill
+        // `panel_w - 32px * ui_scale` across narrow, wide, and maximum panel widths (up to 540px).
+        assert!((compute_right_panel_cover_unscaled(300.0, 1.0) - 268.0).abs() < 1e-3);
+        assert!((compute_right_panel_cover_unscaled(420.0, 1.0) - 388.0).abs() < 1e-3);
+        assert!((compute_right_panel_cover_unscaled(540.0, 1.0) - 508.0).abs() < 1e-3);
+        assert!((compute_right_panel_cover_unscaled(500.0, 1.25) - 368.0).abs() < 1e-2);
+        assert!((compute_right_panel_cover_unscaled(400.0, 1.5) - 234.6667).abs() < 1e-2);
     }
 }

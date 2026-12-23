@@ -425,12 +425,47 @@ pub(crate) struct YtVersionsModalState {
     pub(crate) error: Option<String>,
 }
 
+/// Extracts a truthful compact codec pill from the active stream's `quality_badge`
+/// (e.g. `"FLAC · 16-bit 44.1 kHz"` -> `"FLAC"`, `"AAC 256"` -> `"AAC"`, `"MP3 320"` -> `"MP3"`).
+/// Returns `None` when the badge is empty or carries no codec name so the UI never fabricates `"FLAC"`.
+pub(crate) fn compact_quality_pill_from_badge(quality_badge: &str) -> Option<&'static str> {
+    let trimmed = quality_badge.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("FLAC") {
+        Some("FLAC")
+    } else if upper.contains("ALAC") {
+        Some("ALAC")
+    } else if upper.contains("WAV") {
+        Some("WAV")
+    } else if upper.contains("AAC") {
+        Some("AAC")
+    } else if upper.contains("OPUS") {
+        Some("OPUS")
+    } else if upper.contains("OGG") {
+        Some("OGG")
+    } else if upper.contains("M4A") {
+        Some("M4A")
+    } else if upper.contains("MP3") {
+        Some("MP3")
+    } else {
+        None
+    }
+}
+
 /// Compact source/origin pill for track rows, right-panel queue, and player bar.
 /// Returns `(label, is_youtube)`.
+///
+/// For Yandex streams (`PlaybackOrigin::YmFlac`), the pill reflects the actual active
+/// `quality_badge` codec (`"FLAC"`, `"AAC"`, `"MP3"`, etc.) instead of unconditionally
+/// claiming `"FLAC"` when the user selected a non-lossless quality tier.
 pub(crate) fn origin_badge_for_track(
     track: &Track,
     active_id: Option<&str>,
     active_origin: PlaybackOrigin,
+    active_quality_badge: &str,
 ) -> Option<(&'static str, bool /* is_yt */)> {
     if active_id == Some(track.id.as_str()) {
         return match active_origin {
@@ -438,7 +473,7 @@ pub(crate) fn origin_badge_for_track(
                 if track.is_youtube() {
                     Some(("YT", true))
                 } else {
-                    Some(("FLAC", false))
+                    compact_quality_pill_from_badge(active_quality_badge).map(|lbl| (lbl, false))
                 }
             }
             PlaybackOrigin::Yt => Some(("YT", true)),
@@ -459,9 +494,10 @@ pub(crate) fn origin_badge_for_track_in_mode(
     track: &Track,
     active_id: Option<&str>,
     active_origin: PlaybackOrigin,
+    active_quality_badge: &str,
     youtube_only: bool,
 ) -> Option<(&'static str, bool /* is_yt */)> {
-    let badge = origin_badge_for_track(track, active_id, active_origin)?;
+    let badge = origin_badge_for_track(track, active_id, active_origin, active_quality_badge)?;
     if youtube_only && badge.0 == "YT" {
         None
     } else {
@@ -1084,19 +1120,40 @@ mod yt_badge_tests {
     fn origin_badge_prefers_active_origin_over_id() {
         let ym = mk_track("12345");
         assert_eq!(
-            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac),
+            origin_badge_for_track(
+                &ym,
+                Some("12345"),
+                PlaybackOrigin::YmFlac,
+                "FLAC · 16-bit 44.1 kHz"
+            ),
             Some(("FLAC", false))
         );
         assert_eq!(
-            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtFallback),
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac, "AAC 256"),
+            Some(("AAC", false))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac, "MP3 320"),
+            Some(("MP3", false))
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac, ""),
+            None
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YmFlac, "MANIFEST"),
+            None
+        );
+        assert_eq!(
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtFallback, "OPUS 160"),
             Some(("YT FALLBACK", true))
         );
         assert_eq!(
-            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtUncut),
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::YtUncut, "OPUS 160"),
             Some(("YT UNCUT", true))
         );
         assert_eq!(
-            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::Yt),
+            origin_badge_for_track(&ym, Some("12345"), PlaybackOrigin::Yt, "OPUS 160"),
             Some(("YT", true))
         );
     }
@@ -1106,11 +1163,11 @@ mod yt_badge_tests {
         let yt = mk_track("yt:dQw4w9WgXcQ");
         let ym = mk_track("12345");
         assert_eq!(
-            origin_badge_for_track(&yt, Some("999"), PlaybackOrigin::YmFlac),
+            origin_badge_for_track(&yt, Some("999"), PlaybackOrigin::YmFlac, "FLAC"),
             Some(("YT", true))
         );
         assert_eq!(
-            origin_badge_for_track(&ym, Some("999"), PlaybackOrigin::Yt),
+            origin_badge_for_track(&ym, Some("999"), PlaybackOrigin::Yt, "OPUS 160"),
             None
         );
     }
@@ -1119,15 +1176,27 @@ mod yt_badge_tests {
     fn origin_badge_in_mode_hides_redundant_yt_pill_in_youtube_only() {
         let yt = mk_track("yt:dQw4w9WgXcQ");
         assert_eq!(
-            origin_badge_for_track_in_mode(&yt, Some("yt:dQw4w9WgXcQ"), PlaybackOrigin::Yt, true),
+            origin_badge_for_track_in_mode(
+                &yt,
+                Some("yt:dQw4w9WgXcQ"),
+                PlaybackOrigin::Yt,
+                "OPUS 160",
+                true
+            ),
             None
         );
         assert_eq!(
-            origin_badge_for_track_in_mode(&yt, Some("999"), PlaybackOrigin::Yt, true),
+            origin_badge_for_track_in_mode(&yt, Some("999"), PlaybackOrigin::Yt, "OPUS 160", true),
             None
         );
         assert_eq!(
-            origin_badge_for_track_in_mode(&yt, Some("yt:dQw4w9WgXcQ"), PlaybackOrigin::Yt, false),
+            origin_badge_for_track_in_mode(
+                &yt,
+                Some("yt:dQw4w9WgXcQ"),
+                PlaybackOrigin::Yt,
+                "OPUS 160",
+                false
+            ),
             Some(("YT", true))
         );
         assert_eq!(
@@ -1135,6 +1204,7 @@ mod yt_badge_tests {
                 &yt,
                 Some("yt:dQw4w9WgXcQ"),
                 PlaybackOrigin::YtUncut,
+                "OPUS 160",
                 true
             ),
             Some(("YT UNCUT", true))

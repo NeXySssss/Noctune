@@ -256,15 +256,12 @@ impl NoctuneApp {
             );
         }
 
-        let is_lg = self.is_liquid_glass();
         let err_card_r = self.lg_card_radius(12.0);
         let search_card_r = self.lg_card_radius(8.0);
         let search_cover_r = self.lg_card_cover_radius(6.0);
-        let search_card_pad = if is_lg {
-            px(LgViewTokens::CARD_COVER_PAD)
-        } else {
-            px(10.)
-        };
+        let (search_art_pad, search_art_cov) = self.card_pad_and_cover(148.0);
+        let (search_card_pad_u, search_card_cov) = self.card_pad_and_cover(164.0);
+        let search_card_pad = self.spx(search_card_pad_u);
 
         let mut col = div().flex().flex_col().gap_5().px_6().pb_8().child(tabs);
 
@@ -368,7 +365,7 @@ impl NoctuneApp {
                             .w(self.spx(148.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .p(search_card_pad)
+                            .p(self.spx(search_art_pad))
                             .rounded(px(search_card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
@@ -393,7 +390,11 @@ impl NoctuneApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))
-                            .child(self.cover_img(a.cover_url(200), 124.0, 62.0))
+                            .child(self.cover_img(
+                                a.cover_url(200),
+                                search_art_cov,
+                                search_art_cov * 0.5,
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -537,7 +538,11 @@ impl NoctuneApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.navigate(Page::Album(aid.clone()), cx);
                             }))
-                            .child(self.cover_img(alb.cover_url(200), 144.0, search_cover_r))
+                            .child(self.cover_img(
+                                alb.cover_url(200),
+                                search_card_cov,
+                                search_cover_r,
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -654,7 +659,11 @@ impl NoctuneApp {
                                     cx,
                                 );
                             }))
-                            .child(self.cover_img(pl.cover_url(200), 144.0, search_cover_r))
+                            .child(self.cover_img(
+                                pl.cover_url(200),
+                                search_card_cov,
+                                search_cover_r,
+                            ))
                             .child(
                                 div()
                                     .w_full()
@@ -800,20 +809,29 @@ impl NoctuneApp {
                     .gap_6()
                     .when(!is_lg, |d| d.px_6().pt_4().pb_6())
                     .when(is_lg, |d| {
+                        // Derive hero card palette from the Liked Songs cover gradient
+                        // (`liked_purple` -> `liked_pink`) instead of unrelated brown accent.
+                        let cover_top = theme::lerp_hsla(
+                            theme::bg_card(),
+                            theme::liked_purple(),
+                            0.36,
+                        );
+                        let cover_end = theme::lerp_hsla(
+                            theme::bg_card(),
+                            theme::liked_pink(),
+                            0.20,
+                        );
                         d.mx_6()
                             .mt_3()
                             .p(px(LgViewTokens::HERO_CARD_COVER_PAD * 2.0))
                             .rounded(px(hero_card_r))
                             .bg(gpui::linear_gradient(
                                 135.0,
-                                gpui::linear_color_stop(
-                                    theme::with_alpha(theme::accent_secondary(), 0.24),
-                                    0.0,
-                                ),
-                                gpui::linear_color_stop(theme::bg_card(), 1.0),
+                                gpui::linear_color_stop(cover_top, 0.0),
+                                gpui::linear_color_stop(cover_end, 1.0),
                             ))
                             .border_1()
-                            .border_color(theme::hairline())
+                            .border_color(theme::with_alpha(theme::liked_purple(), 0.32))
                     })
                     .child(
                         div()
@@ -1099,14 +1117,10 @@ impl NoctuneApp {
                 });
                 let has_visible_albums = !indices.is_empty();
 
-                let is_lg = self.is_liquid_glass();
                 let card_r = self.lg_card_radius(8.0);
                 let cover_r = self.lg_card_cover_radius(6.0);
-                let card_pad = if is_lg {
-                    px(LgViewTokens::CARD_COVER_PAD)
-                } else {
-                    px(10.)
-                };
+                let (card_pad_u, card_cov) = self.card_pad_and_cover(176.0);
+                let card_pad = self.spx(card_pad_u);
 
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for i in indices {
@@ -1172,7 +1186,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(alb.cover_url(200), 156.0, cover_r))
+                                    .child(self.cover_img(alb.cover_url(200), card_cov, cover_r))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()
@@ -1277,14 +1291,10 @@ impl NoctuneApp {
                 });
                 let has_visible_playlists = !indices.is_empty();
 
-                let is_lg = self.is_liquid_glass();
                 let card_r = self.lg_card_radius(8.0);
                 let cover_r = self.lg_card_cover_radius(6.0);
-                let card_pad = if is_lg {
-                    px(LgViewTokens::CARD_COVER_PAD)
-                } else {
-                    px(10.)
-                };
+                let (card_pad_u, card_cov) = self.card_pad_and_cover(176.0);
+                let card_pad = self.spx(card_pad_u);
 
                 let mut grid = div().flex().flex_wrap().gap_5();
                 for i in indices {
@@ -1389,7 +1399,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .relative()
-                                    .child(self.cover_img(pl.cover_url(200), 156.0, cover_r))
+                                    .child(self.cover_img(pl.cover_url(200), card_cov, cover_r))
                                     .when(pinned, |d| {
                                         d.child(
                                             div()

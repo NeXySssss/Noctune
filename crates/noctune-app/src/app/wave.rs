@@ -236,7 +236,7 @@ impl NoctuneApp {
         };
 
         let center_w = self.center_w();
-        let wide_bento = center_w >= 860.0;
+        let wide_bento = center_w >= self.s(740.0);
 
         // ── 01. Full-Bleed Atmospheric Hero (ZERO box border, ZERO eyebrow clutter) ──
         let disc_phase = if wave_playing {
@@ -786,12 +786,13 @@ impl NoctuneApp {
         let xy_card = self.render_wave_xy_card(accent, surface, recessed, cx);
 
         let bento_row = if wide_bento {
+            let xy_w = (center_w * 0.38).clamp(self.s(280.0), self.s(340.0));
             div()
                 .flex()
                 .items_stretch()
                 .gap_4()
                 .child(div().flex_1().min_w_0().child(mixer_card))
-                .child(div().w(self.spx(340.)).flex_shrink_0().child(xy_card))
+                .child(div().w(px(xy_w)).flex_shrink_0().child(xy_card))
         } else {
             div()
                 .flex()
@@ -2113,56 +2114,54 @@ impl NoctuneApp {
             );
         }
 
-        // Recessed active seeds tray
-        let mut tray = div()
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .rounded(px(9.))
-            .bg(recessed)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5();
-
-        if let Some((_, ref base_label)) = self.wave_base_seed {
-            tray = tray.child(
-                div()
-                    .id("wm_base_chip")
-                    .px_2p5()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(accent)
-                    .hover(move |s| s.bg(accent_hover))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.wave_base_seed = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ink)
-                            .child(base_label.clone()),
-                    )
-                    .child(icon(Icon::Close, 9.0, ink)),
-            );
-        }
-
+        // Active seeds chip tray — only render the recessed box when chips are actually selected
+        // so empty state doesn't look like a dead black placeholder input bar.
         let mut sel_sorted: Vec<String> = self.selected_wave_seeds.iter().cloned().collect();
         sel_sorted.sort();
-        if sel_sorted.is_empty() && self.wave_base_seed.is_none() {
-            tray = tray.child(
-                div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("Выбери фильтры ниже или добавь любые станции через «+» в каталоге"),
-            );
+        let tray: Option<gpui::Div> = if sel_sorted.is_empty() && self.wave_base_seed.is_none() {
+            None
         } else {
+            let mut tray = div()
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(px(9.))
+                .bg(recessed)
+                .border_1()
+                .border_color(rgba(0xffffff0c))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5();
+
+            if let Some((_, ref base_label)) = self.wave_base_seed {
+                tray = tray.child(
+                    div()
+                        .id("wm_base_chip")
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(accent)
+                        .hover(move |s| s.bg(accent_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.wave_base_seed = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink)
+                                .child(base_label.clone()),
+                        )
+                        .child(icon(Icon::Close, 9.0, ink)),
+                );
+            }
+
             for (si, seed) in sel_sorted.into_iter().enumerate() {
                 let pretty = self.describe_wave_seeds(std::slice::from_ref(&seed));
                 let s_rm = seed.clone();
@@ -2211,7 +2210,8 @@ impl NoctuneApp {
                         .child(icon(Icon::Close, 9.0, theme::text_muted())),
                 );
             }
-        }
+            Some(tray)
+        };
 
         // 3 clean segmented modifier rows (macOS recessed track style — zero pill borders!)
         let modifiers: &[(&str, &[(&str, &str)])] = &[
@@ -2244,8 +2244,9 @@ impl NoctuneApp {
 
         let mut mod_stack = div().flex().flex_col().gap_2();
         for (gi, (label, items)) in modifiers.iter().enumerate() {
+            // Hug options tightly (no `.flex_1()` dead void on the right) per Wave Studio design.
             let mut seg = div()
-                .flex_1()
+                .max_w_full()
                 .min_w_0()
                 .flex()
                 .flex_wrap()
@@ -2253,7 +2254,9 @@ impl NoctuneApp {
                 .gap_0p5()
                 .p(px(3.))
                 .rounded(px(8.))
-                .bg(recessed);
+                .bg(recessed)
+                .border_1()
+                .border_color(rgba(0xffffff0b));
 
             for (ii, (opt_label, seed)) in items.iter().enumerate() {
                 let active = self.selected_wave_seeds.contains(*seed);
@@ -2326,11 +2329,12 @@ impl NoctuneApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
+                    .min_w_0()
                     .child(
                         div()
-                            .w(self.spx(94.))
-                            .min_w(px(76.))
+                            .w(self.spx(74.))
+                            .min_w(px(68.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_xs()
@@ -2342,20 +2346,28 @@ impl NoctuneApp {
             );
         }
 
-        // Footer launch strip
+        // Footer launch strip — crisp primary CTA in all states
         let footer = div()
+            .mt_auto()
+            .pt_2p5()
+            .border_t_1()
+            .border_color(rgba(0xffffff0a))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .pt_1p5()
+            .gap_3()
             .child(
                 div()
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(if mix_count == 0 {
-                        format!("Без фильтров запустится {}", self.wave_label())
+                        format!(
+                            "Отметь фильтры или «+» на станции · без них запустится {}",
+                            self.wave_label()
+                        )
                     } else {
-                        format!("Выбрано в миксе: {mix_count}")
+                        format!("Активно в миксе: {mix_count}")
                     }),
             )
             .child(
@@ -2365,17 +2377,13 @@ impl NoctuneApp {
                     .items_center()
                     .gap_1p5()
                     .px_4()
-                    .py_2()
-                    .rounded(px(7.))
-                    .bg(if has_mix { accent } else { surface_2 })
-                    .hover(move |s| {
-                        s.bg(if has_mix {
-                            accent_hover
-                        } else {
-                            theme::bg_chip_hover()
-                        })
-                    })
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(accent)
+                    .hover(move |s| s.bg(accent_hover))
+                    .active(|s| s.opacity(0.82))
                     .cursor_pointer()
+                    .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.selected_wave_seeds.is_empty() || this.wave_base_seed.is_some() {
                             let seeds = this.collect_constructor_seeds();
@@ -2390,17 +2398,18 @@ impl NoctuneApp {
                             this.start_default_wave(cx);
                         }
                     }))
-                    .child(icon(
-                        Icon::Play,
-                        10.5,
-                        if has_mix { ink } else { theme::white() },
-                    ))
+                    .child(icon(Icon::Play, 10.5, ink))
                     .child(
                         div()
+                            .whitespace_nowrap()
                             .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if has_mix { ink } else { theme::white() })
-                            .child("Запустить микс"),
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(ink)
+                            .child(if has_mix {
+                                "Запустить микс"
+                            } else {
+                                "Запустить волну"
+                            }),
                     ),
             );
 
@@ -2409,6 +2418,8 @@ impl NoctuneApp {
             .p_5()
             .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
+            .border_1()
+            .border_color(rgba(0xffffff0c))
             .flex()
             .flex_col()
             .gap_3p5()
@@ -2428,7 +2439,7 @@ impl NoctuneApp {
                     )
                     .child(header_right),
             )
-            .child(tray)
+            .when_some(tray, |d, t| d.child(t))
             .child(mod_stack)
             .child(footer)
     }
@@ -2472,21 +2483,40 @@ impl NoctuneApp {
                 let px_c = ox + pad_x + iw * nx;
                 let py_c = oy + pad_y + ih * ny;
 
-                // Soft layered radial warmth glow under active handle
-                for (radius, alpha) in [
-                    (78.0f32, 0.055f32),
-                    (54.0, 0.08),
-                    (34.0, 0.12),
-                    (19.0, 0.16),
-                ] {
-                    let b = Bounds::new(
-                        point(px(px_c - radius), px(py_c - radius)),
-                        size(px(radius * 2.0), px(radius * 2.0)),
-                    );
-                    window.paint_quad(
-                        fill(b, theme::with_alpha(accent, alpha)).corner_radii(px(radius)),
-                    );
-                }
+                // Smooth GPU-blurred circular Gaussian radial warmth glow under active handle (zero rings).
+                // Using `spread_radius: 0` keeps the blurred SDF mathematically pure circular.
+                let outer_r = 24.0f32;
+                let outer_b = Bounds::new(
+                    point(px(px_c - outer_r), px(py_c - outer_r)),
+                    size(px(outer_r * 2.0), px(outer_r * 2.0)),
+                );
+                window.paint_drop_shadows(
+                    outer_b,
+                    px(outer_r).into(),
+                    &[gpui::BoxShadow {
+                        color: theme::with_alpha(accent, 0.36),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(48.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                );
+                let inner_r = 14.0f32;
+                let inner_b = Bounds::new(
+                    point(px(px_c - inner_r), px(py_c - inner_r)),
+                    size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                );
+                window.paint_drop_shadows(
+                    inner_b,
+                    px(inner_r).into(),
+                    &[gpui::BoxShadow {
+                        color: theme::with_alpha(accent, 0.30),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(20.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }],
+                );
 
                 // Subtle 4x4 architectural hairlines
                 for (frac, alpha) in [(0.25f32, 0.04f32), (0.50, 0.08), (0.75, 0.04)] {
@@ -2652,6 +2682,8 @@ impl NoctuneApp {
             .p_5()
             .rounded(px(self.lg_card_radius(12.0)))
             .bg(surface)
+            .border_1()
+            .border_color(rgba(0xffffff0c))
             .flex()
             .flex_col()
             .justify_between()

@@ -1560,6 +1560,29 @@ fn start_pipewire_sink(
     }
 }
 
+/// Choose a low-latency CPAL hardware buffer (~24 ms, e.g. 1024 frames @ 48 kHz) on Linux ALSA
+/// so remote Connect Pause/Volume/Seek/Skip commands take audible effect in ~25–50 ms instead of
+/// waiting 500–2000 ms for ALSA's default maximum DMA buffer to drain.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn select_low_latency_cpal_buffer_size(
+    supported: &cpal::SupportedBufferSize,
+    sample_rate: u32,
+) -> cpal::BufferSize {
+    if !cfg!(target_os = "linux") {
+        return cpal::BufferSize::Default;
+    }
+    match *supported {
+        cpal::SupportedBufferSize::Range { min, max } if max > 0 => {
+            // Target ~24 ms (~1152 frames @ 48 kHz), rounded cleanly near 1024 frames.
+            let target = ((u64::from(sample_rate.max(8_000)) * 24) / 1000)
+                .clamp(256, 2048) as u32;
+            let clamped = target.clamp(min, max);
+            cpal::BufferSize::Fixed(clamped)
+        }
+        _ => cpal::BufferSize::Default,
+    }
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn start_cpal_sink_for_device(
     cons: HeapCons<f32>,
@@ -1578,9 +1601,6 @@ fn start_cpal_sink_for_device(
     let thread = match std::thread::Builder::new()
         .name("noctune-cpal".into())
         .spawn(move || {
-            let taken = cons_thread.lock().take();
-            let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread));
-
             let host = cpal::default_host();
             let device = match selector_owned {
                 Some(ref sel) => match resolve_cpal_device(&host, sel) {
@@ -1601,24 +1621,33 @@ fn start_cpal_sink_for_device(
                 },
             };
 
-            let (config, out_channels) = match device.supported_output_configs() {
-                Ok(mut ranges) => {
-                    let supports_48k_stereo = ranges.any(|r| {
+            let (mut config, out_channels) = match device.supported_output_configs() {
+                Ok(ranges) => {
+                    let all_ranges: Vec<_> = ranges.collect();
+                    let best_48k = all_ranges.iter().find(|r| {
                         r.channels() == 2
                             && r.min_sample_rate().0 <= OUTPUT_SAMPLE_RATE
                             && r.max_sample_rate().0 >= OUTPUT_SAMPLE_RATE
                     });
-                    if supports_48k_stereo {
+                    if let Some(range) = best_48k {
+                        let buffer_size = select_low_latency_cpal_buffer_size(
+                            range.buffer_size(),
+                            OUTPUT_SAMPLE_RATE,
+                        );
                         (
                             cpal::StreamConfig {
                                 channels: 2,
                                 sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                                buffer_size: cpal::BufferSize::Default,
+                                buffer_size,
                             },
                             2usize,
                         )
                     } else if let Ok(def) = device.default_output_config() {
-                        let cfg = def.config();
+                        let mut cfg = def.config();
+                        cfg.buffer_size = select_low_latency_cpal_buffer_size(
+                            def.buffer_size(),
+                            cfg.sample_rate.0,
+                        );
                         let ch = cfg.channels.max(1) as usize;
                         (cfg, ch)
                     } else {
@@ -1641,30 +1670,48 @@ fn start_cpal_sink_for_device(
                     2usize,
                 ),
             };
-            let mut output = match cpal_output::CpalOutput::new(config.sample_rate.0, out_channels) {
-                Ok(output) => output,
-                Err(err) => {
-                    // A disconnected receiver means the caller has already gone away.
-                    let _ = ready_tx.send(Err(err));
-                    return;
-                }
-            };
             let shared_cb = shared.clone();
-            let stream = match device.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
-                        output.render(c, &shared_cb, data);
-                    } else {
-                        data.fill(0.0);
-                    }
-                },
-                |err| tracing::error!("cpal audio output error: {err}"),
-                None,
-            ) {
+            let try_open = |cfg: &cpal::StreamConfig| -> std::result::Result<cpal::Stream, anyhow::Error> {
+                let mut output = cpal_output::CpalOutput::new(cfg.sample_rate.0, out_channels)?;
+                let taken = cons_thread.lock().take();
+                let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread.clone()));
+                let sh = shared_cb.clone();
+                // Zero locks, zero allocations, zero syscalls inside the CPAL real-time audio callback.
+                // If `build_output_stream` fails, the closure drops and `ConsReturnGuard` returns `cons`.
+                device
+                    .build_output_stream(
+                        cfg,
+                        move |data: &mut [f32], _| {
+                            if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
+                                output.render(c, &sh, data);
+                            } else {
+                                data.fill(0.0);
+                            }
+                        },
+                        |err| tracing::error!("cpal audio output error: {err}"),
+                        None,
+                    )
+                    .map_err(Into::into)
+            };
+            let stream = match try_open(&config) {
                 Ok(s) => s,
+                Err(first_err) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+                    tracing::debug!(
+                        error = %first_err,
+                        requested = ?config.buffer_size,
+                        "Low-latency CPAL buffer rejected; retrying with BufferSize::Default"
+                    );
+                    config.buffer_size = cpal::BufferSize::Default;
+                    match try_open(&config) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
-                    let _ = ready_tx.send(Err(e.into()));
+                    let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
@@ -2101,5 +2148,35 @@ mod tests {
             "stop_and_take_consumer must return HeapCons<f32>"
         );
         assert!(!shared.stream_playing.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cpal_low_latency_buffer_size_clamps_to_device_range() {
+        use super::select_low_latency_cpal_buffer_size;
+        assert_eq!(
+            select_low_latency_cpal_buffer_size(
+                &cpal::SupportedBufferSize::Range {
+                    min: 128,
+                    max: 65536
+                },
+                48_000
+            ),
+            cpal::BufferSize::Fixed(1152)
+        );
+        assert_eq!(
+            select_low_latency_cpal_buffer_size(
+                &cpal::SupportedBufferSize::Range {
+                    min: 2048,
+                    max: 8192
+                },
+                48_000
+            ),
+            cpal::BufferSize::Fixed(2048)
+        );
+        assert_eq!(
+            select_low_latency_cpal_buffer_size(&cpal::SupportedBufferSize::Unknown, 48_000),
+            cpal::BufferSize::Default
+        );
     }
 }

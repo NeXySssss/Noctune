@@ -9,7 +9,7 @@ use gpui::{
 };
 use noctune_cache::{LayoutMode, RepeatMode};
 use noctune_core::YtTransportStatus;
-use noctune_glass::{glass_group, glass_surface, inner_radius, GlassMaterialProfile};
+use noctune_glass::{glass_surface, inner_radius, GlassMaterialProfile};
 use std::sync::{Arc, LazyLock};
 
 const LG_MARGIN: f32 = 14.0;
@@ -36,6 +36,23 @@ fn tabular_nums() -> FontFeatures {
     static TNUM: LazyLock<FontFeatures> =
         LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
     TNUM.clone()
+}
+
+/// Returns the tinted top-bar YT transport badge `(color, label)` only when an
+/// exceptional transport state is active (Proxy / LAN Gateway / Unavailable).
+/// Returns `None` in normal `Direct` mode so no ugly idle grey/red pill clutters the bar.
+pub(super) fn yt_transport_pill_spec(
+    status: &YtTransportStatus,
+    accent: gpui::Hsla,
+) -> Option<(gpui::Hsla, &'static str)> {
+    match status {
+        YtTransportStatus::Socks5 { .. } | YtTransportStatus::HttpProxy { .. } => {
+            Some((theme::badge_green(), "YT Proxy"))
+        }
+        YtTransportStatus::LanGateway { .. } => Some((accent, "YT LAN")),
+        YtTransportStatus::Unavailable { .. } => Some((theme::lg_danger_ink(), "YT !")),
+        YtTransportStatus::Direct => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -234,25 +251,36 @@ impl NoctuneApp {
         }
     }
 
+    fn wrap_glass_overlay_inner<E: IntoElement>(
+        &self,
+        id: &'static str,
+        radius_px: f32,
+        max_h: Option<f32>,
+        content: E,
+    ) -> gpui::AnyElement {
+        if self.is_liquid_glass() {
+            glass_surface()
+                .id(id)
+                .profile(self.lg_view_glass_profile())
+                .corner_radius(px(radius_px))
+                .dark_mode(self.glass_dark_mode())
+                .elevated(true)
+                .overflow_hidden()
+                .when_some(max_h, |d, mh| d.max_h(px(mh)))
+                .child(content)
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        }
+    }
+
     pub(super) fn wrap_glass_overlay<E: IntoElement>(
         &self,
         id: &'static str,
         radius_px: f32,
         content: E,
     ) -> gpui::AnyElement {
-        if self.is_liquid_glass() {
-            glass_surface()
-                .id(id)
-                .profile(GlassMaterialProfile::frosted_popover())
-                .corner_radius(px(radius_px))
-                .dark_mode(self.glass_dark_mode())
-                .elevated(true)
-                .overflow_hidden()
-                .child(content)
-                .into_any_element()
-        } else {
-            content.into_any_element()
-        }
+        self.wrap_glass_overlay_inner(id, radius_px, None, content)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -275,7 +303,31 @@ impl NoctuneApp {
             if let Some(mh) = max_h {
                 wrap = wrap.max_h(px(mh));
             }
-            wrap.child(self.wrap_glass_overlay(id, radius_px, content))
+            wrap.child(self.wrap_glass_overlay_inner(id, radius_px, max_h, content))
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        }
+    }
+
+    pub(super) fn wrap_glass_overlay_bottom<E: IntoElement>(
+        &self,
+        id: &'static str,
+        radius_px: f32,
+        rect: (f32, f32, f32, Option<f32>),
+        content: E,
+    ) -> gpui::AnyElement {
+        if self.is_liquid_glass() {
+            let (left_x, bottom_y, width, max_h) = rect;
+            let mut wrap = div()
+                .absolute()
+                .left(px(left_x))
+                .bottom(px(bottom_y))
+                .w(px(width));
+            if let Some(mh) = max_h {
+                wrap = wrap.max_h(px(mh));
+            }
+            wrap.child(self.wrap_glass_overlay_inner(id, radius_px, max_h, content))
                 .into_any_element()
         } else {
             content.into_any_element()
@@ -297,12 +349,16 @@ impl NoctuneApp {
         let canvas_alpha = self.liquid_glass_canvas_alpha(profile);
 
         let base_canvas = theme::with_alpha(theme::bg_outer(), canvas_alpha);
-        let top_ambient = theme::with_alpha(tint, 0.13);
+        let top_ambient = theme::with_alpha(tint, 0.28);
+        let bottom_ambient = theme::with_alpha(
+            self.current_ambient().unwrap_or(tint),
+            0.22,
+        );
         let mid_ambient = theme::with_alpha(theme::bg_outer(), 0.0);
 
         // Layer 0 — Calm content canvas spanning edge-to-edge underneath floating chrome.
-        // Overlap-zone edge scrims softly dim scrolling content strictly in the top/bottom
-        // zones behind floating controls without dimming the active list viewport.
+        // Rich cover-derived top/bottom ambient washes feed real color into the multi-layer
+        // refractive GPU glass islands, while lighter edge scrims keep artwork refraction alive.
         let canvas_layer = div()
             .relative()
             .size_full()
@@ -313,10 +369,23 @@ impl NoctuneApp {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(400.0))
+                    .h(px(460.0))
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(top_ambient, 0.0),
+                        linear_color_stop(mid_ambient, 1.0),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(280.0))
+                    .bg(linear_gradient(
+                        0.0,
+                        linear_color_stop(bottom_ambient, 0.0),
                         linear_color_stop(mid_ambient, 1.0),
                     )),
             )
@@ -352,7 +421,7 @@ impl NoctuneApp {
                     .h(px(geom.top_scrim_h))
                     .bg(linear_gradient(
                         180.0,
-                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.76), 0.0),
+                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.36), 0.0),
                         linear_color_stop(rgba(0x00000000), 1.0),
                     )),
             )
@@ -366,7 +435,7 @@ impl NoctuneApp {
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(rgba(0x00000000), 0.0),
-                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.82), 1.0),
+                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.40), 1.0),
                     )),
             );
 
@@ -1764,27 +1833,28 @@ impl NoctuneApp {
         let show_context_capsule = avail_top_w >= self.s(860.0)
             && matches!(self.page, Page::Collection(_) | Page::Search);
 
-        // 1. Left Navigation Capsule (uniform Back / Forward joined via GlassGroup SDF merging)
+        // 1. Left Navigation Capsule (symmetric concentric glass pill for Back / Forward)
+        let cap_r = self.spx(LG_CAPSULE_RADIUS);
         let nav_group = div()
             .id("lg_top_nav_wrap")
             .h(cap_h)
-            .rounded(px(LG_CAPSULE_RADIUS))
+            .rounded(cap_r)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .flex_shrink_0()
             .child(
-                glass_group()
+                glass_surface()
                     .id("lg_top_nav_group")
                     .profile(profile)
-                    .corner_radius(px(LG_CAPSULE_RADIUS))
-                    .members(2)
-                    .diameters([self.s(32.0), self.s(32.0), 0.0])
-                    .spacing(px(4.0))
+                    .corner_radius(cap_r)
                     .dark_mode(dark)
                     .elevated(true)
                     .button(true)
                     .h(cap_h)
-                    .px(px(6.0))
+                    .px(self.spx(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(self.spx(4.0))
                     .flex_shrink_0()
                     .child(
                         div()
@@ -1903,11 +1973,11 @@ impl NoctuneApp {
                         glass_surface()
                             .id("lg_ctx_capsule")
                             .profile(profile)
-                            .corner_radius(px(LG_CAPSULE_RADIUS))
+                            .corner_radius(cap_r)
                             .dark_mode(dark)
                             .elevated(true)
                             .h(cap_h)
-                            .px(px(6.0))
+                            .px(self.spx(6.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -1978,11 +2048,11 @@ impl NoctuneApp {
                         glass_surface()
                             .id("lg_ctx_capsule")
                             .profile(profile)
-                            .corner_radius(px(LG_CAPSULE_RADIUS))
+                            .corner_radius(cap_r)
                             .dark_mode(dark)
                             .elevated(true)
                             .h(cap_h)
-                            .px(px(6.0))
+                            .px(self.spx(6.0))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -2015,7 +2085,7 @@ impl NoctuneApp {
         let search_capsule = glass_surface()
             .id("lg_top_search_glass")
             .profile(profile)
-            .corner_radius(px(LG_CAPSULE_RADIUS))
+            .corner_radius(cap_r)
             .dark_mode(dark)
             .elevated(true)
             .when(search_focused, |d| d.border_1().border_color(accent))
@@ -2023,7 +2093,7 @@ impl NoctuneApp {
             .min_w(px(160.0))
             .max_w(self.spx(440.0))
             .h(cap_h)
-            .px(px(8.0))
+            .px(self.spx(8.0))
             .child(
                 div()
                     .id("top_search")
@@ -2135,23 +2205,20 @@ impl NoctuneApp {
         let settings_active = self.page == Page::Settings;
         let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
         let yt_enabled = self.is_yt_ui_enabled();
-        let (yt_dot_col, yt_badge_lbl) = match &self.ui.yt_transport_status {
-            YtTransportStatus::Socks5 { .. } | YtTransportStatus::HttpProxy { .. } => {
-                (theme::badge_green(), "YT Proxy")
-            }
-            YtTransportStatus::LanGateway { .. } => (accent, "YT LAN"),
-            YtTransportStatus::Direct => (fg_secondary, "YT"),
-            YtTransportStatus::Unavailable { .. } => (theme::lg_danger_ink(), "YT !"),
+        let yt_status_pill = if yt_enabled {
+            yt_transport_pill_spec(&self.ui.yt_transport_status, accent)
+        } else {
+            None
         };
 
         let right_capsule = glass_surface()
             .id("lg_top_right_glass")
             .profile(profile)
-            .corner_radius(px(LG_CAPSULE_RADIUS))
+            .corner_radius(cap_r)
             .dark_mode(dark)
             .elevated(true)
             .h(cap_h)
-            .px(px(6.0))
+            .px(self.spx(6.0))
             .flex_shrink_0()
             .child(
                 div()
@@ -2244,15 +2311,20 @@ impl NoctuneApp {
                                 .when(!narrow, |r| r.child(jam_lbl)),
                         )
                     })
-                    .when(yt_enabled, |d| {
+                    .when_some(yt_status_pill, |d, (yt_tint, yt_badge_lbl)| {
+                        let yt_bg = theme::with_alpha(yt_tint, 0.16);
+                        let yt_hover = theme::with_alpha(yt_tint, 0.26);
+                        let yt_border = theme::with_alpha(yt_tint, 0.34);
                         d.child(
                             div()
                                 .id("lg_top_yt_status")
-                                .h(btn_sz)
-                                .px_2()
+                                .h(self.spx(28.0))
+                                .px_2p5()
                                 .rounded_full()
-                                .bg(rgba(0xffffff10))
-                                .hover(|s| s.bg(rgba(0xffffff1c)))
+                                .bg(yt_bg)
+                                .border_1()
+                                .border_color(yt_border)
+                                .hover(move |s| s.bg(yt_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -2260,12 +2332,12 @@ impl NoctuneApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Settings, cx);
                                 }))
-                                .child(div().size(px(7.0)).rounded_full().bg(yt_dot_col))
+                                .child(div().size(px(6.5)).rounded_full().bg(yt_tint))
                                 .when(!narrow, |r| {
                                     r.child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(self.spx(11.0))
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(theme::white())
                                             .whitespace_nowrap()
                                             .child(yt_badge_lbl),
@@ -2416,13 +2488,13 @@ impl NoctuneApp {
         let tnum = tabular_nums();
 
         let eff_center_w = if ultra_compact {
-            (eff_dock_w * 0.42).clamp(146.0, 210.0)
+            (eff_dock_w * 0.40).clamp(146.0, 200.0)
         } else if very_narrow {
-            (eff_dock_w * 0.38).clamp(190.0, 260.0)
+            (eff_dock_w * 0.36).clamp(184.0, 250.0)
         } else {
-            (eff_dock_w * 0.40).clamp(240.0, 420.0)
+            (eff_dock_w * 0.37).clamp(228.0, 372.0)
         };
-        let center_w = self.s(eff_center_w).min(geom.dock_w * 0.46);
+        let center_w = self.s(eff_center_w).min(geom.dock_w * 0.43);
         let eff_side_budget = ((eff_dock_w - eff_center_w - 36.0) * 0.5).max(80.0);
 
         let ambient_overlay = self
@@ -2519,6 +2591,11 @@ impl NoctuneApp {
             let tr_like = tr.clone();
             let tr_dis = tr.clone();
 
+            // Always keep technical badges (`[FLAC]`, `[UNCENSOR]`, `[YT]`, `[LOCAL]`) on the
+            // artist row so the track title always gets full clean width and never truncates
+            // short titles like "во снах" into "во...".
+            let artist_origin_pill = origin_pill;
+
             div()
                 .flex_1()
                 .min_w_0()
@@ -2594,31 +2671,38 @@ impl NoctuneApp {
                                                 }))
                                         })
                                         .child(tr.display_title()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id("lg_pb_artist")
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(fg_secondary)
+                                        .when_some(first_art, |d, aid| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.text_color(theme::white()).underline())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.fullscreen = false;
+                                                    this.navigate(Page::Artist(aid.clone()), cx);
+                                                }))
+                                        })
+                                        .child(tr.artist_names()),
                                 )
-                                .when_some(origin_pill, |d, (lbl, is_yt)| {
+                                .when_some(artist_origin_pill, |d, (lbl, is_yt)| {
                                     d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
                                 })
                                 .when_some(extra_badge, |d, badge| {
                                     let is_local = badge.eq_ignore_ascii_case("LOCAL");
                                     d.child(self.render_source_pill(badge, false, is_local))
                                 }),
-                        )
-                        .child(
-                            div()
-                                .id("lg_pb_artist")
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(fg_secondary)
-                                .when_some(first_art, |d, aid| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.text_color(theme::white()).underline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fullscreen = false;
-                                            this.navigate(Page::Artist(aid.clone()), cx);
-                                        }))
-                                })
-                                .child(tr.artist_names()),
                         ),
                 )
                 .when(!very_narrow, |d| {
@@ -3478,7 +3562,7 @@ impl NoctuneApp {
                 let rem_left = geom.dock_left + (geom.dock_w - rem_w) * 0.5;
                 glass_surface()
                     .id("lg_remote_banner_glass")
-                    .profile(GlassMaterialProfile::frosted_popover())
+                    .profile(profile)
                     .corner_radius(px(14.0))
                     .dark_mode(dark)
                     .elevated(true)
@@ -3647,5 +3731,52 @@ mod tests {
         assert!(!g_1380.right_beside_dock);
         assert!(g_1380.dock_w >= 1100.0);
         assert!(g_1380.dock_left + g_1380.dock_w <= 1380.0 - LG_MARGIN + 0.5);
+    }
+
+    #[test]
+    fn yt_transport_pill_hidden_in_direct_mode_and_shown_for_proxy_lan_error() {
+        let accent: gpui::Hsla = rgb(0xff_cc00).into();
+        assert!(yt_transport_pill_spec(&YtTransportStatus::Direct, accent).is_none());
+        assert_eq!(
+            yt_transport_pill_spec(
+                &YtTransportStatus::Socks5 {
+                    proxy_display: "127.0.0.1:1080".into(),
+                },
+                accent
+            )
+            .map(|(_, l)| l),
+            Some("YT Proxy")
+        );
+        assert_eq!(
+            yt_transport_pill_spec(
+                &YtTransportStatus::HttpProxy {
+                    proxy_display: "127.0.0.1:8080".into(),
+                },
+                accent
+            )
+            .map(|(_, l)| l),
+            Some("YT Proxy")
+        );
+        assert_eq!(
+            yt_transport_pill_spec(
+                &YtTransportStatus::LanGateway {
+                    device_id: "dev1".into(),
+                    device_name: "Club".into(),
+                },
+                accent
+            )
+            .map(|(_, l)| l),
+            Some("YT LAN")
+        );
+        assert_eq!(
+            yt_transport_pill_spec(
+                &YtTransportStatus::Unavailable {
+                    reason: "timeout".into()
+                },
+                accent
+            )
+            .map(|(_, l)| l),
+            Some("YT !")
+        );
     }
 }

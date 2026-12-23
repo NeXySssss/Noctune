@@ -24,6 +24,7 @@ pub use settings::{
     WavePreset, WavePresetDraft, YouTubeMusicSettings,
 };
 pub use store::{
-    fnv1a_64_nonzero, is_canonical_track_match, normalize_match_text, CacheStore,
+    canonical_artist_key, fnv1a_64_nonzero, is_canonical_track_match, normalize_match_text,
+    CacheStore,
     CanonicalLinkKind, CanonicalTrackLink, HybridPlaylistRecord, OfflineEntry, PlayEventRecord,
 };

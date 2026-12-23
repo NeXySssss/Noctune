@@ -479,8 +479,18 @@ pub fn format_home_quality(badge: &str, quality: AudioQuality) -> (&'static str,
         ("256", false)
     } else if upper.contains("192") {
         ("192", false)
+    } else if upper.contains("OPUS") {
+        ("OPUS", false)
+    } else if upper.contains("AAC") || upper.contains("M4A") {
+        ("AAC", false)
+    } else if upper.contains("MP3") {
+        ("MP3", false)
+    } else if upper.contains("128") {
+        ("128", false)
     } else if upper.contains("NEURO") {
         ("LIVE", false)
+    } else if !upper.trim().is_empty() {
+        ("Аудио", false)
     } else {
         match quality {
             AudioQuality::Lossless => ("FLAC", true),

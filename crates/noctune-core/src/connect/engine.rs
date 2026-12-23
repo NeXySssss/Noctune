@@ -811,6 +811,8 @@ struct ConnectActor {
     min_key_epoch: u32,
     next_seq: u64,
     sends_since_checkpoint: u32,
+    secrets_save_gen: u64,
+    secrets_io_written_gen: Arc<std::sync::Mutex<u64>>,
     next_bulk_transfer_id: u64,
 
     local_state: ConnectLocalState,
@@ -887,6 +889,8 @@ impl ConnectActor {
             min_key_epoch,
             next_seq,
             sends_since_checkpoint: 0,
+            secrets_save_gen: 0,
+            secrets_io_written_gen: Arc::new(std::sync::Mutex::new(0)),
             next_bulk_transfer_id: 1,
             local_state: ConnectLocalState::default(),
             local_yt_gateway,
@@ -1225,11 +1229,15 @@ impl ConnectActor {
             }
             EngineCmd::PublishQueueDelta(delta) => {
                 if self.is_local_active_for_publish() {
+                    self.local_state.queue_rev = self.local_state.queue_rev.max(delta.new_rev);
                     let payload = E2ePayload::QueueDeltaMsg {
                         cmd_id: *Uuid::new_v4().as_bytes(),
                         delta,
                     };
                     self.send_e2e_critical(&payload);
+                    // Keep the relay's cached `latest_state` queue_rev current so sleeping
+                    // or reconnecting peers immediately detect missed queue deltas and resync.
+                    self.publish_state_snapshot();
                 }
             }
             EngineCmd::RequestQueueManifest(expected_rev) => {
@@ -1237,7 +1245,7 @@ impl ConnectActor {
                     cmd_id: *Uuid::new_v4().as_bytes(),
                     expected_rev,
                 };
-                self.send_e2e_bulk(&payload);
+                self.send_e2e_critical(&payload);
             }
             EngineCmd::SendRemoteCommand(command) => {
                 let payload = E2ePayload::RemoteCommand {
@@ -1625,6 +1633,9 @@ impl ConnectActor {
                 self.prune_stale_peer_gateways();
                 if has_new_online_peer {
                     self.announce_local_presence_if_connected();
+                    if self.is_local_active_for_publish() {
+                        self.publish_state_snapshot();
+                    }
                 }
                 self.status_text = format!("Подключено ({})", self.online_devices.len());
 
@@ -3136,11 +3147,24 @@ impl ConnectActor {
         }
     }
 
-    fn save_secrets_if_persisted(&self) {
-        if self.persist_to_disk
-            && let Err(err) = save_connect_secrets(&self.secrets)
-        {
-            tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob");
+    fn save_secrets_if_persisted(&mut self) {
+        if !self.persist_to_disk {
+            return;
+        }
+        self.secrets_save_gen = self.secrets_save_gen.saturating_add(1);
+        let my_gen = self.secrets_save_gen;
+        let mut written_gen = self
+            .secrets_io_written_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if my_gen <= *written_gen {
+            return;
+        }
+        match save_connect_secrets(&self.secrets) {
+            Ok(()) => *written_gen = my_gen,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob");
+            }
         }
     }
 
@@ -3149,7 +3173,28 @@ impl ConnectActor {
             return;
         }
         self.sends_since_checkpoint = 0;
-        self.save_secrets_if_persisted();
+        if force {
+            self.save_secrets_if_persisted();
+        } else if self.persist_to_disk {
+            // Offload periodic sequence checkpoints to the blocking pool with a monotonic
+            // generation lock so stale snapshots can never overwrite newer forced saves.
+            self.secrets_save_gen = self.secrets_save_gen.saturating_add(1);
+            let my_gen = self.secrets_save_gen;
+            let secrets = self.secrets.clone();
+            let io_lock = self.secrets_io_written_gen.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut written_gen = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if my_gen <= *written_gen {
+                    return;
+                }
+                match save_connect_secrets(&secrets) {
+                    Ok(()) => *written_gen = my_gen,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob checkpoint");
+                    }
+                }
+            });
+        }
     }
 
     fn playback_epoch(&self) -> u64 {

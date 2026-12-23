@@ -1079,13 +1079,26 @@ impl PlayerCore {
         } else {
             let already_loaded = *self.loaded_uncensor_manifest_urls.read() == new_urls
                 && self.uncensor_manifest.read().is_some();
-            if !already_loaded {
+            let recently_failed = self.last_uncensor_manifest_fail.lock().as_ref().is_some_and(
+                |(urls, at)| *urls == new_urls && at.elapsed() < std::time::Duration::from_secs(30),
+            );
+            if !already_loaded && !recently_failed {
                 if await_manifests {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(2500),
+                    match tokio::time::timeout(
+                        std::time::Duration::from_millis(1500),
                         self.reload_uncensor_manifests(false),
                     )
-                    .await;
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(_) => {
+                            *self.last_uncensor_manifest_fail.lock() =
+                                Some((new_urls, std::time::Instant::now()));
+                            tracing::warn!(
+                                "Uncensor manifest reload timed out after 1500ms; cooling down 30s"
+                            );
+                        }
+                    }
                 } else {
                     self.reload_uncensor_manifests(false).await;
                 }
@@ -1531,12 +1544,22 @@ impl PlayerCore {
             .into_iter()
             .map(|s| (s.url, s.track_count, s.error))
             .collect();
-        let manifest_ids: std::collections::HashSet<String> = merged
-            .audio_urls
-            .keys()
-            .chain(merged.audio_source_ids.keys())
-            .cloned()
-            .collect();
+        let manifest_ids: std::collections::HashSet<String> = if self.is_headless_speaker {
+            std::collections::HashSet::new()
+        } else {
+            merged
+                .audio_urls
+                .keys()
+                .chain(merged.audio_source_ids.keys())
+                .cloned()
+                .collect()
+        };
+        if total > 0 {
+            *self.last_uncensor_manifest_fail.lock() = None;
+        } else {
+            *self.last_uncensor_manifest_fail.lock() =
+                Some((urls.clone(), std::time::Instant::now()));
+        }
         *self.uncensor_manifest.write() = (total > 0).then_some(merged);
         *self.loaded_uncensor_manifest_urls.write() = urls;
         {
@@ -2875,6 +2898,62 @@ mod tests {
         assert!(parsed.settings.yt_music.account_avatar_url.is_empty());
         assert!(!parsed.settings.yt_music.account_is_premium);
 
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn apply_inherited_uncensor_policy_cools_down_after_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept connection and hang forever without sending HTTP response bytes.
+        let _hang_server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-uncensor-timeout-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, _rx) = crate::PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            uncensor_mode: crate::UncensorInheritanceMode::Inherit,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let policy = noctune_connect_proto::ConnectUncensorPolicy {
+            enabled: true,
+            manifest_urls: vec![format!("http://{addr}/list_v2.json")],
+            track_overrides: std::collections::BTreeMap::new(),
+        };
+
+        // First call hits 1500ms timeout and MUST populate `last_uncensor_manifest_fail`.
+        let t1 = std::time::Instant::now();
+        let _ = core
+            .apply_inherited_uncensor_policy(policy.clone(), true)
+            .await;
+        let first_elapsed = t1.elapsed();
+        assert!(
+            first_elapsed >= std::time::Duration::from_millis(1200),
+            "first call should wait for timeout, took {first_elapsed:?}"
+        );
+
+        // Second call MUST hit the 30s cooldown and return in <20ms!
+        let t2 = std::time::Instant::now();
+        let _ = core.apply_inherited_uncensor_policy(policy, true).await;
+        let second_elapsed = t2.elapsed();
+        assert!(
+            second_elapsed < std::time::Duration::from_millis(20),
+            "second call must hit 30s cooldown, took {second_elapsed:?}"
+        );
+
+        core.shutdown_gracefully().await;
         let _ = std::fs::remove_dir_all(&iso);
     }
 }

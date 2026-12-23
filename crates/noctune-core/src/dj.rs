@@ -65,6 +65,9 @@ impl PlayerCore {
     }
 
     pub(super) fn spawn_dj_analyze(self: &Arc<Self>, req: &PlayTrackRequest) {
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            return;
+        }
         if !self.state.read().dj_enabled {
             return;
         }

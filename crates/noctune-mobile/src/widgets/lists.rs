@@ -304,6 +304,10 @@ pub(crate) fn resolve_flat_row_badge<'a>(
         Some((badge.as_str(), is_mint))
     } else if entry_is_yt {
         Some(("YT", false))
+    } else if active && current_badge_flac {
+        Some(("FLAC", true))
+    } else if active {
+        None
     } else if entry.meta.to_ascii_uppercase().contains("FLAC")
         || (lossless_setting
             && entry.can_like
@@ -311,7 +315,6 @@ pub(crate) fn resolve_flat_row_badge<'a>(
                 entry.action,
                 EntryAction::PlayTrackInList { .. } | EntryAction::JumpQueue { .. }
             ))
-        || (active && current_badge_flac)
     {
         Some(("FLAC", true))
     } else {

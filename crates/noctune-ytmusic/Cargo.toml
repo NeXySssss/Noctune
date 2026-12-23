@@ -6,6 +6,7 @@ edition.workspace = true
 [features]
 default = ["native-js-solver"]
 native-js-solver = ["dep:rquickjs"]
+lite = []
 
 [dependencies]
 thiserror.workspace = true

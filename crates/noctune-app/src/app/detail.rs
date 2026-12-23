@@ -745,6 +745,7 @@ impl NoctuneApp {
         let has_similar = !info.similar_artists.is_empty();
         if has_similar {
             let card_r = self.lg_card_radius(8.0);
+            let (sim_pad, sim_cov) = self.card_pad_and_cover(148.0);
             let mut sim_grid = div().px_6().flex().flex_wrap().gap_4();
             for (si, sim) in info.similar_artists.iter().take(12).enumerate() {
                 let sid = sim.id.clone();
@@ -758,8 +759,7 @@ impl NoctuneApp {
                         .w(self.spx(148.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-                        .when(!is_lg, |d| d.p_2p5())
+                        .p(self.spx(sim_pad))
                         .rounded(px(card_r))
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
@@ -784,7 +784,7 @@ impl NoctuneApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Artist(sid.clone()), cx);
                         }))
-                        .child(self.cover_img(sim.cover_url(200), 124.0, 62.0))
+                        .child(self.cover_img(sim.cover_url(200), sim_cov, sim_cov * 0.5))
                         .child(
                             div()
                                 .w_full()
@@ -855,9 +855,9 @@ impl NoctuneApp {
             None => alb.kind_label().to_string(),
         };
 
-        let is_lg = self.is_liquid_glass();
         let card_r = self.lg_card_radius(8.0);
         let card_cov_r = self.lg_card_cover_radius(6.0);
+        let (card_pad, card_cov) = self.card_pad_and_cover(164.0);
 
         div()
             .id(SharedString::from(format!("{prefix}_{i}")))
@@ -865,8 +865,7 @@ impl NoctuneApp {
             .w(self.spx(164.))
             .flex_shrink_0()
             .overflow_hidden()
-            .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-            .when(!is_lg, |d| d.p_2p5())
+            .p(self.spx(card_pad))
             .rounded(px(card_r))
             .bg(theme::bg_card())
             .hover(|s| s.bg(theme::bg_card_hover()))
@@ -898,8 +897,8 @@ impl NoctuneApp {
             .child(
                 div()
                     .relative()
-                    .size(self.spx(144.))
-                    .child(self.cover_img(alb.cover_url(200), 144.0, card_cov_r))
+                    .size(self.spx(card_cov))
+                    .child(self.cover_img(alb.cover_url(200), card_cov, card_cov_r))
                     .when(is_fresh, |d| {
                         d.child(
                             div()

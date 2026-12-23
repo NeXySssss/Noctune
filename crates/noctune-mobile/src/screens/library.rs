@@ -618,9 +618,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         let offline_bytes: u64 = st.offline_tracks.iter().map(|(_, sz)| *sz).sum();
         let offline_ids: HashSet<String> =
             st.offline_tracks.iter().map(|(t, _)| t.id.clone()).collect();
-        let is_lossless = !mode.is_youtube_only()
-            && (st.settings.quality == AudioQuality::Lossless
-                || st.quality_badge.to_ascii_uppercase().contains("FLAC"));
+        let is_lossless =
+            !mode.is_youtube_only() && st.settings.quality == AudioQuality::Lossless;
         let liked_albums_count = st.liked_albums.len();
         let liked_artists_count = st.liked_artists.len();
         let pl_cover_url = opened_pl

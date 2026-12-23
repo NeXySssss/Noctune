@@ -157,12 +157,13 @@ pub(super) fn adaptive_hero_scrim_stops(
     dark_mode: bool,
 ) -> (Hsla, Hsla, Hsla) {
     if dark_mode {
-        // Clamp ambient luminance contribution so overly bright covers never wash out white/secondary text.
-        let mut safe_tint = theme::lerp_hsla(rgb(0x16_171d).into(), tint, 0.42);
-        safe_tint.l = (0.08 + tint.l * 0.08).clamp(0.08, 0.16);
-        safe_tint.s = safe_tint.s.min(0.75);
-        let top_stop = theme::with_alpha(theme::lerp_hsla(bg_outer, safe_tint, 0.62), 0.92);
-        let mid_scrim = theme::with_alpha(theme::lerp_hsla(bg_outer, safe_tint, 0.30), 0.90);
+        // Preserve album/playlist/artist cover hue & vibrancy while capping luminance so text
+        // in the hero region always meets WCAG 2.2 AA (>= 4.5:1) even over white backdrops.
+        let mut safe_tint = theme::lerp_hsla(rgb(0x14_151b).into(), tint, 0.70);
+        safe_tint.l = (0.09 + tint.l * 0.09).clamp(0.09, 0.18);
+        safe_tint.s = safe_tint.s.min(0.80);
+        let top_stop = theme::with_alpha(theme::lerp_hsla(bg_outer, safe_tint, 0.78), 0.92);
+        let mid_scrim = theme::with_alpha(theme::lerp_hsla(bg_outer, safe_tint, 0.36), 0.90);
         let bottom_scrim = theme::with_alpha(bg_outer, 0.0);
         (top_stop, mid_scrim, bottom_scrim)
     } else {
@@ -188,7 +189,27 @@ pub(super) fn worst_case_scrim_contrast(
     wcag_contrast_ratio(foreground, effective_bg)
 }
 
+/// Computes `(pad_unscaled, cover_size_unscaled)` so left == top == right padding for every
+/// square media card across both `LiquidGlass` (`6px` concentric inset) and Classic (`10px`
+/// inset) at every `ui_scale` (`pad * 2 + cover == card_w`).
+#[inline]
+pub(super) fn compute_card_inner_geometry(card_w_unscaled: f32, is_lg: bool) -> (f32, f32) {
+    let pad = if is_lg {
+        LgViewTokens::CARD_COVER_PAD
+    } else {
+        10.0
+    };
+    let cover = (card_w_unscaled - pad * 2.0).max(32.0);
+    (pad, cover)
+}
+
 impl NoctuneApp {
+    /// Returns `(pad_unscaled, cover_size_unscaled)` matching `card_w_unscaled` symmetrically
+    /// for the active theme so cards never have asymmetric right-side whitespace.
+    #[inline]
+    pub(super) fn card_pad_and_cover(&self, card_w_unscaled: f32) -> (f32, f32) {
+        compute_card_inner_geometry(card_w_unscaled, self.is_liquid_glass())
+    }
     /// Returns the active desktop glass material profile calibrated from settings
     /// (without needing `&Window` in content view builders; `GlassSurface` handles
     /// `increased_contrast` and unsupported-GPU `Solid` fallback automatically during paint).
@@ -497,5 +518,18 @@ mod tests {
         assert!(entered_outer);
         assert_eq!(nested_glass_prevented_count(), 1);
         assert!(!GlassScope::is_active());
+    }
+
+    #[test]
+    fn card_inner_geometry_keeps_exact_left_right_symmetry_across_themes() {
+        for card_w in [148.0f32, 164.0, 176.0, 178.0] {
+            for is_lg in [false, true] {
+                let (pad, cover) = compute_card_inner_geometry(card_w, is_lg);
+                assert!(
+                    (pad * 2.0 + cover - card_w).abs() < 1e-4,
+                    "asymmetric card geometry for width={card_w} is_lg={is_lg}: pad={pad}, cover={cover}"
+                );
+            }
+        }
     }
 }

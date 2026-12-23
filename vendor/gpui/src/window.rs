@@ -6162,6 +6162,7 @@ impl Window {
             button,
             finish,
             group_edge,
+            dark_override,
         } = lens;
         let scale = self.scale_factor();
         let bounds = self.snap_bounds(bounds);
@@ -6178,10 +6179,13 @@ impl Window {
                 frost: f32::from(frost) * scale,
                 strength,
                 brightness,
-                dark: matches!(
-                    self.appearance(),
-                    WindowAppearance::Dark | WindowAppearance::VibrantDark
-                ),
+                // NOCTUNE: honor explicit app theme polarity override when supplied.
+                dark: dark_override.unwrap_or_else(|| {
+                    matches!(
+                        self.appearance(),
+                        WindowAppearance::Dark | WindowAppearance::VibrantDark
+                    )
+                }),
                 inactive: !self.is_window_active(),
                 increased_contrast: u8::from(self.increased_contrast),
                 finish,

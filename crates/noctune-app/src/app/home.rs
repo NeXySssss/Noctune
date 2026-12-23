@@ -1169,9 +1169,9 @@ impl NoctuneApp {
                     let rmb_orig = pl.title.clone();
                     let rmb_cover = pl.cover_url(300);
                     let wave_seed = format!("playlist:{owner}_{kind}");
-                    let is_lg = self.is_liquid_glass();
                     let card_r = self.lg_card_radius(8.0);
                     let card_cov_r = self.lg_card_cover_radius(7.0);
+                    let (card_pad, card_cov) = self.card_pad_and_cover(178.0);
                     shelf_inner = shelf_inner.child(
                         div()
                             .id(SharedString::from(format!("c_pl_{bi}_{ei}")))
@@ -1179,8 +1179,7 @@ impl NoctuneApp {
                             .w(self.spx(178.))
                             .flex_shrink_0()
                             .overflow_hidden()
-                            .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-                            .when(!is_lg, |d| d.p_2p5())
+                            .p(self.spx(card_pad))
                             .rounded(px(card_r))
                             .bg(theme::bg_card())
                             .hover(|s| s.bg(theme::bg_card_hover()))
@@ -1218,9 +1217,9 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .relative()
-                                    .size(self.spx(158.))
+                                    .size(self.spx(card_cov))
                                     .shadow(soft_card_shadow())
-                                    .child(self.cover_img(pl.cover_url(300), 158.0, card_cov_r))
+                                    .child(self.cover_img(pl.cover_url(300), card_cov, card_cov_r))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("c_pl_play_{bi}_{ei}")))
@@ -1628,9 +1627,9 @@ impl NoctuneApp {
             None => alb.kind_label().to_string(),
         };
 
-        let is_lg = self.is_liquid_glass();
         let card_r = self.lg_card_radius(8.0);
         let card_cov_r = self.lg_card_cover_radius(7.0);
+        let (card_pad, card_cov) = self.card_pad_and_cover(NEW_RELEASES_CARD_W);
 
         div()
             .id(SharedString::from(format!("c_nr_{bi}_{ei}")))
@@ -1638,8 +1637,7 @@ impl NoctuneApp {
             .w(self.spx(NEW_RELEASES_CARD_W))
             .flex_shrink_0()
             .overflow_hidden()
-            .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-            .when(!is_lg, |d| d.p_2p5())
+            .p(self.spx(card_pad))
             .rounded(px(card_r))
             .bg(theme::bg_card())
             .hover(|s| s.bg(theme::bg_card_hover()))
@@ -1671,9 +1669,9 @@ impl NoctuneApp {
             .child(
                 div()
                     .relative()
-                    .size(self.spx(158.))
+                    .size(self.spx(card_cov))
                     .shadow(soft_card_shadow())
-                    .child(self.cover_img(alb.cover_url(300), 158.0, card_cov_r))
+                    .child(self.cover_img(alb.cover_url(300), card_cov, card_cov_r))
                     .when(is_fresh, |d| {
                         d.child(
                             div()
@@ -2084,6 +2082,7 @@ impl NoctuneApp {
         if show_other_sections && !unified.artists.is_empty() {
             any_results = true;
             let mut grid = div().flex().flex_wrap().gap_4();
+            let (art_pad, art_cov) = self.card_pad_and_cover(148.0);
             for (i, a) in unified.artists.iter().take(6).enumerate() {
                 let aid = a.id.clone();
                 let is_yt = aid.starts_with("yt:");
@@ -2096,8 +2095,7 @@ impl NoctuneApp {
                         .w(self.spx(148.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-                        .when(!is_lg, |d| d.p_2p5())
+                        .p(self.spx(art_pad))
                         .rounded(px(card_r))
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
@@ -2122,7 +2120,7 @@ impl NoctuneApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Artist(aid.clone()), cx);
                         }))
-                        .child(self.cover_img(a.cover_url(200), 124.0, 62.0))
+                        .child(self.cover_img(a.cover_url(200), art_cov, art_cov * 0.5))
                         .child(
                             div()
                                 .w_full()
@@ -2195,8 +2193,17 @@ impl NoctuneApp {
                     .as_ref()
                     .is_some_and(|m| m.track.id == track.id && m.index == i);
 
-                let badge_is_flac = group.badge.contains("FLAC");
-                let badge_is_yt = is_yt_selected || group.badge == "YT";
+                let lossless_selected =
+                    self.ui.settings.quality == noctune_api::AudioQuality::Lossless;
+                let group_badge_label: &str = if !lossless_selected && group.badge == "FLAC · YT" {
+                    "YM · YT"
+                } else if !lossless_selected && group.badge == "FLAC" {
+                    "YM"
+                } else {
+                    group.badge
+                };
+                let badge_is_flac = lossless_selected && group_badge_label.contains("FLAC");
+                let badge_is_yt = is_yt_selected || group_badge_label == "YT";
                 let show_group_badge = !(self.is_youtube_only() && group.badge == "YT");
                 let origin_pill = self.track_origin_badge(track, active_id);
 
@@ -2300,7 +2307,7 @@ impl NoctuneApp {
                                     )
                                     .when(show_group_badge, |d| {
                                         d.child(self.render_source_pill(
-                                            group.badge,
+                                            group_badge_label,
                                             badge_is_yt,
                                             badge_is_flac,
                                         ))
@@ -2547,14 +2554,14 @@ impl NoctuneApp {
                         }
                     }
                 };
+                let (alb_pad, alb_cov) = self.card_pad_and_cover(164.0);
                 grid = grid.child(
                     div()
                         .id(SharedString::from(format!("us_alb_{i}")))
                         .w(self.spx(164.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-                        .when(!is_lg, |d| d.p_2p5())
+                        .p(self.spx(alb_pad))
                         .rounded(px(card_r))
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
@@ -2583,7 +2590,7 @@ impl NoctuneApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Album(aid.clone()), cx);
                         }))
-                        .child(self.cover_img(alb.cover_url(200), 144.0, card_cov_r))
+                        .child(self.cover_img(alb.cover_url(200), alb_cov, card_cov_r))
                         .child(
                             div()
                                 .w_full()
@@ -2659,14 +2666,14 @@ impl NoctuneApp {
                 let rmb_orig = pl.title.clone();
                 let rmb_cov = pl.cover_url(300);
                 let wave_seed = format!("playlist:{owner}_{kind}");
+                let (pl_pad, pl_cov) = self.card_pad_and_cover(164.0);
                 grid = grid.child(
                     div()
                         .id(SharedString::from(format!("us_pl_{i}")))
                         .w(self.spx(164.))
                         .flex_shrink_0()
                         .overflow_hidden()
-                        .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
-                        .when(!is_lg, |d| d.p_2p5())
+                        .p(self.spx(pl_pad))
                         .rounded(px(card_r))
                         .bg(theme::bg_card())
                         .hover(|s| s.bg(theme::bg_card_hover()))
@@ -2701,7 +2708,7 @@ impl NoctuneApp {
                                 cx,
                             );
                         }))
-                        .child(self.cover_img(pl.cover_url(200), 144.0, card_cov_r))
+                        .child(self.cover_img(pl.cover_url(200), pl_cov, card_cov_r))
                         .child(
                             div()
                                 .w_full()

@@ -8,6 +8,7 @@ default = ["pipewire", "stems", "stretch"]
 pipewire = ["dep:pipewire", "dep:libspa"]
 stems = ["dep:stem-splitter-core", "dep:ndarray", "stretch"]
 stretch = ["dep:signalsmith-stretch"]
+lite = []
 
 [dependencies]
 anyhow.workspace = true

@@ -7,7 +7,7 @@ edition.workspace = true
 default = ["full"]
 full = ["noctune-audio/default", "noctune-cache/default", "noctune-os-media/default", "jam-p2p"]
 jam-p2p = ["dep:iroh"]
-lite = []
+lite = ["noctune-audio/lite", "noctune-ytmusic/lite"]
 
 [dependencies]
 anyhow.workspace = true

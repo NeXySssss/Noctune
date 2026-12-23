@@ -1753,8 +1753,8 @@ impl NoctuneApp {
                     .child(
                         div()
                             .when(!focused, |d| d.w_full().truncate())
-                            .when(focused && field == ActiveField::Search, |d| {
-                                // Short queries stay left; overflowing ones still show the caret.
+                            .when(focused, |d| {
+                                // Short inputs stay left-aligned next to the icon; overflowing ones still show the caret.
                                 d.flex_shrink_0().mr_auto()
                             })
                             .whitespace_nowrap()
@@ -2428,7 +2428,7 @@ impl NoctuneApp {
         match &self.page {
             Page::Home => self.current_ambient().unwrap_or(soft_accent),
             Page::Collection(CollectionTab::Likes) => {
-                theme::lerp_hsla(theme::bg_island(), theme::liked_purple(), 0.32)
+                theme::lerp_hsla(theme::bg_island(), theme::liked_purple(), 0.48)
             }
             Page::Album(_) => self
                 .album_detail
@@ -2439,7 +2439,14 @@ impl NoctuneApp {
             Page::Playlist { .. } => self
                 .playlist_detail
                 .as_ref()
-                .and_then(|p| p.cover_url(300))
+                .and_then(|p| {
+                    p.cover_url(300).or_else(|| {
+                        p.tracks
+                            .iter()
+                            .filter_map(|e| e.track.as_ref())
+                            .find_map(|t| t.cover_url(300))
+                    })
+                })
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or_else(theme::bg_card),
             Page::Artist(_) => self

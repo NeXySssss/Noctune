@@ -10,7 +10,7 @@ use gpui::{
     div, linear_color_stop, linear_gradient, prelude::*, px, rgba,
     Context, FontWeight, MouseButton, SharedString,
 };
-use noctune_glass::{glass_group, glass_surface};
+use noctune_glass::glass_surface;
 
 impl NoctuneApp {
     pub(super) fn render_fullscreen(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -63,14 +63,20 @@ impl NoctuneApp {
         // `cover_img` applies `self.s(...)`, so divide out `ui_scale` to avoid double-scaling
         let cover_unscaled = cover_eff / self.ui_scale;
 
+        let fs_cap_h = self.spx(36.0);
+        let fs_btn_h = self.spx(28.0);
+        let fs_cap_r = px(self.s(18.0));
+
         let mode_pill = |id: &'static str, label: &'static str, karaoke: bool, cx: &mut Context<Self>| {
             let active = self.karaoke_focus == karaoke;
             div()
                 .id(id)
+                .h(fs_btn_h)
                 .px_3p5()
-                .py_1p5()
                 .rounded_full()
                 .cursor_pointer()
+                .flex()
+                .items_center()
                 .text_xs()
                 .font_weight(FontWeight::BOLD)
                 .whitespace_nowrap()
@@ -162,23 +168,23 @@ impl NoctuneApp {
                 glass_surface()
                     .id("fs_lg_status_glass")
                     .profile(glass_profile)
-                    .corner_radius(px(20.))
+                    .corner_radius(fs_cap_r)
                     .dark_mode(dark)
                     .elevated(true)
+                    .h(fs_cap_h)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .px_3p5()
-                    .py_1p5()
                     .child(inner)
                     .into_any_element()
             } else {
                 div()
+                    .h(fs_cap_h)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .px_3()
-                    .py_1p5()
+                    .px_3p5()
                     .rounded_full()
                     .bg(rgba(0x00000045))
                     .child(inner)
@@ -210,10 +216,12 @@ impl NoctuneApp {
                             let active = viz_style == key;
                             div()
                                 .id(id)
+                                .h(fs_btn_h)
                                 .px_2p5()
-                                .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
@@ -247,17 +255,17 @@ impl NoctuneApp {
                         };
                         if is_lg {
                             d.child(
-                                glass_group()
+                                glass_surface()
                                     .id("fs_lg_viz_group")
                                     .profile(glass_profile)
-                                    .corner_radius(px(20.))
-                                    .spacing(px(2.))
-                                    .members(3)
+                                    .corner_radius(fs_cap_r)
                                     .dark_mode(dark)
                                     .elevated(true)
-                                    .button(true)
+                                    .h(fs_cap_h)
+                                    .px(px(4.0))
+                                    .flex()
                                     .items_center()
-                                    .p_0p5()
+                                    .gap(px(2.0))
                                     .child(viz_pill("fs_viz_bars", "bars", "Спектр"))
                                     .child(viz_pill("fs_viz_wave", "wave", "Волна"))
                                     .child(viz_pill("fs_viz_radial", "radial", "Кольцо")),
@@ -265,9 +273,11 @@ impl NoctuneApp {
                         } else {
                             d.child(
                                 div()
+                                    .h(fs_cap_h)
+                                    .px(px(4.0))
                                     .flex()
                                     .items_center()
-                                    .p_0p5()
+                                    .gap(px(2.0))
                                     .rounded_full()
                                     .bg(rgba(0x00000055))
                                     .border_1()
@@ -283,18 +293,19 @@ impl NoctuneApp {
                     let mut actions_cap = glass_surface()
                         .id("fs_lg_actions_glass")
                         .profile(glass_profile)
-                        .corner_radius(px(20.))
+                        .corner_radius(fs_cap_r)
                         .dark_mode(dark)
                         .elevated(true)
+                        .h(fs_cap_h)
+                        .px(px(4.0))
                         .flex()
                         .items_center()
                         .gap_1()
-                        .p_0p5()
                         .child(
                             div()
                                 .id("fs_queue_btn")
+                                .h(fs_btn_h)
                                 .px_2p5()
-                                .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
                                 .flex()
@@ -317,8 +328,8 @@ impl NoctuneApp {
                         actions_cap = actions_cap.child(
                             div()
                                 .id("fs_copy_lyrics_btn")
+                                .h(fs_btn_h)
                                 .px_2p5()
-                                .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
                                 .flex()
@@ -358,10 +369,12 @@ impl NoctuneApp {
                         actions_cap = actions_cap.child(
                             div()
                                 .id("fs_translate_btn")
+                                .h(fs_btn_h)
                                 .px_2p5()
-                                .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
@@ -394,10 +407,12 @@ impl NoctuneApp {
                         actions_cap = actions_cap.child(
                             div()
                                 .id("fs_pip_btn")
+                                .h(fs_btn_h)
                                 .px_2p5()
-                                .py_1()
                                 .rounded_full()
                                 .cursor_pointer()
+                                .flex()
+                                .items_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .whitespace_nowrap()
@@ -428,8 +443,8 @@ impl NoctuneApp {
                     actions_cap = actions_cap.child(
                         div()
                             .id("fs_close")
+                            .h(fs_btn_h)
                             .px_3()
-                            .py_1()
                             .rounded_full()
                             .cursor_pointer()
                             .flex()
@@ -452,17 +467,17 @@ impl NoctuneApp {
 
                     right_controls = right_controls
                         .child(
-                            glass_group()
+                            glass_surface()
                                 .id("fs_lg_mode_group")
                                 .profile(glass_profile)
-                                .corner_radius(px(20.))
-                                .spacing(px(2.))
-                                .members(2)
+                                .corner_radius(fs_cap_r)
                                 .dark_mode(dark)
                                 .elevated(true)
-                                .button(true)
+                                .h(fs_cap_h)
+                                .px(px(4.0))
+                                .flex()
                                 .items_center()
-                                .p_1()
+                                .gap(px(2.0))
                                 .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
                                 .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx)),
                         )
@@ -471,9 +486,11 @@ impl NoctuneApp {
                     right_controls = right_controls
                         .child(
                             div()
+                                .h(fs_cap_h)
+                                .px(px(4.0))
                                 .flex()
                                 .items_center()
-                                .p_1()
+                                .gap(px(2.0))
                                 .rounded_full()
                                 .bg(rgba(0x00000055))
                                 .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
@@ -483,8 +500,8 @@ impl NoctuneApp {
                             d.child(
                                 div()
                                     .id("fs_copy_lyrics_btn")
+                                    .h(fs_cap_h)
                                     .px_3()
-                                    .py_1p5()
                                     .rounded_full()
                                     .cursor_pointer()
                                     .flex()
@@ -524,57 +541,62 @@ impl NoctuneApp {
                         .when(
                             self.ui.settings.modules.lyrics_plus && !self.is_youtube_only(),
                             |d| {
-                            let active = self.lyrics_translate_enabled;
-                            let busy = self.lyrics_translating;
-                            d.child(
-                                div()
-                                    .id("fs_translate_btn")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .border_1()
-                                    .border_color(if active {
-                                        theme::with_alpha(theme::accent_gold(), 0.55)
-                                    } else {
-                                        rgba(0xffffff16).into()
-                                    })
-                                    .bg(if active {
-                                        theme::with_alpha(theme::accent_gold(), 0.16)
-                                    } else {
-                                        rgba(0x00000055).into()
-                                    })
-                                    .text_color(if active {
-                                        theme::accent_gold()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .hover(|s| {
-                                        if active {
-                                            s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
+                                let active = self.lyrics_translate_enabled;
+                                let busy = self.lyrics_translating;
+                                d.child(
+                                    div()
+                                        .id("fs_translate_btn")
+                                        .h(fs_cap_h)
+                                        .px_3()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .whitespace_nowrap()
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme::with_alpha(theme::accent_gold(), 0.55)
                                         } else {
-                                            s.bg(rgba(0xffffff1a)).text_color(theme::white())
-                                        }
-                                    })
-                                    .active(|s| s.opacity(0.75))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_lyrics_translation(cx);
-                                    }))
-                                    .child(if busy { "Перевод…" } else { "Перевод" }),
-                            )
-                        })
+                                            rgba(0xffffff16).into()
+                                        })
+                                        .bg(if active {
+                                            theme::with_alpha(theme::accent_gold(), 0.16)
+                                        } else {
+                                            rgba(0x00000055).into()
+                                        })
+                                        .text_color(if active {
+                                            theme::accent_gold()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .hover(|s| {
+                                            if active {
+                                                s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
+                                            } else {
+                                                s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                            }
+                                        })
+                                        .active(|s| s.opacity(0.75))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_lyrics_translation(cx);
+                                        }))
+                                        .child(if busy { "Перевод…" } else { "Перевод" }),
+                                )
+                            },
+                        )
                         .when(self.ui.settings.modules.pip_lyrics, |d| {
                             let active = self.pip_window.is_some();
                             d.child(
                                 div()
                                     .id("fs_pip_btn")
+                                    .h(fs_cap_h)
                                     .px_3()
-                                    .py_1p5()
                                     .rounded_full()
                                     .cursor_pointer()
+                                    .flex()
+                                    .items_center()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .whitespace_nowrap()
@@ -608,190 +630,38 @@ impl NoctuneApp {
                                     .child("PiP"),
                             )
                         })
-                        .child(self.action_chip(
-                            "fs_close",
-                            "Свернуть (Esc)",
-                            cx.listener(|this, _, _, cx| {
-                                this.fullscreen = false;
-                                cx.notify();
-                            }),
-                        ));
+                        .child(
+                            div()
+                                .id("fs_close")
+                                .h(fs_cap_h)
+                                .px_3p5()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .border_1()
+                                .border_color(rgba(0xffffff18))
+                                .bg(rgba(0x00000055))
+                                .text_color(theme::white())
+                                .hover(|s| s.bg(rgba(0xffffff1c)))
+                                .active(|s| s.opacity(0.75))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.fullscreen = false;
+                                    cx.notify();
+                                }))
+                                .child("Свернуть (Esc)"),
+                        );
                 }
                 right_controls
             });
 
         let main_stage: gpui::AnyElement = if self.karaoke_anim >= 0.5 {
-            // Pure Center-Stage Karaoke Mode!
-            let header_pill = if let Some(ref tr) = self.ui.current_track {
-                let liked = self.ui.liked_ids.contains(&tr.id);
-                let tr_like = tr.clone();
-                let fs_k_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
-                let mut k_artists_row = div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .text_color(theme::text_secondary());
-                if tr.artists.is_empty() {
-                    k_artists_row =
-                        k_artists_row.child(div().min_w_0().truncate().child(tr.artist_names()));
-                } else if tr.artists.len() == 1 {
-                    let art = &tr.artists[0];
-                    let aid = art.id.clone();
-                    k_artists_row = k_artists_row.child(
-                        div()
-                            .id("fs_k_art_0")
-                            .min_w_0()
-                            .truncate()
-                            .when(!aid.is_empty(), |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.text_color(theme::white()).underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fullscreen = false;
-                                        this.navigate(Page::Artist(aid.clone()), cx);
-                                    }))
-                            })
-                            .child(art.name.clone()),
-                    );
-                } else {
-                    for (ai, art) in tr.artists.iter().enumerate() {
-                        if ai > 0 {
-                            k_artists_row =
-                                k_artists_row.child(div().flex_shrink_0().mr_1().child(","));
-                        }
-                        let aid = art.id.clone();
-                        k_artists_row = k_artists_row.child(
-                            div()
-                                .id(SharedString::from(format!("fs_k_art_{ai}")))
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .when(!aid.is_empty(), |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.text_color(theme::white()).underline())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fullscreen = false;
-                                            this.navigate(Page::Artist(aid.clone()), cx);
-                                        }))
-                                })
-                                .child(art.name.clone()),
-                        );
-                    }
-                }
-                let pill_body = div()
-                    .flex()
-                    .items_center()
-                    .gap_3p5()
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.open_current_track_menu(ev.position, cx);
-                        }),
-                    )
-                    .child(self.cover_img(tr.cover_url(100), 42.0, 8.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .max_w(px(360.))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .id("fs_k_title")
-                                    .truncate()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::white())
-                                    .when_some(fs_k_alb, |d, aid| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.underline())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.fullscreen = false;
-                                                this.navigate(Page::Album(aid.clone()), cx);
-                                            }))
-                                    })
-                                    .child(tr.display_title()),
-                            )
-                            .child(k_artists_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("fs_k_like")
-                                    .p_1p5()
-                                    .rounded_full()
-                                    .hover(|s| s.bg(theme::bg_row_hover()))
-                                    .active(|s| s.opacity(0.7))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        let c = this.core.clone();
-                                        let t = tr_like.clone();
-                                        this.rt.spawn(async move { c.toggle_like_track(t).await });
-                                    }))
-                                    .child(icon(
-                                        if liked {
-                                            Icon::HeartFilled
-                                        } else {
-                                            Icon::HeartOutline
-                                        },
-                                        17.0,
-                                        if liked {
-                                            theme::heart_red()
-                                        } else {
-                                            theme::text_secondary()
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("fs_k_more")
-                                    .p_1p5()
-                                    .rounded_full()
-                                    .hover(|s| s.bg(theme::bg_row_hover()))
-                                    .active(|s| s.opacity(0.7))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_current_track_menu(ev.position, cx);
-                                        }),
-                                    )
-                                    .child(icon(Icon::More, 17.0, theme::text_secondary())),
-                            ),
-                    );
-                if is_lg {
-                    glass_surface()
-                        .id("fs_lg_karaoke_hdr")
-                        .profile(glass_profile)
-                        .corner_radius(px(26.))
-                        .dark_mode(dark)
-                        .elevated(true)
-                        .px_4()
-                        .py_2()
-                        .child(pill_body)
-                        .into_any_element()
-                } else {
-                    pill_body
-                        .px_4()
-                        .py_2()
-                        .rounded_full()
-                        .bg(rgba(0x00000052))
-                        .border_1()
-                        .border_color(rgba(0xffffff16))
-                        .into_any_element()
-                }
-            } else {
-                div().into_any_element()
-            };
-
+            // Pure Center-Stage Karaoke Mode — track metadata already lives in the bottom
+            // player bar, so lyrics take full focus with no duplicate floating track header.
             div()
                 .flex_1()
                 .w_full()
@@ -799,9 +669,7 @@ impl NoctuneApp {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_2()
                 .px_8()
-                .child(header_pill)
                 .child(
                     div()
                         .flex_1()

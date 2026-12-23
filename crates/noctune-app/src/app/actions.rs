@@ -458,6 +458,7 @@ impl NoctuneApp {
             track,
             active_id,
             self.ui.current_playback_origin,
+            &self.ui.quality_badge,
             self.is_youtube_only(),
         )
     }
@@ -1204,7 +1205,12 @@ impl NoctuneApp {
                 if matches!(&self.page, Page::Playlist { owner_uid, kind } if *owner_uid == pl.owner_uid() && *kind == pl.kind) {
                     self.detail_loading = false;
                     self.detail_error = None;
-                    let cover_300 = pl.cover_url(300);
+                    let cover_300 = pl.cover_url(300).or_else(|| {
+                        pl.tracks
+                            .iter()
+                            .filter_map(|e| e.track.as_ref())
+                            .find_map(|t| t.cover_url(300))
+                    });
                     let track_covers: Vec<Option<String>> = pl
                         .tracks
                         .iter()
@@ -1471,7 +1477,17 @@ impl NoctuneApp {
                     .playlists
                     .retain(|p| !(p.owner_uid() == owner_uid && p.kind == kind));
                 self.ui.playlists.insert(0, pl.clone());
+                let imported_cover = pl.cover_url(300).or_else(|| {
+                    pl.tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .find_map(|t| t.cover_url(300))
+                });
                 self.playlist_detail = Some(pl);
+                if let Some(ref u) = imported_cover {
+                    self.request_cover(Some(u.clone()));
+                    self.ensure_ambient_for_url(u, cx);
+                }
                 self.navigate(Page::Playlist { owner_uid, kind }, cx);
             }
             CoreNotification::HybridPlaylistImportFailed(err) => {
@@ -1672,11 +1688,14 @@ impl NoctuneApp {
                 if already {
                     self.detail_loading = false;
                     self.detail_error = None;
-                    if let Some(u) = self
-                        .playlist_detail
-                        .as_ref()
-                        .and_then(|p| p.cover_url(300))
-                    {
+                    if let Some(u) = self.playlist_detail.as_ref().and_then(|p| {
+                        p.cover_url(300).or_else(|| {
+                            p.tracks
+                                .iter()
+                                .filter_map(|e| e.track.as_ref())
+                                .find_map(|t| t.cover_url(300))
+                        })
+                    }) {
                         self.ensure_ambient_for_url(&u, cx);
                     }
                 } else {

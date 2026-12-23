@@ -1,4 +1,4 @@
-use crate::{CoreNotification, PlaybackOrigin, PlayerCore};
+use crate::{CoreNotification, PlaybackOrigin, PlayerCore, TrackPlaceholderExt};
 use anyhow::Result;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -1767,6 +1767,7 @@ impl PlayerCore {
             st.last_error = None;
             st.ab_loop_a = None;
             st.ab_loop_b = None;
+            st.quality_badge.clear();
             st.current_track_uncensor_badge = None;
             st.current_playback_origin = if track.is_youtube() {
                 PlaybackOrigin::Yt
@@ -1783,6 +1784,16 @@ impl PlayerCore {
         self.tick_wake.notify_one();
         self.publish_connect_state();
 
+        // Lazily hydrate upcoming tracks on advance/jump (essential on headless/lite speakers
+        // where initial queue hydration is capped to a small window around the start index).
+        if track.is_placeholder() || self.is_headless_speaker || cfg!(feature = "lite") {
+            let q_len = self.state.read().queue.len();
+            let end = (target_idx + 5).min(q_len);
+            if target_idx < end {
+                self.hydrate_queue_range(target_idx..end);
+            }
+        }
+
         // Cache cover in background (for GUI + local file:// MPRIS artUrl)
         if let Some(cover_url) = track.cover_url(300) {
             self.request_cover(cover_url);
@@ -1793,9 +1804,14 @@ impl PlayerCore {
         // Trigger background Wave refill early so rapid skips never exhaust the queue.
         self.maybe_refill_rotor_bg();
 
-        // Record local history
-        let _ = self.cache.record_history(&track);
-        self.state.write().history_tracks = self.cache.load_history(100);
+        // Record local history (skip RAM history reload on headless speakers)
+        if !self.is_headless_speaker {
+            let _ = self.cache.record_history(&track);
+            self.state.write().history_tracks = self.cache.load_history(100);
+        }
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            noctune_audio::trim_process_heap();
+        }
 
         let resolved_res = if let Some(pre) = matching_preload {
             Ok(pre)
@@ -1845,9 +1861,24 @@ impl PlayerCore {
                         return;
                     }
                     st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
-                    st.current_track = Some(track.clone());
+                    let hydrated_cur = st
+                        .queue
+                        .get(st.queue_index)
+                        .filter(|t| t.id == track.id && !t.is_placeholder())
+                        .cloned()
+                        .or_else(|| {
+                            st.current_track
+                                .as_ref()
+                                .filter(|t| t.id == track.id && !t.is_placeholder())
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| track.clone());
+                    let cur_dur = hydrated_cur.duration_secs();
+                    st.current_track = Some(hydrated_cur);
                     if req.duration_ms > 0 {
                         st.duration_secs = req.duration_ms as f64 / 1000.0;
+                    } else if cur_dur > 0.0 {
+                        st.duration_secs = cur_dur;
                     }
                     st.current_playback_origin =
                         infer_playback_origin(&track, &badge, uncensor_badge.as_deref());
@@ -2038,6 +2069,10 @@ impl PlayerCore {
     /// Background single-worker prefetcher caching the current track + next 2 tracks to disk
     /// (`stream_cache`) so driving through tunnels / dead zones plays seamlessly.
     pub(super) fn spawn_lookahead_prefetch(self: &Arc<Self>, current_is_network: bool) {
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            let _ = current_is_network;
+            return;
+        }
         let my_gen = self
             .prefetch_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -2367,6 +2402,10 @@ impl PlayerCore {
     }
 
     pub(super) async fn maybe_preload_next(self: &Arc<Self>) {
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            self.clear_preload_sync();
+            return;
+        }
         let next_track = {
             let st = self.state.read();
             if st.sleep_after_current {
@@ -2675,10 +2714,10 @@ impl PlayerCore {
         self.audio.send(AudioCommand::SetPlaying(false));
         self.state.write().is_playing = false;
         self.tick_wake.notify_one();
+        self.publish_connect_state();
+        self.broadcast_jam_state_if_host();
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_now();
-        self.broadcast_jam_state_if_host();
-        self.publish_connect_state();
         self.notify_connect_background_pause_check();
     }
 
@@ -2751,9 +2790,12 @@ impl PlayerCore {
         drop(st);
         self.sync_live_activity();
         self.tick_wake.notify_one();
-        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.publish_connect_state();
+        noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.notify_connect_background_pause_check();
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            noctune_audio::trim_process_heap();
+        }
     }
 
     pub async fn seek_secs(&self, secs: f64) {
@@ -2805,10 +2847,10 @@ impl PlayerCore {
         self.audio.send(AudioCommand::SeekSecs(clamped));
         self.state.write().position_secs = clamped;
         self.tick_wake.notify_one();
+        self.publish_connect_state();
+        self.broadcast_jam_state_if_host();
         noctune_os_media::mobile_bridge::notify_playback_service_if_alive();
         self.save_session_at(Some(clamped));
-        self.broadcast_jam_state_if_host();
-        self.publish_connect_state();
         self.os_media
             .emit_seeked((clamped * 1_000_000.0) as i64)
             .await;
@@ -3045,17 +3087,19 @@ impl PlayerCore {
             0.0
         };
         self.audio.send(AudioCommand::SetVolume(v));
-        let mut st = self.state.write();
-        st.volume = v;
-        if v > 0.0 && st.muted {
-            st.muted = false;
-            self.audio.send(AudioCommand::SetMuted(false));
-        }
-        st.settings.volume = v;
-        st.settings.muted = st.muted;
-        self.save_settings_if_persistent(&st.settings);
-        drop(st);
+        let settings_to_save = {
+            let mut st = self.state.write();
+            st.volume = v;
+            if v > 0.0 && st.muted {
+                st.muted = false;
+                self.audio.send(AudioCommand::SetMuted(false));
+            }
+            st.settings.volume = v;
+            st.settings.muted = st.muted;
+            st.settings.clone()
+        };
         self.publish_connect_state();
+        self.save_settings_async_if_persistent(settings_to_save);
     }
 
     pub fn toggle_mute(&self) {
@@ -3073,13 +3117,15 @@ impl PlayerCore {
     }
 
     pub(crate) fn set_muted_local(&self, muted: bool) {
-        let mut st = self.state.write();
-        st.muted = muted;
         self.audio.send(AudioCommand::SetMuted(muted));
-        st.settings.muted = muted;
-        self.save_settings_if_persistent(&st.settings);
-        drop(st);
+        let settings_to_save = {
+            let mut st = self.state.write();
+            st.muted = muted;
+            st.settings.muted = muted;
+            st.settings.clone()
+        };
         self.publish_connect_state();
+        self.save_settings_async_if_persistent(settings_to_save);
     }
 }
 

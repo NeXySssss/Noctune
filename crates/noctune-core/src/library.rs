@@ -297,7 +297,9 @@ impl PlayerCore {
         {
             return Ok(status);
         }
-        if let Some(av_url) = status.avatar_url() {
+        if !self.is_headless_speaker
+            && let Some(av_url) = status.avatar_url()
+        {
             self.request_cover(av_url);
         }
         {
@@ -308,23 +310,28 @@ impl PlayerCore {
         }
         self.emit(CoreNotification::AuthReady(status.clone()));
 
-        // Kick off landing, library & Ynison IN PARALLEL so Home renders in <300ms!
-        // Wave settings are fetched lazily when the user opens Wave / AI Playlist.
-        let me1 = self.clone();
-        self.rt_handle.spawn(async move {
-            me1.load_landing().await;
-        });
-        let me3 = self.clone();
-        self.rt_handle.spawn(async move {
-            me3.sync_library().await;
-            if me3.state.read().settings.ynison_enabled {
-                me3.refresh_ynison(false).await;
-            }
-        });
-        let me4 = self.clone();
-        self.rt_handle.spawn(async move {
-            me4.restore_playback_after_auth().await;
-        });
+        // Headless Connect speakers receive tracks/queues remotely — skip fetching desktop
+        // landing shelves, full library collections, Ynison, and desktop session restore so
+        // 238 MiB embedded targets stay well under RAM limits.
+        if !self.is_headless_speaker {
+            // Kick off landing, library & Ynison IN PARALLEL so Home renders in <300ms!
+            // Wave settings are fetched lazily when the user opens Wave / AI Playlist.
+            let me1 = self.clone();
+            self.rt_handle.spawn(async move {
+                me1.load_landing().await;
+            });
+            let me3 = self.clone();
+            self.rt_handle.spawn(async move {
+                me3.sync_library().await;
+                if me3.state.read().settings.ynison_enabled {
+                    me3.refresh_ynison(false).await;
+                }
+            });
+            let me4 = self.clone();
+            self.rt_handle.spawn(async move {
+                me4.restore_playback_after_auth().await;
+            });
+        }
 
         Ok(status)
     }
@@ -761,6 +768,24 @@ impl PlayerCore {
             }
         }
 
+        let canonical_links: HashMap<String, String> = if mode == noctune_cache::MusicProviderMode::Hybrid {
+            let mut vids: HashSet<String> = yt_likes_disk
+                .iter()
+                .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                .collect();
+            {
+                let st_r = self.state.read();
+                for t in st_r.liked_tracks.iter().filter(|t| t.is_youtube()) {
+                    if let Some(vid) = t.youtube_video_id() {
+                        vids.insert(vid.to_string());
+                    }
+                }
+            }
+            resolve_canonical_links_map(&self.cache, vids)
+        } else {
+            HashMap::new()
+        };
+
         let mut st = self.state.write();
         match mode {
             noctune_cache::MusicProviderMode::YoutubeOnly => {
@@ -869,52 +894,52 @@ impl PlayerCore {
                 }
             }
             noctune_cache::MusicProviderMode::Hybrid => {
-                let mut seen_t = HashSet::new();
-                let mut likes = Vec::new();
-                for t in ym_likes_disk
+                let ym_likes: Vec<Track> = ym_likes_disk
                     .into_iter()
                     .chain(st.liked_tracks.iter().filter(|t| !t.is_youtube()).cloned())
-                    .chain(yt_likes_disk)
+                    .collect();
+                let yt_likes: Vec<Track> = yt_likes_disk
+                    .into_iter()
                     .chain(st.liked_tracks.iter().filter(|t| t.is_youtube()).cloned())
-                {
-                    if seen_t.insert(t.id.clone()) {
-                        likes.push(t);
+                    .collect();
+                let mut unusable_ym_ids: HashSet<String> = st.unavailable_track_ids.clone();
+                for t in &ym_likes {
+                    if !t.is_youtube() && Self::is_track_blocked_in_state(&st, t) {
+                        unusable_ym_ids.insert(t.id.clone());
                     }
                 }
-                st.liked_ids = likes.iter().map(|t| t.id.clone()).collect();
+                let (likes, liked_ids) = dedupe_hybrid_liked_tracks(
+                    &canonical_links,
+                    ym_likes,
+                    yt_likes,
+                    &unusable_ym_ids,
+                );
+                st.liked_ids = liked_ids;
                 st.liked_tracks = likes;
 
-                let mut seen_a = HashSet::new();
-                let mut albums = Vec::new();
-                for a in st
+                let ym_albums: Vec<Album> = st
                     .liked_albums
                     .iter()
                     .filter(|a| !a.is_youtube())
                     .cloned()
-                    .chain(yt_albums_disk)
+                    .collect();
+                let yt_albums: Vec<Album> = yt_albums_disk
+                    .into_iter()
                     .chain(st.liked_albums.iter().filter(|a| a.is_youtube()).cloned())
-                {
-                    if seen_a.insert(a.id.clone()) {
-                        albums.push(a);
-                    }
-                }
-                st.liked_albums = albums;
+                    .collect();
+                st.liked_albums = dedupe_hybrid_liked_albums(ym_albums, yt_albums);
 
-                let mut seen_ar = HashSet::new();
-                let mut artists = Vec::new();
-                for a in st
+                let ym_artists: Vec<Artist> = st
                     .liked_artists
                     .iter()
                     .filter(|a| !a.is_youtube())
                     .cloned()
-                    .chain(yt_artists_disk)
+                    .collect();
+                let yt_artists: Vec<Artist> = yt_artists_disk
+                    .into_iter()
                     .chain(st.liked_artists.iter().filter(|a| a.is_youtube()).cloned())
-                {
-                    if seen_ar.insert(a.id.clone()) {
-                        artists.push(a);
-                    }
-                }
-                st.liked_artists = artists;
+                    .collect();
+                st.liked_artists = dedupe_hybrid_liked_artists(ym_artists, yt_artists);
 
                 let mut seen_p = HashSet::new();
                 let mut playlists = Vec::new();
@@ -945,6 +970,9 @@ impl PlayerCore {
     }
 
     pub async fn sync_library(self: &Arc<Self>) {
+        if self.is_headless_speaker {
+            return;
+        }
         let mode_gen = self
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire);
@@ -1008,29 +1036,85 @@ impl PlayerCore {
                         .collect();
                     let _ = self.cache.save_liked_tracks(lib.revision, &pure_ym);
                     *self.liked_revision.write() = lib.revision;
-                    let mut combined = pure_ym;
-                    if include_yt {
-                        for yt in yt_likes {
-                            if !combined.iter().any(|t| t.id == yt.id) {
-                                combined.push(yt);
+                    let canonical_links = if include_yt {
+                        let vids: HashSet<String> = yt_likes
+                            .iter()
+                            .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                            .collect();
+                        resolve_canonical_links_map(&self.cache, vids)
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut st = self.state.write();
+                    let (combined, merged_ids) = if include_yt {
+                        let mut unusable_ym_ids = st.unavailable_track_ids.clone();
+                        for t in &pure_ym {
+                            if Self::is_track_blocked_in_state(&st, t) {
+                                unusable_ym_ids.insert(t.id.clone());
                             }
                         }
-                    }
-                    let mut st = self.state.write();
-                    st.liked_ids = ids;
+                        dedupe_hybrid_liked_tracks(
+                            &canonical_links,
+                            pure_ym,
+                            yt_likes,
+                            &unusable_ym_ids,
+                        )
+                    } else {
+                        (pure_ym, ids.clone())
+                    };
+                    st.liked_ids = ids.union(&merged_ids).cloned().collect();
                     st.liked_tracks = combined;
                 }
             } else {
+                let canonical_links = if include_yt {
+                    let mut vids: HashSet<String> = yt_likes
+                        .iter()
+                        .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                        .collect();
+                    {
+                        let st_r = self.state.read();
+                        for t in st_r.liked_tracks.iter().filter(|t| t.is_youtube()) {
+                            if let Some(vid) = t.youtube_video_id() {
+                                vids.insert(vid.to_string());
+                            }
+                        }
+                    }
+                    resolve_canonical_links_map(&self.cache, vids)
+                } else {
+                    HashMap::new()
+                };
                 let mut st = self.state.write();
                 st.liked_ids = ids;
                 if !include_yt {
                     st.liked_tracks.retain(|t| !t.is_youtube());
                 } else {
-                    for yt in yt_likes {
-                        if !st.liked_tracks.iter().any(|t| t.id == yt.id) {
-                            st.liked_tracks.push(yt);
+                    let existing_ym: Vec<Track> = st
+                        .liked_tracks
+                        .iter()
+                        .filter(|t| !t.is_youtube())
+                        .cloned()
+                        .collect();
+                    let existing_yt: Vec<Track> = st
+                        .liked_tracks
+                        .iter()
+                        .filter(|t| t.is_youtube())
+                        .cloned()
+                        .chain(yt_likes)
+                        .collect();
+                    let mut unusable_ym_ids = st.unavailable_track_ids.clone();
+                    for t in &existing_ym {
+                        if Self::is_track_blocked_in_state(&st, t) {
+                            unusable_ym_ids.insert(t.id.clone());
                         }
                     }
+                    let (combined, merged_ids) = dedupe_hybrid_liked_tracks(
+                        &canonical_links,
+                        existing_ym,
+                        existing_yt,
+                        &unusable_ym_ids,
+                    );
+                    st.liked_ids.extend(merged_ids);
+                    st.liked_tracks = combined;
                 }
             }
         }
@@ -1109,7 +1193,7 @@ impl PlayerCore {
         }
 
         // 4. Liked albums & artists (merge isolated YT entries ONLY when mode uses YouTube)
-        if let Ok(mut albums) = cli.get_liked_albums().await {
+        if let Ok(albums) = cli.get_liked_albums().await {
             if self
                 .provider_mode_gen
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1117,16 +1201,14 @@ impl PlayerCore {
             {
                 return;
             }
-            if include_yt {
-                for ya in self.cache.load_yt_liked_albums() {
-                    if !albums.iter().any(|a| a.id == ya.id) {
-                        albums.push(ya);
-                    }
-                }
-            }
-            self.state.write().liked_albums = albums;
+            let merged_albums = if include_yt {
+                dedupe_hybrid_liked_albums(albums, self.cache.load_yt_liked_albums())
+            } else {
+                albums
+            };
+            self.state.write().liked_albums = merged_albums;
         }
-        if let Ok(mut artists) = cli.get_liked_artists().await {
+        if let Ok(artists) = cli.get_liked_artists().await {
             if self
                 .provider_mode_gen
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1134,14 +1216,12 @@ impl PlayerCore {
             {
                 return;
             }
-            if include_yt {
-                for ya in self.cache.load_yt_liked_artists() {
-                    if !artists.iter().any(|a| a.id == ya.id) {
-                        artists.push(ya);
-                    }
-                }
-            }
-            self.state.write().liked_artists = artists;
+            let merged_artists = if include_yt {
+                dedupe_hybrid_liked_artists(artists, self.cache.load_yt_liked_artists())
+            } else {
+                artists
+            };
+            self.state.write().liked_artists = merged_artists;
         }
 
         if self
@@ -1280,6 +1360,9 @@ impl PlayerCore {
     }
 
     pub async fn load_landing(self: &Arc<Self>) {
+        if self.is_headless_speaker {
+            return;
+        }
         let mode_gen = self
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire);
@@ -3379,6 +3462,18 @@ impl PlayerCore {
 
     pub(crate) async fn toggle_like_track_local(self: &Arc<Self>, track: Track) {
         if track.is_youtube() {
+            // Resolve canonical link outside the global state write lock.
+            let pre_link = track
+                .youtube_video_id()
+                .and_then(|vid| {
+                    self.cache
+                        .get_canonical_link_for_yt(vid)
+                        .map(|link| (vid.to_string(), link.ym_track_id))
+                });
+            let mut canonical_links = HashMap::new();
+            if let Some((vid, ym_id)) = pre_link {
+                canonical_links.insert(vid, ym_id);
+            }
             let already = {
                 let mut st = self.state.write();
                 let already = st.liked_ids.contains(&track.id);
@@ -3388,7 +3483,18 @@ impl PlayerCore {
                 } else {
                     st.liked_ids.insert(track.id.clone());
                     st.disliked_ids.remove(&track.id);
-                    if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                    let ym_twin_idx = st.liked_tracks.iter().position(|t| {
+                        !t.is_youtube()
+                            && is_canonical_ym_yt_pair_cached(&canonical_links, t, &track)
+                    });
+                    if let Some(idx) = ym_twin_idx {
+                        let ym_usable = is_ym_track_playable(&st.liked_tracks[idx], &st.unavailable_track_ids)
+                            && !Self::is_track_blocked_in_state(&st, &st.liked_tracks[idx]);
+                        if !ym_usable {
+                            // Prefer playable YT twin when YM track is unavailable/blocked.
+                            st.liked_tracks[idx] = track.clone();
+                        }
+                    } else if !st.liked_tracks.iter().any(|t| t.id == track.id) {
                         st.liked_tracks.insert(0, track.clone());
                     }
                 }
@@ -3433,6 +3539,20 @@ impl PlayerCore {
         };
         match res {
             Ok(()) => {
+                let mut removed_yt_twin_vids: Vec<String> = Vec::new();
+                // Pre-resolve canonical links for all in-memory YT liked tracks outside the write lock.
+                let canonical_links = if !already {
+                    let vids: HashSet<String> = self
+                        .state
+                        .read()
+                        .liked_tracks
+                        .iter()
+                        .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                        .collect();
+                    resolve_canonical_links_map(&self.cache, vids)
+                } else {
+                    HashMap::new()
+                };
                 {
                     let mut st = self.state.write();
                     if already {
@@ -3441,9 +3561,60 @@ impl PlayerCore {
                     } else {
                         st.liked_ids.insert(track.id.clone());
                         st.disliked_ids.remove(&track.id);
-                        if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        let ym_usable = is_ym_track_playable(&track, &st.unavailable_track_ids)
+                            && !Self::is_track_blocked_in_state(&st, &track);
+                        let has_yt_twin = st.liked_tracks.iter().any(|t| {
+                            t.is_youtube()
+                                && is_canonical_ym_yt_pair_cached(&canonical_links, &track, t)
+                        });
+                        if ym_usable {
+                            // Drop any canonically duplicate YT twin from the displayed list so
+                            // Hybrid "Мне нравится" shows only the playable YM entry.
+                            st.liked_tracks.retain(|t| {
+                                !t.is_youtube()
+                                    || !is_canonical_ym_yt_pair_cached(&canonical_links, &track, t)
+                            });
+                            if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                                st.liked_tracks.insert(0, track.clone());
+                            }
+                        } else if !has_yt_twin && !st.liked_tracks.iter().any(|t| t.id == track.id) {
                             st.liked_tracks.insert(0, track.clone());
                         }
+                    }
+                }
+                if already && self.provider_mode().uses_youtube() {
+                    // Also remove canonically paired YT twin from YT likes so unliking the YM
+                    // track does not resurrect a hidden `[YT]` duplicate on the next sync.
+                    let mut yt_likes = self.load_yt_liked_tracks_with_migration();
+                    let mut removed_ids: Vec<String> = Vec::new();
+                    yt_likes.retain(|yt| {
+                        if is_canonical_ym_yt_pair(&self.cache, &track, yt) {
+                            removed_ids.push(yt.id.clone());
+                            if let Some(vid) = yt.youtube_video_id() {
+                                removed_yt_twin_vids.push(vid.to_string());
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !removed_ids.is_empty() {
+                        let _ = self.cache.save_yt_liked_tracks(&yt_likes);
+                        let mut st = self.state.write();
+                        for rid in &removed_ids {
+                            st.liked_ids.remove(rid);
+                        }
+                        st.liked_tracks.retain(|t| !removed_ids.contains(&t.id));
+                    }
+                    if self.is_yt_authenticated() && !removed_yt_twin_vids.is_empty() {
+                        let yt_client = self.yt.client_arc().clone();
+                        self.rt_handle.spawn(async move {
+                            for vid in removed_yt_twin_vids {
+                                let _ = yt_client
+                                    .set_like_status(&vid, noctune_ytmusic::YtLikeStatus::Indifferent)
+                                    .await;
+                            }
+                        });
                     }
                 }
                 self.send_rotor_feedback(if already { "unlike" } else { "like" }, &track.id, None);
@@ -3459,13 +3630,21 @@ impl PlayerCore {
 
     pub async fn toggle_like_artist(self: &Arc<Self>, artist: noctune_api::Artist) {
         if artist.is_youtube() {
+            let norm_name = noctune_cache::canonical_artist_key(&artist.name);
             let already = {
                 let mut st = self.state.write();
                 let already = st.liked_artists.iter().any(|a| a.id == artist.id);
                 if already {
                     st.liked_artists.retain(|a| a.id != artist.id);
-                } else if !st.liked_artists.iter().any(|a| a.id == artist.id) {
-                    st.liked_artists.insert(0, artist.clone());
+                } else {
+                    let has_ym_twin = !norm_name.is_empty()
+                        && st.liked_artists.iter().any(|a| {
+                            !a.is_youtube()
+                                && noctune_cache::canonical_artist_key(&a.name) == norm_name
+                        });
+                    if !has_ym_twin && !st.liked_artists.iter().any(|a| a.id == artist.id) {
+                        st.liked_artists.insert(0, artist.clone());
+                    }
                 }
                 already
             };
@@ -3509,11 +3688,20 @@ impl PlayerCore {
         match res {
             Ok(()) => {
                 {
+                    let norm_name = noctune_cache::canonical_artist_key(&artist.name);
                     let mut st = self.state.write();
                     if already {
                         st.liked_artists.retain(|a| a.id != artist.id);
-                    } else if !st.liked_artists.iter().any(|a| a.id == artist.id) {
-                        st.liked_artists.insert(0, artist.clone());
+                    } else {
+                        if !norm_name.is_empty() {
+                            st.liked_artists.retain(|a| {
+                                !a.is_youtube()
+                                    || noctune_cache::canonical_artist_key(&a.name) != norm_name
+                            });
+                        }
+                        if !st.liked_artists.iter().any(|a| a.id == artist.id) {
+                            st.liked_artists.insert(0, artist.clone());
+                        }
                     }
                 }
                 self.emit(CoreNotification::LibraryUpdated);
@@ -3529,17 +3717,29 @@ impl PlayerCore {
 
     pub async fn toggle_like_album(self: &Arc<Self>, album: noctune_api::Album) {
         if album.is_youtube() {
+            let key = album_dedupe_key(&album);
             let already = {
                 let mut st = self.state.write();
                 let already = st.liked_albums.iter().any(|a| a.id == album.id);
                 if already {
                     st.liked_albums.retain(|a| a.id != album.id);
-                    let key = format!("alb:{}", album.id);
-                    st.settings.pinned_items.retain(|k| k != &key);
-                    st.settings.remove_item_from_folders(&key);
+                    let key_pin = format!("alb:{}", album.id);
+                    st.settings.pinned_items.retain(|k| k != &key_pin);
+                    st.settings.remove_item_from_folders(&key_pin);
                     self.save_settings_if_persistent(&st.settings);
-                } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
-                    st.liked_albums.insert(0, album.clone());
+                } else {
+                    let ym_twin_idx = key.as_ref().and_then(|k| {
+                        st.liked_albums
+                            .iter()
+                            .position(|a| !a.is_youtube() && album_dedupe_key(a).as_ref() == Some(k))
+                    });
+                    if let Some(idx) = ym_twin_idx {
+                        if st.liked_albums[idx].available == Some(false) {
+                            st.liked_albums[idx] = album.clone();
+                        }
+                    } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                        st.liked_albums.insert(0, album.clone());
+                    }
                 }
                 already
             };
@@ -3583,15 +3783,33 @@ impl PlayerCore {
         match res {
             Ok(()) => {
                 {
+                    let key = album_dedupe_key(&album);
                     let mut st = self.state.write();
                     if already {
                         st.liked_albums.retain(|a| a.id != album.id);
-                        let key = format!("alb:{}", album.id);
-                        st.settings.pinned_items.retain(|k| k != &key);
-                        st.settings.remove_item_from_folders(&key);
+                        let key_pin = format!("alb:{}", album.id);
+                        st.settings.pinned_items.retain(|k| k != &key_pin);
+                        st.settings.remove_item_from_folders(&key_pin);
                         let _ = st.settings.save();
-                    } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
-                        st.liked_albums.insert(0, album.clone());
+                    } else {
+                        let ym_usable = album.available != Some(false);
+                        let has_yt_twin = key.as_ref().is_some_and(|k| {
+                            st.liked_albums.iter().any(|a| {
+                                a.is_youtube() && album_dedupe_key(a).as_ref() == Some(k)
+                            })
+                        });
+                        if ym_usable {
+                            if let Some(ref k) = key {
+                                st.liked_albums.retain(|a| {
+                                    !a.is_youtube() || album_dedupe_key(a).as_ref() != Some(k)
+                                });
+                            }
+                            if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                                st.liked_albums.insert(0, album.clone());
+                            }
+                        } else if !has_yt_twin && !st.liked_albums.iter().any(|a| a.id == album.id) {
+                            st.liked_albums.insert(0, album.clone());
+                        }
                     }
                 }
                 self.emit(CoreNotification::LibraryUpdated);
@@ -3990,13 +4208,61 @@ impl PlayerCore {
                 let _ = cli.like_track(&track.id).await;
             }
         }
+        let canonical_links = if restore_like {
+            let mut vids: HashSet<String> = HashSet::new();
+            if track.is_youtube() {
+                if let Some(vid) = track.youtube_video_id() {
+                    vids.insert(vid.to_string());
+                }
+            } else {
+                let st_r = self.state.read();
+                for t in st_r.liked_tracks.iter().filter(|t| t.is_youtube()) {
+                    if let Some(vid) = t.youtube_video_id() {
+                        vids.insert(vid.to_string());
+                    }
+                }
+            }
+            resolve_canonical_links_map(&self.cache, vids)
+        } else {
+            HashMap::new()
+        };
         {
             let mut st = self.state.write();
             st.disliked_ids.remove(&track.id);
             if restore_like {
                 st.liked_ids.insert(track.id.clone());
-                if !st.liked_tracks.iter().any(|t| t.id == track.id) {
-                    st.liked_tracks.insert(0, track.clone());
+                if track.is_youtube() {
+                    let ym_twin_idx = st.liked_tracks.iter().position(|t| {
+                        !t.is_youtube()
+                            && is_canonical_ym_yt_pair_cached(&canonical_links, t, &track)
+                    });
+                    if let Some(idx) = ym_twin_idx {
+                        let ym_usable = is_ym_track_playable(&st.liked_tracks[idx], &st.unavailable_track_ids)
+                            && !Self::is_track_blocked_in_state(&st, &st.liked_tracks[idx]);
+                        if !ym_usable {
+                            st.liked_tracks[idx] = track.clone();
+                        }
+                    } else if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        st.liked_tracks.insert(0, track.clone());
+                    }
+                } else {
+                    let ym_usable = is_ym_track_playable(&track, &st.unavailable_track_ids)
+                        && !Self::is_track_blocked_in_state(&st, &track);
+                    let has_yt_twin = st.liked_tracks.iter().any(|t| {
+                        t.is_youtube()
+                            && is_canonical_ym_yt_pair_cached(&canonical_links, &track, t)
+                    });
+                    if ym_usable {
+                        st.liked_tracks.retain(|t| {
+                            !t.is_youtube()
+                                || !is_canonical_ym_yt_pair_cached(&canonical_links, &track, t)
+                        });
+                        if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                            st.liked_tracks.insert(0, track.clone());
+                        }
+                    } else if !has_yt_twin && !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        st.liked_tracks.insert(0, track.clone());
+                    }
                 }
             }
         }
@@ -4273,6 +4539,9 @@ impl PlayerCore {
     }
 
     pub fn request_cover(self: &Arc<Self>, url: String) {
+        if self.is_headless_speaker {
+            return;
+        }
         if let Some(p) = self.cover_map.read().get(&url).cloned() {
             self.emit(CoreNotification::CoverReady { url, path: p });
             return;
@@ -4689,6 +4958,349 @@ fn yt_search_to_ym_response(query: &str, yt: &noctune_ytmusic::YtSearchResults) 
         },
         podcasts: None,
     }
+}
+
+/// Pre-resolve `yt_video_id -> ym_track_id` canonical links outside any global state lock.
+fn resolve_canonical_links_map(
+    cache: &noctune_cache::CacheStore,
+    yt_video_ids: HashSet<String>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(yt_video_ids.len());
+    for vid in yt_video_ids {
+        if let Some(link) = cache.get_canonical_link_for_yt(&vid) {
+            out.insert(vid, link.ym_track_id);
+        }
+    }
+    out
+}
+
+/// Lock-free canonical pair check using a pre-resolved `yt_video_id -> ym_track_id` map.
+fn is_canonical_ym_yt_pair_cached(
+    canonical_links: &HashMap<String, String>,
+    ym: &Track,
+    yt: &Track,
+) -> bool {
+    if ym.is_youtube() || !yt.is_youtube() {
+        return false;
+    }
+    if let Some(vid) = yt.youtube_video_id()
+        && canonical_links.get(vid).map(String::as_str) == Some(ym.id.as_str())
+    {
+        return true;
+    }
+    noctune_cache::is_canonical_track_match(
+        &ym.artist_names(),
+        &ym.display_title(),
+        ym.duration_ms,
+        None,
+        &yt.artist_names(),
+        &yt.display_title(),
+        yt.duration_ms,
+        None,
+    )
+}
+
+/// Returns `true` when `ym` (a Yandex Music track) and `yt` (a YouTube Music track)
+/// refer to the same canonical song — either via a stored `canonical_track_links` entry
+/// or via `noctune_cache::is_canonical_track_match` (artist + title + duration within 3s).
+fn is_canonical_ym_yt_pair(
+    cache: &noctune_cache::CacheStore,
+    ym: &Track,
+    yt: &Track,
+) -> bool {
+    if ym.is_youtube() || !yt.is_youtube() {
+        return false;
+    }
+    if let Some(vid) = yt.youtube_video_id()
+        && let Some(link) = cache.get_canonical_link_for_yt(vid)
+        && link.ym_track_id == ym.id
+    {
+        return true;
+    }
+    noctune_cache::is_canonical_track_match(
+        &ym.artist_names(),
+        &ym.display_title(),
+        ym.duration_ms,
+        None,
+        &yt.artist_names(),
+        &yt.display_title(),
+        yt.duration_ms,
+        None,
+    )
+}
+
+/// Returns `true` when a Yandex Music track is playable (available, no error, and not marked
+/// unavailable or blocked).
+fn is_ym_track_playable(t: &Track, unavailable_ids: &HashSet<String>) -> bool {
+    t.available && t.error.is_none() && !unavailable_ids.contains(&t.id)
+}
+
+/// Collect candidate lookup keys for a track's artist(s) using `canonical_artist_key`
+/// so YouTube suffixes (`- Topic`, `VEVO`, `Official`, etc.) and multi-artist credits match.
+fn track_artist_keys(t: &Track) -> Vec<String> {
+    let mut keys = Vec::new();
+    let full = noctune_cache::canonical_artist_key(&t.artist_names());
+    if !full.is_empty() {
+        keys.push(full);
+    }
+    for ar in &t.artists {
+        let k = noctune_cache::canonical_artist_key(&ar.name);
+        if !k.is_empty() && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Collect title lookup keys including dash-split fragments (e.g. `"Artist - Song"`).
+fn track_title_keys(t: &Track) -> Vec<String> {
+    let mut keys = Vec::new();
+    for raw in [t.title.as_str(), t.display_title().as_str()] {
+        let norm = noctune_cache::normalize_match_text(raw);
+        if !norm.is_empty() && !keys.contains(&norm) {
+            keys.push(norm);
+        }
+        for sep in [" - ", " — ", " – "] {
+            if let Some((left, right)) = raw.split_once(sep) {
+                for part in [left, right] {
+                    let pn = noctune_cache::normalize_match_text(part);
+                    if !pn.is_empty() && !keys.contains(&pn) {
+                        keys.push(pn);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Merge Yandex Music and YouTube Music liked tracks for `MusicProviderMode::Hybrid`,
+/// keeping every intact YM track first and suppressing YT twins that canonically match it
+/// (so "Мне нравится" never shows both `"во снах"` and `"во снах [YT]"`). When a matching
+/// YM track is unavailable or blocked, the YT twin replaces it in place so the song remains
+/// playable in the list.
+///
+/// Pure in-memory operation (zero SQLite calls) — pass pre-resolved `canonical_links` map.
+/// Returns `(deduplicated_display_tracks, all_liked_ids)` where `all_liked_ids` still
+/// contains every liked YM & YT track ID so hearts stay accurate across both providers.
+fn dedupe_hybrid_liked_tracks(
+    canonical_links: &HashMap<String, String>,
+    ym_tracks: Vec<Track>,
+    yt_tracks: Vec<Track>,
+    unavailable_ym_ids: &HashSet<String>,
+) -> (Vec<Track>, HashSet<String>) {
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(ym_tracks.len() + yt_tracks.len());
+    let mut liked_ids: HashSet<String> = HashSet::with_capacity(ym_tracks.len() + yt_tracks.len());
+    let mut combined: Vec<Track> = Vec::with_capacity(ym_tracks.len() + yt_tracks.len());
+
+    // Fast O(1) indexes over YM tracks for linear-time canonical matching even on huge libraries.
+    let mut ym_id_to_idx: HashMap<String, usize> = HashMap::with_capacity(ym_tracks.len());
+    let mut ym_by_title: HashMap<String, Vec<usize>> = HashMap::with_capacity(ym_tracks.len());
+    let mut ym_by_artist: HashMap<String, Vec<usize>> = HashMap::with_capacity(ym_tracks.len());
+
+    for t in ym_tracks {
+        if t.is_youtube() || !seen_ids.insert(t.id.clone()) {
+            continue;
+        }
+        liked_ids.insert(t.id.clone());
+        let idx = combined.len();
+        ym_id_to_idx.insert(t.id.clone(), idx);
+        for key in track_title_keys(&t) {
+            ym_by_title.entry(key).or_default().push(idx);
+        }
+        for key in track_artist_keys(&t) {
+            ym_by_artist.entry(key).or_default().push(idx);
+        }
+        combined.push(t);
+    }
+
+    for yt in yt_tracks {
+        if !yt.is_youtube() || !seen_ids.insert(yt.id.clone()) {
+            continue;
+        }
+        liked_ids.insert(yt.id.clone());
+
+        // 1. Stored canonical link hit in O(1) (no SQLite call under lock).
+        let mut matched_idx: Option<usize> = yt
+            .youtube_video_id()
+            .and_then(|vid| canonical_links.get(vid))
+            .and_then(|ym_id| ym_id_to_idx.get(ym_id).copied());
+
+        // 2. Canonical artist + title + duration match against indexed YM candidates.
+        if matched_idx.is_none() {
+            let yt_artist = yt.artist_names();
+            let yt_title = yt.display_title();
+            let yt_dur = yt.duration_ms;
+            let title_keys = track_title_keys(&yt);
+            let mut artist_keys = track_artist_keys(&yt);
+            // Also probe artist keys extracted from `"Artist - Title"` YT titles.
+            for sep in [" - ", " — ", " – "] {
+                if let Some((left, right)) = yt.title.split_once(sep) {
+                    for part in [left, right] {
+                        let ak = noctune_cache::canonical_artist_key(part);
+                        if !ak.is_empty() && !artist_keys.contains(&ak) {
+                            artist_keys.push(ak);
+                        }
+                    }
+                }
+            }
+
+            let mut candidate_indices: Vec<usize> = Vec::new();
+            for tk in &title_keys {
+                if let Some(cands) = ym_by_title.get(tk) {
+                    for &idx in cands {
+                        if !candidate_indices.contains(&idx) {
+                            candidate_indices.push(idx);
+                        }
+                    }
+                }
+            }
+            for ak in &artist_keys {
+                if let Some(cands) = ym_by_artist.get(ak) {
+                    for &idx in cands {
+                        if !candidate_indices.contains(&idx) {
+                            candidate_indices.push(idx);
+                        }
+                    }
+                }
+            }
+
+            for &idx in &candidate_indices {
+                let existing = &combined[idx];
+                if !existing.is_youtube()
+                    && noctune_cache::is_canonical_track_match(
+                        &existing.artist_names(),
+                        &existing.display_title(),
+                        existing.duration_ms,
+                        None,
+                        &yt_artist,
+                        &yt_title,
+                        yt_dur,
+                        None,
+                    )
+                {
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+            // If an earlier YT twin already replaced an unavailable YM track at `idx`,
+            // check matching against that YT slot so a second YT duplicate is also collapsed.
+            if matched_idx.is_none() {
+                for &idx in &candidate_indices {
+                    let existing = &combined[idx];
+                    if existing.is_youtube()
+                        && noctune_cache::is_canonical_track_match(
+                            &existing.artist_names(),
+                            &existing.display_title(),
+                            existing.duration_ms,
+                            None,
+                            &yt_artist,
+                            &yt_title,
+                            yt_dur,
+                            None,
+                        )
+                    {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = matched_idx {
+            let slot = &combined[idx];
+            if !slot.is_youtube() && !is_ym_track_playable(slot, unavailable_ym_ids) {
+                // YM twin is unavailable or blocked — prefer the playable YT track in place.
+                combined[idx] = yt;
+            }
+        } else {
+            combined.push(yt);
+        }
+    }
+
+    (combined, liked_ids)
+}
+
+fn album_dedupe_key(a: &Album) -> Option<(String, String)> {
+    let norm_title = noctune_cache::normalize_match_text(&a.title);
+    if norm_title.is_empty() {
+        return None;
+    }
+    let norm_artist = a
+        .artists
+        .first()
+        .map(|ar| noctune_cache::canonical_artist_key(&ar.name))
+        .unwrap_or_default();
+    Some((norm_title, norm_artist))
+}
+
+/// Merge Yandex Music and YouTube Music liked albums for `MusicProviderMode::Hybrid`,
+/// preferring intact YM albums and falling back to YT when the YM album is marked unavailable.
+fn dedupe_hybrid_liked_albums(ym_albums: Vec<Album>, yt_albums: Vec<Album>) -> Vec<Album> {
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(ym_albums.len() + yt_albums.len());
+    let mut by_key: HashMap<(String, String), usize> = HashMap::with_capacity(ym_albums.len());
+    let mut combined: Vec<Album> = Vec::with_capacity(ym_albums.len() + yt_albums.len());
+
+    for a in ym_albums {
+        if a.is_youtube() || !seen_ids.insert(a.id.clone()) {
+            continue;
+        }
+        let idx = combined.len();
+        if let Some(key) = album_dedupe_key(&a) {
+            by_key.entry(key).or_insert(idx);
+        }
+        combined.push(a);
+    }
+
+    for ya in yt_albums {
+        if !ya.is_youtube() || !seen_ids.insert(ya.id.clone()) {
+            continue;
+        }
+        if let Some(key) = album_dedupe_key(&ya)
+            && let Some(&idx) = by_key.get(&key)
+        {
+            if !combined[idx].is_youtube() && combined[idx].available == Some(false) {
+                combined[idx] = ya;
+            }
+            continue;
+        }
+        combined.push(ya);
+    }
+
+    combined
+}
+
+/// Merge Yandex Music and YouTube Music liked artists for `MusicProviderMode::Hybrid`,
+/// deduplicating canonical twins by `canonical_artist_key` (strips `- Topic`, `VEVO`, etc.)
+/// while preferring YM entries.
+fn dedupe_hybrid_liked_artists(ym_artists: Vec<Artist>, yt_artists: Vec<Artist>) -> Vec<Artist> {
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(ym_artists.len() + yt_artists.len());
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(ym_artists.len());
+    let mut combined: Vec<Artist> = Vec::with_capacity(ym_artists.len() + yt_artists.len());
+
+    for a in ym_artists {
+        if a.is_youtube() || !seen_ids.insert(a.id.clone()) {
+            continue;
+        }
+        let norm = noctune_cache::canonical_artist_key(&a.name);
+        if !norm.is_empty() {
+            seen_names.insert(norm);
+        }
+        combined.push(a);
+    }
+
+    for ya in yt_artists {
+        if !ya.is_youtube() || !seen_ids.insert(ya.id.clone()) {
+            continue;
+        }
+        let norm = noctune_cache::canonical_artist_key(&ya.name);
+        if !norm.is_empty() && seen_names.contains(&norm) {
+            continue;
+        }
+        combined.push(ya);
+    }
+
+    combined
 }
 
 #[cfg(test)]
@@ -6250,6 +6862,401 @@ mod tests {
             );
             assert!(!core.is_youtube_only());
             assert!(!core.is_youtube_enabled());
+        }
+
+        core.shutdown_gracefully().await;
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[test]
+    fn dedupe_hybrid_liked_tracks_collapses_canonical_ym_and_yt_twins() {
+        let links = HashMap::new();
+        let ym_vo_snah = Track {
+            id: "123456".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "99".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_vo_snah = Track {
+            id: "yt:voSnahVid01".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 121_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_exclusive = Track {
+            id: "yt:onlyOnYt99".into(),
+            title: "Уникальный трек с YouTube".into(),
+            artists: vec![Artist {
+                id: "yt:UCindie".into(),
+                name: "Инди Артист".into(),
+                ..Default::default()
+            }],
+            duration_ms: 185_000,
+            available: true,
+            ..Default::default()
+        };
+
+        let unusable = HashSet::new();
+        let (merged, liked_ids) = dedupe_hybrid_liked_tracks(
+            &links,
+            vec![ym_vo_snah.clone()],
+            vec![yt_vo_snah.clone(), yt_exclusive.clone()],
+            &unusable,
+        );
+
+        // Only the intact YM version of "во снах" + the YT-only exclusive should appear in the list.
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "123456");
+        assert_eq!(merged[1].id, "yt:onlyOnYt99");
+        // All three IDs remain in liked_ids so heart states stay accurate.
+        assert!(liked_ids.contains("123456"));
+        assert!(liked_ids.contains("yt:voSnahVid01"));
+        assert!(liked_ids.contains("yt:onlyOnYt99"));
+    }
+
+    #[test]
+    fn dedupe_hybrid_liked_tracks_handles_topic_suffix_and_dash_title() {
+        let links = HashMap::new();
+        let ym = Track {
+            id: "123456".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "99".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_topic_dash = Track {
+            id: "yt:voSnahTopic".into(),
+            title: "тринадцать карат - во снах".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат - Topic".into(),
+                ..Default::default()
+            }],
+            duration_ms: 121_000,
+            available: true,
+            ..Default::default()
+        };
+        let (merged, liked_ids) = dedupe_hybrid_liked_tracks(
+            &links,
+            vec![ym],
+            vec![yt_topic_dash],
+            &HashSet::new(),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "123456");
+        assert!(liked_ids.contains("123456"));
+        assert!(liked_ids.contains("yt:voSnahTopic"));
+    }
+
+    #[test]
+    fn dedupe_hybrid_liked_tracks_prefers_yt_when_ym_is_unavailable_or_blocked() {
+        let links = HashMap::new();
+        let ym_unavail = Track {
+            id: "111".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "99".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_000,
+            available: false,
+            ..Default::default()
+        };
+        let yt_vo_snah = Track {
+            id: "yt:voSnahPlay".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 121_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_vo_snah_dup = Track {
+            id: "yt:voSnahDup2".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_500,
+            available: true,
+            ..Default::default()
+        };
+
+        let (merged, liked_ids) = dedupe_hybrid_liked_tracks(
+            &links,
+            vec![ym_unavail],
+            vec![yt_vo_snah, yt_vo_snah_dup],
+            &HashSet::new(),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "yt:voSnahPlay");
+        assert!(liked_ids.contains("111"));
+        assert!(liked_ids.contains("yt:voSnahPlay"));
+        assert!(liked_ids.contains("yt:voSnahDup2"));
+
+        // Also prefer YT when YM track has `available: true` but is in `unavailable_ym_ids` (e.g. blocked).
+        let ym_blocked = Track {
+            id: "222".into(),
+            title: "Трек".into(),
+            artists: vec![Artist {
+                id: "7".into(),
+                name: "Артист".into(),
+                ..Default::default()
+            }],
+            duration_ms: 180_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_twin = Track {
+            id: "yt:twin222".into(),
+            title: "Трек".into(),
+            artists: vec![Artist {
+                id: "yt:UC7".into(),
+                name: "Артист".into(),
+                ..Default::default()
+            }],
+            duration_ms: 181_000,
+            available: true,
+            ..Default::default()
+        };
+        let mut blocked = HashSet::new();
+        blocked.insert("222".to_string());
+        let (merged2, ids2) =
+            dedupe_hybrid_liked_tracks(&links, vec![ym_blocked], vec![yt_twin], &blocked);
+        assert_eq!(merged2.len(), 1);
+        assert_eq!(merged2[0].id, "yt:twin222");
+        assert!(ids2.contains("222") && ids2.contains("yt:twin222"));
+    }
+
+    #[test]
+    fn dedupe_hybrid_liked_tracks_keeps_distinct_duration_remix() {
+        let links = HashMap::new();
+        let ym_orig = Track {
+            id: "555".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "99".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_slowed = Track {
+            id: "yt:slowedVer".into(),
+            title: "во снах (slowed + reverb)".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 152_000,
+            available: true,
+            ..Default::default()
+        };
+
+        let (merged, _) = dedupe_hybrid_liked_tracks(
+            &links,
+            vec![ym_orig],
+            vec![yt_slowed],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            merged.len(),
+            2,
+            "Distinct remix with >3s duration difference must not be hidden"
+        );
+    }
+
+    #[test]
+    fn dedupe_hybrid_liked_albums_and_artists_collapse_twins_and_keep_distinct() {
+        let ym_alb = Album {
+            id: "100".into(),
+            title: "13 причин почему".into(),
+            artists: vec![Artist {
+                id: "1".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            available: Some(true),
+            ..Default::default()
+        };
+        let yt_alb_dup = Album {
+            id: "yt:MPREb_dup".into(),
+            title: "13 причин почему".into(),
+            artists: vec![Artist {
+                id: "yt:UC1".into(),
+                name: "тринадцать карат - Topic".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let yt_alb_other_artist = Album {
+            id: "yt:MPREb_other".into(),
+            title: "13 причин почему".into(),
+            artists: vec![Artist {
+                id: "yt:UC2".into(),
+                name: "Другой Артист".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ym_alb_dead = Album {
+            id: "101".into(),
+            title: "Удалённый".into(),
+            artists: vec![Artist {
+                id: "1".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            available: Some(false),
+            ..Default::default()
+        };
+        let yt_alb_dead_twin = Album {
+            id: "yt:MPREb_live".into(),
+            title: "Удалённый".into(),
+            artists: vec![Artist {
+                id: "yt:UC1".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let albums = dedupe_hybrid_liked_albums(
+            vec![ym_alb, ym_alb_dead],
+            vec![yt_alb_dup, yt_alb_other_artist, yt_alb_dead_twin],
+        );
+        assert_eq!(albums.len(), 3);
+        assert_eq!(albums[0].id, "100");
+        assert_eq!(albums[1].id, "yt:MPREb_live");
+        assert_eq!(albums[2].id, "yt:MPREb_other");
+
+        let artists = dedupe_hybrid_liked_artists(
+            vec![Artist {
+                id: "1".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            vec![
+                Artist {
+                    id: "yt:UC1".into(),
+                    name: "Тринадцать Карат - Topic".into(),
+                    ..Default::default()
+                },
+                Artist {
+                    id: "yt:UC9".into(),
+                    name: "Only YT Artist".into(),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert_eq!(artists.len(), 2);
+        assert_eq!(artists[0].id, "1");
+        assert_eq!(artists[1].id, "yt:UC9");
+    }
+
+    #[tokio::test]
+    async fn hybrid_mode_dedups_and_preserves_yt_liked_tracks_on_disk_across_switches() {
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-hybrid-dedupe-switch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            isolated_dir: Some(iso.clone()),
+            headless_audio: true,
+            enable_tray: false,
+            bus_suffix: Some("noctune_hybrid_dedupe_test".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let ym_vo_snah = Track {
+            id: "123456".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "99".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 120_000,
+            available: true,
+            ..Default::default()
+        };
+        let yt_vo_snah = Track {
+            id: "yt:voSnahSwitch".into(),
+            title: "во снах".into(),
+            artists: vec![Artist {
+                id: "yt:UC13karat".into(),
+                name: "тринадцать карат".into(),
+                ..Default::default()
+            }],
+            duration_ms: 121_000,
+            available: true,
+            ..Default::default()
+        };
+        core.cache
+            .save_liked_tracks(10, std::slice::from_ref(&ym_vo_snah))
+            .unwrap();
+        core.cache
+            .save_yt_liked_tracks(std::slice::from_ref(&yt_vo_snah))
+            .unwrap();
+
+        core.set_provider_mode(noctune_cache::MusicProviderMode::Hybrid)
+            .await;
+        {
+            let st = core.state.read();
+            assert_eq!(st.liked_tracks.len(), 1);
+            assert_eq!(st.liked_tracks[0].id, "123456");
+            assert!(st.liked_ids.contains("123456"));
+            assert!(st.liked_ids.contains("yt:voSnahSwitch"));
+        }
+
+        // Switching to YoutubeOnly must surface the untouched YT track from disk.
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            .await;
+        {
+            let st = core.state.read();
+            assert_eq!(st.liked_tracks.len(), 1);
+            assert_eq!(st.liked_tracks[0].id, "yt:voSnahSwitch");
+        }
+        assert_eq!(core.cache.load_yt_liked_tracks().len(), 1);
+        assert_eq!(core.cache.load_yt_liked_tracks()[0].id, "yt:voSnahSwitch");
+
+        // Switching back to Hybrid deduplicates again while keeping both IDs.
+        core.set_provider_mode(noctune_cache::MusicProviderMode::Hybrid)
+            .await;
+        {
+            let st = core.state.read();
+            assert_eq!(st.liked_tracks.len(), 1);
+            assert_eq!(st.liked_tracks[0].id, "123456");
+            assert!(st.liked_ids.contains("123456"));
+            assert!(st.liked_ids.contains("yt:voSnahSwitch"));
         }
 
         core.shutdown_gracefully().await;

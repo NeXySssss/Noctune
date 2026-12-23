@@ -402,6 +402,18 @@ mod tests {
         assert!(daemon.core().is_youtube_enabled());
         assert!(daemon.core().client().is_none());
 
+        // Headless speaker must not load desktop library tables or download cover art.
+        {
+            let st = daemon.core().state.read();
+            assert!(st.liked_tracks.is_empty());
+            assert!(st.playlists.is_empty());
+            assert!(st.history_tracks.is_empty());
+        }
+        daemon
+            .core()
+            .request_cover("https://example.invalid/cover.jpg".to_string());
+        assert!(daemon.core().state.read().current_cover_path.is_none());
+
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&iso);
     }

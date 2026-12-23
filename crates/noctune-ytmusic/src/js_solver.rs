@@ -141,6 +141,57 @@ impl Default for YtJsSolver {
     }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_process_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases free top-of-heap
+    // arenas back to the kernel without touching live allocations.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_process_heap() {}
+
+/// Detect low-memory embedded devices (e.g. 32-bit ARM speakers with <= 512 MiB RAM)
+/// so the QuickJS worker uses conservative stack and heap ceilings instead of desktop 192 MiB.
+fn is_constrained_ram_device() -> bool {
+    if cfg!(target_pointer_width = "32") {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    let kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if kb > 0 && kb <= 512 * 1024 {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn quickjs_memory_limits() -> (usize, usize, usize) {
+    if cfg!(feature = "lite") || is_constrained_ram_device() {
+        // (worker_thread_stack, js_heap_limit, js_stack_limit)
+        (4 * 1024 * 1024, 32 * 1024 * 1024, 2 * 1024 * 1024)
+    } else {
+        (16 * 1024 * 1024, 192 * 1024 * 1024, 12 * 1024 * 1024)
+    }
+}
+
 impl YtJsSolver {
     pub fn new() -> Self {
         Self {
@@ -152,10 +203,11 @@ impl YtJsSolver {
         let init = self.tx.get_or_init(|| {
             let (tx, rx) = std::sync::mpsc::channel::<SolverCmd>();
             let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
+            let (thread_stack, heap_limit, js_stack_limit) = quickjs_memory_limits();
             let spawn_res = std::thread::Builder::new()
                 .name("noctune-yt-qjs".into())
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || run_quickjs_worker(rx, boot_tx));
+                .stack_size(thread_stack)
+                .spawn(move || run_quickjs_worker(rx, boot_tx, heap_limit, js_stack_limit));
             if let Err(e) = spawn_res {
                 return Err(format!("failed to spawn QuickJS worker thread: {e}"));
             }
@@ -243,6 +295,8 @@ fn format_qjs_error(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
 fn run_quickjs_worker(
     rx: std::sync::mpsc::Receiver<SolverCmd>,
     boot_tx: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
+    heap_limit: usize,
+    js_stack_limit: usize,
 ) {
     use rquickjs::{Context, Function, Runtime};
 
@@ -253,8 +307,8 @@ fn run_quickjs_worker(
             return;
         }
     };
-    rt.set_memory_limit(192 * 1024 * 1024);
-    rt.set_max_stack_size(12 * 1024 * 1024);
+    rt.set_memory_limit(heap_limit);
+    rt.set_max_stack_size(js_stack_limit);
 
     let ctx = match Context::full(&rt) {
         Ok(c) => c,
@@ -298,6 +352,7 @@ fn run_quickjs_worker(
                         .map_err(|e| YtMusicError::StreamExtractionFailed(format_qjs_error(&ctx, e)))
                 });
                 rt.run_gc();
+                trim_process_heap();
                 let _ = reply.send(res);
             }
             SolverCmd::LoadPrepared { prepared_js, reply } => {
@@ -312,6 +367,7 @@ fn run_quickjs_worker(
                     Ok(())
                 });
                 rt.run_gc();
+                trim_process_heap();
                 let _ = reply.send(res);
             }
             SolverCmd::Solve { sig, n, reply } => {

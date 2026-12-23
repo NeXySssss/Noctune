@@ -1385,31 +1385,35 @@ impl NoctuneApp {
                         )
                     })
                     .when(!is_mobile_hub && self.is_yt_ui_enabled(), |d| {
-                        let (yt_dot_col, yt_badge_lbl) = match &self.ui.yt_transport_status {
+                        let yt_status = match &self.ui.yt_transport_status {
                             noctune_core::YtTransportStatus::Socks5 { .. }
                             | noctune_core::YtTransportStatus::HttpProxy { .. } => {
-                                (theme::badge_green(), "YT Proxy")
+                                Some((theme::badge_green(), "YT Proxy"))
                             }
                             noctune_core::YtTransportStatus::LanGateway { .. } => {
-                                (theme::accent_gold(), "YT LAN")
+                                Some((theme::accent_gold(), "YT LAN"))
                             }
-                            noctune_core::YtTransportStatus::Direct => {
-                                (theme::text_secondary(), "YT")
-                            }
+                            noctune_core::YtTransportStatus::Direct => None,
                             noctune_core::YtTransportStatus::Unavailable { .. } => {
-                                (theme::danger_red(), "YT !")
+                                Some((theme::danger_red(), "YT !"))
                             }
                         };
+                        let Some((yt_tint, yt_badge_lbl)) = yt_status else {
+                            return d;
+                        };
+                        let yt_bg = theme::with_alpha(yt_tint, 0.13);
+                        let yt_hover = theme::with_alpha(yt_tint, 0.22);
+                        let yt_border = theme::with_alpha(yt_tint, 0.28);
                         d.child(
                             div()
                                 .id("top_yt_status")
-                                .h(self.spx(34.))
+                                .h(self.spx(30.))
                                 .px_2p5()
                                 .rounded_full()
-                                .bg(rgba(0x00000075))
+                                .bg(yt_bg)
                                 .border_1()
-                                .border_color(rgba(0xffffff10))
-                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .border_color(yt_border)
+                                .hover(move |s| s.bg(yt_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -1417,12 +1421,12 @@ impl NoctuneApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Settings, cx);
                                 }))
-                                .child(div().size(px(7.0)).rounded_full().bg(yt_dot_col))
+                                .child(div().size(px(6.5)).rounded_full().bg(yt_tint))
                                 .when(!narrow_top, |r| {
                                     r.child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(theme::white())
                                             .whitespace_nowrap()
                                             .child(yt_badge_lbl),

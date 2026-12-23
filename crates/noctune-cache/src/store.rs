@@ -1684,6 +1684,30 @@ fn artist_segment_matches(a: &str, b: &str) -> bool {
     false
 }
 
+/// Produce a canonical artist key stripping YouTube channel noise (`- Topic`, `VEVO`,
+/// `Official`, `Music`, `Records`, concatenated suffixes like `drakevevo`) for Hybrid dedup.
+pub fn canonical_artist_key(raw: &str) -> String {
+    let norm = normalize_match_text(raw);
+    if norm.is_empty() {
+        return String::new();
+    }
+    let tokens = significant_artist_tokens(&norm);
+    let cleaned: Vec<&str> = tokens
+        .into_iter()
+        .map(|tok| {
+            for suffix in ["vevo", "official", "music", "topic"] {
+                if let Some(stem) = tok.strip_suffix(suffix)
+                    && stem.chars().count() >= 4
+                {
+                    return stem;
+                }
+            }
+            tok
+        })
+        .collect();
+    cleaned.join(" ")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn is_canonical_track_match(
     ym_artist: &str,

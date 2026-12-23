@@ -172,6 +172,15 @@ pub struct PlayerCoreOptions {
     pub provider_mode_override: Option<noctune_cache::MusicProviderMode>,
 }
 
+type UncensorManifestFailSlot = Arc<parking_lot::Mutex<Option<(Vec<String>, std::time::Instant)>>>;
+
+#[derive(Default)]
+pub(crate) struct RemoteVolCoalesceState {
+    last_sent_at: Option<std::time::Instant>,
+    pending: Option<f32>,
+    flush_scheduled: bool,
+}
+
 pub struct PlayerCore {
     pub state: Arc<RwLock<PlayerUiState>>,
     client: Arc<RwLock<Option<NoctuneApiClient>>>,
@@ -220,6 +229,7 @@ pub struct PlayerCore {
     configured_uncensor_manifests: Vec<String>,
     inherited_uncensor_policy: Arc<RwLock<Option<ConnectUncensorPolicy>>>,
     loaded_uncensor_manifest_urls: Arc<RwLock<Vec<String>>>,
+    last_uncensor_manifest_fail: UncensorManifestFailSlot,
     sleep_fade_orig_vol: Arc<RwLock<Option<f32>>>,
     unshuffled_queue: Arc<RwLock<Option<Vec<Track>>>>,
     sync_config: Arc<RwLock<CloudSyncConfig>>,
@@ -236,9 +246,13 @@ pub struct PlayerCore {
     connect: ConnectEngine,
     app_in_background: std::sync::atomic::AtomicBool,
     isolated_storage: bool,
+    is_headless_speaker: bool,
     max_volume: f32,
     locked_quality: Option<AudioQuality>,
     last_user_action_ms: std::sync::atomic::AtomicI64,
+    last_remote_transport_cmd_ms: std::sync::atomic::AtomicI64,
+    last_remote_vol_cmd_ms: Arc<std::sync::atomic::AtomicI64>,
+    remote_vol_coalesce: Arc<parking_lot::Mutex<RemoteVolCoalesceState>>,
     active_playback_context: Arc<RwLock<noctune_connect_proto::PlaybackContext>>,
     prepared_transfer: Arc<RwLock<Option<PreparedTransfer>>>,
     remote_manifest: Arc<RwLock<Option<noctune_connect_proto::QueueManifest>>>,
@@ -481,42 +495,105 @@ impl PlayerCore {
         };
         audio.send(AudioCommand::SetCrossfadeSecs(settings.crossfade_secs));
         audio.send(AudioCommand::SetDjConfig(dj_cfg));
-        let spectrum_needed = settings.modules.visualizer
-            || settings.show_holiday_lights(chrono::Local::now().date_naive());
+        let is_headless_speaker = opts.device_kind == Some(DeviceKind::Speaker);
+        let spectrum_needed = !is_headless_speaker
+            && (settings.modules.visualizer
+                || settings.show_holiday_lights(chrono::Local::now().date_naive()));
         audio.set_spectrum_enabled(spectrum_needed);
 
         let (os_media, mut media_rx) = OsMediaController::start(bus_suffix, enable_tray).await?;
         os_media.set_menubar_widget_enabled(settings.macos_menubar_widget);
         let os_media = Arc::new(os_media);
-        let discord = DiscordRpcClient::start(settings.discord_rpc_enabled);
+        let discord = DiscordRpcClient::start(!is_headless_speaker && settings.discord_rpc_enabled);
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
 
-        // Instant startup from local SQLite cache (< 50 ms)
-        let (likes_rev, cached_likes) = cache.load_liked_tracks();
-        let cached_liked_ids: HashSet<String> = cached_likes.iter().map(|t| t.id.clone()).collect();
-        let cached_playlists = cache.load_playlists();
-        let cached_history = cache.load_history(100);
-        let offline_list = cache.list_offline_tracks();
-        let offline_ids: HashSet<String> = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
-        let offline_tracks: Vec<(Track, u64)> = offline_list
-            .into_iter()
-            .map(|(t, e)| (t, e.size_bytes))
-            .collect();
-        let (track_tags, track_ratings) = if settings.modules.tagify {
-            (cache.load_all_tags(), cache.load_all_ratings())
+        // Instant startup from local SQLite cache (< 50 ms); skip desktop library tables on
+        // headless speakers so 238 MiB embedded targets don't burn RAM on UI collections.
+        let (
+            likes_rev,
+            cached_likes,
+            cached_liked_ids,
+            cached_playlists,
+            cached_history,
+            offline_ids,
+            offline_tracks,
+            track_tags,
+            track_ratings,
+        ) = if is_headless_speaker {
+            (
+                0,
+                Vec::new(),
+                HashSet::new(),
+                Vec::new(),
+                Vec::new(),
+                HashSet::new(),
+                Vec::new(),
+                HashMap::new(),
+                HashMap::new(),
+            )
         } else {
-            (HashMap::new(), HashMap::new())
+            let (likes_rev, cached_likes) = cache.load_liked_tracks();
+            let cached_liked_ids: HashSet<String> =
+                cached_likes.iter().map(|t| t.id.clone()).collect();
+            let cached_playlists = cache.load_playlists();
+            let cached_history = cache.load_history(100);
+            let offline_list = cache.list_offline_tracks();
+            let offline_ids: HashSet<String> =
+                offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+            let offline_tracks: Vec<(Track, u64)> = offline_list
+                .into_iter()
+                .map(|(t, e)| (t, e.size_bytes))
+                .collect();
+            let (track_tags, track_ratings) = if settings.modules.tagify {
+                (cache.load_all_tags(), cache.load_all_ratings())
+            } else {
+                (HashMap::new(), HashMap::new())
+            };
+            (
+                likes_rev,
+                cached_likes,
+                cached_liked_ids,
+                cached_playlists,
+                cached_history,
+                offline_ids,
+                offline_tracks,
+                track_tags,
+                track_ratings,
+            )
         };
         let (jam_event_tx, mut jam_event_rx) = mpsc::unbounded_channel();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(5))
+            .pool_max_idle_per_host(if is_headless_speaker || cfg!(feature = "lite") {
+                2
+            } else {
+                4
+            })
+            .pool_idle_timeout(std::time::Duration::from_secs(
+                if is_headless_speaker || cfg!(feature = "lite") {
+                    15
+                } else {
+                    60
+                },
+            ))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let stream_http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(12))
             .read_timeout(std::time::Duration::from_secs(15))
             .tcp_keepalive(std::time::Duration::from_secs(20))
-            .pool_max_idle_per_host(4)
+            .pool_max_idle_per_host(if is_headless_speaker || cfg!(feature = "lite") {
+                2
+            } else {
+                4
+            })
+            .pool_idle_timeout(std::time::Duration::from_secs(
+                if is_headless_speaker || cfg!(feature = "lite") {
+                    15
+                } else {
+                    60
+                },
+            ))
             .user_agent("YandexMusicDesktop/5.128.0")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -581,7 +658,7 @@ impl PlayerCore {
             PlaybackSession::load_path(path)
         };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let restored_session = if isolated_storage {
+        let restored_session = if isolated_storage || is_headless_speaker {
             None
         } else {
             PlaybackSession::load()
@@ -724,7 +801,7 @@ impl PlayerCore {
             loading_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             liked_revision: Arc::new(RwLock::new(likes_rev)),
             cover_map: Arc::new(RwLock::new(library::CoverMap::default())),
-            spectrum_ui_active: std::sync::atomic::AtomicBool::new(true),
+            spectrum_ui_active: std::sync::atomic::AtomicBool::new(!is_headless_speaker),
             dj_inflight: Arc::new(RwLock::new(HashSet::new())),
             active_track_req: Arc::new(RwLock::new(None)),
             next_track_req: Arc::new(RwLock::new(None)),
@@ -747,6 +824,7 @@ impl PlayerCore {
             configured_uncensor_manifests,
             inherited_uncensor_policy: Arc::new(RwLock::new(None)),
             loaded_uncensor_manifest_urls: Arc::new(RwLock::new(Vec::new())),
+            last_uncensor_manifest_fail: Arc::new(parking_lot::Mutex::new(None)),
             sleep_fade_orig_vol: Arc::new(RwLock::new(None)),
             unshuffled_queue: Arc::new(RwLock::new(None)),
             sync_config: Arc::new(RwLock::new(sync_cfg)),
@@ -763,9 +841,15 @@ impl PlayerCore {
             connect,
             app_in_background: std::sync::atomic::AtomicBool::new(false),
             isolated_storage,
+            is_headless_speaker,
             max_volume,
             locked_quality,
             last_user_action_ms: std::sync::atomic::AtomicI64::new(0),
+            last_remote_transport_cmd_ms: std::sync::atomic::AtomicI64::new(0),
+            last_remote_vol_cmd_ms: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            remote_vol_coalesce: Arc::new(parking_lot::Mutex::new(
+                RemoteVolCoalesceState::default(),
+            )),
             active_playback_context: Arc::new(RwLock::new(
                 noctune_connect_proto::PlaybackContext::None,
             )),
@@ -811,7 +895,10 @@ impl PlayerCore {
                     c.apply_rotated_yt_cookie(merged_cookie);
                 }
             })));
-            if init_yt_enabled {
+            // On headless speakers / lite builds, do NOT eagerly boot QuickJS + meriyah AST
+            // parser at startup (~60-90 MiB RSS spike on 238 MiB targets); warm lazily only if
+            // a YouTube track is actually requested.
+            if init_yt_enabled && !is_headless_speaker && !cfg!(feature = "lite") {
                 let yt_warm = core.yt.clone();
                 tokio::spawn(async move {
                     yt_warm.warm_native_tv_player().await;
@@ -820,10 +907,17 @@ impl PlayerCore {
         }
 
         // Project initial cached library strictly for the active provider mode.
-        core.filter_state_for_provider_mode(core.provider_mode());
+        if !is_headless_speaker {
+            core.filter_state_for_provider_mode(core.provider_mode());
+        }
 
-        // Background task 0b: Preload configured replacement manifests if uncensor is enabled
-        if core.effective_uncensor_enabled() && !core.effective_uncensor_manifest_urls().is_empty()
+        // Background task 0b: Preload configured replacement manifests if uncensor is enabled.
+        // Skip eager boot download/DOM parse on headless speakers / lite builds so 238 MiB
+        // embedded targets don't spike RSS at startup; manifests load lazily if needed.
+        if !is_headless_speaker
+            && !cfg!(feature = "lite")
+            && core.effective_uncensor_enabled()
+            && !core.effective_uncensor_manifest_urls().is_empty()
         {
             let core_man = core.clone();
             tokio::spawn(async move {
@@ -1087,6 +1181,10 @@ impl PlayerCore {
 
     /// Synchronize lazy audio FFT allocation with whether UI, visualizer, or holiday lights need it.
     pub fn sync_audio_spectrum_needed(&self) {
+        if self.is_headless_speaker {
+            self.audio.set_spectrum_enabled(false);
+            return;
+        }
         let ui_active = self
             .spectrum_ui_active
             .load(std::sync::atomic::Ordering::Acquire);
@@ -1104,7 +1202,7 @@ impl PlayerCore {
     }
 
     fn save_session_at(&self, position: Option<f64>) {
-        if self.isolated_storage {
+        if self.isolated_storage || self.is_headless_speaker {
             return;
         }
         let live_pos = position.unwrap_or_else(|| self.live_position_secs());
@@ -1367,6 +1465,14 @@ impl PlayerCore {
     pub(crate) fn save_settings_if_persistent(&self, settings: &AppSettings) {
         if !self.isolated_storage {
             let _ = settings.save();
+        }
+    }
+
+    pub(crate) fn save_settings_async_if_persistent(&self, settings: AppSettings) {
+        if !self.isolated_storage && !self.is_headless_speaker {
+            self.rt_handle.spawn_blocking(move || {
+                let _ = settings.save();
+            });
         }
     }
 

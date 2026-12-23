@@ -34,6 +34,101 @@ impl NoctuneApp {
         let eff_side = side_budget / self.ui_scale;
         let compact = eff_side < 245.0;
 
+        let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
+        let sleep_label: Option<String> = if self.ui.settings.modules.sleep_timer {
+            if let Some(end_ts) = self.ui.sleep_timer_end_ts {
+                let rem = (end_ts - chrono::Utc::now().timestamp()).max(0) as f64;
+                Some(format_mmss(rem))
+            } else if self.ui.sleep_after_current {
+                Some("После трека".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let gap_px = if compact { 3.0 } else { 6.0 };
+        let vol_w = if eff_side < 200.0 {
+            self.s(54.0)
+        } else if eff_side < 290.0 {
+            self.s(70.0)
+        } else {
+            self.s(86.0)
+        };
+        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Devices + Mute + Volume slider
+        let mut used_w = super::connect_ui::classic_base_controls_width(vol_w, gap_px);
+        if jam_active {
+            used_w += self.s(110.0) + gap_px;
+        }
+        if let Some(ref lbl) = sleep_label {
+            let sleep_w = self.s(if lbl.chars().count() > 6 { 98.0 } else { 62.0 }) + gap_px;
+            used_w += sleep_w;
+        }
+        let dj_active = self.ui.dj_enabled || self.ui.dj_mixing;
+        let dj_est_w = if self.ui.dj_mixing {
+            self.s(100.0)
+        } else if self.ui.dj_enabled {
+            self.s(118.0)
+        } else {
+            self.s(52.0)
+        };
+        let show_eq_btn = if eff_side >= 210.0 && used_w + 28.0 + gap_px <= side_budget {
+            used_w += 28.0 + gap_px;
+            true
+        } else {
+            false
+        };
+        // Keep active DJ status prioritized over secondary pills while still fitting inside side_budget
+        let mut show_dj = false;
+        if dj_active && eff_side >= 280.0 && used_w + dj_est_w + gap_px <= side_budget {
+            used_w += dj_est_w + gap_px;
+            show_dj = true;
+        }
+        let show_viz_btn = if self.ui.settings.modules.visualizer
+            && id_prefix == "main"
+            && eff_side >= 235.0
+            && used_w + 28.0 + gap_px <= side_budget
+        {
+            used_w += 28.0 + gap_px;
+            true
+        } else {
+            false
+        };
+        let show_sleep_quick = if self.ui.settings.modules.sleep_timer
+            && sleep_label.is_none()
+            && eff_side >= 245.0
+            && used_w + self.s(54.0) + gap_px <= side_budget
+        {
+            used_w += self.s(54.0) + gap_px;
+            true
+        } else {
+            false
+        };
+        let badge_est_w = if self.ui.quality_badge.chars().count() > 6 {
+            self.s(84.0)
+        } else {
+            self.s(52.0)
+        };
+        let show_badge = if !self.ui.quality_badge.is_empty()
+            && eff_side >= 310.0
+            && used_w + badge_est_w + gap_px <= side_budget
+        {
+            used_w += badge_est_w + gap_px;
+            true
+        } else {
+            false
+        };
+        let show_vol_pct = if eff_side >= 310.0 && used_w + self.s(36.0) + gap_px <= side_budget {
+            used_w += self.s(36.0) + gap_px;
+            true
+        } else {
+            false
+        };
+        if !dj_active && eff_side >= 370.0 && used_w + dj_est_w + gap_px <= side_budget {
+            show_dj = true;
+        }
+
         let dj_next = if self.ui.dj_mixing {
             self.ui
                 .dj_next_track
@@ -478,7 +573,6 @@ impl NoctuneApp {
         } else if let Some(tr) = cur {
             let first_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
             let mut artists_row = div()
-                .w_full()
                 .min_w_0()
                 .overflow_hidden()
                 .flex()
@@ -531,7 +625,11 @@ impl NoctuneApp {
                 }
             }
 
-            let origin_pill = self.track_origin_badge(tr, Some(tr.id.as_str()));
+            // Suppress redundant non-YT codec pill (`[FLAC]`, `[AAC]`, `[MP3]`, ...) when the
+            // right side already displays the full honest quality badge. Keep YT origin pills.
+            let origin_pill = self
+                .track_origin_badge(tr, Some(tr.id.as_str()))
+                .filter(|(_, is_yt)| *is_yt || !show_badge);
             let extra_uncensor_badge = self
                 .ui
                 .current_track_uncensor_badge
@@ -540,6 +638,12 @@ impl NoctuneApp {
                     !b.is_empty()
                         && !matches!(b.as_str(), "YT" | "YT FALLBACK" | "YT UNCUT")
                 });
+            // Keep short track titles uncrushed: put origin/uncensor badges on the artist row
+            // whenever uncensor is present or the left cluster is tight.
+            let badges_on_artist_row =
+                extra_uncensor_badge.is_some() || compact || eff_side < 380.0;
+            let title_origin_pill = (!badges_on_artist_row).then_some(origin_pill).flatten();
+            let artist_origin_pill = badges_on_artist_row.then_some(origin_pill).flatten();
             div()
                 .flex_1()
                 .h(self.spx(cover_box_h))
@@ -612,7 +716,18 @@ impl NoctuneApp {
                                         })
                                         .child(tr.display_title()),
                                 )
-                                .when_some(origin_pill, |d, (lbl, is_yt)| {
+                                .when_some(title_origin_pill, |d, (lbl, is_yt)| {
+                                    d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .child(artists_row.min_w_0())
+                                .when_some(artist_origin_pill, |d, (lbl, is_yt)| {
                                     d.child(self.render_source_pill(lbl, is_yt, lbl == "FLAC"))
                                 })
                                 .when_some(extra_uncensor_badge, |d, badge| {
@@ -636,8 +751,7 @@ impl NoctuneApp {
                                             .child(badge),
                                     )
                                 }),
-                        )
-                        .child(artists_row),
+                        ),
                 )
         } else {
             div()
@@ -1150,101 +1264,6 @@ impl NoctuneApp {
             }
         };
 
-        let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
-        let sleep_label: Option<String> = if self.ui.settings.modules.sleep_timer {
-            if let Some(end_ts) = self.ui.sleep_timer_end_ts {
-                let rem = (end_ts - chrono::Utc::now().timestamp()).max(0) as f64;
-                Some(format_mmss(rem))
-            } else if self.ui.sleep_after_current {
-                Some("После трека".to_string())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let gap_px = if compact { 3.0 } else { 6.0 };
-        let vol_w = if eff_side < 200.0 {
-            self.s(54.0)
-        } else if eff_side < 290.0 {
-            self.s(70.0)
-        } else {
-            self.s(86.0)
-        };
-        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Devices + Mute + Volume slider
-        let mut used_w = super::connect_ui::classic_base_controls_width(vol_w, gap_px);
-        if jam_active {
-            used_w += self.s(110.0) + gap_px;
-        }
-        if let Some(ref lbl) = sleep_label {
-            let sleep_w = self.s(if lbl.chars().count() > 6 { 98.0 } else { 62.0 }) + gap_px;
-            used_w += sleep_w;
-        }
-        let dj_active = self.ui.dj_enabled || self.ui.dj_mixing;
-        let dj_est_w = if self.ui.dj_mixing {
-            self.s(100.0)
-        } else if self.ui.dj_enabled {
-            self.s(118.0)
-        } else {
-            self.s(52.0)
-        };
-        let show_eq_btn = if eff_side >= 210.0 && used_w + 28.0 + gap_px <= side_budget {
-            used_w += 28.0 + gap_px;
-            true
-        } else {
-            false
-        };
-        // Keep active DJ status prioritized over secondary pills while still fitting inside side_budget
-        let mut show_dj = false;
-        if dj_active && eff_side >= 280.0 && used_w + dj_est_w + gap_px <= side_budget {
-            used_w += dj_est_w + gap_px;
-            show_dj = true;
-        }
-        let show_viz_btn = if self.ui.settings.modules.visualizer
-            && id_prefix == "main"
-            && eff_side >= 235.0
-            && used_w + 28.0 + gap_px <= side_budget
-        {
-            used_w += 28.0 + gap_px;
-            true
-        } else {
-            false
-        };
-        let show_sleep_quick = if self.ui.settings.modules.sleep_timer
-            && sleep_label.is_none()
-            && eff_side >= 245.0
-            && used_w + self.s(54.0) + gap_px <= side_budget
-        {
-            used_w += self.s(54.0) + gap_px;
-            true
-        } else {
-            false
-        };
-        let badge_est_w = if self.ui.quality_badge.chars().count() > 6 {
-            self.s(84.0)
-        } else {
-            self.s(52.0)
-        };
-        let show_badge = if !self.ui.quality_badge.is_empty()
-            && eff_side >= 310.0
-            && used_w + badge_est_w + gap_px <= side_budget
-        {
-            used_w += badge_est_w + gap_px;
-            true
-        } else {
-            false
-        };
-        let show_vol_pct = if eff_side >= 310.0 && used_w + self.s(36.0) + gap_px <= side_budget {
-            used_w += self.s(36.0) + gap_px;
-            true
-        } else {
-            false
-        };
-        if !dj_active && eff_side >= 370.0 && used_w + dj_est_w + gap_px <= side_budget {
-            show_dj = true;
-        }
-
         let right = div()
             .flex_1()
             .min_w_0()
@@ -1726,18 +1745,21 @@ impl NoctuneApp {
                 )
             });
 
+        let skip_opaque_bg = translucent && self.is_liquid_glass();
         let bar = div()
             .relative()
             .h(self.spx(80.))
             .w_full()
             .flex_shrink_0()
             .px_4()
-            .bg(if translucent {
-                rgba(0x0000005c).into()
-            } else {
-                theme::bg_outer()
+            .when(!skip_opaque_bg, |d| {
+                d.bg(if translucent {
+                    rgba(0x0000005c).into()
+                } else {
+                    theme::bg_outer()
+                })
+                .when(translucent, |d| d.border_t_1().border_color(rgba(0xffffff10)))
             })
-            .when(translucent, |d| d.border_t_1().border_color(rgba(0xffffff10)))
             .flex()
             .items_center()
             .justify_between()

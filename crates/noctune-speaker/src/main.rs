@@ -204,9 +204,42 @@ fn init_tracing() {
         .try_init();
 }
 
-#[cfg_attr(feature = "lite", tokio::main(worker_threads = 2))]
-#[cfg_attr(not(feature = "lite"), tokio::main)]
-async fn main() -> Result<()> {
+#[cfg(all(target_os = "linux", target_env = "gnu", feature = "lite"))]
+fn configure_lite_allocator() {
+    // Values from glibc <malloc.h> on Linux.
+    const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+    const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `mallopt` is safe to invoke on glibc Linux at startup before worker threads
+    // allocate heavily; it only adjusts allocator arena/mmap/trim thresholds.
+    unsafe {
+        let _ = mallopt(M_ARENA_MAX, 2);
+        let _ = mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+        let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", feature = "lite")))]
+fn configure_lite_allocator() {}
+
+fn main() -> Result<()> {
+    // Configure glibc arena/mmap/trim thresholds BEFORE Tokio spawns worker threads.
+    configure_lite_allocator();
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if cfg!(feature = "lite") {
+        builder.worker_threads(2);
+    }
+    let rt = builder
+        .enable_all()
+        .build()
+        .context("failed building Tokio runtime")?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
 

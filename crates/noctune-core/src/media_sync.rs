@@ -576,6 +576,7 @@ impl PlayerCore {
                             st.current_track_uncensor_badge = uncensor_badge;
                             st.current_playback_origin = origin;
                         } else {
+                            st.quality_badge.clear();
                             st.current_track_uncensor_badge = None;
                             st.current_playback_origin = if tr.is_youtube() {
                                 PlaybackOrigin::Yt
@@ -584,6 +585,7 @@ impl PlayerCore {
                             };
                         }
                     } else {
+                        st.quality_badge.clear();
                         st.current_track_uncensor_badge = None;
                         st.current_playback_origin = if tr.is_youtube() {
                             PlaybackOrigin::Yt
@@ -603,8 +605,10 @@ impl PlayerCore {
                     self.request_cover(u);
                 }
                 if !sleep_after {
-                    let _ = self.cache.record_history(&tr);
-                    self.state.write().history_tracks = self.cache.load_history(100);
+                    if !self.is_headless_speaker {
+                        let _ = self.cache.record_history(&tr);
+                        self.state.write().history_tracks = self.cache.load_history(100);
+                    }
                     self.sync_mobile_browse_tree();
                     self.send_rotor_feedback("trackStarted", &tr.id, None);
                     self.trigger_dynamic_lights_for_track(&tr);
@@ -1767,7 +1771,72 @@ impl PlayerCore {
                     st.connect.active_device_muted = false;
                 }
             }
-            self.send_remote_cmd(RemotePlaybackCmd::SetVolume { volume: v });
+            const REMOTE_VOL_MIN_INTERVAL: std::time::Duration =
+                std::time::Duration::from_millis(40);
+            let now = std::time::Instant::now();
+            // Single mutex guards check + queue + schedule so a flush task can never
+            // emit a stale volume after a newer drag value.
+            let (send_now, wait_dur) = {
+                let mut g = self.remote_vol_coalesce.lock();
+                let elapsed_ok = g
+                    .last_sent_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= REMOTE_VOL_MIN_INTERVAL);
+                if elapsed_ok && g.pending.is_none() {
+                    g.last_sent_at = Some(now);
+                    (true, None)
+                } else {
+                    g.pending = Some(v);
+                    if !g.flush_scheduled {
+                        g.flush_scheduled = true;
+                        let rem = g
+                            .last_sent_at
+                            .map(|t| {
+                                REMOTE_VOL_MIN_INTERVAL
+                                    .saturating_sub(now.saturating_duration_since(t))
+                            })
+                            .unwrap_or(REMOTE_VOL_MIN_INTERVAL);
+                        (false, Some(rem))
+                    } else {
+                        (false, None)
+                    }
+                }
+            };
+            if send_now {
+                self.send_remote_cmd(RemotePlaybackCmd::SetVolume { volume: v });
+            } else {
+                self.last_remote_vol_cmd_ms.store(
+                    self.connect.now_server_ms(),
+                    std::sync::atomic::Ordering::Release,
+                );
+                if let Some(delay) = wait_dur {
+                    let connect = self.connect.clone();
+                    let coalesce = self.remote_vol_coalesce.clone();
+                    let last_vol_ms = self.last_remote_vol_cmd_ms.clone();
+                    self.rt_handle.spawn(async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let to_send = {
+                            let mut g = coalesce.lock();
+                            g.flush_scheduled = false;
+                            let val = g.pending.take();
+                            if val.is_some() {
+                                g.last_sent_at = Some(std::time::Instant::now());
+                            }
+                            val
+                        };
+                        if let Some(vol) = to_send {
+                            last_vol_ms.store(
+                                connect.now_server_ms(),
+                                std::sync::atomic::Ordering::Release,
+                            );
+                            connect.send_remote_command(RemotePlaybackCmd::SetVolume {
+                                volume: vol,
+                            });
+                        }
+                    });
+                }
+            }
         } else {
             self.set_volume_local(v);
         }
@@ -1808,7 +1877,43 @@ impl PlayerCore {
 
     pub(crate) fn send_remote_cmd(&self, cmd: RemotePlaybackCmd) {
         self.record_user_action();
+        let now_srv = self.connect.now_server_ms();
+        match &cmd {
+            RemotePlaybackCmd::Play
+            | RemotePlaybackCmd::Pause
+            | RemotePlaybackCmd::TogglePause
+            | RemotePlaybackCmd::Stop
+            | RemotePlaybackCmd::Seek { .. }
+            | RemotePlaybackCmd::NextTrack
+            | RemotePlaybackCmd::PrevTrack => {
+                self.last_remote_transport_cmd_ms
+                    .store(now_srv, std::sync::atomic::Ordering::Release);
+            }
+            RemotePlaybackCmd::SetVolume { .. } | RemotePlaybackCmd::SetMuted { .. } => {
+                self.last_remote_vol_cmd_ms
+                    .store(now_srv, std::sync::atomic::Ordering::Release);
+            }
+            _ => {}
+        }
         self.connect.send_remote_command(cmd);
+    }
+
+    fn is_stale_remote_transport_clock(&self, clock_updated_at_ms: i64, now_server_ms: i64) -> bool {
+        is_stale_remote_update(
+            self.last_remote_transport_cmd_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            clock_updated_at_ms,
+            now_server_ms,
+        )
+    }
+
+    fn is_stale_remote_vol_clock(&self, clock_updated_at_ms: i64, now_server_ms: i64) -> bool {
+        is_stale_remote_update(
+            self.last_remote_vol_cmd_ms
+                .load(std::sync::atomic::Ordering::Acquire),
+            clock_updated_at_ms,
+            now_server_ms,
+        )
     }
 
     pub(crate) fn build_connect_local_state(&self) -> ConnectLocalState {
@@ -2157,6 +2262,7 @@ impl PlayerCore {
                     .map(|t| (t.id.clone(), t))
                     .collect();
                 let mut changed = false;
+                let mut cur_hydrated = false;
                 {
                     let mut st = me.state.write();
                     for qtr in &mut st.queue {
@@ -2174,9 +2280,13 @@ impl PlayerCore {
                         *cur = full.clone();
                         st.duration_secs = cur.duration_secs();
                         changed = true;
+                        cur_hydrated = true;
                     }
                 }
                 if changed {
+                    if cur_hydrated && me.playback_target().is_local() {
+                        me.publish_connect_state();
+                    }
                     me.tick_wake.notify_one();
                     me.emit(CoreNotification::LibraryUpdated);
                 }
@@ -2397,7 +2507,12 @@ impl PlayerCore {
                 clock,
                 projected_pos_ms,
             } => {
-                if self.playback_target().is_remote() {
+                if self.playback_target().is_remote()
+                    && !self.is_stale_remote_transport_clock(
+                        clock.anchor_server_ms,
+                        self.connect.now_server_ms(),
+                    )
+                {
                     let mut st = self.state.write();
                     let mut pos = projected_pos_ms as f64 / 1000.0;
                     if st.duration_secs.is_finite() && st.duration_secs > 0.0 {
@@ -2905,15 +3020,23 @@ impl PlayerCore {
         let new_track = view.current_track.as_ref().map(compact_to_track);
         let cover_to_fetch = new_track.as_ref().and_then(|t| t.cover_url(300));
         let mut need_manifest = false;
+        let stale_vol = self.is_stale_remote_vol_clock(view.clock.anchor_server_ms, now_server_ms);
 
         {
             let mut st = self.state.write();
             st.ensure_queue_item_ids_sync();
-            st.is_playing = matches!(
-                view.clock.state,
-                ClockState::Playing | ClockState::DjTransition { .. }
-            );
-            st.is_buffering = matches!(view.clock.state, ClockState::Buffering);
+            let track_changed = new_track.as_ref().map(|t| t.id.as_str())
+                != st.current_track.as_ref().map(|t| t.id.as_str());
+            let stale_transport = !track_changed
+                && view.queue_rev <= cur_remote_rev
+                && self.is_stale_remote_transport_clock(view.clock.anchor_server_ms, now_server_ms);
+            if !stale_transport {
+                st.is_playing = matches!(
+                    view.clock.state,
+                    ClockState::Playing | ClockState::DjTransition { .. }
+                );
+                st.is_buffering = matches!(view.clock.state, ClockState::Buffering);
+            }
             st.playback_speed = if view.speed_pitch.is_finite() && view.speed_pitch > 0.0 {
                 view.speed_pitch.clamp(0.5, 2.0)
             } else {
@@ -2923,8 +3046,10 @@ impl PlayerCore {
             st.smart_shuffle = view.smart_shuffle;
             st.repeat = wire_to_repeat(view.repeat);
             st.dj_enabled = view.dj_enabled;
-            st.connect.active_device_volume = view.volume.clamp(0.0, 1.0);
-            st.connect.active_device_muted = view.muted;
+            if !stale_vol {
+                st.connect.active_device_volume = view.volume.clamp(0.0, 1.0);
+                st.connect.active_device_muted = view.muted;
+            }
 
             if !stale_rev {
                 if let Some(tr) = new_track {
@@ -2942,8 +3067,10 @@ impl PlayerCore {
                     st.current_playback_origin = resolved_origin;
                     let dur = tr.duration_secs();
                     st.duration_secs = dur;
-                    let pos = projected_pos_ms as f64 / 1000.0;
-                    st.position_secs = if dur > 0.0 { pos.clamp(0.0, dur) } else { pos };
+                    if !stale_transport {
+                        let pos = projected_pos_ms as f64 / 1000.0;
+                        st.position_secs = if dur > 0.0 { pos.clamp(0.0, dur) } else { pos };
+                    }
                     st.current_cover_path = tr
                         .cover_url(300)
                         .and_then(|u| self.cover_map.read().get(&u).cloned());
@@ -3073,7 +3200,16 @@ impl PlayerCore {
             });
         }
         self.publish_connect_queue_manifest();
-        self.hydrate_queue_range(0..len);
+        if self.is_headless_speaker || cfg!(feature = "lite") {
+            let idx = self.state.read().queue_index;
+            let start = idx.saturating_sub(2);
+            let end = (idx + 5).min(len);
+            if start < end {
+                self.hydrate_queue_range(start..end);
+            }
+        } else {
+            self.hydrate_queue_range(0..len);
+        }
         self.maybe_preload_next().await;
         self.tick_wake.notify_one();
     }
@@ -3159,7 +3295,9 @@ impl PlayerCore {
             }
         }
 
-        self.spawn_background_offwindow_hydration();
+        if !self.is_headless_speaker && !cfg!(feature = "lite") {
+            self.spawn_background_offwindow_hydration();
+        }
         self.tick_wake.notify_one();
     }
 
@@ -3609,7 +3747,15 @@ impl PlayerCore {
                         .await;
                 }
                 if total_len > tracks.len() {
-                    self.hydrate_queue_range(0..total_len);
+                    if self.is_headless_speaker || cfg!(feature = "lite") {
+                        let start = eff_start.saturating_sub(2);
+                        let end = (eff_start + 5).min(total_len);
+                        if start < end {
+                            self.hydrate_queue_range(start..end);
+                        }
+                    } else {
+                        self.hydrate_queue_range(0..total_len);
+                    }
                 }
             }
             RemotePlaybackCmd::JumpToQueueItem { queue_item_id } => {
@@ -3901,6 +4047,16 @@ fn enrich_quality_badge(current: &str, stream_q: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Returns `true` when an incoming remote clock/state snapshot was stamped *before* a local
+/// optimistic remote command sent within the last 1.5 seconds, preventing in-flight stale
+/// speaker heartbeats from visually snapping Pause/Seek/Volume buttons back.
+fn is_stale_remote_update(cmd_sent_ms: i64, clock_updated_at_ms: i64, now_server_ms: i64) -> bool {
+    const OPTIMISTIC_GUARD_MS: i64 = 1_500;
+    cmd_sent_ms > 0
+        && now_server_ms.saturating_sub(cmd_sent_ms) < OPTIMISTIC_GUARD_MS
+        && clock_updated_at_ms < cmd_sent_ms
 }
 
 #[cfg(test)]
@@ -4530,5 +4686,18 @@ mod tests {
         assert!((core.state.read().volume - 0.42).abs() < 0.01);
         core.dispatch_remote_command(RemotePlaybackCmd::Pause);
         assert!(!core.state.read().is_playing);
+    }
+
+    #[test]
+    fn stale_remote_update_rejects_pre_command_snapshots_and_expires_after_window() {
+        use super::is_stale_remote_update;
+        // Command sent at t=10_000, stale snapshot from t=9_850 arrives at t=10_120 -> stale!
+        assert!(is_stale_remote_update(10_000, 9_850, 10_120));
+        // Fresh response stamped at t=10_030 -> NOT stale!
+        assert!(!is_stale_remote_update(10_000, 10_030, 10_120));
+        // Guard expires after 1.5s even if clocks drifted -> NOT stale!
+        assert!(!is_stale_remote_update(10_000, 9_850, 11_600));
+        // No command sent yet -> NOT stale!
+        assert!(!is_stale_remote_update(0, 9_850, 10_120));
     }
 }

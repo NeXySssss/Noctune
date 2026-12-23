@@ -28,8 +28,12 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 
-/// Ring buffer holds 2.0 seconds of 48kHz stereo f32 (192000 samples = ~768 KiB) — absorbs CPU/cellular spikes with zero underruns.
-const RINGBUF_SAMPLES: usize = 48_000 * 2 * 2;
+/// Ring buffer holds 1.0s on `lite` (384 KiB) or 2.0s on full/mobile (768 KiB) of 48 kHz stereo f32.
+const RINGBUF_SAMPLES: usize = if cfg!(feature = "lite") {
+    48_000 * 2
+} else {
+    48_000 * 2 * 2
+};
 
 #[derive(Debug, Clone)]
 pub struct PlayTrackRequest {
@@ -554,6 +558,8 @@ impl AudioEngine {
             && let Some(cons) = handle.stop_and_take_consumer()
         {
             *state = SinkState::Released(cons);
+            drop(state);
+            crate::trim_process_heap();
             return true;
         }
         false
@@ -575,6 +581,8 @@ impl AudioEngine {
             && let Some(cons) = handle.stop_and_take_consumer()
         {
             *state = SinkState::Released(cons);
+            drop(state);
+            crate::trim_process_heap();
             return true;
         }
         false
@@ -2052,6 +2060,8 @@ fn decoder_loop(
                 if scaled_buf.capacity() > 65536 {
                     scaled_buf = Vec::with_capacity(8192);
                 }
+                #[cfg(feature = "lite")]
+                crate::trim_process_heap();
             }
             if preload_inflight_id.is_some() {
                 match cmd_rx.recv_timeout(Duration::from_millis(250)) {

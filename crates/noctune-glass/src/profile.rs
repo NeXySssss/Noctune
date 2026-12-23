@@ -87,12 +87,13 @@ impl Default for GlassParams {
 }
 
 impl GlassMaterialProfile {
-    /// Dense popover preset using [`Self::Solid`] per `docs/LIQUID_GLASS.md` §2
-    /// ("Длинное содержимое получает плотную подложку").
+    /// Dense popover preset using [`Self::Regular`] so overlays render real
+    /// multi-layer Liquid Glass (automatically falling back to [`Self::Solid`]
+    /// when `increased_contrast` is enabled or GPU glass is unavailable).
     #[inline]
     #[must_use]
     pub const fn frosted_popover() -> Self {
-        Self::Solid
+        Self::Regular
     }
 
     /// Returns `true` when this profile is the opaque [`Self::Solid`] tier.
@@ -108,19 +109,19 @@ impl GlassMaterialProfile {
         match self {
             Self::Clear => GlassParams {
                 radius: px(20.0),
-                frost: px(6.0),
-                bend: px(14.0),
-                strength: 0.44,
-                brightness: -0.04,
+                frost: px(10.0),
+                bend: px(20.0),
+                strength: 0.38,
+                brightness: -0.05,
                 center_offset: Pixels::ZERO,
                 members: 1,
                 finish: GlassFinish {
-                    rim_width: 0.85,
-                    highlight: 0.80,
-                    halo: 0.30,
-                    saturation: 1.08,
+                    rim_width: 0.92,
+                    highlight: 1.0,
+                    halo: 0.34,
+                    saturation: 1.32,
                 },
-                group_edge: GlassGroupEdge::new(0.25, 0.30).with_diffusion(0.20),
+                group_edge: GlassGroupEdge::new(0.28, 0.34).with_diffusion(0.28),
                 // Deep neutral scrim (#101116 @ 0.78 dark / #F4F5F8 @ 0.80 light) keeps
                 // Clear noticeably lighter/more refractive than Regular (0.86) while
                 // still passing WCAG 2.2 AA (>= 4.5:1) even over #FFFFFF / #000000.
@@ -135,19 +136,19 @@ impl GlassMaterialProfile {
             },
             Self::Regular => GlassParams {
                 radius: px(20.0),
-                frost: px(14.0),
-                bend: px(12.0),
-                strength: 0.56,
-                brightness: 0.0,
+                frost: px(18.0),
+                bend: px(16.0),
+                strength: 0.48,
+                brightness: -0.08,
                 center_offset: Pixels::ZERO,
                 members: 1,
                 finish: GlassFinish {
-                    rim_width: 0.80,
-                    highlight: 0.65,
-                    halo: 0.25,
-                    saturation: 1.12,
+                    rim_width: 0.88,
+                    highlight: 0.90,
+                    halo: 0.28,
+                    saturation: 1.24,
                 },
-                group_edge: GlassGroupEdge::new(0.42, 0.45).with_diffusion(0.32),
+                group_edge: GlassGroupEdge::new(0.40, 0.44).with_diffusion(0.36),
                 // Calibrated directly from docs/LIQUID_GLASS.md §3:
                 // #23242B @ 86% over #FFFFFF -> #424349, achieving ~5.50:1 on #BFC1CD
                 // and >9.1:1 on #F6F6FA (passing WCAG 2.2 AA >= 4.5:1).
@@ -201,6 +202,15 @@ impl GlassMaterialProfile {
         self.params().scrim_color(dark_mode, increased_contrast)
     }
 
+    /// Computes the translucent smoked/frosted glass body layer composited over live
+    /// GPU-refracted output so real-time refraction, frost blur, and chromatic dispersion
+    /// remain visibly multi-layered rather than painted over by a flat opaque quad.
+    #[inline]
+    #[must_use]
+    pub fn gpu_body_color(self, dark_mode: bool, increased_contrast: bool) -> Hsla {
+        self.params().gpu_body_color(dark_mode, increased_contrast)
+    }
+
     /// Computes the opaque Solid fallback surface color when GPU glass is inactive
     /// or Reduce Transparency is enabled.
     #[inline]
@@ -244,13 +254,71 @@ impl GlassParams {
             strength: self.strength,
             brightness: self.brightness,
             center_offset: self.center_offset,
-            spacing: Pixels::ZERO,
+            // Negative spacing on a 1-member lens selects SwiftUI continuous superellipse
+            // corners and the luminous continuous specular rim crest in `glass.wgsl`.
+            spacing: if self.members == 1 {
+                px(-1.0)
+            } else {
+                Pixels::ZERO
+            },
             members: self.members.min(3),
             vertical: false,
             diameters: [0.0; 3],
             button,
             finish: self.finish,
             group_edge: self.group_edge,
+            dark_override: None,
+        }
+    }
+
+    /// Computes the translucent optical body tint layered on top of the live GPU `glass.wgsl`
+    /// refraction/frost pass. Unlike the worst-case fallback `scrim_color` (which is 78–86%
+    /// opaque), this keeps 62–76% of the real-time optical refraction & vibrancy visible in
+    /// standard mode and steps up to full `scrim_color` when `increased_contrast` is active.
+    #[must_use]
+    pub fn gpu_body_color(&self, dark_mode: bool, increased_contrast: bool) -> Hsla {
+        if self.members == 0 || increased_contrast {
+            return self.scrim_color(dark_mode, increased_contrast);
+        }
+        let is_clear = self.scrim_alpha_dark <= 0.80;
+        let (hex, alpha) = match (dark_mode, is_clear) {
+            (true, true) => (0x10_121A, 0.24),
+            (true, false) => (0x16_1822, 0.38),
+            (false, true) => (0xFA_FBFE, 0.30),
+            (false, false) => (0xF6_F7FB, 0.46),
+        };
+        let mut rgba = rgb(hex);
+        rgba.a = alpha;
+        Hsla::from(rgba)
+    }
+
+    /// Vertical internal specular sheen stops (`top_sheen`, `bottom_shade`) that give live
+    /// GPU glass curved physical lens thickness.
+    #[must_use]
+    pub fn gpu_sheen_colors(&self, dark_mode: bool) -> (Hsla, Hsla) {
+        let is_clear = self.scrim_alpha_dark <= 0.80;
+        if dark_mode {
+            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.12 } else { 0.085 });
+            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.08 } else { 0.12 });
+            (top, bottom)
+        } else {
+            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.34 } else { 0.24 });
+            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.04 } else { 0.06 });
+            (top, bottom)
+        }
+    }
+
+    /// Crisp optical hairline border color painted *after* the translucent glass body so
+    /// specular glass edges remain luminous instead of getting buried under a scrim.
+    #[must_use]
+    pub fn gpu_optical_rim_color(&self, dark_mode: bool, increased_contrast: bool) -> Hsla {
+        let is_clear = self.scrim_alpha_dark <= 0.80;
+        if dark_mode {
+            let base = if is_clear { 0.17 } else { 0.13 };
+            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.12 } else { base })
+        } else {
+            let base = if is_clear { 0.38 } else { 0.28 };
+            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.12 } else { base })
         }
     }
 
@@ -388,7 +456,7 @@ mod tests {
         }
         assert_eq!(
             GlassMaterialProfile::frosted_popover(),
-            GlassMaterialProfile::Solid
+            GlassMaterialProfile::Regular
         );
         assert!(GlassMaterialProfile::Solid.is_solid());
         assert!(!GlassMaterialProfile::Regular.is_solid());
@@ -474,5 +542,26 @@ mod tests {
         assert!(scrim_hc.a > scrim.a);
         assert!(rim_hc.a > rim.a);
         assert!(rim.a <= 0.10);
+    }
+
+    #[test]
+    fn gpu_multi_layer_glass_stays_translucent_and_enables_continuous_corners() {
+        let clear = GlassMaterialProfile::Clear;
+        let regular = GlassMaterialProfile::Regular;
+
+        // Single-member optical lenses activate glass.wgsl's continuous superellipse & crest.
+        assert!(f32::from(clear.lens(px(20.0)).spacing) < 0.0);
+        assert!(f32::from(regular.lens(px(20.0)).spacing) < 0.0);
+
+        // Live GPU glass body stays genuinely translucent so real refraction shines through.
+        let clear_body = clear.gpu_body_color(true, false);
+        let regular_body = regular.gpu_body_color(true, false);
+        assert!(clear_body.a < regular_body.a);
+        assert!(clear_body.a <= 0.30);
+        assert!(regular_body.a <= 0.45);
+
+        // Increased contrast cleanly restores high-opacity accessibility scrim.
+        let regular_hc = regular.gpu_body_color(true, true);
+        assert!(regular_hc.a >= 0.85);
     }
 }

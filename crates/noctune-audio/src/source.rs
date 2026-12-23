@@ -18,16 +18,20 @@ const CHUNK_SIZE: u64 = 128 * 1024; // 128 KiB HTTP Range chunks (exact multiple
 /// to the primary `pyv = false` URL (`0..EOF`).
 const YT_PYV_HEAD_LIMIT_BYTES: u64 = 1024 * 1024;
 const YT_DUAL_URL_403_WINDOW: Duration = Duration::from_secs(9);
-const MAX_CACHED_CHUNKS: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
+const MAX_CACHED_CHUNKS: usize = if cfg!(feature = "lite") {
+    8
+} else if cfg!(any(target_os = "android", target_os = "ios")) {
     16
 } else {
     24
-}; // 2.0 MiB mobile / 3.0 MiB desktop max RAM per active stream
-const READAHEAD_CHUNKS: u64 = if cfg!(any(target_os = "android", target_os = "ios")) {
+}; // 1.0 MiB lite speaker / 2.0 MiB mobile / 3.0 MiB desktop max RAM per active stream
+const READAHEAD_CHUNKS: u64 = if cfg!(feature = "lite") {
+    4
+} else if cfg!(any(target_os = "android", target_os = "ios")) {
     10
 } else {
     14
-}; // ~1.25 MiB prefetched ahead on mobile (~52s AAC 192)
+}; // ~512 KiB lite / ~1.25 MiB mobile / ~1.75 MiB desktop prefetched ahead
 
 const BW_STALE_WINDOW_SECS: u64 = 300;
 static NET_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -197,12 +201,18 @@ fn yt_http_client(proxy_url: Option<&str>) -> Result<Client> {
         }
     }
 
+    let max_idle = if cfg!(feature = "lite") { 2 } else { 6 };
+    let idle_timeout = if cfg!(feature = "lite") {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(45)
+    };
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(20))
         .tcp_keepalive(Duration::from_secs(20))
-        .pool_max_idle_per_host(6)
-        .pool_idle_timeout(Duration::from_secs(45));
+        .pool_max_idle_per_host(max_idle)
+        .pool_idle_timeout(idle_timeout);
     if let Some(ref proxy_str) = normalized {
         let proxy = reqwest::Proxy::all(proxy_str)
             .with_context(|| format!("Invalid YouTube proxy URL: {proxy_str}"))?;
@@ -232,12 +242,18 @@ static STREAM_HTTP: LazyLock<(tokio::runtime::Runtime, Client)> = LazyLock::new(
         .enable_all()
         .build()
         .expect("failed to build noctune-audio HTTP runtime");
+    let max_idle = if cfg!(feature = "lite") { 2 } else { 6 };
+    let idle_timeout = if cfg!(feature = "lite") {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(45)
+    };
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(20))
-        .pool_max_idle_per_host(6)
-        .pool_idle_timeout(Duration::from_secs(45))
+        .pool_max_idle_per_host(max_idle)
+        .pool_idle_timeout(idle_timeout)
         .user_agent("YandexMusicDesktop/5.128.0")
         .build()
         .expect("failed to build shared streaming HTTP client");
