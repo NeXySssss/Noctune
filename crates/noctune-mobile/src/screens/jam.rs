@@ -21,7 +21,7 @@ script_mod! {
         show_bg: true
         draw_bg.color: #x08080a
 
-        View{
+        jam_scroll_body := View{
             width: Fill height: Fit
             padding: Inset{left: 24 right: 24 top: 16 bottom: 32}
             flow: Down spacing: 14
@@ -350,11 +350,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_host.label))
         .set_text_color(cx, palette.cta_fg);
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(btn_join)),
+        palette,
         palette.bg_card,
         Vec4f::default(),
+        0.0,
+        10.0,
     );
     ui.label(cx, ids!(btn_join.label))
         .set_text_color(cx, palette.ivory);
@@ -368,11 +371,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_jam_scan_qr.label))
         .set_text_color(cx, palette.accent_primary);
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(btn_lan)),
+        palette,
         palette.bg_card,
         Vec4f::default(),
+        0.0,
+        10.0,
     );
     ui.label(cx, ids!(btn_lan.label))
         .set_text_color(cx, palette.text_secondary);
@@ -384,11 +390,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.hairline_hi,
     );
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(jam_live_card)),
+        palette,
         palette.bg_card,
         Vec4f::default(),
+        0.0,
+        12.0,
     );
     tint(cx, ui.widget(cx, ids!(jam_status_dot)), palette.mint);
     ui.label(cx, ids!(jam_status))

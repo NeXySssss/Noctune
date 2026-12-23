@@ -139,16 +139,32 @@ pub const fn composite_srgb(fg_rgb: u32, fg_alpha: f32, bg_rgb: u32) -> u32 {
 pub struct MobileGlassPalette {
     pub regular_tint_hex: u32,
     pub regular_tint_alpha: f32,
+    pub regular_adaptive_boost: f32,
     pub regular_tint: Vec4f,
+    pub sheet_tint_hex: u32,
+    pub sheet_tint_alpha: f32,
+    pub sheet_adaptive_boost: f32,
+    pub sheet_tint: Vec4f,
     pub clear_scrim_hex: u32,
     pub clear_scrim_alpha: f32,
+    pub clear_adaptive_boost: f32,
     pub clear_scrim: Vec4f,
+    pub clear_rim_top_alpha: f32,
+    pub clear_border_alpha: f32,
     pub solid_bg_hex: u32,
     pub solid_bg: Vec4f,
     pub solid_border_hex: u32,
     pub solid_border: Vec4f,
     pub active_pill_bg: Vec4f,
     pub active_pill_border: Vec4f,
+    /// Translucent tonal fill for nested cards and rows inside frosted glass sheets.
+    pub glass_inner_card_bg: Vec4f,
+    /// Hairline border for nested cards and rows inside frosted glass sheets.
+    pub glass_inner_card_border: Vec4f,
+    /// Inactive segmented capsule fill for Liquid Glass pill controls.
+    pub liquid_glass_capsule_bg: Vec4f,
+    /// Active segmented capsule fill for Liquid Glass pill controls.
+    pub liquid_glass_capsule_active_bg: Vec4f,
     pub inactive_caption_hex: u32,
     pub inactive_caption: Vec4f,
     pub divider_hairline: Vec4f,
@@ -196,6 +212,7 @@ pub struct ThemePalette {
     pub hairline_hi: Vec4f,
     pub cta_bg: Vec4f,
     pub cta_fg: Vec4f,
+    pub is_liquid_glass: bool,
 }
 
 impl Default for ThemePalette {
@@ -270,6 +287,7 @@ impl ThemePalette {
                 hairline_hi: srgba(0xffffff, 0.11),
                 cta_bg: srgb(0xf3efe8),
                 cta_fg: srgb(0x08080a),
+                is_liquid_glass: false,
             };
         }
 
@@ -316,6 +334,7 @@ impl ThemePalette {
             hairline_hi: srgba(0xffffff, 0.11),
             cta_bg: srgb(0xf3efe8),
             cta_fg: srgb(0x08080a),
+            is_liquid_glass: false,
         }
     }
 
@@ -329,19 +348,19 @@ impl ThemePalette {
             .find(|p| p.id == bg_id)
             .unwrap_or(&BG_PRESETS[2]); // default to "graphite"
 
-        // Keep Liquid Glass on a luminous deep dark backdrop — never crush glass into pure black.
-        let (outer_hex, island_hex, card_hex, hover_hex, input_hex) =
-            if base.id == "monolith" || base.id == "obsidian" {
-                (0x0b0c10, 0x13151c, 0x1a1d26, 0x242834, 0x202430)
-            } else {
-                (
-                    base.outer_hex,
-                    base.island_hex,
-                    base.card_hex,
-                    base.hover_hex,
-                    base.input_hex,
-                )
-            };
+        // Refined Apple iOS 26 OLED dark ambient palette: luminous midnight-slate canvas
+        // with clear tonal hierarchy across elevated cards and pill surfaces (never flat #08080a).
+        let (outer_hex, island_hex, card_hex, hover_hex, input_hex) = match base.id {
+            "monolith" | "obsidian" => (0x101420, 0x181e2e, 0x20283b, 0x293248, 0x232b3f),
+            "graphite" => (0x121520, 0x1a1f2e, 0x22283a, 0x2b3246, 0x252c3e),
+            _ => (
+                mix_hex(base.outer_hex, base.island_hex, 0.55),
+                mix_hex(base.island_hex, base.card_hex, 0.45),
+                mix_hex(base.card_hex, 0xffffff, 0.04),
+                mix_hex(base.hover_hex, 0xffffff, 0.04),
+                mix_hex(base.input_hex, 0xffffff, 0.04),
+            ),
+        };
 
         let solid_bg_hex = mix_hex(island_hex, 0xffffff, 0.05);
         // Pick the lightest card/hover/solid surface so AA checks hold across every container.
@@ -353,15 +372,14 @@ impl ThemePalette {
 
         let accent_hex = ensure_contrast_aa(tone.primary_hex, surface_ref, 4.6);
         let text_primary_hex = ensure_contrast_aa(0xf5f3ee, surface_ref, 7.0);
-        let text_secondary_hex = ensure_contrast_aa(0xc4c0ba, surface_ref, 4.6);
-        // #8a8680 fails 4.5:1 on elevated dark glass surfaces; lift from #a4a09a instead.
-        let text_muted_hex = ensure_contrast_aa(0xa4a09a, surface_ref, 4.6);
+        let text_secondary_hex = ensure_contrast_aa(0xc8c4be, surface_ref, 4.6);
+        let text_muted_hex = ensure_contrast_aa(0x9e9a94, surface_ref, 4.6);
         let danger_fg_hex = ensure_contrast_aa(0xf27474, surface_ref, 4.6);
 
         let on_accent_hex = contrast_ink(accent_hex);
         let elevated_hex = mix_hex(hover_hex, 0xffffff, 0.06);
-        let border_subtle_hex = mix_hex(card_hex, 0xffffff, 0.10);
-        let border_strong_hex = mix_hex(hover_hex, 0xffffff, 0.20);
+        let border_subtle_hex = mix_hex(card_hex, 0xffffff, 0.12);
+        let border_strong_hex = mix_hex(hover_hex, 0xffffff, 0.22);
         let accent_surface_hex = mix_hex(card_hex, accent_hex, 0.24);
 
         Self {
@@ -390,45 +408,67 @@ impl ThemePalette {
             danger_fg: srgb(danger_fg_hex),
             ivory: srgb(0xf5f3ee),
             mint: srgb(0x38d9a9),
-            hairline: srgba(0xffffff, 0.08),
-            hairline_hi: srgba(0xffffff, 0.14),
+            hairline: srgba(0xffffff, 0.10),
+            hairline_hi: srgba(0xffffff, 0.16),
             cta_bg: srgb(0xf5f3ee),
-            cta_fg: srgb(0x0b0c10),
+            cta_fg: srgb(outer_hex),
+            is_liquid_glass: true,
         }
     }
 
-    /// Resolve calibrated Regular / Clear / Solid glass tokens for this palette.
+    /// Resolve calibrated Regular / Sheet / Clear / Solid glass tokens for this palette.
     pub fn glass_palette(&self) -> MobileGlassPalette {
         let island_hex = vec4_to_rgb_hex(self.bg_island);
-        // Deep neutral-tinted glass backing calibrated so even over pure #FFFFFF album art,
-        // Regular glass keeps primary text >= 7.0:1 and secondary / inactive tab text >= 4.5:1.
-        let regular_tint_hex = mix_hex(island_hex, 0x0a0c12, 0.35);
-        let regular_tint_alpha = 0.78_f32;
-        let clear_scrim_hex = 0x000000;
-        let clear_scrim_alpha = 0.38_f32;
+        // Luminous dark-frosted glass backing: visibly translucent (~52% dock / ~60% sheet) over
+        // dark & colorful covers so blurred artwork refracts and glows softly through the glass,
+        // while smooth adaptive boost over pure #FFFFFF preserves WCAG AA (>= 4.5:1 / primary >= 7.0:1).
+        let regular_tint_hex = mix_hex(island_hex, 0x0a0d16, 0.62);
+        let regular_tint_alpha = 0.52_f32;
+        let regular_adaptive_boost = 0.22_f32;
+        let sheet_tint_hex = mix_hex(island_hex, 0x0b0e18, 0.58);
+        let sheet_tint_alpha = 0.60_f32;
+        let sheet_adaptive_boost = 0.16_f32;
+        let clear_scrim_hex = 0x0a0d16;
+        let clear_scrim_alpha = 0.28_f32;
+        let clear_adaptive_boost = 0.20_f32;
+        let clear_rim_top_alpha = 0.30_f32;
+        let clear_border_alpha = 0.16_f32;
         let solid_bg_hex = mix_hex(island_hex, 0xffffff, 0.05);
         let solid_border_hex = mix_hex(solid_bg_hex, 0xffffff, 0.14);
-        let worst_regular_bg = composite_srgb(regular_tint_hex, regular_tint_alpha, 0xffffff);
-        let inactive_caption_hex = ensure_contrast_aa(0xb8b4ae, worst_regular_bg, 4.6);
-        let rim_top_alpha = 0.14_f32;
-        let rim_bottom_alpha = 0.04_f32;
+        let worst_regular_alpha = (regular_tint_alpha + regular_adaptive_boost).clamp(0.0, 0.92);
+        let worst_regular_bg = composite_srgb(regular_tint_hex, worst_regular_alpha, 0xffffff);
+        let inactive_caption_hex = ensure_contrast_aa(0xc6c2bc, worst_regular_bg, 4.6);
+        let rim_top_alpha = 0.22_f32;
+        let rim_bottom_alpha = 0.05_f32;
 
         MobileGlassPalette {
             regular_tint_hex,
             regular_tint_alpha,
+            regular_adaptive_boost,
             regular_tint: srgba(regular_tint_hex, regular_tint_alpha),
+            sheet_tint_hex,
+            sheet_tint_alpha,
+            sheet_adaptive_boost,
+            sheet_tint: srgba(sheet_tint_hex, sheet_tint_alpha),
             clear_scrim_hex,
             clear_scrim_alpha,
+            clear_adaptive_boost,
             clear_scrim: srgba(clear_scrim_hex, clear_scrim_alpha),
+            clear_rim_top_alpha,
+            clear_border_alpha,
             solid_bg_hex,
             solid_bg: srgb(solid_bg_hex),
             solid_border_hex,
             solid_border: srgb(solid_border_hex),
-            active_pill_bg: srgba(0xffffff, 0x22 as f32 / 255.0),
-            active_pill_border: srgba(0xffffff, 0x26 as f32 / 255.0),
+            active_pill_bg: srgba(0xffffff, 0.15),
+            active_pill_border: srgba(0xffffff, 0.20),
+            glass_inner_card_bg: srgba(0xffffff, 0.085),
+            glass_inner_card_border: srgba(0xffffff, 0.14),
+            liquid_glass_capsule_bg: srgba(0xffffff, 0.09),
+            liquid_glass_capsule_active_bg: srgba(self.accent_hex, 0.24),
             inactive_caption_hex,
             inactive_caption: srgb(inactive_caption_hex),
-            divider_hairline: srgba(0xffffff, 0.10),
+            divider_hairline: srgba(0xffffff, 0.12),
             rim_top_alpha,
             rim_bottom_alpha,
             rim_top: srgba(0xffffff, rim_top_alpha),
@@ -654,12 +694,23 @@ mod tests {
                 let p = ThemePalette::liquid_glass(accent.id, bg.id);
                 let glass = p.glass_palette();
 
-                // Liquid Glass never crushes the outer backdrop to pure black.
+                // Liquid Glass never crushes the outer backdrop to pure black and stays
+                // distinctly separated from Monolith's #08080a OLED canvas.
+                assert!(p.is_liquid_glass);
                 assert_ne!(p.bg_outer_hex, 0x000000);
-                // Spec ranges for rim highlights and clear scrim.
-                assert!((0.08..=0.14).contains(&glass.rim_top_alpha));
-                assert!((0.02..=0.05).contains(&glass.rim_bottom_alpha));
-                assert!((0.35..=0.45).contains(&glass.clear_scrim_alpha));
+                assert_ne!(p.bg_outer_hex, 0x08080a);
+                // Spec ranges for iOS 26 Liquid Glass alphas, Fresnel rims, and inner tokens.
+                assert!((0.48..=0.56).contains(&glass.regular_tint_alpha));
+                assert!((0.56..=0.64).contains(&glass.sheet_tint_alpha));
+                assert!((0.24..=0.32).contains(&glass.clear_scrim_alpha));
+                assert!((0.18..=0.26).contains(&glass.rim_top_alpha));
+                assert!((0.04..=0.07).contains(&glass.rim_bottom_alpha));
+                assert!((0.26..=0.34).contains(&glass.clear_rim_top_alpha));
+                assert!((0.14..=0.18).contains(&glass.clear_border_alpha));
+                assert!(glass.glass_inner_card_bg.w > 0.05 && glass.glass_inner_card_bg.w < 0.15);
+                assert!(glass.glass_inner_card_border.w > 0.10 && glass.glass_inner_card_border.w < 0.20);
+                assert!(glass.liquid_glass_capsule_bg.w > 0.05 && glass.liquid_glass_capsule_bg.w < 0.16);
+                assert!(glass.liquid_glass_capsule_active_bg.w > 0.18 && glass.liquid_glass_capsule_active_bg.w < 0.35);
 
                 // on_accent >= 4.5:1
                 let on_accent_ratio = wcag_contrast_ratio(p.on_accent_hex, p.accent_hex);
@@ -691,9 +742,11 @@ mod tests {
                     }
                 }
 
-                // Worst-case Regular tint composited over pure white #FFFFFF album art.
+                // Worst-case Regular tint (base + adaptive boost) composited over pure white #FFFFFF.
+                let worst_regular_alpha =
+                    (glass.regular_tint_alpha + glass.regular_adaptive_boost).clamp(0.0, 0.92);
                 let worst_bg =
-                    composite_srgb(glass.regular_tint_hex, glass.regular_tint_alpha, 0xffffff);
+                    composite_srgb(glass.regular_tint_hex, worst_regular_alpha, 0xffffff);
                 let primary_on_white = wcag_contrast_ratio(vec4_to_rgb(p.text_primary), worst_bg);
                 let secondary_on_white =
                     wcag_contrast_ratio(vec4_to_rgb(p.text_secondary), worst_bg);
@@ -718,13 +771,37 @@ mod tests {
                     bg.id
                 );
 
-                // Clear scrim over pure white #FFFFFF keeps white icons crisp >= 4.5:1? Check >= 3.0:1.
-                let clear_worst =
-                    composite_srgb(glass.clear_scrim_hex, glass.clear_scrim_alpha, 0xffffff);
-                let clear_icon_ratio = wcag_contrast_ratio(0xffffff, clear_worst);
+                // Worst-case Sheet tint (base + adaptive boost) composited over pure white #FFFFFF.
+                let worst_sheet_alpha =
+                    (glass.sheet_tint_alpha + glass.sheet_adaptive_boost).clamp(0.0, 0.92);
+                let worst_sheet_bg =
+                    composite_srgb(glass.sheet_tint_hex, worst_sheet_alpha, 0xffffff);
+                let sheet_primary =
+                    wcag_contrast_ratio(vec4_to_rgb(p.text_primary), worst_sheet_bg);
+                let sheet_secondary =
+                    wcag_contrast_ratio(vec4_to_rgb(p.text_secondary), worst_sheet_bg);
                 assert!(
-                    clear_icon_ratio >= 2.5,
-                    "LG clear scrim white icon ratio {clear_icon_ratio:.2} too low"
+                    sheet_primary >= 7.0,
+                    "LG {}/{} text_primary on white-backed Sheet ({worst_sheet_bg:#08x}) ratio {sheet_primary:.2} < 7.0",
+                    accent.id,
+                    bg.id
+                );
+                assert!(
+                    sheet_secondary >= 4.5,
+                    "LG {}/{} text_secondary on white-backed Sheet ({worst_sheet_bg:#08x}) ratio {sheet_secondary:.2} < 4.5",
+                    accent.id,
+                    bg.id
+                );
+
+                // Clear scrim (base + adaptive boost) over pure white #FFFFFF keeps icons >= 3.0:1 AA.
+                let clear_worst_alpha =
+                    (glass.clear_scrim_alpha + glass.clear_adaptive_boost).clamp(0.0, 0.92);
+                let clear_worst =
+                    composite_srgb(glass.clear_scrim_hex, clear_worst_alpha, 0xffffff);
+                let clear_icon_ratio = wcag_contrast_ratio(0xf5f3ee, clear_worst);
+                assert!(
+                    clear_icon_ratio >= 3.0,
+                    "LG clear scrim white icon ratio {clear_icon_ratio:.2} < 3.0"
                 );
             }
         }

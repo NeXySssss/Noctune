@@ -21,7 +21,7 @@ script_mod! {
         show_bg: true
         draw_bg.color: #x08080a
 
-        View{
+        stats_scroll_body := View{
             width: Fill height: Fit
             padding: Inset{top: 8 bottom: 32}
             flow: Down spacing: 14
@@ -449,33 +449,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     }
 
     for seg_id in [ids!(range_0), ids!(range_1), ids!(range_2)] {
-        let seg = ui.view(cx, seg_id);
-        tint_with_border(cx, seg.widget(cx, ids!(idle)), Vec4f::default(), Vec4f::default());
-        seg.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        tint(cx, seg.widget(cx, ids!(idle.base_line)), palette.hairline);
-
-        tint_with_border(
-            cx,
-            seg.widget(cx, ids!(active)),
-            Vec4f::default(),
-            Vec4f::default(),
-        );
-        seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(cx, seg.widget(cx, ids!(active.base_line)), palette.hairline);
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.indicator)),
-            palette.accent_primary,
-        );
+        crate::widgets::primitives::apply_seg_palette(cx, ui.widget(cx, seg_id), palette);
     }
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(stats_hero_card)),
+        palette,
         palette.bg_card,
         Vec4f::default(),
+        0.0,
+        12.0,
     );
     ui.label(cx, ids!(stats_hours))
         .set_text_color(cx, palette.ivory);

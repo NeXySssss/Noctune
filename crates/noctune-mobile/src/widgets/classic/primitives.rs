@@ -47,14 +47,14 @@ script_mod! {
     }
     mod.widgets.ClassicIconHeart = mod.widgets.ClassicIconHeartOutline
 
-    mod.widgets.ClassicIconHomeOff = Vector{
+    mod.widgets.ClassicIconHomeOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"
             fill: false stroke: #x919198 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.ClassicIconHomeOn = Vector{
+    mod.widgets.ClassicIconHomeOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"
@@ -63,14 +63,14 @@ script_mod! {
     }
     mod.widgets.ClassicIconHome = mod.widgets.ClassicIconHomeOff
 
-    mod.widgets.ClassicIconSearchOff = Vector{
+    mod.widgets.ClassicIconSearchOff = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4.2-4.2"
             fill: false stroke: #x919198 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.ClassicIconSearchOn = Vector{
+    mod.widgets.ClassicIconSearchOn = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4.2-4.2"
@@ -79,14 +79,14 @@ script_mod! {
     }
     mod.widgets.ClassicIconSearch = mod.widgets.ClassicIconSearchOff
 
-    mod.widgets.ClassicIconLibraryOff = Vector{
+    mod.widgets.ClassicIconLibraryOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h10M4 18h7M17 11v7.5a2.5 2.5 0 1 1-2-2.45V11h5v-2h-3z"
             fill: false stroke: #x919198 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.ClassicIconLibraryOn = Vector{
+    mod.widgets.ClassicIconLibraryOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h10M4 18h7M17 11v7.5a2.5 2.5 0 1 1-2-2.45V11h5v-2h-3z"
@@ -104,11 +104,11 @@ script_mod! {
         Path{ d: "M4 20V13M10 20V4M16 20V9M22 20V15" fill: false stroke: #x919198 stroke_width: 2.4 stroke_linecap: "round" }
     }
 
-    mod.widgets.ClassicIconJamOn = Vector{
+    mod.widgets.ClassicIconJamOn = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{ d: "M3 10V14M7.5 6V18M12 3V21M16.5 8V16M21 10V14" fill: false stroke: #xffffff stroke_width: 2.4 stroke_linecap: "round" }
     }
-    mod.widgets.ClassicIconJamOff = Vector{
+    mod.widgets.ClassicIconJamOff = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{ d: "M3 10V14M7.5 6V18M12 3V21M16.5 8V16M21 10V14" fill: false stroke: #x919198 stroke_width: 2.4 stroke_linecap: "round" }
     }
@@ -135,14 +135,14 @@ script_mod! {
             fill: false stroke: #xffdc30 stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.ClassicIconSlidersOff = Vector{
+    mod.widgets.ClassicIconSlidersOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4"
             fill: false stroke: #x919198 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.ClassicIconSlidersOn = Vector{
+    mod.widgets.ClassicIconSlidersOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4"

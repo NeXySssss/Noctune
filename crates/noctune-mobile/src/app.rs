@@ -10,6 +10,7 @@ use crate::state::{
 };
 use crate::widgets::lists::visible_cover;
 use crate::widgets::route_stage::{RouteStageAction, RouteStageWidgetRefExt};
+use makepad_widgets::event::{DigitDevice, FingerCancelEvent, VirtualKeyboardEvent};
 use makepad_widgets::makepad_draw::image_cache::{
     evict_image_from_cache, AsyncImageLoad, ImageCache,
 };
@@ -164,7 +165,7 @@ struct LocalScanOutcome {
     error: Option<String>,
 }
 
-#[derive(Script, ScriptHook)]
+#[derive(Script)]
 pub struct App {
     #[live]
     ui: WidgetRef,
@@ -187,7 +188,7 @@ pub struct App {
     #[rust]
     storage_rx: Option<mpsc::Receiver<StorageReport>>,
     #[rust]
-    search_rx: Option<mpsc::Receiver<Option<SearchResponse>>>,
+    search_rx: Option<mpsc::Receiver<(u64, String, Option<SearchResponse>)>>,
     #[rust]
     wave_rx: Option<mpsc::Receiver<Option<Track>>>,
     #[rust]
@@ -196,7 +197,349 @@ pub struct App {
     local_scan_rx: Option<mpsc::Receiver<LocalScanOutcome>>,
 }
 
+impl ScriptHook for App {
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if matches!(apply, Apply::Rebake | Apply::Reload) {
+            let reduce_transparency = runtime::get_core()
+                .is_some_and(|c| c.state.read().settings.mobile_reduce_transparency);
+            let solid = reduce_transparency || self.state.suspended;
+            vm.with_cx_mut(|cx| {
+                screens::clear_liquid_glass_held_snapshots(&self.ui, cx);
+                screens::sync_liquid_glass_runtime(&self.ui, cx, solid);
+            });
+        }
+    }
+}
+
 impl App {
+    fn has_current_track(&self) -> bool {
+        runtime::get_core()
+            .map(|c| c.state.read().current_track.is_some())
+            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some())
+    }
+
+    /// Cancel all in-flight drag/slide/carousel/scrub gestures and restore shell/player visibility
+    /// cleanly to `self.state.now_playing_open`. Must be invoked before opening modals/sheets,
+    /// on suspend/auth interrupts, and whenever a modal intercepts input with a stranded `pull_height`.
+    fn cancel_active_gestures(&mut self, cx: &mut Cx) {
+        let was_sliding_or_pulling = self.state.pull_height.is_some()
+            || self.state.player_slide.is_some()
+            || self.player_driver.slide_frame.is_some();
+
+        self.ui
+            .route_stage(cx, ids!(content_area))
+            .finish_immediately(cx);
+        self.ui
+            .route_stage(cx, ids!(np_stage_wrap))
+            .finish_immediately(cx);
+
+        if self.state.carousel.is_some() || self.player_driver.carousel_frame.is_some() {
+            screens::player::clear_carousel(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.player_driver,
+            );
+        }
+
+        // Cancel any active `np_seek` scrub so finger capture and preview state cannot linger.
+        let seek_widget = self.ui.widget(cx, ids!(np_seek));
+        let seek_area = seek_widget.area();
+        if let Some(digit_id) = cx.fingers.find_digit_for_captured_area(seek_area) {
+            cx.fingers.cancel_digit(digit_id);
+            let cancel_ev = Event::FingerCancel(FingerCancelEvent {
+                window_id: CxWindowPool::id_zero(),
+                digit_id,
+                device: DigitDevice::Touch { uid: 0 },
+                abs: dvec2(0.0, 0.0),
+                time: 0.0,
+                modifiers: KeyModifiers::default(),
+            });
+            seek_widget.handle_event(cx, &cancel_ev, &mut Scope::empty());
+        }
+        let seek_was_dragging = {
+            let mut snap = render_snapshot().write();
+            snap.route_transitioning = false;
+            let was = snap.seek_dragging;
+            if was {
+                snap.seek_dragging = false;
+                snap.seek_preview_frac = snap.progress_frac;
+            }
+            if snap.connect_volume_dragging {
+                snap.connect_volume_dragging = false;
+                snap.connect_volume_preview = snap.connect_volume;
+            }
+            was
+        };
+        if seek_was_dragging {
+            seek_widget.redraw(cx);
+        }
+
+        self.state.reset_active_gestures();
+
+        if was_sliding_or_pulling {
+            screens::player::finish_slide(&self.ui, cx, &mut self.state, &mut self.player_driver);
+        } else {
+            self.player_driver.slide_frame = None;
+            self.ui.view(cx, ids!(player_shade)).set_visible(cx, false);
+            self.ui
+                .view(cx, ids!(shell_view))
+                .set_visible(cx, !self.state.now_playing_open);
+            self.ui
+                .view(cx, ids!(now_playing_overlay))
+                .set_visible(cx, self.state.now_playing_open);
+        }
+    }
+
+    /// Close all transient overlays and collapse `NowPlayingOverlay` before executing an explicit
+    /// navigation so navigation never happens silently behind a sheet or the full-screen player.
+    fn dismiss_overlays_for_navigation(&mut self, cx: &mut Cx) {
+        self.cancel_active_gestures(cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+        if self.state.choice_open {
+            screens::overlays::close_choices(&self.ui, cx, &mut self.state, &mut self.sheet_driver);
+        }
+        if self.state.connect.sheet_open {
+            screens::overlays::close_connect_sheet(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.sheet_driver,
+            );
+        }
+        if self.state.pending_track.is_some() {
+            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+        }
+        if self.state.now_playing_open {
+            self.state.now_playing_open = false;
+            screens::player::finish_slide(&self.ui, cx, &mut self.state, &mut self.player_driver);
+        }
+    }
+
+    fn close_sibling_sheets(
+        &mut self,
+        cx: &mut Cx,
+        keep_choice: bool,
+        keep_connect: bool,
+        keep_track_actions: bool,
+    ) {
+        if !keep_choice && self.state.choice_open {
+            screens::overlays::close_choices(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.sheet_driver,
+            );
+        }
+        if !keep_connect && self.state.connect.sheet_open {
+            screens::overlays::close_connect_sheet(
+                &self.ui,
+                cx,
+                &mut self.state,
+                &mut self.sheet_driver,
+            );
+        }
+        if !keep_track_actions && self.state.pending_track.is_some() {
+            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+        }
+    }
+
+    fn open_choices_modal(
+        &mut self,
+        cx: &mut Cx,
+        title: &str,
+        hint: &str,
+        options: Vec<ChoiceEntry>,
+    ) {
+        if self.state.auth_visible {
+            return;
+        }
+        self.cancel_active_gestures(cx);
+        self.close_sibling_sheets(cx, true, false, false);
+        screens::overlays::open_choices(
+            &self.ui,
+            cx,
+            &mut self.state,
+            &mut self.sheet_driver,
+            title,
+            hint,
+            options,
+        );
+    }
+
+    fn open_yt_input_modal(&mut self, cx: &mut Cx, kind: YtInputModalKind, initial_text: &str) {
+        if self.state.auth_visible {
+            return;
+        }
+        self.cancel_active_gestures(cx);
+        self.close_sibling_sheets(cx, true, false, false);
+        screens::overlays::open_yt_input_sheet(
+            &self.ui,
+            cx,
+            &mut self.state,
+            &mut self.sheet_driver,
+            kind,
+            initial_text,
+        );
+    }
+
+    fn open_connect_modal(
+        &mut self,
+        cx: &mut Cx,
+        mode: ConnectSheetMode,
+        core: Option<&noctune_core::PlayerCore>,
+    ) {
+        if self.state.auth_visible {
+            return;
+        }
+        self.cancel_active_gestures(cx);
+        self.close_sibling_sheets(cx, false, true, false);
+        if !self.state.connect.sheet_open {
+            self.state.connect.root_mode = mode;
+        }
+        screens::overlays::open_connect_sheet(
+            &self.ui,
+            cx,
+            &mut self.state,
+            &mut self.sheet_driver,
+            mode,
+            core,
+        );
+        self.ui
+            .view(cx, ids!(btn_connect_back))
+            .set_visible(cx, self.state.connect.connect_can_step_back());
+    }
+
+    fn open_track_actions_modal(
+        &mut self,
+        cx: &mut Cx,
+        track: Track,
+        slot: Option<(usize, u64)>,
+    ) {
+        if self.state.auth_visible {
+            return;
+        }
+        self.cancel_active_gestures(cx);
+        self.close_sibling_sheets(cx, false, false, true);
+        screens::overlays::open_track_actions(&self.ui, cx, &mut self.state, track, slot);
+    }
+
+    fn show_auth_modal(&mut self, cx: &mut Cx, visible: bool, dismissible: bool) {
+        self.cancel_active_gestures(cx);
+        if visible {
+            cx.set_key_focus(Area::Empty);
+            cx.hide_text_ime();
+            if self.state.choice_open {
+                screens::overlays::close_choices(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                );
+            }
+            if self.state.connect.sheet_open {
+                screens::overlays::close_connect_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                );
+            }
+            if self.state.pending_track.is_some() {
+                screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+            }
+            if self.state.now_playing_open {
+                self.state.now_playing_open = false;
+                screens::player::finish_slide(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.player_driver,
+                );
+            }
+            self.state.cancel_pending_detail_request();
+        }
+        screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, visible, dismissible);
+    }
+
+    fn resync_open_sheets(&mut self, cx: &mut Cx) {
+        if self.state.choice_open {
+            screens::overlays::resync_open_choice(&self.ui, cx, &mut self.state);
+        }
+        if self.state.connect.sheet_open {
+            screens::overlays::resync_open_connect(&self.ui, cx, &mut self.state);
+            self.ui
+                .view(cx, ids!(btn_connect_back))
+                .set_visible(cx, self.state.connect.connect_can_step_back());
+        }
+        if let Some((track, slot)) = self.state.pending_track.clone() {
+            if runtime::get_core().is_some() {
+                let prev_confirm = self.state.confirm_download_removal;
+                screens::overlays::open_track_actions(&self.ui, cx, &mut self.state, track, slot);
+                self.state.confirm_download_removal = prev_confirm;
+            } else {
+                let screen_h = cx.display_context.screen_size.y;
+                let top_inset = cx.display_context.safe_area_insets.top;
+                let available = if screen_h > 1.0 {
+                    (screen_h - top_inset).max(1.0)
+                } else {
+                    680.0
+                };
+                let bottom_pad =
+                    screens::panel_bottom_padding(&self.ui, cx, ids!(track_actions_panel))
+                        .unwrap_or(10.0);
+                let mut walk = self.ui.widget(cx, ids!(track_actions_panel)).walk(cx);
+                let avail_for_panel = (available - walk.margin.bottom.max(0.0)).max(160.0);
+                let height = screens::overlays::compute_track_actions_height(
+                    screens::is_classic(&self.ui, cx),
+                    false,
+                    slot.is_some(),
+                    false,
+                    false,
+                    bottom_pad,
+                    avail_for_panel,
+                );
+                walk.height = Size::Fixed(height);
+                screens::set_panel_walk(&self.ui, cx, ids!(track_actions_panel), walk);
+                if screens::is_liquid_glass(&self.ui, cx) {
+                    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+                    self.ui
+                        .noctune_glass_pane(cx, ids!(track_actions_panel))
+                        .clear_held_snapshot();
+                }
+                self.ui.view(cx, ids!(track_actions)).set_visible(cx, true);
+                self.ui.redraw(cx);
+            }
+        }
+    }
+
+    fn sync_liquid_glass_nav_captions(&self, cx: &mut Cx) {
+        if self.state.interface != crate::state::MobileInterface::LiquidGlass {
+            return;
+        }
+        let captions = self.state.effective_nav_labels(None);
+        for id in [
+            ids!(nav_home) as &[LiveId],
+            ids!(nav_search),
+            ids!(nav_library),
+            ids!(nav_jam),
+            ids!(nav_settings),
+        ] {
+            let tab = self.ui.widget(cx, id);
+            tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.caption))
+                .set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.pill.caption))
+                .set_visible(cx, captions);
+        }
+    }
     fn needs_active_tick(&self) -> bool {
         if self.state.suspended {
             return false;
@@ -508,6 +851,9 @@ impl App {
 
     fn navigate_with(&mut self, cx: &mut Cx, route: NavRoute, transition: NavTransition) {
         let prev_route = self.state.route;
+        if route != prev_route {
+            self.state.cancel_pending_detail_request();
+        }
         let effective = match transition {
             NavTransition::Auto => classify_nav_transition(prev_route, route, &self.state),
             other => other,
@@ -545,8 +891,15 @@ impl App {
             self.state.queue_from_player = from_player;
             self.state.eq_origin = Some(origin);
             self.state.eq_from_player = from_player;
+            self.state.dj_entered_from_queue = false;
             if route == NavRoute::Queue {
                 screens::queue::show_played_queue(&self.ui, cx, &mut self.state, false);
+            }
+        } else if is_rail && was_rail {
+            if prev_route == NavRoute::Queue && route == NavRoute::DjMix {
+                self.state.dj_entered_from_queue = true;
+            } else if route != NavRoute::DjMix {
+                self.state.dj_entered_from_queue = false;
             }
         } else if !is_rail {
             self.state.rail_origin = None;
@@ -555,6 +908,7 @@ impl App {
             self.state.queue_from_player = false;
             self.state.eq_origin = None;
             self.state.eq_from_player = false;
+            self.state.dj_entered_from_queue = false;
         }
         if route != NavRoute::Queue {
             screens::queue::close_queue_form(&self.ui, cx, &mut self.state);
@@ -642,6 +996,7 @@ impl App {
             self.sync_ui(cx);
         } else {
             screens::sync_all(&self.ui, cx, &self.state, None);
+            self.sync_liquid_glass_nav_captions(cx);
             self.ui.redraw(cx);
         }
 
@@ -730,21 +1085,27 @@ impl App {
                         PlayerRailTarget::Equalizer => NavRoute::Equalizer,
                         _ => NavRoute::Queue,
                     };
-                    let origin = if is_rail_route(self.state.route) {
-                        self.state
+                    let (origin, from_player) = if is_rail_route(self.state.route) {
+                        let origin = self
+                            .state
                             .rail_origin
                             .or(self.state.queue_origin)
                             .or(self.state.eq_origin)
-                            .unwrap_or(NavRoute::Home)
+                            .unwrap_or(NavRoute::Home);
+                        let from_player = self.state.rail_from_player
+                            || self.state.queue_from_player
+                            || self.state.eq_from_player;
+                        (origin, from_player)
                     } else {
-                        self.state.route
+                        (self.state.route, true)
                     };
                     self.state.rail_origin = Some(origin);
-                    self.state.rail_from_player = true;
+                    self.state.rail_from_player = from_player;
                     self.state.queue_origin = Some(origin);
-                    self.state.queue_from_player = true;
+                    self.state.queue_from_player = from_player;
                     self.state.eq_origin = Some(origin);
-                    self.state.eq_from_player = true;
+                    self.state.eq_from_player = from_player;
+                    self.state.dj_entered_from_queue = false;
                     self.state.now_playing_open = false;
                     self.ui
                         .route_stage(cx, ids!(np_stage_wrap))
@@ -762,6 +1123,8 @@ impl App {
                         &mut self.player_driver,
                     );
                     self.navigate_with(cx, route, NavTransition::Instant);
+                    self.state.dj_entered_from_queue = false;
+                    screens::sync_route_stage_config(&self.ui, cx, &self.state);
                 }
             }
             return;
@@ -769,6 +1132,10 @@ impl App {
 
         match target {
             PlayerRailTarget::Player | PlayerRailTarget::Lyrics => {
+                if !self.has_current_track() {
+                    self.show_toast(cx, "Нет активного трека");
+                    return;
+                }
                 let wants_lyrics = target == PlayerRailTarget::Lyrics;
                 self.state.lyrics_open = wants_lyrics;
                 self.ui
@@ -805,8 +1172,10 @@ impl App {
                     _ => NavRoute::Queue,
                 };
                 if self.state.route != route {
-                    self.navigate(cx, route);
+                    self.navigate_with(cx, route, NavTransition::Instant);
                 }
+                self.state.dj_entered_from_queue = false;
+                screens::sync_route_stage_config(&self.ui, cx, &self.state);
             }
         }
     }
@@ -824,17 +1193,54 @@ impl App {
         };
         let reduce_motion = render_snapshot().read().reduce_motion || self.state.suspended;
 
-        if self.state.choice_open {
-            screens::overlays::close_choices(&self.ui, cx, &mut self.state, &mut self.sheet_driver);
+        // AuthOverlay always holds highest back-stack priority so Back can never leak beneath it.
+        if self.auth_flow.is_some() {
+            self.finish_auth(cx, "Вход отменён");
+            if self.state.auth_dismissible || self.state.local_access {
+                self.show_auth_modal(cx, false, false);
+            }
             return true;
         }
-        if !self.state.auth_visible && self.state.connect.sheet_open {
-            screens::overlays::dismiss_connect_sheet(
-                &self.ui,
-                cx,
-                &mut self.state,
-                &mut self.sheet_driver,
-            );
+        if self.state.auth_visible {
+            if self.state.auth_dismissible || self.state.local_access {
+                self.show_auth_modal(cx, false, false);
+                return true;
+            }
+            if !self.state.auth_pick_style {
+                let onboarding_done = runtime::get_core()
+                    .is_some_and(|c| c.state.read().settings.mobile_onboarding_done);
+                if !onboarding_done {
+                    self.state.auth_pick_style = true;
+                    screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                    self.ui.redraw(cx);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if self.state.choice_open {
+            screens::overlays::close_choices(&self.ui, cx, &mut self.state, &mut self.sheet_driver);
+            self.cancel_active_gestures(cx);
+            return true;
+        }
+        if self.state.connect.sheet_open {
+            if self.state.connect.connect_can_step_back() {
+                let root = self.state.connect.root_mode;
+                self.open_connect_modal(cx, root, runtime::get_core().as_deref());
+            } else {
+                screens::overlays::dismiss_connect_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                );
+                self.cancel_active_gestures(cx);
+            }
+            return true;
+        }
+        if self.state.pending_track.is_some() {
+            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+            self.cancel_active_gestures(cx);
             return true;
         }
         if self.state.pull_height.is_some() {
@@ -851,31 +1257,6 @@ impl App {
                     false,
                 );
             }
-            return true;
-        }
-        if self.auth_flow.is_some() {
-            self.finish_auth(cx, "Вход отменён");
-            if self.state.auth_dismissible || self.state.local_access {
-                screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, false, false);
-            }
-            return true;
-        }
-        if self.state.auth_visible && (self.state.auth_dismissible || self.state.local_access) {
-            screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, false, false);
-            return true;
-        }
-        if self.state.auth_visible && !self.state.auth_pick_style {
-            let onboarding_done = runtime::get_core()
-                .is_some_and(|c| c.state.read().settings.mobile_onboarding_done);
-            if !onboarding_done {
-                self.state.auth_pick_style = true;
-                screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
-                self.ui.redraw(cx);
-                return true;
-            }
-        }
-        if self.state.pending_track.is_some() {
-            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
             return true;
         }
         if self.state.now_playing_open && self.state.lyrics_open {
@@ -901,7 +1282,7 @@ impl App {
                     .or(self.state.eq_origin)
                     .unwrap_or(NavRoute::Settings);
                 self.navigate_with(cx, origin, pop_transition);
-                if from_player {
+                if from_player && self.has_current_track() {
                     screens::player::slide_player(
                         &self.ui,
                         cx,
@@ -913,24 +1294,30 @@ impl App {
                 }
             }
             NavRoute::DjMix => {
-                let from_player = self.state.rail_from_player || self.state.queue_from_player;
-                if from_player {
+                if self.state.dj_entered_from_queue {
+                    self.state.dj_entered_from_queue = false;
+                    self.navigate_with(cx, NavRoute::Queue, pop_transition);
+                } else {
+                    let from_player = self.state.rail_from_player
+                        || self.state.queue_from_player
+                        || self.state.eq_from_player;
                     let origin = self
                         .state
                         .rail_origin
                         .or(self.state.queue_origin)
-                        .unwrap_or(NavRoute::Home);
+                        .or(self.state.eq_origin)
+                        .unwrap_or(NavRoute::Queue);
                     self.navigate_with(cx, origin, pop_transition);
-                    screens::player::slide_player(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.player_driver,
-                        true,
-                    );
-                    self.sync_ui(cx);
-                } else {
-                    self.navigate_with(cx, NavRoute::Queue, pop_transition);
+                    if from_player && self.has_current_track() {
+                        screens::player::slide_player(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            &mut self.player_driver,
+                            true,
+                        );
+                        self.sync_ui(cx);
+                    }
                 }
             }
             NavRoute::Queue if self.state.queue_form_open => {
@@ -957,7 +1344,7 @@ impl App {
                     .or(self.state.queue_origin)
                     .unwrap_or(NavRoute::Home);
                 self.navigate_with(cx, origin, pop_transition);
-                if from_player {
+                if from_player && self.has_current_track() {
                     screens::player::slide_player(
                         &self.ui,
                         cx,
@@ -973,6 +1360,7 @@ impl App {
                     || self.state.opened_playlist.is_some()
                     || self.state.opened_artist.is_some()
                     || self.state.folder.is_some()
+                    || self.state.return_route.is_some()
                     || screens::library::has_back_button(&self.ui, cx) =>
             {
                 match screens::library::go_back(&self.ui, cx, &mut self.state) {
@@ -990,10 +1378,6 @@ impl App {
                             .start_intra_pop_reveal(cx, live_id!(page_library), reduce_motion);
                     }
                 }
-            }
-            NavRoute::Library if self.state.return_route.is_some() => {
-                let back = self.state.return_route.take().unwrap_or(NavRoute::Home);
-                self.navigate_with(cx, back, pop_transition);
             }
             NavRoute::Search => {
                 cx.hide_text_ime();
@@ -1117,15 +1501,7 @@ impl App {
             if self.state.pending_track.is_some() {
                 screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
             }
-            screens::overlays::open_choices(
-                &self.ui,
-                cx,
-                &mut self.state,
-                &mut self.sheet_driver,
-                &title,
-                &hint,
-                options,
-            );
+            self.open_choices_modal(cx, &title, &hint, options);
             return;
         }
         self.show_toast(cx, "Ищем оригинальные и Explicit версии…");
@@ -1193,13 +1569,11 @@ impl App {
             Some(Err(mpsc::TryRecvError::Empty)) | None => None,
         };
         if let Some(Some(outcome)) = search_done {
+            if self.state.auth_visible {
+                return;
+            }
             screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
-            if !self.state.auth_visible
-                && let Some(core) = runtime::get_core()
-            {
-                if self.state.pending_track.is_some() {
-                    screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
-                }
+            if let Some(core) = runtime::get_core() {
                 let st = core.state.read();
                 let (title, hint, options) = crate::uncensor_ui::build_track_versions_choices(
                     &st,
@@ -1207,15 +1581,7 @@ impl App {
                     outcome.result,
                 );
                 drop(st);
-                screens::overlays::open_choices(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
-                    &title,
-                    &hint,
-                    options,
-                );
+                self.open_choices_modal(cx, &title, &hint, options);
             }
         }
         let scan_done = match self.local_scan_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -1231,13 +1597,11 @@ impl App {
         };
         if let Some(Some(outcome)) = scan_done {
             if let Some(track) = outcome.target_track {
+                if self.state.auth_visible {
+                    return;
+                }
                 screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
-                if !self.state.auth_visible
-                    && let Some(core) = runtime::get_core()
-                {
-                    if self.state.pending_track.is_some() {
-                        screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
-                    }
+                if let Some(core) = runtime::get_core() {
                     let st = core.state.read();
                     let (title, hint, options) = crate::uncensor_ui::build_local_files_choices(
                         &st,
@@ -1247,15 +1611,7 @@ impl App {
                         outcome.error,
                     );
                     drop(st);
-                    screens::overlays::open_choices(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        &title,
-                        &hint,
-                        options,
-                    );
+                    self.open_choices_modal(cx, &title, &hint, options);
                 }
             } else {
                 let short = crate::uncensor_ui::format_short_dir_label(&outcome.dir);
@@ -1317,6 +1673,8 @@ impl App {
             }
             self.state.unified_search = None;
             self.state.search_resp = None;
+            self.state.invalidate_search_request();
+            self.state.cancel_pending_detail_request();
             self.state.search_pages = [0; 4];
             self.state.search_exhausted = [false; 4];
             self.state.yt_search_tabs_fetched = [false; 4];
@@ -1328,8 +1686,17 @@ impl App {
                 snap.search_in_progress = false;
                 snap.search_failed = false;
                 snap.search_has_response = false;
+                snap.choice_entries = Arc::new(Vec::new());
             }
+            self.state.choice_open = false;
+            self.state.sheet_motion = None;
+            self.state.yt_input_modal = None;
+            self.state.pending_track = None;
+            self.state.confirm_download_removal = false;
+            self.state.connect.sheet_open = false;
+            self.state.connect.sheet_motion = None;
             self.state.yt_versions_sheet = YtVersionsSheetState::default();
+            self.state.studio.reset_drawers();
             self.state.studio.stations.clear();
             self.state.studio.loading = false;
             self.state.studio.page = 0;
@@ -1358,6 +1725,37 @@ impl App {
         }
     }
 
+    fn apply_provider_mode_reset_ui(
+        &mut self,
+        cx: &mut Cx,
+        prev: MusicProviderMode,
+        next: MusicProviderMode,
+    ) {
+        if prev != next {
+            self.cancel_active_gestures(cx);
+            if self.state.choice_open {
+                screens::overlays::close_choices(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                );
+            }
+            if self.state.pending_track.is_some() {
+                screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+            }
+            if self.state.connect.sheet_open {
+                screens::overlays::close_connect_sheet(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.sheet_driver,
+                );
+            }
+        }
+        self.apply_provider_mode_reset(prev, next);
+    }
+
     fn apply_provider_mode_switch(&mut self, cx: &mut Cx, mode: MusicProviderMode) {
         let core_opt = runtime::get_core();
         let prev = core_opt
@@ -1372,10 +1770,10 @@ impl App {
             }
             core.switch_provider_mode(mode);
         }
-        self.apply_provider_mode_reset(prev, mode);
+        self.apply_provider_mode_reset_ui(cx, prev, mode);
         if mode.is_youtube_only() {
             self.finish_auth(cx, "");
-            screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, false, true);
+            self.show_auth_modal(cx, false, true);
             self.maybe_prompt_notifications_once();
         }
         self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
@@ -1710,6 +2108,7 @@ impl App {
             return;
         }
         self.state.search_query = q.clone();
+        let search_req_id = self.state.begin_search_request(&q);
         self.state.search_resp = None;
         self.state.unified_search = None;
         self.state.search_pages = [0; 4];
@@ -1770,11 +2169,22 @@ impl App {
                 if let Some(kind) = extra_kind {
                     let q_cat = q.clone();
                     tokio::join!(
-                        core.search_page(q, "all".into(), 0),
-                        core.search_page(q_cat, kind.into(), 0),
+                        core.search_page_with_request_id(
+                            q,
+                            "all".into(),
+                            0,
+                            Some(search_req_id),
+                        ),
+                        core.search_page_with_request_id(
+                            q_cat,
+                            kind.into(),
+                            0,
+                            Some(search_req_id),
+                        ),
                     );
                 } else {
-                    core.search_page(q, "all".into(), 0).await;
+                    core.search_page_with_request_id(q, "all".into(), 0, Some(search_req_id))
+                        .await;
                 }
                 runtime::notify_ui();
             });
@@ -1801,7 +2211,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.search_rx = Some(rx);
         runtime::spawn(async move {
-            let _ = tx.send(client.search(&q, "all", 0).await.ok());
+            let res = client.search(&q, "all", 0).await.ok();
+            let _ = tx.send((search_req_id, q, res));
             runtime::notify_ui();
         });
     }
@@ -1882,11 +2293,8 @@ impl App {
                     ));
                 }
                 drop(st);
-                screens::overlays::open_choices(
-                    &self.ui,
+                self.open_choices_modal(
                     cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
                     "Таймер сна",
                     "Когда поставить музыку на паузу?",
                     options,
@@ -1921,11 +2329,24 @@ impl App {
                 self.clear_search(cx);
                 self.uncensor_search_rx = None;
                 self.local_scan_rx = None;
+                self.state.cancel_pending_detail_request();
+                self.state.moving_playlist = None;
+                self.state.folder = None;
                 self.state.opened_playlist = None;
                 self.state.opened_artist = None;
                 self.state.return_route = None;
                 self.state.artist_show_all_releases = false;
                 self.state.artist_albums_loading = false;
+                self.state.studio.reset_drawers();
+                self.state.studio.stations.clear();
+                self.state.studio.selected.clear();
+                self.state.studio.result = None;
+                self.state.studio.last_wave = None;
+                self.state.studio.status.clear();
+                self.state.studio.loading = false;
+                self.state.studio.busy = false;
+                self.state.studio.saving = false;
+                self.state.studio.page = 0;
                 self.state.landing = None;
                 self.state.landing_failed = false;
                 self.state.landing_fetched_at = None;
@@ -1945,7 +2366,7 @@ impl App {
                 }
                 self.trim_image_cache_and_covers(cx, true);
                 core.logout();
-                screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, true, false);
+                self.show_auth_modal(cx, true, false);
             }
             ChoiceValue::Room(url) => {
                 let found = core
@@ -2060,8 +2481,25 @@ impl App {
                 self.show_toast(cx, "Плейлист перемещён");
             }
             ChoiceValue::NewPlaylistFolder(key) => {
+                let prev_route = self.state.route;
+                if prev_route != NavRoute::Library {
+                    self.state.return_route = Some(prev_route);
+                }
+                self.state.lib_sub = LibrarySubTab::Playlists;
+                self.state.opened_playlist = None;
+                self.state.opened_artist = None;
+                self.state.artist_show_all_releases = false;
+                self.state.artist_albums_loading = false;
+                self.state.folder = None;
                 self.state.moving_playlist = Some(key);
                 screens::library::clear_folder_input(&self.ui, cx);
+                if prev_route != NavRoute::Library {
+                    self.dismiss_overlays_for_navigation(cx);
+                    self.navigate(cx, NavRoute::Library);
+                    return;
+                }
+                let st = core.state.read();
+                self.state.rebuild_lists(&st);
             }
             ChoiceValue::CloudSyncBackend(backend) => {
                 let mut cfg = core.cloud_sync_config();
@@ -2112,15 +2550,7 @@ impl App {
                             .unwrap_or_else(|| crate::uncensor_ui::truncate_chars(&url, 28));
                         let (title, hint, options) =
                             crate::uncensor_ui::build_manifest_confirm_choices(&name, url);
-                        screens::overlays::open_choices(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &mut self.sheet_driver,
-                            &title,
-                            &hint,
-                            options,
-                        );
+                        self.open_choices_modal(cx, &title, &hint, options);
                         return;
                     }
                     core.add_uncensor_manifest_url(url);
@@ -2157,15 +2587,7 @@ impl App {
                     let name = crate::uncensor_ui::truncate_chars(&cleaned, 28);
                     let (title, hint, options) =
                         crate::uncensor_ui::build_manifest_confirm_choices(&name, cleaned);
-                    screens::overlays::open_choices(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        &title,
-                        &hint,
-                        options,
-                    );
+                    self.open_choices_modal(cx, &title, &hint, options);
                     return;
                 } else {
                     core.add_uncensor_manifest_url(cleaned);
@@ -2244,15 +2666,7 @@ impl App {
                 let st = core.state.read();
                 let (title, hint, options) = crate::uncensor_ui::build_local_dir_choices(&st);
                 drop(st);
-                screens::overlays::open_choices(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
-                    &title,
-                    &hint,
-                    options,
-                );
+                self.open_choices_modal(cx, &title, &hint, options);
                 return;
             }
             ChoiceValue::RequestAudioStoragePermission => {
@@ -2360,11 +2774,8 @@ impl App {
                         .trim()
                         .is_empty()
                 {
-                    screens::overlays::open_connect_sheet(
-                        &self.ui,
+                    self.open_connect_modal(
                         cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
                         ConnectSheetMode::EditPrivateUrl,
                         Some(&core),
                     );
@@ -2376,11 +2787,8 @@ impl App {
                 device_id,
                 device_name,
             } => {
-                screens::overlays::open_choices(
-                    &self.ui,
+                self.open_choices_modal(
                     cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
                     &device_name,
                     "Отозвать доступ этого устройства к комнате Noctune Connect?",
                     vec![ChoiceEntry::new(
@@ -2397,14 +2805,7 @@ impl App {
             }
             ChoiceValue::YtProxyInput => {
                 let cur = core.state.read().settings.yt_music.proxy_url.clone();
-                screens::overlays::open_yt_input_sheet(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
-                    YtInputModalKind::Proxy,
-                    &cur,
-                );
+                self.open_yt_input_modal(cx, YtInputModalKind::Proxy, &cur);
                 return;
             }
             ChoiceValue::YtProxyClear => {
@@ -2430,26 +2831,12 @@ impl App {
                     });
                     self.show_toast(cx, "Проверяем вход YouTube Music…");
                 } else {
-                    screens::overlays::open_yt_input_sheet(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        YtInputModalKind::Cookie,
-                        "",
-                    );
+                    self.open_yt_input_modal(cx, YtInputModalKind::Cookie, "");
                     return;
                 }
             }
             ChoiceValue::YtAuthManualSheet => {
-                screens::overlays::open_yt_input_sheet(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
-                    YtInputModalKind::Cookie,
-                    "",
-                );
+                self.open_yt_input_modal(cx, YtInputModalKind::Cookie, "");
                 return;
             }
             ChoiceValue::YtAuthVerify => {
@@ -2497,15 +2884,7 @@ impl App {
                         idx,
                         &yt,
                     );
-                    screens::overlays::open_choices(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        &title,
-                        &hint,
-                        options,
-                    );
+                    self.open_choices_modal(cx, &title, &hint, options);
                     return;
                 }
             }
@@ -2546,14 +2925,7 @@ impl App {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| s.contains("youtube") || s.contains("list="))
                     .unwrap_or_default();
-                screens::overlays::open_yt_input_sheet(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.sheet_driver,
-                    YtInputModalKind::ImportPlaylist,
-                    &prefill,
-                );
+                self.open_yt_input_modal(cx, YtInputModalKind::ImportPlaylist, &prefill);
                 return;
             }
             ChoiceValue::ProviderMode(mode) => {
@@ -2610,31 +2982,25 @@ impl App {
                 kind,
                 title,
             } => {
-                self.show_loading_toast(
-                    cx,
-                    &format!("Открываем: {title}"),
-                    PendingDetailLoad::Playlist { owner_uid, kind },
-                );
+                let target = PendingDetailLoad::Playlist { owner_uid, kind };
+                self.state.begin_detail_request(target.clone());
+                self.show_loading_toast(cx, &format!("Открываем: {title}"), target);
                 runtime::spawn(async move {
                     core.load_playlist(owner_uid, kind).await;
                 });
             }
             EntryAction::Artist(id) => {
-                self.show_loading_toast(
-                    cx,
-                    "Загружаем артиста…",
-                    PendingDetailLoad::Artist(id.clone()),
-                );
+                let target = PendingDetailLoad::Artist(id.clone());
+                self.state.begin_detail_request(target.clone());
+                self.show_loading_toast(cx, "Загружаем артиста…", target);
                 runtime::spawn(async move {
                     core.load_artist(id).await;
                 });
             }
             EntryAction::Album(id) => {
-                self.show_loading_toast(
-                    cx,
-                    "Загружаем альбом…",
-                    PendingDetailLoad::Album(id.clone()),
-                );
+                let target = PendingDetailLoad::Album(id.clone());
+                self.state.begin_detail_request(target.clone());
+                self.show_loading_toast(cx, "Загружаем альбом…", target);
                 runtime::spawn(async move {
                     core.load_album(id).await;
                 });
@@ -2690,7 +3056,10 @@ impl App {
     fn dispatch_actions(&mut self, cx: &mut Cx, actions: Vec<UiAction>) {
         for act in actions {
             match act {
-                UiAction::Navigate(route) => self.navigate(cx, route),
+                UiAction::Navigate(route) => {
+                    self.dismiss_overlays_for_navigation(cx);
+                    self.navigate(cx, route);
+                }
                 UiAction::SwitchPlayerRail(target) => self.switch_player_rail(cx, target),
                 UiAction::GoBack => {
                     self.go_back(cx);
@@ -2721,6 +3090,7 @@ impl App {
                     self.set_lyrics_open(cx, next, true);
                 }
                 UiAction::OpenStudio { ai } => {
+                    self.dismiss_overlays_for_navigation(cx);
                     screens::studio::open(&mut self.state, ai);
                     self.navigate(cx, NavRoute::Studio);
                 }
@@ -2728,10 +3098,13 @@ impl App {
                     if tracks.is_empty() {
                         self.show_toast(cx, "Нет доступных треков");
                     } else {
+                        self.dismiss_overlays_for_navigation(cx);
                         if self.state.route != NavRoute::Library {
                             self.state.return_route = Some(self.state.route);
                             self.state.opened_artist = None;
                         }
+                        self.state.moving_playlist = None;
+                        self.state.folder = None;
                         self.state.opened_playlist = Some(OpenedCollection {
                             title,
                             kind_label: "ПОДБОРКА".to_owned(),
@@ -2747,15 +3120,7 @@ impl App {
                     hint,
                     options,
                 } => {
-                    screens::overlays::open_choices(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        &title,
-                        &hint,
-                        options,
-                    );
+                    self.open_choices_modal(cx, &title, &hint, options);
                 }
                 UiAction::CloseChoices => {
                     screens::overlays::close_choices(
@@ -2764,19 +3129,14 @@ impl App {
                         &mut self.state,
                         &mut self.sheet_driver,
                     );
+                    self.cancel_active_gestures(cx);
                 }
                 UiAction::ApplyChoice(val) => self.apply_choice(cx, val),
                 UiAction::ShowAuthOverlay {
                     visible,
                     dismissible,
                 } => {
-                    screens::overlays::show_auth_overlay(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        visible,
-                        dismissible,
-                    );
+                    self.show_auth_modal(cx, visible, dismissible);
                 }
                 UiAction::StartAuth => {
                     if self.auth_flow.is_some() {
@@ -2803,31 +3163,25 @@ impl App {
                 }
                 UiAction::EnterLocalAccess => {
                     self.finish_auth(cx, "");
-                    screens::overlays::show_auth_overlay(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        false,
-                        false,
-                    );
+                    self.show_auth_modal(cx, false, false);
+                    self.state.moving_playlist = None;
+                    self.state.folder = None;
                     self.state.opened_playlist = None;
                     self.state.opened_artist = None;
+                    self.state.artist_show_all_releases = false;
+                    self.state.artist_albums_loading = false;
                     self.state.return_route = None;
                     self.state.lib_sub = LibrarySubTab::Offline;
+                    screens::library::discard_folder_input(&self.ui, cx);
                     self.navigate(cx, NavRoute::Library);
                 }
                 UiAction::ExecuteEntry(action) => self.execute_entry_action(cx, action),
                 UiAction::OpenTrackActions { track, slot } => {
-                    screens::overlays::open_track_actions(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        track,
-                        slot,
-                    );
+                    self.open_track_actions_modal(cx, track, slot);
                 }
                 UiAction::CloseTrackActions => {
                     screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+                    self.cancel_active_gestures(cx);
                 }
                 UiAction::RequestStats(days) => self.request_stats(cx, days),
                 UiAction::RequestSearch(q) => self.submit_search(cx, Some(q)),
@@ -3063,9 +3417,13 @@ impl App {
                     cx.open_url(&url, OpenUrlInPlace::No);
                 }
                 UiAction::OpenLibraryTab { tab, artists_mode } => {
+                    self.dismiss_overlays_for_navigation(cx);
                     let origin = (self.state.route != NavRoute::Library).then_some(self.state.route);
+                    self.state.moving_playlist = None;
                     self.state.opened_playlist = None;
                     self.state.opened_artist = None;
+                    self.state.artist_show_all_releases = false;
+                    self.state.artist_albums_loading = false;
                     self.state.return_route = origin;
                     self.state.folder = None;
                     self.state.lib_sub = tab;
@@ -3243,14 +3601,7 @@ impl App {
                     {
                         runtime::connect_create_code(&core, &mut self.state.connect);
                     }
-                    screens::overlays::open_connect_sheet(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        mode,
-                        runtime::get_core().as_deref(),
-                    );
+                    self.open_connect_modal(cx, mode, runtime::get_core().as_deref());
                 }
                 UiAction::CloseConnectSheet => {
                     screens::overlays::dismiss_connect_sheet(
@@ -3259,6 +3610,7 @@ impl App {
                         &mut self.state,
                         &mut self.sheet_driver,
                     );
+                    self.cancel_active_gestures(cx);
                 }
                 UiAction::ConnectTransferTo(target_device_id) => {
                     if let Some(core) = runtime::get_core() {
@@ -3294,14 +3646,7 @@ impl App {
                     if let Some(core) = runtime::get_core() {
                         match runtime::connect_generate_qr(&core, &mut self.state.connect) {
                             Ok(()) => {
-                                screens::overlays::open_connect_sheet(
-                                    &self.ui,
-                                    cx,
-                                    &mut self.state,
-                                    &mut self.sheet_driver,
-                                    ConnectSheetMode::ShowQr,
-                                    Some(&core),
-                                );
+                                self.open_connect_modal(cx, ConnectSheetMode::ShowQr, Some(&core));
                             }
                             Err(err) => self.show_toast(cx, &err),
                         }
@@ -3310,14 +3655,7 @@ impl App {
                 UiAction::ConnectCreateCode => {
                     if let Some(core) = runtime::get_core() {
                         runtime::connect_create_code(&core, &mut self.state.connect);
-                        screens::overlays::open_connect_sheet(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &mut self.sheet_driver,
-                            ConnectSheetMode::CreateCode,
-                            Some(&core),
-                        );
+                        self.open_connect_modal(cx, ConnectSheetMode::CreateCode, Some(&core));
                     }
                 }
                 UiAction::ConnectJoinInput(raw) => {
@@ -3325,6 +3663,7 @@ impl App {
                         match runtime::connect_join_input(&core, &mut self.state.connect, &raw) {
                             Ok(msg) => {
                                 self.show_toast(cx, &msg);
+                                self.state.connect.root_mode = ConnectSheetMode::Devices;
                                 self.state.connect.sheet_mode = ConnectSheetMode::Devices;
                                 self.sync_ui(cx);
                             }
@@ -3396,6 +3735,7 @@ impl App {
                         ) {
                             Ok(msg) => {
                                 self.show_toast(cx, &msg);
+                                self.state.connect.root_mode = ConnectSheetMode::Devices;
                                 self.state.connect.sheet_mode = ConnectSheetMode::Devices;
                                 self.sync_ui(cx);
                             }
@@ -3532,27 +3872,13 @@ impl App {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| s.contains("youtube") || s.contains("list="))
                         .unwrap_or_default();
-                    screens::overlays::open_yt_input_sheet(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        YtInputModalKind::ImportPlaylist,
-                        &prefill,
-                    );
+                    self.open_yt_input_modal(cx, YtInputModalKind::ImportPlaylist, &prefill);
                 }
                 UiAction::YtOpenProxySheet => {
                     let cur = runtime::get_core()
                         .map(|core| core.state.read().settings.yt_music.proxy_url.clone())
                         .unwrap_or_default();
-                    screens::overlays::open_yt_input_sheet(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
-                        YtInputModalKind::Proxy,
-                        &cur,
-                    );
+                    self.open_yt_input_modal(cx, YtInputModalKind::Proxy, &cur);
                 }
                 UiAction::YtOpenAuthSheet => {
                     let (authed, acc_label) = runtime::get_core()
@@ -3754,7 +4080,7 @@ impl App {
                         let prev = core.provider_mode();
                         core.set_yt_enabled(enabled);
                         let next = core.provider_mode();
-                        self.apply_provider_mode_reset(prev, next);
+                        self.apply_provider_mode_reset_ui(cx, prev, next);
                         self.show_toast(
                             cx,
                             if enabled {
@@ -3802,6 +4128,7 @@ impl App {
                 }
                 UiAction::FetchSearchCategory { query, filter_idx } => {
                     if let Some(core) = runtime::get_core() {
+                        let _ = self.state.begin_search_request(&query);
                         let kind = match filter_idx {
                             0 => "track",
                             1 => "artist",
@@ -3843,11 +4170,8 @@ impl App {
                             )
                         })
                         .collect();
-                    screens::overlays::open_choices(
-                        &self.ui,
+                    self.open_choices_modal(
                         cx,
-                        &mut self.state,
-                        &mut self.sheet_driver,
                         "Режим сервисов",
                         "Выберите источники музыки — переключение работает на лету.",
                         options,
@@ -3938,6 +4262,7 @@ impl App {
                 }
             }
             Some(crate::qr_scan::QrPayload::Jam(target)) => {
+                self.dismiss_overlays_for_navigation(cx);
                 core.join_jam_room(target);
                 self.navigate(cx, NavRoute::Jam);
                 self.show_toast(cx, "Подключаемся к комнате Jam…");
@@ -3946,14 +4271,7 @@ impl App {
                 match runtime::connect_join_qr_uri(&core, &mut self.state.connect, uri) {
                     Ok(msg) => {
                         self.show_toast(cx, &msg);
-                        screens::overlays::open_connect_sheet(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &mut self.sheet_driver,
-                            ConnectSheetMode::Devices,
-                            Some(&core),
-                        );
+                        self.open_connect_modal(cx, ConnectSheetMode::Devices, Some(&core));
                         self.sync_ui(cx);
                     }
                     Err(err) => {
@@ -4026,7 +4344,27 @@ impl App {
                     self.sync_ui(cx);
                 }
                 crate::qr_scan::PlatformEvent::OpenPlayer => {
-                    if !self.state.auth_visible {
+                    if !self.state.auth_visible && self.has_current_track() {
+                        self.cancel_active_gestures(cx);
+                        if self.state.choice_open {
+                            screens::overlays::close_choices(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                        }
+                        if self.state.connect.sheet_open {
+                            screens::overlays::close_connect_sheet(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                        }
+                        if self.state.pending_track.is_some() {
+                            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+                        }
                         self.state.lyrics_open = false;
                         screens::player::slide_player(
                             &self.ui,
@@ -4039,7 +4377,27 @@ impl App {
                     }
                 }
                 crate::qr_scan::PlatformEvent::OpenLyrics => {
-                    if !self.state.auth_visible {
+                    if !self.state.auth_visible && self.has_current_track() {
+                        self.cancel_active_gestures(cx);
+                        if self.state.choice_open {
+                            screens::overlays::close_choices(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                        }
+                        if self.state.connect.sheet_open {
+                            screens::overlays::close_connect_sheet(
+                                &self.ui,
+                                cx,
+                                &mut self.state,
+                                &mut self.sheet_driver,
+                            );
+                        }
+                        if self.state.pending_track.is_some() {
+                            screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
+                        }
                         self.state.lyrics_open = true;
                         screens::player::slide_player(
                             &self.ui,
@@ -4129,14 +4487,21 @@ impl App {
         if let Some(rx) = &self.search_rx {
             let result = rx.try_recv();
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
-                let response = result.unwrap_or_default();
                 self.search_rx = None;
-                self.state.search_resp = response.clone();
-                let mut snap = render_snapshot().write();
-                snap.search_in_progress = false;
-                snap.search_failed = response.is_none();
-                snap.search_has_response = response.is_some();
-                self.bg_sync_dirty = true;
+                if let Ok((req_id, query, response)) = result {
+                    let active = self.state.search_query.trim();
+                    let fresh = req_id == self.state.search_request_id
+                        && !active.is_empty()
+                        && query.trim().eq_ignore_ascii_case(active);
+                    if fresh {
+                        self.state.search_resp = response.clone();
+                        let mut snap = render_snapshot().write();
+                        snap.search_in_progress = false;
+                        snap.search_failed = response.is_none();
+                        snap.search_has_response = response.is_some();
+                        self.bg_sync_dirty = true;
+                    }
+                }
             }
         }
         if let Some(result) = self.wave_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -4245,6 +4610,17 @@ impl App {
                     self.state.auth_pick_style = first_run;
                     self.state.auth_visible = true;
                     self.state.auth_dismissible = self.state.local_access;
+                    self.state.choice_open = false;
+                    self.state.sheet_motion = None;
+                    self.state.yt_input_modal = None;
+                    self.state.connect.sheet_open = false;
+                    self.state.connect.sheet_motion = None;
+                    self.state.pending_track = None;
+                    self.state.confirm_download_removal = false;
+                    self.state.now_playing_open = false;
+                    self.state.reset_active_gestures();
+                    self.state.cancel_pending_detail_request();
+                    render_snapshot().write().choice_entries = Arc::new(Vec::new());
                 }
                 CoreNotification::LastWaveUpdated(last) => self.state.studio.last_wave = last,
                 CoreNotification::RotorCatalogLoaded {
@@ -4342,13 +4718,18 @@ impl App {
                     self.state.search_loading_more = false;
                 }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(
-                        info.artist.id.clone(),
-                    ));
-                    if let Some(ref src) = info.source_id {
-                        self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(src.clone()));
+                    let primary = PendingDetailLoad::Artist(info.artist.id.clone());
+                    let alt = info.source_id.clone().map(PendingDetailLoad::Artist);
+                    self.clear_loading_toast_state_for(&primary);
+                    if let Some(ref alt_target) = alt {
+                        self.clear_loading_toast_state_for(alt_target);
                     }
-                    self.apply_artist_loaded(info, true);
+                    if self
+                        .state
+                        .take_matching_detail_request(&primary, alt.as_ref())
+                    {
+                        self.apply_artist_loaded(info, true);
+                    }
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
@@ -4363,29 +4744,38 @@ impl App {
                     self.state.artist_albums_loading = false;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Album(album.id.clone()));
-                    let _ = self.apply_album_loaded(album, true);
+                    let target = PendingDetailLoad::Album(album.id.clone());
+                    self.clear_loading_toast_state_for(&target);
+                    if self.state.take_matching_detail_request(&target, None) {
+                        let _ = self.apply_album_loaded(album, true);
+                    }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Playlist {
+                    let target = PendingDetailLoad::Playlist {
                         owner_uid: pl.owner_uid(),
                         kind: pl.kind,
-                    });
-                    let _ = self.apply_playlist_loaded(pl, true);
+                    };
+                    self.clear_loading_toast_state_for(&target);
+                    if self.state.take_matching_detail_request(&target, None) {
+                        let _ = self.apply_playlist_loaded(pl, true);
+                    }
                 }
                 CoreNotification::ArtistLoadFailed { artist_id, .. } => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Artist(artist_id));
+                    let target = PendingDetailLoad::Artist(artist_id);
+                    self.clear_loading_toast_state_for(&target);
+                    let _ = self.state.take_matching_detail_failure(&target);
                 }
                 CoreNotification::AlbumLoadFailed { album_id, .. } => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Album(album_id));
+                    let target = PendingDetailLoad::Album(album_id);
+                    self.clear_loading_toast_state_for(&target);
+                    let _ = self.state.take_matching_detail_failure(&target);
                 }
                 CoreNotification::PlaylistLoadFailed {
                     owner_uid, kind, ..
                 } => {
-                    self.clear_loading_toast_state_for(&PendingDetailLoad::Playlist {
-                        owner_uid,
-                        kind,
-                    });
+                    let target = PendingDetailLoad::Playlist { owner_uid, kind };
+                    self.clear_loading_toast_state_for(&target);
+                    let _ = self.state.take_matching_detail_failure(&target);
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -4404,16 +4794,12 @@ impl App {
                     self.apply_provider_mode_reset(prev, mode);
                 }
                 CoreNotification::UnifiedSearchLoaded(unified) => {
-                    if !self.state.search_query.trim().is_empty()
-                        && unified
-                            .query
-                            .eq_ignore_ascii_case(self.state.search_query.trim())
-                    {
+                    if self.state.accept_search_response(&unified.query) {
                         self.apply_unified_search_loaded(unified);
                     }
                 }
                 CoreNotification::SearchLoaded(resp) => {
-                    if !self.state.search_query.trim().is_empty() {
+                    if self.state.accept_search_response(&resp.text) {
                         self.apply_search_loaded(resp);
                     }
                 }
@@ -4430,12 +4816,18 @@ impl App {
                         snap.lyrics_failed = false;
                     }
                 }
-                CoreNotification::SearchFailed(_) => {
-                    let mut snap = render_snapshot().write();
-                    snap.search_in_progress = false;
-                    snap.search_failed = snap.search_entries.is_empty();
-                    if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
-                        self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
+                CoreNotification::SearchFailed {
+                    query,
+                    request_id,
+                    ..
+                } => {
+                    if self.state.accept_search_failure(request_id, Some(&query)) {
+                        let mut snap = render_snapshot().write();
+                        snap.search_in_progress = false;
+                        snap.search_failed = snap.search_entries.is_empty();
+                        if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
+                            self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
+                        }
                     }
                 }
                 CoreNotification::YtVersionsLoaded { track_id, versions }
@@ -4470,20 +4862,27 @@ impl App {
         if let Some(rx) = &self.search_rx {
             let result = rx.try_recv();
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
-                let response = result.unwrap_or_default();
                 self.search_rx = None;
-                self.state.search_resp = response.clone();
-                {
-                    let mut snap = render_snapshot().write();
-                    snap.search_in_progress = false;
-                    snap.search_failed = response.is_none();
-                    snap.search_has_response = response.is_some();
+                if let Ok((req_id, query, response)) = result {
+                    let active = self.state.search_query.trim();
+                    let fresh = req_id == self.state.search_request_id
+                        && !active.is_empty()
+                        && query.trim().eq_ignore_ascii_case(active);
+                    if fresh {
+                        self.state.search_resp = response.clone();
+                        {
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = false;
+                            snap.search_failed = response.is_none();
+                            snap.search_has_response = response.is_some();
+                        }
+                        if let Some(core) = runtime::get_core() {
+                            let st = core.state.read();
+                            self.state.rebuild_lists(&st);
+                        }
+                        self.ui.redraw(cx);
+                    }
                 }
-                if let Some(core) = runtime::get_core() {
-                    let st = core.state.read();
-                    self.state.rebuild_lists(&st);
-                }
-                self.ui.redraw(cx);
             }
         }
         if let Some(result) = self.wave_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
@@ -4519,13 +4918,7 @@ impl App {
                     }
                     self.refresh_storage(false);
                     self.finish_auth(cx, "");
-                    screens::overlays::show_auth_overlay(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        false,
-                        false,
-                    );
+                    self.show_auth_modal(cx, false, false);
                     self.maybe_prompt_notifications_once();
                     need_rebuild = true;
                 }
@@ -4556,13 +4949,7 @@ impl App {
                     self.state.auth_pick_style = first_run;
                     self.finish_auth(cx, err.as_deref().unwrap_or(""));
                     let dismissible = self.state.local_access;
-                    screens::overlays::show_auth_overlay(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        true,
-                        dismissible,
-                    );
+                    self.show_auth_modal(cx, true, dismissible);
                 }
                 CoreNotification::LastWaveUpdated(last) => self.state.studio.last_wave = last,
                 CoreNotification::RotorCatalogLoaded {
@@ -4679,18 +5066,22 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::ArtistLoaded(info) => {
-                    self.clear_loading_toast_for(
-                        cx,
-                        &PendingDetailLoad::Artist(info.artist.id.clone()),
-                    );
-                    if let Some(ref src) = info.source_id {
-                        self.clear_loading_toast_for(cx, &PendingDetailLoad::Artist(src.clone()));
+                    let primary = PendingDetailLoad::Artist(info.artist.id.clone());
+                    let alt = info.source_id.clone().map(PendingDetailLoad::Artist);
+                    self.clear_loading_toast_for(cx, &primary);
+                    if let Some(ref alt_target) = alt {
+                        self.clear_loading_toast_for(cx, alt_target);
                     }
-                    self.apply_artist_loaded(info, false);
-                    screens::library::reset_detail_scroll(&self.ui, cx, true);
-                    self.navigate(cx, NavRoute::Library);
-                    need_rebuild = false;
-                    sync = false;
+                    if self
+                        .state
+                        .take_matching_detail_request(&primary, alt.as_ref())
+                    {
+                        self.apply_artist_loaded(info, false);
+                        screens::library::reset_detail_scroll(&self.ui, cx, true);
+                        self.navigate(cx, NavRoute::Library);
+                        need_rebuild = false;
+                        sync = false;
+                    }
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
@@ -4707,66 +5098,75 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::AlbumLoaded(album) => {
-                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Album(album.id.clone()));
-                    if self.apply_album_loaded(album, false) {
-                        screens::library::reset_detail_scroll(&self.ui, cx, false);
-                        self.navigate(cx, NavRoute::Library);
-                        need_rebuild = false;
-                        sync = false;
-                    } else {
-                        self.show_toast(cx, "В альбоме нет доступных треков");
+                    let target = PendingDetailLoad::Album(album.id.clone());
+                    self.clear_loading_toast_for(cx, &target);
+                    if self.state.take_matching_detail_request(&target, None) {
+                        if self.apply_album_loaded(album, false) {
+                            screens::library::reset_detail_scroll(&self.ui, cx, false);
+                            self.navigate(cx, NavRoute::Library);
+                            need_rebuild = false;
+                            sync = false;
+                        } else {
+                            self.show_toast(cx, "В альбоме нет доступных треков");
+                        }
                     }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
-                    self.clear_loading_toast_for(
-                        cx,
-                        &PendingDetailLoad::Playlist {
-                            owner_uid: pl.owner_uid(),
-                            kind: pl.kind,
-                        },
-                    );
-                    if self.apply_playlist_loaded(pl, false) {
-                        screens::library::reset_detail_scroll(&self.ui, cx, false);
-                        self.navigate(cx, NavRoute::Library);
-                        need_rebuild = false;
-                        sync = false;
-                    } else {
-                        self.show_toast(cx, "В плейлисте нет доступных треков");
+                    let target = PendingDetailLoad::Playlist {
+                        owner_uid: pl.owner_uid(),
+                        kind: pl.kind,
+                    };
+                    self.clear_loading_toast_for(cx, &target);
+                    if self.state.take_matching_detail_request(&target, None) {
+                        if self.apply_playlist_loaded(pl, false) {
+                            screens::library::reset_detail_scroll(&self.ui, cx, false);
+                            self.navigate(cx, NavRoute::Library);
+                            need_rebuild = false;
+                            sync = false;
+                        } else {
+                            self.show_toast(cx, "В плейлисте нет доступных треков");
+                        }
                     }
                 }
                 CoreNotification::ArtistLoadFailed { artist_id, error } => {
-                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Artist(artist_id));
-                    let msg = if error.trim().is_empty() {
-                        "Не удалось открыть артиста".to_owned()
-                    } else {
-                        format!("Не удалось открыть артиста: {error}")
-                    };
-                    self.show_toast(cx, &msg);
+                    let target = PendingDetailLoad::Artist(artist_id);
+                    self.clear_loading_toast_for(cx, &target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть артиста".to_owned()
+                        } else {
+                            format!("Не удалось открыть артиста: {error}")
+                        };
+                        self.show_toast(cx, &msg);
+                    }
                 }
                 CoreNotification::AlbumLoadFailed { album_id, error } => {
-                    self.clear_loading_toast_for(cx, &PendingDetailLoad::Album(album_id));
-                    let msg = if error.trim().is_empty() {
-                        "Не удалось открыть альбом".to_owned()
-                    } else {
-                        format!("Не удалось открыть альбом: {error}")
-                    };
-                    self.show_toast(cx, &msg);
+                    let target = PendingDetailLoad::Album(album_id);
+                    self.clear_loading_toast_for(cx, &target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть альбом".to_owned()
+                        } else {
+                            format!("Не удалось открыть альбом: {error}")
+                        };
+                        self.show_toast(cx, &msg);
+                    }
                 }
                 CoreNotification::PlaylistLoadFailed {
                     owner_uid,
                     kind,
                     error,
                 } => {
-                    self.clear_loading_toast_for(
-                        cx,
-                        &PendingDetailLoad::Playlist { owner_uid, kind },
-                    );
-                    let msg = if error.trim().is_empty() {
-                        "Не удалось открыть плейлист".to_owned()
-                    } else {
-                        format!("Не удалось открыть плейлист: {error}")
-                    };
-                    self.show_toast(cx, &msg);
+                    let target = PendingDetailLoad::Playlist { owner_uid, kind };
+                    self.clear_loading_toast_for(cx, &target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть плейлист".to_owned()
+                        } else {
+                            format!("Не удалось открыть плейлист: {error}")
+                        };
+                        self.show_toast(cx, &msg);
+                    }
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.state.metrics.enabled {
@@ -4830,7 +5230,7 @@ impl App {
                 }
                 CoreNotification::ProviderModeChanged(mode) => {
                     let prev = self.state.provider_mode;
-                    self.apply_provider_mode_reset(prev, mode);
+                    self.apply_provider_mode_reset_ui(cx, prev, mode);
                     if mode.is_youtube_only() {
                         if let Some(core) = runtime::get_core()
                             && !core.state.read().settings.mobile_onboarding_done
@@ -4838,23 +5238,13 @@ impl App {
                             core.mutate_settings(|s| s.mobile_onboarding_done = true);
                         }
                         self.finish_auth(cx, "");
-                        screens::overlays::show_auth_overlay(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            false,
-                            true,
-                        );
+                        self.show_auth_modal(cx, false, true);
                         self.maybe_prompt_notifications_once();
                     }
                     need_rebuild = true;
                 }
                 CoreNotification::UnifiedSearchLoaded(unified) => {
-                    if !self.state.search_query.trim().is_empty()
-                        && unified
-                            .query
-                            .eq_ignore_ascii_case(self.state.search_query.trim())
-                    {
+                    if self.state.accept_search_response(&unified.query) {
                         self.apply_unified_search_loaded(unified);
                         {
                             let mut snap = render_snapshot().write();
@@ -4866,7 +5256,7 @@ impl App {
                     }
                 }
                 CoreNotification::SearchLoaded(resp) => {
-                    if !self.state.search_query.trim().is_empty() {
+                    if self.state.accept_search_response(&resp.text) {
                         self.apply_search_loaded(resp);
                         {
                             let mut snap = render_snapshot().write();
@@ -4899,16 +5289,22 @@ impl App {
                         self.ui.widget(cx, ids!(np_lyrics_stage)).redraw(cx);
                     }
                 }
-                CoreNotification::SearchFailed(err) => {
-                    {
-                        let mut snap = render_snapshot().write();
-                        snap.search_in_progress = false;
-                        snap.search_failed = snap.search_entries.is_empty();
+                CoreNotification::SearchFailed {
+                    query,
+                    request_id,
+                    error: err,
+                } => {
+                    if self.state.accept_search_failure(request_id, Some(&query)) {
+                        {
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = false;
+                            snap.search_failed = snap.search_entries.is_empty();
+                        }
+                        if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
+                            self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
+                        }
+                        self.show_toast(cx, &format!("Ошибка поиска: {err}"));
                     }
-                    if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
-                        self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
-                    }
-                    self.show_toast(cx, &format!("Ошибка поиска: {err}"));
                 }
                 CoreNotification::YtVersionsLoaded { track_id, versions }
                     if self
@@ -4921,20 +5317,14 @@ impl App {
                     self.state.yt_versions_sheet.loading = false;
                     self.state.yt_versions_sheet.error = None;
                     self.state.yt_versions_sheet.versions = versions.clone();
-                    if versions.is_empty() {
-                        self.show_toast(cx, "На YouTube Music версии не найдены");
-                    } else if let Some(ref tr) = self.state.yt_versions_sheet.track.clone() {
-                        let (title, hint, options) =
-                            screens::overlays::build_yt_versions_choices(tr, &versions);
-                        screens::overlays::open_choices(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            &mut self.sheet_driver,
-                            &title,
-                            &hint,
-                            options,
-                        );
+                    if !self.state.auth_visible {
+                        if versions.is_empty() {
+                            self.show_toast(cx, "На YouTube Music версии не найдены");
+                        } else if let Some(ref tr) = self.state.yt_versions_sheet.track.clone() {
+                            let (title, hint, options) =
+                                screens::overlays::build_yt_versions_choices(tr, &versions);
+                            self.open_choices_modal(cx, &title, &hint, options);
+                        }
                     }
                 }
                 CoreNotification::YtVersionsFailed { track_id, error }
@@ -4947,7 +5337,9 @@ impl App {
                 {
                     self.state.yt_versions_sheet.loading = false;
                     self.state.yt_versions_sheet.error = Some(error.clone());
-                    self.show_toast(cx, &format!("Версии YouTube: {error}"));
+                    if !self.state.auth_visible {
+                        self.show_toast(cx, &format!("Версии YouTube: {error}"));
+                    }
                 }
                 CoreNotification::HybridPlaylistImported(_pl) => {
                     need_rebuild = true;
@@ -5120,6 +5512,7 @@ impl App {
         self.state.carousel = None;
         self.state.player_slide = None;
         self.state.pull_height = None;
+        self.state.ime_height_dp = 0.0;
         self.state.sheet_motion = None;
         self.state.choice_open = false;
         self.state.choice_height = 0.0;
@@ -5161,6 +5554,12 @@ impl App {
         }
         let Some(core) = runtime::get_core() else {
             screens::sync_all(&self.ui, cx, &self.state, None);
+            self.sync_liquid_glass_nav_captions(cx);
+            if self.state.connect.sheet_open {
+                self.ui
+                    .view(cx, ids!(btn_connect_back))
+                    .set_visible(cx, self.state.connect.connect_can_step_back());
+            }
             return;
         };
         let interface = core.state.read().settings.mobile_interface;
@@ -5170,6 +5569,7 @@ impl App {
         runtime::sync_connect_state_from_core(&mut self.state.connect, &core);
         let mode_transition = {
             let st = core.state.read();
+            self.state.mobile_lg_nav_labels = st.settings.mobile_lg_nav_labels.unwrap_or(true);
             let next_mode = st.settings.effective_provider_mode();
             let prev_mode = self.state.provider_mode;
             self.state.current_playback_origin = st.current_playback_origin;
@@ -5182,7 +5582,7 @@ impl App {
             (prev_mode != next_mode).then_some((prev_mode, next_mode))
         };
         if let Some((prev_mode, next_mode)) = mode_transition {
-            self.apply_provider_mode_reset(prev_mode, next_mode);
+            self.apply_provider_mode_reset_ui(cx, prev_mode, next_mode);
         }
         let live_pos = core.playback_clock_snapshot().position_secs;
         let date = chrono::Local::now().date_naive();
@@ -5325,6 +5725,12 @@ impl App {
         }
 
         screens::sync_all(&self.ui, cx, &self.state, Some(&core));
+        self.sync_liquid_glass_nav_captions(cx);
+        if self.state.connect.sheet_open {
+            self.ui
+                .view(cx, ids!(btn_connect_back))
+                .set_visible(cx, self.state.connect.connect_can_step_back());
+        }
 
         if let Some(p) = runtime::get_core()
             .and_then(|c| c.state.read().current_cover_path.clone())
@@ -5385,6 +5791,12 @@ impl MatchEvent for App {
         self.state.studio.request.track_count = 25;
         self.state.stats_days = Some(7);
         if let Some(core) = runtime::get_core() {
+            self.state.mobile_lg_nav_labels = core
+                .state
+                .read()
+                .settings
+                .mobile_lg_nav_labels
+                .unwrap_or(true);
             self.state.provider_mode = core.provider_mode();
             if load_saved_auth().is_none() && !core.is_youtube_only() {
                 let first_run = !core.state.read().settings.mobile_onboarding_done;
@@ -5488,6 +5900,7 @@ impl MatchEvent for App {
                     snap.route_transitioning = true;
                     snap.wave_visible = false;
                 }
+                screens::apply_liquid_glass_rails_visibility(&self.ui, cx, &self.state, true);
                 if let Some(id) = under_page
                     && let Some(route) = screens::route_for_page_id(id)
                 {
@@ -5516,6 +5929,13 @@ impl MatchEvent for App {
             }
         }
 
+        if self.state.auth_visible {
+            let acts =
+                screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
+            self.dispatch_actions(cx, acts);
+            return;
+        }
+
         if self.state.choice_open {
             let acts = screens::overlays::handle_choice_actions(
                 &self.ui,
@@ -5525,13 +5945,11 @@ impl MatchEvent for App {
                 &mut self.sheet_driver,
             );
             self.dispatch_actions(cx, acts);
-            return;
-        }
-
-        if self.state.auth_visible {
-            let acts =
-                screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
-            self.dispatch_actions(cx, acts);
+            if !self.state.choice_open
+                && (self.state.pull_height.is_some() || self.state.player_slide.is_some())
+            {
+                self.cancel_active_gestures(cx);
+            }
             return;
         }
 
@@ -5544,6 +5962,23 @@ impl MatchEvent for App {
                 &mut self.sheet_driver,
             );
             self.dispatch_actions(cx, acts);
+            if !self.state.connect.sheet_open
+                && (self.state.pull_height.is_some() || self.state.player_slide.is_some())
+            {
+                self.cancel_active_gestures(cx);
+            }
+            return;
+        }
+
+        if self.state.pending_track.is_some() {
+            let acts =
+                screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
+            self.dispatch_actions(cx, acts);
+            if self.state.pending_track.is_none()
+                && (self.state.pull_height.is_some() || self.state.player_slide.is_some())
+            {
+                self.cancel_active_gestures(cx);
+            }
             return;
         }
 
@@ -5563,13 +5998,6 @@ impl MatchEvent for App {
             return;
         }
 
-        if self.state.pending_track.is_some() {
-            let acts =
-                screens::overlays::handle_actions(&self.ui, cx, actions, &mut self.state);
-            self.dispatch_actions(cx, acts);
-            return;
-        }
-
         let mut collected =
             screens::player::handle_actions(&self.ui, cx, actions, &mut self.state);
         if !collected.is_empty() {
@@ -5580,12 +6008,18 @@ impl MatchEvent for App {
         if let Some(route) = screens::handle_nav_actions(&self.ui, cx, actions) {
             self.state.return_route = None;
             if route == NavRoute::Library
-                && (self.state.opened_playlist.is_some() || self.state.opened_artist.is_some())
+                && (self.state.moving_playlist.is_some()
+                    || self.state.folder.is_some()
+                    || self.state.opened_playlist.is_some()
+                    || self.state.opened_artist.is_some())
             {
+                self.state.moving_playlist = None;
+                self.state.folder = None;
                 self.state.opened_playlist = None;
                 self.state.opened_artist = None;
                 self.state.artist_show_all_releases = false;
                 self.state.artist_albums_loading = false;
+                screens::library::discard_folder_input(&self.ui, cx);
                 screens::library::reset_detail_scroll(&self.ui, cx, true);
             }
             self.navigate_with(cx, route, NavTransition::Instant);
@@ -5675,39 +6109,42 @@ impl AppMain for App {
             );
         }
 
+        if let Event::VirtualKeyboard(vk) = event {
+            let next_height = match vk {
+                VirtualKeyboardEvent::WillShow { height, .. }
+                | VirtualKeyboardEvent::DidShow { height, .. } => height.max(0.0),
+                VirtualKeyboardEvent::WillHide { .. } | VirtualKeyboardEvent::DidHide { .. } => 0.0,
+            };
+            if (self.state.ime_height_dp - next_height).abs() > 0.5 {
+                self.state.ime_height_dp = next_height;
+                self.resync_open_sheets(cx);
+                screens::apply_route_visibility(&self.ui, cx, &self.state);
+                self.ui.redraw(cx);
+            }
+        }
+
         if matches!(event, Event::WindowGeomChange(_)) {
             screens::clear_liquid_glass_held_snapshots(&self.ui, cx);
+            self.resync_open_sheets(cx);
         }
 
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) {
-            self.ui
-                .route_stage(cx, ids!(content_area))
-                .finish_immediately(cx);
-            self.ui
-                .route_stage(cx, ids!(np_stage_wrap))
-                .finish_immediately(cx);
-            if self.state.player_slide.is_some() || self.state.pull_height.is_some() {
-                screens::player::finish_slide(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.player_driver,
-                );
-            }
+            self.cancel_active_gestures(cx);
             self.state.palette_key = None;
             self.state.playback_stamp = None;
             screens::clear_liquid_glass_held_snapshots(&self.ui, cx);
+            let reduce_transparency = runtime::get_core()
+                .is_some_and(|c| c.state.read().settings.mobile_reduce_transparency);
+            screens::sync_liquid_glass_runtime(
+                &self.ui,
+                cx,
+                reduce_transparency || self.state.suspended,
+            );
             if runtime::get_core().is_none() {
                 screens::apply_palette_all(&self.ui, cx, &self.state.palette);
-                screens::sync_liquid_glass_runtime(&self.ui, cx, self.state.suspended);
             }
             self.sync_ui(cx);
-            if self.state.choice_open {
-                screens::overlays::resync_open_choice(&self.ui, cx, &mut self.state);
-            }
-            if self.state.connect.sheet_open {
-                screens::overlays::resync_open_connect(&self.ui, cx, &mut self.state);
-            }
+            self.resync_open_sheets(cx);
         }
 
         if let Event::BackPressed { handled } = event {
@@ -5767,11 +6204,13 @@ impl AppMain for App {
                 drop(st);
                 if dirty {
                     self.sync_ui(cx);
+                    self.resync_open_sheets(cx);
                 } else {
                     self.ui.redraw(cx);
                 }
             } else if dirty {
                 screens::sync_all(&self.ui, cx, &self.state, None);
+                self.resync_open_sheets(cx);
                 self.ui.redraw(cx);
             } else {
                 self.ui.redraw(cx);
@@ -5783,18 +6222,14 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::Background | Event::Pause) {
-            self.ui
-                .route_stage(cx, ids!(content_area))
-                .finish_immediately(cx);
-            self.ui
-                .route_stage(cx, ids!(np_stage_wrap))
-                .finish_immediately(cx);
-            screens::player::clear_carousel(
-                &self.ui,
-                cx,
-                &mut self.state,
-                &mut self.player_driver,
-            );
+            self.cancel_active_gestures(cx);
+            let had_ime = self.state.ime_height_dp > 0.0;
+            self.state.ime_height_dp = 0.0;
+            if had_ime {
+                screens::apply_route_visibility(&self.ui, cx, &self.state);
+                self.resync_open_sheets(cx);
+                self.bg_sync_dirty = true;
+            }
             self.state.suspended = true;
             render_snapshot().write().foreground = false;
             screens::sync_liquid_glass_runtime(&self.ui, cx, true);
@@ -5803,14 +6238,6 @@ impl AppMain for App {
                 self.search_timer = Timer::empty();
             }
             self.update_tick_timer(cx);
-            if self.state.player_slide.is_some() || self.state.pull_height.is_some() {
-                screens::player::finish_slide(
-                    &self.ui,
-                    cx,
-                    &mut self.state,
-                    &mut self.player_driver,
-                );
-            }
             self.trim_image_cache_and_covers(cx, false);
             if let Some(core) = runtime::get_core() {
                 runtime::connect_on_background(&core);
@@ -5928,10 +6355,11 @@ impl AppMain for App {
             }
         }
 
-        let modal = if self.state.choice_open {
-            Some(ids!(choice_sheet))
-        } else if self.state.auth_visible {
+        // AuthOverlay ALWAYS takes strictly highest modal input priority.
+        let modal = if self.state.auth_visible {
             Some(ids!(auth_overlay))
+        } else if self.state.choice_open {
+            Some(ids!(choice_sheet))
         } else if self.state.connect.sheet_open {
             Some(ids!(connect_sheet))
         } else if self.state.pending_track.is_some() {
@@ -5953,6 +6381,9 @@ impl AppMain for App {
                     | Event::TextRangeReplace(_)
                     | Event::A11yAction(_)
             ) {
+                if self.state.pull_height.is_some() || self.state.player_slide.is_some() {
+                    self.cancel_active_gestures(cx);
+                }
                 self.ui
                     .widget(cx, modal)
                     .handle_event(cx, event, &mut Scope::empty());
@@ -6744,17 +7175,27 @@ mod tests {
                 land_h <= 412.0 - 24.0 + 0.01,
                 "choice_panel overlapped landscape status bar: height={land_h}"
             );
+            let scrim_view_id = if interface == crate::state::MobileInterface::LiquidGlass {
+                ids!(choice_sheet)
+            } else {
+                ids!(choice_scrim)
+            };
             let mut scrim_rgba = [0.0f32; 4];
             app.ui
-                .view(&mut cx, ids!(choice_scrim))
+                .view(&mut cx, scrim_view_id)
                 .borrow()
                 .unwrap()
                 .draw_bg
                 .draw_vars
                 .get_instance(&mut cx, id!(color), &mut scrim_rgba);
+            let expected_scrim_alpha = if interface == crate::state::MobileInterface::LiquidGlass {
+                0.42
+            } else {
+                crate::motion::SHEET_SCRIM_MAX_ALPHA
+            };
             assert!(
-                (scrim_rgba[3] - crate::motion::SHEET_SCRIM_MAX_ALPHA).abs() < 0.02,
-                "choice_scrim lost backdrop alpha after rebake: got {}",
+                (scrim_rgba[3] - expected_scrim_alpha).abs() < 0.02,
+                "choice_scrim lost backdrop alpha after rebake in {interface:?}: got {}, expected {expected_scrim_alpha}",
                 scrim_rgba[3]
             );
             let toast_top_pad = app
@@ -6796,15 +7237,15 @@ mod tests {
             );
             let mut scrim_rgba_after = [0.0f32; 4];
             app.ui
-                .view(&mut cx, ids!(choice_scrim))
+                .view(&mut cx, scrim_view_id)
                 .borrow()
                 .unwrap()
                 .draw_bg
                 .draw_vars
                 .get_instance(&mut cx, id!(color), &mut scrim_rgba_after);
             assert!(
-                (scrim_rgba_after[3] - crate::motion::SHEET_SCRIM_MAX_ALPHA).abs() < 0.02,
-                "choice_scrim lost backdrop alpha after portrait rebake: got {}",
+                (scrim_rgba_after[3] - expected_scrim_alpha).abs() < 0.02,
+                "choice_scrim lost backdrop alpha after portrait rebake in {interface:?}: got {}, expected {expected_scrim_alpha}",
                 scrim_rgba_after[3]
             );
             render_snapshot().write().reduce_motion = false;
@@ -8004,13 +8445,27 @@ mod tests {
                     app.ui.view(&mut cx, ids!(page_queue)).borrow().unwrap().layout.padding.bottom,
                     0.0
                 );
+                // Full-height scroll-under glass: outer page padding.bottom is 0.0 while inner
+                // scrollers & PortalList bottom spacers reserve the floating dock clearance.
                 assert_eq!(
                     app.ui.view(&mut cx, ids!(page_home)).borrow().unwrap().layout.padding.bottom,
-                    133.0
+                    0.0
                 );
                 assert_eq!(
                     app.ui.view(&mut cx, ids!(page_stats)).borrow().unwrap().layout.padding.bottom,
-                    74.0
+                    0.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(stats_scroll_body)).borrow().unwrap().layout.padding.bottom,
+                    133.0
+                );
+                assert_eq!(
+                    crate::widgets::lists::list_bottom_spacer(&app.ui, &cx, ids!(search_list)),
+                    133.0
+                );
+                assert_eq!(
+                    crate::widgets::lists::list_bottom_spacer(&app.ui, &cx, ids!(library_list)),
+                    133.0
                 );
             } else {
                 app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
@@ -9730,6 +10185,1847 @@ mod tests {
         let err = makepad_platform::shader_error::take();
         assert!(err.is_none(), "shader error in LiquidGlass hotfix test: {err:?}");
         render_snapshot().write().current_track_id = None;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn p0_state_machine_overhaul_covers_all_seven_p0_and_p1_invariants() {
+        use makepad_widgets::event::{
+            TouchPoint, TouchState, TouchUpdateEvent, VirtualKeyboardEvent, WindowGeomChangeEvent,
+        };
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        render_snapshot().write().current_track_id = None;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+
+        // ------------------------------------------------------------------
+        // P0-1: pull_height deadlock eliminated on modal open, TouchUpdate & Pause
+        // ------------------------------------------------------------------
+        app.state.now_playing_open = false;
+        app.state.pull_height = Some(844.0);
+        app.ui.view(&mut cx, ids!(player_shade)).set_visible(&mut cx, true);
+        app.ui
+            .view(&mut cx, ids!(now_playing_overlay))
+            .set_visible(&mut cx, true);
+        render_snapshot().write().seek_dragging = true;
+
+        app.open_choices_modal(
+            &mut cx,
+            "Тест",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::Fade(0), "Выкл", true)],
+        );
+        assert!(app.state.choice_open);
+        assert!(
+            app.state.pull_height.is_none(),
+            "P0-1: opening ChoiceSheet must clear pull_height"
+        );
+        assert!(
+            !render_snapshot().read().seek_dragging,
+            "P0-1: opening modal must cancel active seek scrub"
+        );
+        assert!(!app.ui.view(&mut cx, ids!(player_shade)).visible());
+        assert!(app.ui.view(&mut cx, ids!(shell_view)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
+
+        // Stranded pull_height during modal TouchUpdate interception must clear immediately.
+        app.state.pull_height = Some(844.0);
+        let touch_ev = Event::TouchUpdate(TouchUpdateEvent {
+            time: 1.0,
+            window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(),
+            touches: vec![TouchPoint {
+                state: TouchState::Move,
+                uid: 1,
+                rotation_angle: 0.0,
+                force: 0.0,
+                radius: dvec2(0.0, 0.0),
+                handled: std::cell::Cell::new(Area::Empty),
+                sweep_lock: std::cell::Cell::new(Area::Empty),
+                abs: dvec2(180.0, 400.0),
+                time: 1.0,
+            }],
+        });
+        app.handle_event(&mut cx, &touch_ev);
+        assert!(
+            app.state.pull_height.is_none(),
+            "P0-1: modal TouchUpdate interception must clear stranded pull_height"
+        );
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.choice_open);
+
+        // ------------------------------------------------------------------
+        // P0-2: Library NewPlaylistFolder from Search never dead-ends,
+        //       return_route keeps btn_lib_back visible across sub-tabs,
+        //       EnterLocalAccess & Library tab re-tap clear moving_playlist
+        // ------------------------------------------------------------------
+        for iface in [
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            // Simulate ChoiceValue::NewPlaylistFolder from Search atomically.
+            let prev = app.state.route;
+            app.state.return_route = Some(prev);
+            app.state.lib_sub = LibrarySubTab::Playlists;
+            app.state.opened_playlist = None;
+            app.state.opened_artist = None;
+            app.state.folder = None;
+            app.state.moving_playlist = Some("pl:42:3".into());
+            app.navigate(&mut cx, NavRoute::Library);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert!(
+                app.ui.view(&mut cx, ids!(folder_controls)).visible(),
+                "P0-2: folder_controls must be visible in {iface:?}"
+            );
+            assert!(
+                app.ui.view(&mut cx, ids!(btn_lib_back)).visible(),
+                "P0-2: btn_lib_back must be visible while creating folder in {iface:?}"
+            );
+            // Back cancels moving_playlist AND returns directly to Search.
+            assert!(app.go_back(&mut cx));
+            assert!(app.state.moving_playlist.is_none());
+            assert_eq!(app.state.route, NavRoute::Search);
+            assert!(app.state.return_route.is_none());
+
+            // Structural invariant: even if moving_playlist is set on non-Playlists sub-tab,
+            // folder_controls and btn_lib_back remain visible (zero dead-end).
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            app.state.lib_sub = LibrarySubTab::Likes;
+            app.state.moving_playlist = Some("pl:99:1".into());
+            screens::library::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.view(&mut cx, ids!(folder_controls)).visible());
+            assert!(app.ui.view(&mut cx, ids!(btn_lib_back)).visible());
+
+            // EnterLocalAccess clears moving_playlist / folder / opened detail cleanly.
+            app.state.folder = Some("f1".into());
+            app.dispatch_actions(&mut cx, vec![UiAction::EnterLocalAccess]);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(app.state.lib_sub, LibrarySubTab::Offline);
+            assert!(app.state.moving_playlist.is_none());
+            assert!(app.state.folder.is_none());
+            assert!(app.state.opened_playlist.is_none());
+            assert!(app.state.opened_artist.is_none());
+
+            // Home -> Likes sets return_route -> btn_lib_back visible even after switching sub-tab.
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.dispatch_actions(
+                &mut cx,
+                vec![UiAction::OpenLibraryTab {
+                    tab: LibrarySubTab::Likes,
+                    artists_mode: false,
+                }],
+            );
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(app.state.return_route, Some(NavRoute::Home));
+            assert!(app.ui.view(&mut cx, ids!(btn_lib_back)).visible());
+
+            // Switching sub-tab to Offline preserves return_route and keeps Back button visible.
+            let offline_pad = app.ui.widget(&cx, ids!(btn_lib_offline.press_pad)).widget_uid();
+            let sub_acts = cx.capture_actions(|cx| {
+                cx.widget_action(offline_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            let lib_out = screens::library::handle_actions(&app.ui, &mut cx, &sub_acts, &mut app.state);
+            app.dispatch_actions(&mut cx, lib_out);
+            assert_eq!(app.state.lib_sub, LibrarySubTab::Offline);
+            assert_eq!(app.state.return_route, Some(NavRoute::Home));
+            assert!(app.ui.view(&mut cx, ids!(btn_lib_back)).visible());
+
+            // Back from Library returns cleanly to Home.
+            assert!(app.go_back(&mut cx));
+            assert_eq!(app.state.route, NavRoute::Home);
+            assert!(app.state.return_route.is_none());
+
+            // Tapping root Library tab clears moving_playlist, folder, and return_route.
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            app.state.moving_playlist = Some("pl:7:1".into());
+            app.state.folder = Some("f2".into());
+            app.state.return_route = Some(NavRoute::Settings);
+            let nav_lib_pad = app.ui.widget(&cx, ids!(nav_library.press_pad)).widget_uid();
+            let nav_acts = cx.capture_actions(|cx| {
+                cx.widget_action(nav_lib_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            app.handle_actions(&mut cx, &nav_acts);
+            assert!(app.state.moving_playlist.is_none());
+            assert!(app.state.folder.is_none());
+            assert!(app.state.return_route.is_none());
+        }
+
+        // ------------------------------------------------------------------
+        // P0-3: Connect -> Settings closes NowPlayingOverlay & stale async dropped
+        // ------------------------------------------------------------------
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        render_snapshot().write().current_track_id = Some("track_42".into());
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.state.now_playing_open = true;
+        screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        assert!(app.state.now_playing_open);
+        assert!(app.state.connect.sheet_open);
+
+        // "Настройки Noctune Connect" emits Navigate(NavRoute::Settings) -> must collapse overlays & player!
+        app.dispatch_actions(&mut cx, vec![UiAction::Navigate(NavRoute::Settings)]);
+        assert_eq!(app.state.route, NavRoute::Settings);
+        assert!(!app.state.now_playing_open);
+        assert!(!app.state.connect.sheet_open);
+        assert!(app.ui.view(&mut cx, ids!(shell_view)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(now_playing_overlay)).visible());
+
+        // Stale detail load rejection:
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        let req_a = app
+            .state
+            .begin_detail_request(PendingDetailLoad::Artist("artist_a".into()));
+        let req_b = app
+            .state
+            .begin_detail_request(PendingDetailLoad::Artist("artist_b".into()));
+        assert!(req_b > req_a);
+        assert!(
+            !app.state
+                .take_matching_detail_request(&PendingDetailLoad::Artist("artist_a".into()), None),
+            "P0-3: superseded artist response must be dropped"
+        );
+        // Opening NowPlaying or Auth must block late detail hijack.
+        app.state.now_playing_open = true;
+        assert!(!app.state
+            .take_matching_detail_request(&PendingDetailLoad::Artist("artist_b".into()), None));
+        app.state.now_playing_open = false;
+        app.state.auth_visible = true;
+        assert!(!app.state
+            .take_matching_detail_request(&PendingDetailLoad::Artist("artist_b".into()), None));
+        app.state.auth_visible = false;
+        // Navigating away to Settings invalidates in-flight detail request from Search.
+        app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+        assert!(!app.state
+            .take_matching_detail_request(&PendingDetailLoad::Artist("artist_b".into()), None));
+        // Fresh detail request on current route succeeds cleanly.
+        let _ = app
+            .state
+            .begin_detail_request(PendingDetailLoad::Album("alb_1".into()));
+        assert!(app
+            .state
+            .take_matching_detail_request(&PendingDetailLoad::Album("alb_1".into()), None));
+
+        // Stale search response rejection:
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        app.state.search_query = "daft".into();
+        let old_search_id = app.state.begin_search_request("daft");
+        app.state.search_query = "punk".into();
+        let new_search_id = app.state.begin_search_request("punk");
+        assert!(new_search_id > old_search_id);
+        assert!(!app.state.accept_search_response("daft"));
+        assert!(app.state.accept_search_response("punk"));
+        // Stale search_rx payload with old_search_id must be ignored by process_notifications.
+        let (stx, srx) = mpsc::channel();
+        let _ = stx.send((
+            old_search_id,
+            "daft".to_owned(),
+            Some(SearchResponse {
+                text: "daft".into(),
+                ..Default::default()
+            }),
+        ));
+        app.search_rx = Some(srx);
+        app.process_notifications(&mut cx);
+        assert!(
+            app.state.search_resp.is_none(),
+            "P0-3: stale search_rx response must not overwrite fresh search"
+        );
+        app.clear_search(&mut cx);
+        assert!(!app.state.accept_search_response("punk"));
+        assert!(!app.state.accept_search_response(""));
+
+        // ------------------------------------------------------------------
+        // P0-4: AuthOverlay absolute priority & safe OpenPlayer / OpenLyrics
+        // ------------------------------------------------------------------
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.state.now_playing_open = true;
+        app.state.pull_height = Some(844.0);
+        app.open_choices_modal(
+            &mut cx,
+            "Меню",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::Fade(1), "1 с", false)],
+        );
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        app.show_auth_modal(&mut cx, true, false);
+        assert!(app.state.auth_visible);
+        assert!(!app.state.choice_open);
+        assert!(!app.state.connect.sheet_open);
+        assert!(app.state.pending_track.is_none());
+        assert!(!app.state.now_playing_open);
+        assert!(app.state.pull_height.is_none());
+
+        // Even if choice_open were somehow active alongside non-dismissible auth_visible,
+        // AuthOverlay wins Back priority and never lets Back close/navigate beneath it:
+        // first Back (when onboarding not done) steps back to style picker; second Back returns false.
+        app.state.choice_open = true;
+        app.state.auth_pick_style = true;
+        assert!(
+            !app.go_back(&mut cx),
+            "P0-4: locked AuthOverlay must block Back from leaking to ChoiceSheet beneath"
+        );
+        assert!(app.state.auth_visible);
+        assert!(
+            app.state.choice_open,
+            "P0-4: ChoiceSheet beneath locked AuthOverlay must not be touched by Back"
+        );
+        // Dismissible AuthOverlay also takes strict priority over ChoiceSheet on Back.
+        app.state.auth_dismissible = true;
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.auth_visible);
+        assert!(app.state.choice_open);
+        app.state.choice_open = false;
+        assert!(!app.state.auth_visible);
+
+        // Safe OpenPlayer / OpenLyrics when no track is loaded.
+        render_snapshot().write().current_track_id = None;
+        crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::OpenPlayer);
+        crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::OpenLyrics);
+        app.process_platform_events(&mut cx);
+        assert!(
+            !app.state.now_playing_open,
+            "P0-4: OpenPlayer/OpenLyrics must ignore when current_track is None"
+        );
+
+        // With a current track, OpenPlayer closes transient ChoiceSheet and opens player cleanly.
+        render_snapshot().write().current_track_id = Some("track_99".into());
+        app.open_choices_modal(
+            &mut cx,
+            "Качество",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::Fade(0), "Выкл", true)],
+        );
+        assert!(app.state.choice_open);
+        crate::qr_scan::push_platform_event(crate::qr_scan::PlatformEvent::OpenPlayer);
+        app.process_platform_events(&mut cx);
+        assert!(!app.state.choice_open);
+        assert!(app.state.now_playing_open);
+        assert!(!app.state.lyrics_open);
+        app.state.now_playing_open = false;
+        screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
+
+        // ------------------------------------------------------------------
+        // P0-5: Root Search hides redundant btn_search_back in Monolith/LG, keeps in Classic
+        // ------------------------------------------------------------------
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::LiquidGlass,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            app.ui
+                .text_input(&mut cx, ids!(search_field.input))
+                .set_text(&mut cx, "Кино");
+            app.state.search_query = "Кино".into();
+            screens::search::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
+                "P0-5: root Search in {iface:?} must hide redundant btn_search_back"
+            );
+            assert!(app.ui.view(&mut cx, ids!(btn_search_clear)).visible());
+        }
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Classic));
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        screens::search::sync(&app.ui, &mut cx, &app.state, None);
+        assert!(
+            app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
+            "P0-5: Classic pushed Search must keep btn_search_back visible"
+        );
+        app.clear_search(&mut cx);
+        assert!(
+            app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
+            "P0-5: Classic Search must keep btn_search_back visible even after clear"
+        );
+
+        // ------------------------------------------------------------------
+        // P0-6: PlayerRail guards Player/Lyrics when no track is active
+        // ------------------------------------------------------------------
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        render_snapshot().write().current_track_id = None;
+        app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+        app.navigate_with(&mut cx, NavRoute::Equalizer, NavTransition::Instant);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Player);
+        assert!(!app.state.now_playing_open);
+        assert_eq!(app.state.toast_message.as_deref(), Some("Нет активного трека"));
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Lyrics);
+        assert!(!app.state.now_playing_open);
+
+        // ------------------------------------------------------------------
+        // P0-7: ConnectSheet 2-level Back stack + 3 PlayerRail Back stack fixes
+        // ------------------------------------------------------------------
+        // Note: navigating to Settings above synced AppSettings::default().mobile_reduce_motion (false);
+        // re-enable reduce_motion for synchronous sheet close assertions.
+        render_snapshot().write().reduce_motion = true;
+        // ConnectSheet: Devices -> JoinInput -> Back (returns to Devices) -> Back (closes)
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        assert_eq!(app.state.connect.root_mode, ConnectSheetMode::Devices);
+        assert!(!app.state.connect.connect_can_step_back());
+        assert!(!app.ui.view(&mut cx, ids!(btn_connect_back)).visible());
+
+        app.open_connect_modal(&mut cx, ConnectSheetMode::JoinInput, None);
+        assert_eq!(app.state.connect.root_mode, ConnectSheetMode::Devices);
+        assert_eq!(app.state.connect.sheet_mode, ConnectSheetMode::JoinInput);
+        assert!(app.state.connect.connect_can_step_back());
+        assert!(app.ui.view(&mut cx, ids!(btn_connect_back)).visible());
+
+        assert!(app.go_back(&mut cx));
+        assert!(app.state.connect.sheet_open);
+        assert_eq!(app.state.connect.sheet_mode, ConnectSheetMode::Devices);
+        assert!(!app.state.connect.connect_can_step_back());
+
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.connect.sheet_open);
+
+        // ConnectSheet opened directly in EditDeviceName from Settings -> Back closes directly.
+        app.open_connect_modal(&mut cx, ConnectSheetMode::EditDeviceName, None);
+        assert_eq!(app.state.connect.root_mode, ConnectSheetMode::EditDeviceName);
+        assert!(!app.state.connect.connect_can_step_back());
+        assert!(!app.ui.view(&mut cx, ids!(btn_connect_back)).visible());
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.connect.sheet_open);
+
+        // PlayerRail Fix #1: Settings -> Equalizer -> rail(DJ) -> Back => Settings (NOT Queue!)
+        render_snapshot().write().current_track_id = Some("track_rail".into());
+        app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+        app.state.eq_from_player = false;
+        app.state.eq_origin = Some(NavRoute::Settings);
+        app.navigate_with(&mut cx, NavRoute::Equalizer, NavTransition::Instant);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert!(!app.state.dj_entered_from_queue);
+        assert!(app.go_back(&mut cx));
+        assert_eq!(
+            app.state.route,
+            NavRoute::Settings,
+            "P0-7 #1: Settings -> EQ -> rail(DJ) -> Back must return to Settings"
+        );
+        assert!(!app.state.now_playing_open);
+
+        // PlayerRail Fix #2: Jam -> Queue -> rail(Player) -> rail(DJ) -> Back => Jam (NOT trapped in NowPlaying!)
+        app.navigate_with(&mut cx, NavRoute::Jam, NavTransition::Instant);
+        app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Jam));
+        assert!(!app.state.rail_from_player);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Player);
+        assert!(app.state.now_playing_open);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert!(!app.state.now_playing_open);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Jam));
+        assert!(!app.state.rail_from_player);
+        assert!(app.go_back(&mut cx));
+        assert_eq!(
+            app.state.route,
+            NavRoute::Jam,
+            "P0-7 #2: Jam -> Queue -> rail(Player) -> rail(DJ) -> Back must return to Jam"
+        );
+        assert!(!app.state.now_playing_open);
+
+        // PlayerRail Fix #3: Home -> NowPlaying -> Queue -> (button "Сведение") -> DjMix -> Back => Queue -> Back => Home+NowPlaying
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.state.now_playing_open = true;
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Queue);
+        assert_eq!(app.state.route, NavRoute::Queue);
+        assert_eq!(app.state.rail_origin, Some(NavRoute::Home));
+        assert!(app.state.rail_from_player);
+        // Queue's "Сведение" button emits UiAction::Navigate(NavRoute::DjMix).
+        app.dispatch_actions(&mut cx, vec![UiAction::Navigate(NavRoute::DjMix)]);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert!(app.state.dj_entered_from_queue);
+        assert!(app.go_back(&mut cx));
+        assert_eq!(
+            app.state.route,
+            NavRoute::Queue,
+            "P0-7 #3: Back from DjMix entered via Queue button must return to Queue"
+        );
+        assert!(!app.state.now_playing_open);
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Home);
+        assert!(app.state.now_playing_open);
+        assert!(app.go_back(&mut cx));
+        assert!(!app.state.now_playing_open);
+
+        // ------------------------------------------------------------------
+        // P1: StudioState drawer flags, Provider mode switch closes sheets,
+        //     WindowGeomChange resizes TrackActionsSheet, Rebake syncs LiquidGlass,
+        //     VirtualKeyboard tracks ime_height_dp, LiquidGlass defaults nav labels ON
+        // ------------------------------------------------------------------
+        app.state.studio.genres_open = true;
+        app.state.studio.clean_open = true;
+        app.state.studio.room_manage_open = true;
+        app.state.studio.preset_open = true;
+        app.open_yt_input_modal(&mut cx, YtInputModalKind::Proxy, "socks5://127.0.0.1:1080");
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        app.state.pending_track = Some((Track::default(), None));
+        app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
+
+        app.apply_provider_mode_reset_ui(&mut cx, MusicProviderMode::Hybrid, MusicProviderMode::YandexOnly);
+        assert!(!app.state.studio.genres_open);
+        assert!(!app.state.studio.clean_open);
+        assert!(!app.state.studio.room_manage_open);
+        assert!(!app.state.studio.preset_open);
+        assert!(!app.state.choice_open);
+        assert!(app.state.yt_input_modal.is_none());
+        assert!(!app.state.connect.sheet_open);
+        assert!(app.state.pending_track.is_none());
+        assert!(!app.ui.view(&mut cx, ids!(choice_sheet)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(connect_sheet)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(track_actions)).visible());
+
+        // IME tracking via Event::VirtualKeyboard
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                time: 1.0,
+                height: 312.0,
+            }),
+        );
+        assert!((app.state.ime_height_dp - 312.0).abs() < 0.01);
+        assert!(app.state.is_ime_visible());
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide { time: 2.0 }),
+        );
+        assert_eq!(app.state.ime_height_dp, 0.0);
+        assert!(!app.state.is_ime_visible());
+
+        // WindowGeomChange recalculates open TrackActionsSheet height for landscape rotation.
+        app.state.pending_track = Some((Track::default(), Some((0, 1))));
+        app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, true);
+        cx.display_context.screen_size = dvec2(844.0, 390.0);
+        app.handle_event(
+            &mut cx,
+            &Event::WindowGeomChange(WindowGeomChangeEvent {
+                window_id: CxWindowPool::id_zero(),
+                old_geom: WindowGeom::default(),
+                new_geom: WindowGeom::default(),
+            }),
+        );
+        let land_h = match app
+            .ui
+            .widget(&cx, ids!(track_actions_panel))
+            .walk(&mut cx)
+            .height
+        {
+            Size::Fixed(h) => h,
+            other => panic!("expected fixed TrackActionsSheet height, got {other:?}"),
+        };
+        assert!(
+            land_h <= 390.0 - 24.0 + 0.5,
+            "P1: landscape TrackActionsSheet height {land_h} must fit 390dp viewport"
+        );
+        app.state.pending_track = None;
+        app.ui.view(&mut cx, ids!(track_actions)).set_visible(&mut cx, false);
+
+        // Apply::Rebake immediately re-syncs LiquidGlass runtime out of DSL solid_mode (no 1-frame flash).
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.state.suspended = false;
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+            <App as ScriptApply>::script_apply(
+                &mut app,
+                vm,
+                &Apply::Rebake,
+                &mut Scope::empty(),
+                value,
+            );
+        });
+        {
+            use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+            assert!(
+                !app.ui.noctune_glass_pane(&cx, ids!(liquid_glass_deck)).is_solid_mode(),
+                "P1: Apply::Rebake must immediately re-sync LiquidGlass panes without 1-frame Solid flash"
+            );
+        }
+
+        // Default LiquidGlass nav labels ON (all 5 dock captions visible), Classic defaults OFF.
+        assert!(app.state.mobile_lg_nav_labels);
+        assert!(app.state.effective_nav_labels(None));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        for nav_id in [
+            ids!(nav_home) as &[LiveId],
+            ids!(nav_search),
+            ids!(nav_library),
+            ids!(nav_jam),
+            ids!(nav_settings),
+        ] {
+            let tab = app.ui.widget(&cx, nav_id);
+            assert!(
+                tab.widget(&cx, ids!(idle.caption)).visible(),
+                "P1: LiquidGlass dock tab {nav_id:?} caption must be visible by default"
+            );
+        }
+        let mut classic_st = MobileState::default();
+        classic_st.interface = crate::state::MobileInterface::Classic;
+        assert!(!classic_st.effective_nav_labels(Some(&noctune_cache::AppSettings::default())));
+
+        render_snapshot().write().current_track_id = None;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn wave2_liquid_glass_z_order_overlays_ime_scroll_under_rails_and_player_craft() {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        let draw_frame = |cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d| {
+            let size = cx.display_context.screen_size;
+            pass.set_size(cx, size);
+            let event = DrawEvent::default();
+            let mut draw = CxDraw::new(cx, &event);
+            let mut cx2d = Cx2d::new(&mut draw);
+            cx2d.begin_pass(pass, None);
+            list.begin_always(&mut cx2d);
+            cx2d.begin_root_turtle(size, Layout::flow_down());
+            let host = app.ui.widget(&cx2d, ids!(interface_host));
+            let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+            cx2d.end_pass_sized_turtle();
+            list.end(&mut cx2d);
+            cx2d.end_pass(pass);
+        };
+
+        // 1. P0-4 Z-order: `auth_overlay` must be STRICTLY LAST across ALL 3 shells
+        //    (paints above track_actions, connect_sheet, choice_sheet, AND toast_layer).
+        for (iface, container_id) in [
+            (crate::state::MobileInterface::Monolith, ids!(monolith_layout) as &[LiveId]),
+            (crate::state::MobileInterface::Classic, ids!(classic_layout)),
+            (crate::state::MobileInterface::LiquidGlass, ids!(modals_host)),
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            let container = app.ui.widget(&cx, container_id);
+            let mut ids_order = Vec::new();
+            container.children(&mut |id, _| ids_order.push(id));
+            let pos = |target: LiveId| {
+                ids_order
+                    .iter()
+                    .position(|id| *id == target)
+                    .unwrap_or_else(|| panic!("missing {target:?} in {iface:?} {container_id:?}"))
+            };
+            let auth_idx = pos(live_id!(auth_overlay));
+            assert_eq!(
+                auth_idx,
+                ids_order.len() - 1,
+                "P0-4: auth_overlay must be strictly last in {iface:?}: order={ids_order:?}"
+            );
+            assert!(pos(live_id!(track_actions)) < auth_idx);
+            assert!(pos(live_id!(connect_sheet)) < auth_idx);
+            assert!(pos(live_id!(choice_sheet)) < auth_idx);
+            assert!(pos(live_id!(toast_layer)) < auth_idx);
+        }
+
+        // 2. LiquidGlass overlays: all 5 ID/layout fixes + frosted interiors + IME lift.
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        assert!(app.state.apply_palette("crimson", "graphite"));
+        screens::apply_palette_all(&app.ui, &mut cx, &app.state.palette);
+        screens::sync_liquid_glass_runtime(&app.ui, &mut cx, false);
+        render_snapshot().write().reduce_motion = true;
+        render_snapshot().write().current_track_id = Some("track-w2".into());
+
+        // (a) `actions_scroll` exists & `sleep_strip_wrap` is visible.
+        assert_ne!(
+            app.ui.widget(&cx, ids!(actions_scroll)).widget_uid(),
+            WidgetUid(0)
+        );
+        assert!(app.ui.view(&mut cx, ids!(sleep_strip_wrap)).visible());
+
+        // (b) `connect_status_pill.label` updates live; `connect_remote_banner` lives inside
+        //     `connect_devices_view` (hidden in JoinInput); `connect_grip` has ZERO overlap with
+        //     `btn_connect_close`.
+        app.state.connect.enabled = true;
+        app.state.connect.connected = true;
+        app.state.connect.is_remote = true;
+        app.state.connect.active_device_name = "Studio Mac".into();
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        assert_eq!(app.ui.label(&cx, ids!(connect_status_pill.label)).text(), "В СЕТИ");
+        assert!(app.ui.view(&mut cx, ids!(connect_devices_view)).visible());
+        assert!(app.ui.view(&mut cx, ids!(connect_remote_banner)).visible());
+        assert_ne!(
+            app.ui
+                .widget(&cx, ids!(connect_devices_view))
+                .widget(&cx, ids!(connect_remote_banner))
+                .widget_uid(),
+            WidgetUid(0),
+            "connect_remote_banner must live inside connect_devices_view"
+        );
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let grip_rect = app.ui.widget(&cx, ids!(connect_grip)).area().rect(&cx);
+        let close_rect = app.ui.widget(&cx, ids!(btn_connect_close)).area().rect(&cx);
+        assert!(
+            (grip_rect.size.y - 24.0).abs() < 0.5,
+            "connect_grip height must be 24dp: got {grip_rect:?}"
+        );
+        assert!(
+            grip_rect.pos.y + grip_rect.size.y <= close_rect.pos.y + 0.5,
+            "P0-7: connect_grip overlapped btn_connect_close: grip={grip_rect:?}, close={close_rect:?}"
+        );
+
+        // (c) Frosted interior cards stay translucent (alpha < 0.25, NOT opaque #242834 bricks!).
+        let mut active_card_rgba = [0.0f32; 4];
+        app.ui
+            .view(&mut cx, ids!(connect_active_card))
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .draw_vars
+            .get_instance(&mut cx, id!(color), &mut active_card_rgba);
+        assert!(
+            active_card_rgba[3] > 0.02 && active_card_rgba[3] < 0.25,
+            "LiquidGlass connect_active_card must stay frosted translucent: got {active_card_rgba:?}"
+        );
+
+        // (d) 2-level Connect Back button: tapping btn_connect_back in JoinInput returns to Devices.
+        app.open_connect_modal(&mut cx, ConnectSheetMode::JoinInput, None);
+        assert!(app.ui.view(&mut cx, ids!(btn_connect_back)).visible());
+        assert!(!app.ui.view(&mut cx, ids!(connect_devices_view)).visible());
+        let back_uid = app
+            .ui
+            .widget(&cx, ids!(btn_connect_back.press_pad))
+            .widget_uid();
+        let back_acts = cx.capture_actions(|cx| {
+            cx.widget_action(back_uid, crate::widgets::touch_pad::TouchAction::Tap);
+        });
+        let conn_out = screens::overlays::handle_connect_actions(
+            &app.ui,
+            &mut cx,
+            &back_acts,
+            &mut app.state,
+            &mut app.sheet_driver,
+        );
+        assert!(
+            matches!(conn_out.as_slice(), [UiAction::OpenConnectSheet(ConnectSheetMode::Devices)]),
+            "tapping btn_connect_back must pop back to root_mode Devices, got {conn_out:?}"
+        );
+
+        // (e) IME lift on ConnectSheet JoinInput + dock hidden while IME is active.
+        app.open_connect_modal(&mut cx, ConnectSheetMode::JoinInput, None);
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                time: 1.0,
+                height: 312.0,
+            }),
+        );
+        let lifted_margin = app.ui.widget(&cx, ids!(connect_panel)).walk(&mut cx).margin.bottom;
+        assert!(
+            lifted_margin > 150.0,
+            "IME DidShow must lift connect_panel above keyboard: got margin.bottom={lifted_margin}"
+        );
+        assert!(
+            !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+            "floating liquid_glass_deck must hide while IME keyboard is open"
+        );
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide { time: 2.0 }),
+        );
+        assert_eq!(app.ui.widget(&cx, ids!(connect_panel)).walk(&mut cx).margin.bottom, 0.0);
+        screens::overlays::close_connect_sheet(&app.ui, &mut cx, &mut app.state, &mut app.sheet_driver);
+
+        // (f) IME lift on ChoiceSheet yt_input_modal.
+        app.open_yt_input_modal(&mut cx, YtInputModalKind::Proxy, "socks5://127.0.0.1:1080");
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                time: 3.0,
+                height: 300.0,
+            }),
+        );
+        let choice_lifted = app.ui.widget(&cx, ids!(choice_panel)).walk(&mut cx).margin.bottom;
+        assert!(
+            choice_lifted > 150.0,
+            "IME DidShow must lift choice_panel for yt_input_box: got {choice_lifted}"
+        );
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide { time: 4.0 }),
+        );
+        screens::overlays::close_choices(&app.ui, &mut cx, &mut app.state, &mut app.sheet_driver);
+
+        // 3. Stats keeps mini_player visible in LiquidGlass (no dock jump 133 -> 74),
+        //    and live-glass rails on Queue/DJ/EQ use overlay_under + sample_backdrop & never ghost.
+        app.navigate_with(&mut cx, NavRoute::Stats, NavTransition::Instant);
+        assert!(app.ui.view(&mut cx, ids!(mini_player)).visible());
+        assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        for (route, rail_id) in [
+            (NavRoute::Queue, ids!(queue_rail) as &[LiveId]),
+            (NavRoute::DjMix, ids!(dj_rail)),
+            (NavRoute::Equalizer, ids!(eq_rail)),
+        ] {
+            app.navigate_with(&mut cx, route, NavTransition::Instant);
+            let pane = app.ui.noctune_glass_pane(&cx, rail_id);
+            assert!(
+                pane.overlay_under() && pane.sample_backdrop(),
+                "LiquidGlass {rail_id:?} must use overlay_under + sample_backdrop"
+            );
+            assert!(screens::panel_visible(&app.ui, &mut cx, rail_id));
+            // Opening NowPlayingOverlay must immediately hide route rail (no ghost rail!).
+            app.state.now_playing_open = true;
+            screens::player::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "route rail {rail_id:?} must hide when NowPlayingOverlay is open"
+            );
+            app.state.now_playing_open = false;
+            screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        }
+
+        // 4. DjMix back preview honors `dj_entered_from_queue`.
+        app.state.route = NavRoute::DjMix;
+        app.state.rail_origin = Some(NavRoute::Settings);
+        app.state.dj_entered_from_queue = false;
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_settings)))
+        );
+        app.state.dj_entered_from_queue = true;
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_queue)))
+        );
+
+        // 5. Player Clear pills height == 48dp & narrow 320x568 viewport keeps np_quality_pill uncrushed.
+        cx.display_context.screen_size = dvec2(320.0, 568.0);
+        app.state.now_playing_open = true;
+        screens::player::sync(&app.ui, &mut cx, &app.state, None);
+        draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        for pill_id in [
+            ids!(np_pill_close) as &[LiveId],
+            ids!(np_pill_quality),
+            ids!(np_pill_actions),
+        ] {
+            let r = app.ui.widget(&cx, pill_id).area().rect(&cx);
+            assert!(
+                (r.size.y - 48.0).abs() < 0.5,
+                "{pill_id:?} must be 48dp tall without clipping children: got {r:?}"
+            );
+        }
+        let q_rect = app.ui.widget(&cx, ids!(np_pill_quality)).area().rect(&cx);
+        assert!(
+            q_rect.size.x >= 48.0,
+            "np_pill_quality got crushed on 320x568: got {q_rect:?}"
+        );
+
+        // Ambient glow produces vivid non-black wash for both track & fallback.
+        let (gp, gs) = screens::player::compute_player_glow_colors(&app.state.palette, None);
+        assert!(gp.x + gp.y + gp.z > app.state.palette.bg_outer.x + app.state.palette.bg_outer.y + app.state.palette.bg_outer.z + 0.08);
+        assert!(gs.x + gs.y + gs.z > 0.08);
+
+        render_snapshot().write().current_track_id = None;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    fn test_draw_frame(cx: &mut Cx, app: &App, pass: &DrawPass, list: &mut DrawList2d) {
+        use makepad_widgets::makepad_draw::cx_draw::CxDraw;
+        let size = cx.display_context.screen_size;
+        pass.set_size(cx, size);
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(size, Layout::flow_down());
+        let host = app.ui.widget(&cx2d, ids!(interface_host));
+        let _ = host.draw_walk(&mut cx2d, &mut Scope::empty(), Walk::fixed(size.x, size.y));
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    fn test_tap_point(app: &mut App, cx: &mut Cx, pos: Vec2d) {
+        use makepad_widgets::event::{MouseButton, MouseDownEvent, MouseUpEvent};
+        let down = Event::MouseDown(MouseDownEvent {
+            abs: pos,
+            button: MouseButton::PRIMARY,
+            window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(),
+            handled: std::cell::Cell::new(Area::Empty),
+            time: 1.0,
+        });
+        let up = Event::MouseUp(MouseUpEvent {
+            abs: pos,
+            button: MouseButton::PRIMARY,
+            window_id: CxWindowPool::id_zero(),
+            modifiers: KeyModifiers::default(),
+            time: 1.05,
+        });
+        let acts_down = cx.capture_actions(|cx| app.handle_event(cx, &down));
+        if !acts_down.is_empty() {
+            app.handle_event(cx, &Event::Actions(acts_down));
+        }
+        let acts_up = cx.capture_actions(|cx| app.handle_event(cx, &up));
+        if !acts_up.is_empty() {
+            app.handle_event(cx, &Event::Actions(acts_up));
+        }
+    }
+
+    fn rect_center(r: Rect) -> Vec2d {
+        dvec2(r.pos.x + r.size.x * 0.5, r.pos.y + r.size.y * 0.5)
+    }
+
+    #[test]
+    fn wave3a_1_liquid_glass_sheet_coordinate_hit_tests_and_modal_exclusion() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+
+        // (a) LiquidGlass TrackActionsSheet: tap inside `action_title` stays open; tap in `actions_scrim` closes.
+        app.state.pending_track = Some((
+            Track {
+                id: "t1".into(),
+                title: "Test Track".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+        app.ui.label(&cx, ids!(action_title)).set_text(&mut cx, "Test Track");
+        app.resync_open_sheets(&mut cx);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+        let ta_scrim_r = app.ui.widget(&cx, ids!(actions_scrim)).area().rect(&cx);
+        let ta_panel_r = app.ui.widget(&cx, ids!(track_actions_panel)).area().rect(&cx);
+        let ta_title_r = app.ui.widget(&cx, ids!(action_title)).area().rect(&cx);
+        assert!(ta_scrim_r.size.y > 40.0 && ta_title_r.size.x > 10.0);
+        assert!(
+            ta_scrim_r.pos.y + ta_scrim_r.size.y <= ta_panel_r.pos.y + 0.5,
+            "actions_scrim must end strictly above track_actions_panel: scrim={ta_scrim_r:?}, panel={ta_panel_r:?}"
+        );
+        test_tap_point(&mut app, &mut cx, rect_center(ta_title_r));
+        assert!(
+            app.state.pending_track.is_some() && app.ui.view(&cx, ids!(track_actions)).visible(),
+            "P0-NEW-1: tapping inside TrackActionsSheet action_title must NOT fall through to actions_scrim"
+        );
+        test_tap_point(&mut app, &mut cx, rect_center(ta_scrim_r));
+        assert!(
+            app.state.pending_track.is_none() && !app.ui.view(&cx, ids!(track_actions)).visible(),
+            "P0-NEW-1: tapping actions_scrim above panel must close TrackActionsSheet"
+        );
+
+        // (b) LiquidGlass ChoiceSheet: tap inside `choice_title` stays open; tap in `choice_scrim` closes.
+        app.open_choices_modal(
+            &mut cx,
+            "Выбор качества",
+            "Выберите поток",
+            vec![
+                ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(15)), "15 минут", false),
+                ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(30)), "30 минут", false),
+            ],
+        );
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let ch_scrim_r = app.ui.widget(&cx, ids!(choice_scrim)).area().rect(&cx);
+        let ch_panel_r = app.ui.widget(&cx, ids!(choice_panel)).area().rect(&cx);
+        let ch_title_r = app.ui.widget(&cx, ids!(choice_title)).area().rect(&cx);
+        assert!(ch_scrim_r.size.y > 40.0 && ch_title_r.size.x > 10.0);
+        assert!(
+            ch_scrim_r.pos.y + ch_scrim_r.size.y <= ch_panel_r.pos.y + 0.5,
+            "choice_scrim must end strictly above choice_panel: scrim={ch_scrim_r:?}, panel={ch_panel_r:?}"
+        );
+        test_tap_point(&mut app, &mut cx, rect_center(ch_title_r));
+        assert!(
+            app.state.choice_open && app.ui.view(&cx, ids!(choice_sheet)).visible(),
+            "P0-NEW-1: tapping inside ChoiceSheet choice_title must NOT fall through to choice_scrim"
+        );
+        test_tap_point(&mut app, &mut cx, rect_center(ch_scrim_r));
+        assert!(
+            !app.state.choice_open && !app.ui.view(&cx, ids!(choice_sheet)).visible(),
+            "P0-NEW-1: tapping choice_scrim above panel must close ChoiceSheet"
+        );
+
+        // (c) LiquidGlass ConnectSheet: taps inside active_card, qr_view, and spake2_code stay open; scrim closes.
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let co_scrim_r = app.ui.widget(&cx, ids!(connect_scrim)).area().rect(&cx);
+        let co_panel_r = app.ui.widget(&cx, ids!(connect_panel)).area().rect(&cx);
+        let co_card_r = app.ui.widget(&cx, ids!(connect_active_card)).area().rect(&cx);
+        assert!(co_scrim_r.size.y > 40.0 && co_card_r.size.y > 20.0);
+        assert!(
+            co_scrim_r.pos.y + co_scrim_r.size.y <= co_panel_r.pos.y + 0.5,
+            "connect_scrim must end strictly above connect_panel: scrim={co_scrim_r:?}, panel={co_panel_r:?}"
+        );
+        test_tap_point(&mut app, &mut cx, rect_center(co_card_r));
+        assert!(
+            app.state.connect.sheet_open && app.ui.view(&cx, ids!(connect_sheet)).visible(),
+            "P0-NEW-1: tapping connect_active_card must NOT dismiss ConnectSheet"
+        );
+
+        app.open_connect_modal(&mut cx, ConnectSheetMode::ShowQr, None);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let qr_r = app.ui.widget(&cx, ids!(connect_qr_view)).area().rect(&cx);
+        assert!(qr_r.size.x > 40.0 && qr_r.size.y > 40.0);
+        test_tap_point(&mut app, &mut cx, rect_center(qr_r));
+        assert!(
+            app.state.connect.sheet_open,
+            "P0-NEW-1: tapping connect_qr_view must NOT dismiss ConnectSheet"
+        );
+
+        app.open_connect_modal(&mut cx, ConnectSheetMode::CreateCode, None);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let code_r = app.ui.widget(&cx, ids!(connect_spake2_code)).area().rect(&cx);
+        assert!(code_r.size.x > 10.0 && code_r.size.y > 10.0);
+        test_tap_point(&mut app, &mut cx, rect_center(code_r));
+        assert!(
+            app.state.connect.sheet_open,
+            "P0-NEW-1: tapping connect_spake2_code must NOT dismiss ConnectSheet"
+        );
+
+        let co_scrim_r2 = app.ui.widget(&cx, ids!(connect_scrim)).area().rect(&cx);
+        test_tap_point(&mut app, &mut cx, rect_center(co_scrim_r2));
+        assert!(
+            !app.state.connect.sheet_open && !app.ui.view(&cx, ids!(connect_sheet)).visible(),
+            "P0-NEW-1: tapping connect_scrim above panel must close ConnectSheet"
+        );
+
+        // (d) P1-5: Strict modal mutual exclusion & priority order.
+        app.open_choices_modal(
+            &mut cx,
+            "A",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(15)), "15", false)],
+        );
+        assert!(app.state.choice_open);
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        assert!(!app.state.choice_open, "opening ConnectSheet must close ChoiceSheet");
+        assert!(app.state.connect.sheet_open);
+        app.open_choices_modal(
+            &mut cx,
+            "B",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(30)), "30", false)],
+        );
+        assert!(!app.state.connect.sheet_open, "opening ChoiceSheet must close ConnectSheet");
+        assert!(app.state.choice_open);
+        screens::overlays::close_choices(&app.ui, &mut cx, &mut app.state, &mut app.sheet_driver);
+
+        // Auth blocks all modal openers and outranks pending_track in overlays::handle_actions.
+        app.state.auth_visible = true;
+        app.open_choices_modal(
+            &mut cx,
+            "Blocked",
+            "",
+            vec![ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(15)), "15", false)],
+        );
+        assert!(!app.state.choice_open);
+        app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+        assert!(!app.state.connect.sheet_open);
+        app.open_yt_input_modal(&mut cx, YtInputModalKind::Proxy, "socks5://127.0.0.1:1080");
+        assert!(!app.state.choice_open);
+
+        app.state.pending_track = Some((Track::default(), None));
+        let back_uid = app.ui.widget(&cx, ids!(btn_actions_back.press_pad)).widget_uid();
+        let tap_acts = cx.capture_actions(|cx| {
+            cx.widget_action(back_uid, crate::widgets::touch_pad::TouchAction::Tap);
+        });
+        let _ = screens::overlays::handle_actions(&app.ui, &mut cx, &tap_acts, &mut app.state);
+        assert!(
+            app.state.pending_track.is_some(),
+            "P1-5: auth_visible must take priority over pending_track in overlays::handle_actions"
+        );
+        app.state.auth_visible = false;
+
+        // pending_track takes priority over pull_height in go_back_inner.
+        app.state.pull_height = Some(844.0);
+        assert!(app.go_back(&mut cx));
+        assert!(
+            app.state.pending_track.is_none(),
+            "P1-5: go_back must close TrackActions before pull_height"
+        );
+
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn wave3a_2_ime_background_resume_restores_dock_and_sheet_lift_all_themes() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        render_snapshot().write().current_track_id = Some("t1".into());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        let dock_visible = |app: &App, cx: &mut Cx, iface: crate::state::MobileInterface| match iface {
+            crate::state::MobileInterface::Monolith => app.ui.view(cx, ids!(monolith_deck)).visible(),
+            crate::state::MobileInterface::LiquidGlass => {
+                screens::panel_visible(&app.ui, cx, ids!(liquid_glass_deck))
+            }
+            crate::state::MobileInterface::Classic => app.ui.view(cx, ids!(classic_deck)).visible(),
+        };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            assert!(
+                dock_visible(&app, &mut cx, iface),
+                "dock must start visible on Search in {iface:?}"
+            );
+
+            // (a) Without DidHide: ChoiceSheet (yt_input_modal) + Background -> Resume restores dock & resets lift.
+            app.open_yt_input_modal(&mut cx, YtInputModalKind::Proxy, "socks5://127.0.0.1:1080");
+            app.handle_event(
+                &mut cx,
+                &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                    time: 1.0,
+                    height: 300.0,
+                }),
+            );
+            assert!(
+                !dock_visible(&app, &mut cx, iface),
+                "dock must hide while IME is open in {iface:?}"
+            );
+            assert!(
+                app.ui.widget(&cx, ids!(choice_panel)).walk(&mut cx).margin.bottom > 100.0,
+                "choice_panel must lift while IME is open in {iface:?}"
+            );
+            app.handle_event(&mut cx, &Event::Background);
+            app.handle_event(&mut cx, &Event::Resume);
+            assert!(
+                dock_visible(&app, &mut cx, iface),
+                "P0-NEW-2: dock must restore after Background->Resume without DidHide in {iface:?}"
+            );
+            assert_eq!(
+                app.ui.widget(&cx, ids!(choice_panel)).walk(&mut cx).margin.bottom,
+                0.0,
+                "P0-NEW-2: choice_panel IME lift must reset after Background->Resume in {iface:?}"
+            );
+            screens::overlays::close_choices(&app.ui, &mut cx, &mut app.state, &mut app.sheet_driver);
+
+            // (b) Without DidHide: ConnectSheet (JoinInput) + Pause -> Foreground restores dock & resets lift.
+            app.open_connect_modal(&mut cx, ConnectSheetMode::JoinInput, None);
+            app.handle_event(
+                &mut cx,
+                &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                    time: 2.0,
+                    height: 300.0,
+                }),
+            );
+            assert!(!dock_visible(&app, &mut cx, iface));
+            assert!(
+                app.ui.widget(&cx, ids!(connect_panel)).walk(&mut cx).margin.bottom > 100.0,
+                "connect_panel must lift while IME is open in {iface:?}"
+            );
+            app.handle_event(&mut cx, &Event::Pause);
+            app.handle_event(&mut cx, &Event::Foreground);
+            assert!(
+                dock_visible(&app, &mut cx, iface),
+                "P0-NEW-2: dock must restore after Pause->Foreground in {iface:?}"
+            );
+            assert_eq!(
+                app.ui.widget(&cx, ids!(connect_panel)).walk(&mut cx).margin.bottom,
+                0.0,
+                "P0-NEW-2: connect_panel IME lift must reset after Pause->Foreground in {iface:?}"
+            );
+            screens::overlays::close_connect_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+
+            // (c) With DidHide interleaved between Background & Resume.
+            app.handle_event(
+                &mut cx,
+                &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                    time: 3.0,
+                    height: 300.0,
+                }),
+            );
+            assert!(!dock_visible(&app, &mut cx, iface));
+            app.handle_event(&mut cx, &Event::Background);
+            app.handle_event(
+                &mut cx,
+                &Event::VirtualKeyboard(VirtualKeyboardEvent::DidHide { time: 4.0 }),
+            );
+            app.handle_event(&mut cx, &Event::Resume);
+            assert!(
+                dock_visible(&app, &mut cx, iface),
+                "P0-NEW-2: dock must stay visible after Background->DidHide->Resume in {iface:?}"
+            );
+        }
+
+        // P1-8: LiquidGlass Queue `queue_bottom_actions.margin.bottom` collapses to 0 while IME is open.
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+        let base_margin = app
+            .ui
+            .view(&cx, ids!(queue_bottom_actions))
+            .borrow()
+            .unwrap()
+            .walk
+            .margin
+            .bottom;
+        assert!((base_margin - 68.0).abs() < 0.5, "expected 68.0, got {base_margin}");
+        app.handle_event(
+            &mut cx,
+            &Event::VirtualKeyboard(VirtualKeyboardEvent::DidShow {
+                time: 5.0,
+                height: 300.0,
+            }),
+        );
+        let ime_margin = app
+            .ui
+            .view(&cx, ids!(queue_bottom_actions))
+            .borrow()
+            .unwrap()
+            .walk
+            .margin
+            .bottom;
+        assert_eq!(ime_margin, 0.0, "P1-8: queue_bottom_actions margin must be 0.0 while IME open");
+        app.handle_event(&mut cx, &Event::Background);
+        app.handle_event(&mut cx, &Event::Resume);
+        let restored_margin = app
+            .ui
+            .view(&cx, ids!(queue_bottom_actions))
+            .borrow()
+            .unwrap()
+            .walk
+            .margin
+            .bottom;
+        assert!(
+            (restored_margin - 68.0).abs() < 0.5,
+            "P1-8: queue_bottom_actions margin must restore to 68.0 after Resume, got {restored_margin}"
+        );
+
+        render_snapshot().write().current_track_id = None;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn wave3a_3_async_guards_detail_behind_sheets_yt_versions_under_auth_and_stale_search_failed() {
+        let _guard = crate::state::snapshot_test_guard();
+        let _ = runtime::drain_notifications();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+
+        // (a) ArtistLoaded / AlbumLoaded / PlaylistLoaded blocked while ANY sheet is open.
+        for sheet_kind in 0..3 {
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            match sheet_kind {
+                0 => app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None),
+                1 => {
+                    app.state.pending_track = Some((Track::default(), None));
+                    app.ui.view(&cx, ids!(track_actions)).set_visible(&mut cx, true);
+                }
+                _ => app.open_choices_modal(
+                    &mut cx,
+                    "Sheet",
+                    "",
+                    vec![ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(15)), "15", false)],
+                ),
+            }
+
+            // ArtistLoaded
+            app.state
+                .begin_detail_request(PendingDetailLoad::Artist("art-1".into()));
+            let mut artist_info = ArtistBriefInfo::default();
+            artist_info.artist.id = "art-1".into();
+            artist_info.artist.name = "Artist 1".into();
+            runtime::push_test_notification(CoreNotification::ArtistLoaded(artist_info));
+            app.process_notifications(&mut cx);
+            assert_eq!(
+                app.state.route,
+                NavRoute::Search,
+                "P0-3: ArtistLoaded hijacked route behind open sheet #{sheet_kind}"
+            );
+            assert!(
+                !app.state
+                    .take_matching_detail_failure(&PendingDetailLoad::Artist("art-1".into())),
+                "P0-3: take_matching_detail_failure must reject behind open sheet #{sheet_kind}"
+            );
+
+            // AlbumLoaded
+            app.state
+                .begin_detail_request(PendingDetailLoad::Album("alb-1".into()));
+            let mut album = AlbumWithTracks::default();
+            album.id = "alb-1".into();
+            album.title = "Album 1".into();
+            album.volumes = vec![vec![Track {
+                id: "tr-1".into(),
+                title: "Song 1".into(),
+                ..Default::default()
+            }]];
+            runtime::push_test_notification(CoreNotification::AlbumLoaded(album));
+            app.process_notifications(&mut cx);
+            assert_eq!(
+                app.state.route,
+                NavRoute::Search,
+                "P0-3: AlbumLoaded hijacked route behind open sheet #{sheet_kind}"
+            );
+
+            // PlaylistLoaded
+            app.state.begin_detail_request(PendingDetailLoad::Playlist {
+                owner_uid: 42,
+                kind: 7,
+            });
+            let mut pl = Playlist::default();
+            pl.uid = 42;
+            pl.kind = 7;
+            pl.title = "PL 1".into();
+            runtime::push_test_notification(CoreNotification::PlaylistLoaded(pl));
+            app.process_notifications(&mut cx);
+            assert_eq!(
+                app.state.route,
+                NavRoute::Search,
+                "P0-3: PlaylistLoaded hijacked route behind open sheet #{sheet_kind}"
+            );
+
+            app.close_sibling_sheets(&mut cx, false, false, false);
+        }
+
+        // (b) YtVersionsLoaded while auth_visible == true must NOT open ChoiceSheet.
+        app.state.auth_visible = true;
+        app.state.yt_versions_sheet = YtVersionsSheetState {
+            track: Some(Track {
+                id: "ym-99".into(),
+                title: "Track 99".into(),
+                ..Default::default()
+            }),
+            loading: true,
+            ..Default::default()
+        };
+        let yt_track = noctune_ytmusic::YtTrack {
+            video_id: "vid-1".into(),
+            title: "Track 99 (YT)".into(),
+            artists: vec![],
+            album: None,
+            duration_secs: Some(200),
+            cover_url: None,
+            category: noctune_ytmusic::YtTrackCategory::Song,
+            is_explicit: false,
+            views_text: None,
+        };
+        runtime::push_test_notification(CoreNotification::YtVersionsLoaded {
+            track_id: "ym-99".into(),
+            versions: vec![yt_track],
+        });
+        app.process_notifications(&mut cx);
+        assert!(
+            !app.state.choice_open,
+            "P0-3: YtVersionsLoaded must NOT open ChoiceSheet under AuthOverlay"
+        );
+        app.state.auth_visible = false;
+
+        // (c) Stale SearchFailed from "A" while "B" is active must NOT clear search_in_progress or show toast.
+        app.state.search_query = "A".into();
+        let req_a = app.state.begin_search_request("A");
+        app.state.search_query = "B".into();
+        let req_b = app.state.begin_search_request("B");
+        {
+            let mut snap = render_snapshot().write();
+            snap.search_in_progress = true;
+            snap.search_failed = false;
+        }
+        screens::overlays::clear_toast(&app.ui, &mut cx, &mut app.state);
+
+        runtime::push_test_notification(CoreNotification::SearchFailed {
+            query: "A".into(),
+            request_id: Some(req_a),
+            error: "network reset".into(),
+        });
+        app.process_notifications(&mut cx);
+        assert!(
+            render_snapshot().read().search_in_progress,
+            "P0-3: stale SearchFailed for query A must NOT clear search_in_progress for active query B"
+        );
+        assert!(
+            app.state.toast_message.is_none(),
+            "P0-3: stale SearchFailed for query A must NOT show toast while query B is active"
+        );
+
+        // Matching SearchFailed for active query B IS accepted.
+        runtime::push_test_notification(CoreNotification::SearchFailed {
+            query: "B".into(),
+            request_id: Some(req_b),
+            error: "offline".into(),
+        });
+        app.process_notifications(&mut cx);
+        assert!(
+            !render_snapshot().read().search_in_progress,
+            "matching SearchFailed for active query B must finish search_in_progress"
+        );
+        assert!(app.state.toast_message.is_some());
+
+        // Cleared search rejects any late SearchFailed.
+        app.state.search_query.clear();
+        let _ = app.state.invalidate_search_request();
+        assert!(!app.state.accept_search_failure(Some(req_b), Some("B")));
+
+        render_snapshot().write().search_in_progress = false;
+        render_snapshot().write().search_failed = false;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn wave3a_4_monolith_classic_and_lg_sheet_grips_never_overlap_header_controls() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
+        ] {
+            assert!(app.show_interface(&mut cx, iface));
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+
+            // ConnectSheet in JoinInput (stepped from Devices so btn_connect_back is visible!).
+            app.open_connect_modal(&mut cx, ConnectSheetMode::Devices, None);
+            app.open_connect_modal(&mut cx, ConnectSheetMode::JoinInput, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            let grip_r = app.ui.widget(&cx, ids!(connect_grip)).area().rect(&cx);
+            let back_r = app.ui.widget(&cx, ids!(btn_connect_back)).area().rect(&cx);
+            let close_r = app.ui.widget(&cx, ids!(btn_connect_close)).area().rect(&cx);
+            assert!(grip_r.size.y > 0.0 && back_r.size.y > 0.0 && close_r.size.y > 0.0);
+            assert!(
+                grip_r.pos.y + grip_r.size.y <= back_r.pos.y + 0.5,
+                "P0-7 ({iface:?}): connect_grip overlaps btn_connect_back: grip={grip_r:?}, back={back_r:?}"
+            );
+            assert!(
+                grip_r.pos.y + grip_r.size.y <= close_r.pos.y + 0.5,
+                "P0-7 ({iface:?}): connect_grip overlaps btn_connect_close: grip={grip_r:?}, close={close_r:?}"
+            );
+            screens::overlays::close_connect_sheet(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+
+            // ChoiceSheet
+            app.open_choices_modal(
+                &mut cx,
+                "Выбор",
+                "Подсказка",
+                vec![ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(15)), "15", false)],
+            );
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let cgrip_r = app.ui.widget(&cx, ids!(choice_grip)).area().rect(&cx);
+            let ctitle_r = app.ui.widget(&cx, ids!(choice_title)).area().rect(&cx);
+            assert!(cgrip_r.size.y > 0.0 && ctitle_r.size.y > 0.0);
+            assert!(
+                cgrip_r.pos.y + cgrip_r.size.y <= ctitle_r.pos.y + 0.5,
+                "P0-7 ({iface:?}): choice_grip overlaps choice_title: grip={cgrip_r:?}, title={ctitle_r:?}"
+            );
+            screens::overlays::close_choices(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+        }
+
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn wave3a_5_liquid_glass_ghost_rails_and_pull_dock_stay_hidden() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        render_snapshot().write().current_track_id = Some("t1".into());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let stage_uid = app.ui.widget(&cx, ids!(content_area)).widget_uid();
+
+        for (route, page_id, rail_id) in [
+            (NavRoute::Queue, live_id!(page_queue), ids!(queue_rail) as &[LiveId]),
+            (NavRoute::DjMix, live_id!(page_dj), ids!(dj_rail)),
+            (NavRoute::Equalizer, live_id!(page_eq), ids!(eq_rail)),
+        ] {
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            // Push transition: rail must stay hidden even when `sync_all` runs mid-transition!
+            app.navigate_with(&mut cx, route, NavTransition::Push);
+            assert!(app.ui.route_stage(&cx, ids!(content_area)).is_transitioning());
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "P1-1: ghost rail {rail_id:?} appeared during Push transition + sync_all"
+            );
+
+            // TransitionFinished restores rail cleanly.
+            app.ui
+                .route_stage(&cx, ids!(content_area))
+                .finish_immediately(&mut cx);
+            let fin_acts = cx.capture_actions(|cx| {
+                cx.widget_action(stage_uid, RouteStageAction::TransitionFinished);
+            });
+            app.handle_actions(&mut cx, &fin_acts);
+            assert!(
+                screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "P1-1: rail {rail_id:?} must restore after TransitionFinished"
+            );
+
+            // InteractiveBackStarted hides rail immediately; InteractiveBackCancelled restores it.
+            let start_acts = cx.capture_actions(|cx| {
+                cx.widget_action(
+                    stage_uid,
+                    RouteStageAction::InteractiveBackStarted {
+                        under_page: Some(live_id!(page_home)),
+                    },
+                );
+            });
+            app.handle_actions(&mut cx, &start_acts);
+            assert!(
+                !screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "P1-1: rail {rail_id:?} must hide immediately on InteractiveBackStarted"
+            );
+            let cancel_acts = cx.capture_actions(|cx| {
+                cx.widget_action(stage_uid, RouteStageAction::InteractiveBackCancelled);
+            });
+            app.handle_actions(&mut cx, &cancel_acts);
+            assert!(
+                screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "P1-1: rail {rail_id:?} must restore on InteractiveBackCancelled"
+            );
+
+            // Pop transition: rail stays hidden even when `sync_all` runs mid-transition.
+            app.ui.route_stage(&cx, ids!(content_area)).start_pop(
+                &mut cx,
+                page_id,
+                Some(live_id!(page_home)),
+                false,
+            );
+            assert!(app.ui.route_stage(&cx, ids!(content_area)).is_transitioning());
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !screens::panel_visible(&app.ui, &mut cx, rail_id),
+                "P1-1: ghost rail {rail_id:?} appeared during Pop transition + sync_all"
+            );
+            app.ui
+                .route_stage(&cx, ids!(content_area))
+                .finish_immediately(&mut cx);
+        }
+
+        // Pull-dock & slide-dock: liquid_glass_deck stays hidden during pull_height / player_slide + sync_all.
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+        app.state.pull_height = Some(844.0);
+        screens::sync_all(&app.ui, &mut cx, &app.state, None);
+        assert!(
+            !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+            "P1-1: liquid_glass_deck must stay hidden while pull_height is active + sync_all"
+        );
+        app.state.pull_height = None;
+        app.state.player_slide = Some(crate::motion::PlayerSlideMotion::start(
+            true, 0.0, 844.0, false,
+        ));
+        screens::sync_all(&app.ui, &mut cx, &app.state, None);
+        assert!(
+            !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+            "P1-1: liquid_glass_deck must stay hidden while player_slide is active + sync_all"
+        );
+        app.state.player_slide = None;
+        screens::sync_all(&app.ui, &mut cx, &app.state, None);
+        assert!(
+            screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+            "P1-1: liquid_glass_deck must restore once pull/slide finishes"
+        );
+
+        render_snapshot().write().current_track_id = None;
+    }
+
+    #[test]
+    fn wave3a_6_route_back_preview_matches_go_back_across_all_four_flows() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        render_snapshot().write().current_track_id = Some("t1".into());
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+        // Flow 1: Settings -> EQ -> rail(DJ) -> preview == page_settings, go_back == Settings.
+        app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+        app.navigate_with(&mut cx, NavRoute::Equalizer, NavTransition::Instant);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert!(!app.ui.route_stage(&cx, ids!(content_area)).is_transitioning());
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_settings)))
+        );
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Settings);
+
+        // Flow 2a: Jam -> Queue -> rail(Player) -> rail(DJ) -> preview == page_jam, go_back == Jam.
+        app.navigate_with(&mut cx, NavRoute::Jam, NavTransition::Instant);
+        app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Player);
+        assert!(app.state.now_playing_open);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert!(!app.state.now_playing_open);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_jam)))
+        );
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Jam);
+
+        // Flow 2b: Jam -> Queue -> rail(DJ) -> Instant sibling switch, preview == page_jam, go_back == Jam.
+        app.navigate_with(&mut cx, NavRoute::Jam, NavTransition::Instant);
+        app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Dj);
+        assert_eq!(app.state.route, NavRoute::DjMix);
+        assert!(
+            !app.ui.route_stage(&cx, ids!(content_area)).is_transitioning(),
+            "P1-2: Queue -> rail(DJ) must use NavTransition::Instant, not Push"
+        );
+        assert!(!app.state.dj_entered_from_queue);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_jam)))
+        );
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Jam);
+
+        // Flow 3: Home -> Player -> Queue -> Сведение -> DJ -> preview == page_queue, go_back == Queue -> Home+Player.
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        app.state.now_playing_open = true;
+        app.switch_player_rail(&mut cx, PlayerRailTarget::Queue);
+        assert_eq!(app.state.route, NavRoute::Queue);
+        app.navigate(&mut cx, NavRoute::DjMix);
+        assert!(app.state.dj_entered_from_queue);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_queue)))
+        );
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Queue);
+        assert!(!app.state.now_playing_open);
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Home);
+        assert!(app.state.now_playing_open);
+        screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
+        app.state.now_playing_open = false;
+        screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
+
+        // Flow 4: Search -> Playlists -> Новая папка (`moving_playlist` with `return_route = Some(Search)`).
+        app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+        app.state.return_route = Some(NavRoute::Search);
+        app.state.moving_playlist = Some("pl-1".into());
+        app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+        assert_eq!(
+            screens::route_back_preview(&app.state),
+            (true, Some(live_id!(page_search))),
+            "P1-6: moving_playlist with return_route=Search must preview page_search"
+        );
+        assert!(app.go_back(&mut cx));
+        assert_eq!(app.state.route, NavRoute::Search);
+        assert!(app.state.moving_playlist.is_none());
+
+        render_snapshot().write().current_track_id = None;
+    }
+
+    #[test]
+    fn wave3a_7_short_screen_track_actions_lg_nav_labels_persistence_and_classic_studio_switch() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let short_insets = SafeAreaInsets {
+            top: 24.0,
+            bottom: 24.0,
+            left: 0.0,
+            right: 0.0,
+        };
+        cx.display_context.screen_size = dvec2(390.0, 390.0);
+        cx.display_context.safe_area_insets = short_insets;
+        cx.update_safe_inset_script_values(short_insets);
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+
+        // (a) P1-3: 390x390 with (24, 24) safe insets -> LiquidGlassTrackActionsSheet stays y >= 24.
+        app.state.pending_track = Some((
+            Track {
+                id: "short-1".into(),
+                title: "Short Viewport Track".into(),
+                ..Default::default()
+            },
+            Some((0, 1)),
+        ));
+        app.resync_open_sheets(&mut cx);
+        test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+        let panel_r = app.ui.widget(&cx, ids!(track_actions_panel)).area().rect(&cx);
+        assert!(
+            panel_r.pos.y >= 24.0 - 0.5,
+            "P1-3: LiquidGlassTrackActionsSheet crossed safe_top on 390x390 (24,24): panel={panel_r:?}"
+        );
+        assert!(
+            panel_r.pos.y + panel_r.size.y <= 390.0 - 24.0 + 0.5,
+            "P1-3: LiquidGlassTrackActionsSheet crossed safe_bottom on 390x390 (24,24): panel={panel_r:?}"
+        );
+        screens::overlays::close_track_actions(&app.ui, &mut cx, &mut app.state);
+
+        // (b) P1-4: mobile_lg_nav_labels = Some(false) survives JSON restart & cold startup independently of Classic.
+        let mut settings = noctune_cache::AppSettings::default();
+        settings.mobile_lg_nav_labels = Some(false);
+        settings.mobile_nav_labels = true;
+        let persisted: noctune_cache::AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(persisted.mobile_lg_nav_labels, Some(false));
+        assert!(persisted.mobile_nav_labels);
+
+        // Cold startup hydration:
+        let mut cold_lg = MobileState::default();
+        cold_lg.interface = crate::state::MobileInterface::LiquidGlass;
+        cold_lg.mobile_lg_nav_labels = persisted.mobile_lg_nav_labels.unwrap_or(true);
+        assert!(!cold_lg.mobile_lg_nav_labels);
+        assert!(!cold_lg.effective_nav_labels(Some(&persisted)));
+        assert!(!cold_lg.effective_nav_labels(None));
+
+        let mut cold_classic = MobileState::default();
+        cold_classic.interface = crate::state::MobileInterface::Classic;
+        assert!(cold_classic.effective_nav_labels(Some(&persisted)));
+
+        // Legacy None still defaults true in LiquidGlass & false in Classic.
+        let defaults = noctune_cache::AppSettings::default();
+        let mut fresh_lg = MobileState::default();
+        fresh_lg.interface = crate::state::MobileInterface::LiquidGlass;
+        fresh_lg.mobile_lg_nav_labels = defaults.mobile_lg_nav_labels.unwrap_or(true);
+        assert!(fresh_lg.effective_nav_labels(Some(&defaults)));
+        assert!(!cold_classic.effective_nav_labels(Some(&defaults)));
+
+        // (c) P1-7: Classic studio_switch toggles Wave <-> AI cleanly.
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+        cx.update_safe_inset_script_values(SafeAreaInsets::default());
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::Classic));
+        app.navigate_with(&mut cx, NavRoute::Studio, NavTransition::Instant);
+        app.state.studio.ai = false;
+        screens::studio::sync(&app.ui, &mut cx, &app.state, None);
+        assert!(!app.ui.view(&cx, ids!(ai_options)).visible());
+        assert_eq!(app.ui.label(&cx, ids!(studio_switch.label)).text(), "AI-плейлист");
+
+        let sw_uid = app.ui.widget(&cx, ids!(studio_switch.press_pad)).widget_uid();
+        let tap_sw = cx.capture_actions(|cx| {
+            cx.widget_action(sw_uid, crate::widgets::touch_pad::TouchAction::Tap);
+        });
+        let acts = screens::studio::handle_actions(&app.ui, &mut cx, &tap_sw, &mut app.state);
+        assert!(app.state.studio.ai, "P1-7: studio_switch must toggle Wave -> AI");
+        assert!(matches!(acts.as_slice(), [UiAction::OpenStudio { ai: true }]));
+        assert!(app.ui.view(&cx, ids!(ai_options)).visible());
+        assert_eq!(app.ui.label(&cx, ids!(studio_switch.label)).text(), "К волне");
+
+        let tap_sw2 = cx.capture_actions(|cx| {
+            cx.widget_action(sw_uid, crate::widgets::touch_pad::TouchAction::Tap);
+        });
+        let acts2 = screens::studio::handle_actions(&app.ui, &mut cx, &tap_sw2, &mut app.state);
+        assert!(!app.state.studio.ai, "P1-7: studio_switch must toggle AI -> Wave");
+        assert!(matches!(acts2.as_slice(), [UiAction::OpenStudio { ai: false }]));
+        assert!(!app.ui.view(&cx, ids!(ai_options)).visible());
+        assert_eq!(app.ui.label(&cx, ids!(studio_switch.label)).text(), "AI-плейлист");
+
         render_snapshot().write().reduce_motion = false;
     }
 }

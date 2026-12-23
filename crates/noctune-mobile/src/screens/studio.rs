@@ -10,12 +10,6 @@ use crate::widgets::primitives::{set_seg_active, set_switch_visual, tint, Energy
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::{BpmBand, EnergyArc, JamRole, PlayerCore, PlayerUiState};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-static GENRES_OPEN: AtomicBool = AtomicBool::new(false);
-static CLEAN_OPEN: AtomicBool = AtomicBool::new(false);
-static ROOM_MANAGE_OPEN: AtomicBool = AtomicBool::new(false);
-static PRESET_OPEN: AtomicBool = AtomicBool::new(false);
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -760,10 +754,7 @@ impl Widget for StudioBody {
 
 pub(crate) fn open(state: &mut MobileState, ai: bool) {
     state.studio.ai = ai;
-    GENRES_OPEN.store(false, Ordering::Relaxed);
-    CLEAN_OPEN.store(false, Ordering::Relaxed);
-    ROOM_MANAGE_OPEN.store(false, Ordering::Relaxed);
-    PRESET_OPEN.store(false, Ordering::Relaxed);
+    state.studio.reset_drawers();
     if state.studio.stations.is_empty() && !state.studio.loading {
         if let Some(core) = runtime::get_core() {
             state.studio.loading = true;
@@ -964,10 +955,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         set_switch_visual(ui, cx, id, enabled);
     }
 
-    let clean_open = !s.ai && uses_yandex && CLEAN_OPEN.load(Ordering::Relaxed);
-    let genres_open = !s.ai && (!uses_yandex || GENRES_OPEN.load(Ordering::Relaxed));
-    let room_manage_open = !s.ai && uses_yandex && ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
-    let preset_open = !s.ai && uses_yandex && PRESET_OPEN.load(Ordering::Relaxed);
+    let clean_open = !s.ai && uses_yandex && s.clean_open;
+    let genres_open = !s.ai && (!uses_yandex || s.genres_open);
+    let room_manage_open = !s.ai && uses_yandex && s.room_manage_open;
+    let preset_open = !s.ai && uses_yandex && s.preset_open;
 
     ui.widget(cx, ids!(mix_private))
         .set_visible(cx, !s.ai && uses_yandex);
@@ -1531,6 +1522,13 @@ pub(crate) fn handle_actions(
         }
         return out;
     }
+    if hit!(studio_switch) {
+        let next_ai = !state.studio.ai;
+        open(state, next_ai);
+        sync(ui, cx, state, core.as_deref());
+        out.push(UiAction::OpenStudio { ai: next_ai });
+        return out;
+    }
 
     let guest = core
         .as_ref()
@@ -1575,16 +1573,15 @@ pub(crate) fn handle_actions(
     }
 
     if hit!(btn_studio_clean) {
-        let next = !CLEAN_OPEN.load(Ordering::Relaxed);
-        CLEAN_OPEN.store(next, Ordering::Relaxed);
+        state.studio.clean_open = !state.studio.clean_open;
         sync(ui, cx, state, core.as_deref());
         out.push(UiAction::Redraw);
         return out;
     }
 
     if hit!(btn_studio_genres) {
-        let next = !GENRES_OPEN.load(Ordering::Relaxed);
-        GENRES_OPEN.store(next, Ordering::Relaxed);
+        state.studio.genres_open = !state.studio.genres_open;
+        let next = state.studio.genres_open;
         if next && state.studio.stations.is_empty() && !state.studio.loading {
             if let Some(core) = core.as_ref() {
                 state.studio.loading = true;
@@ -1600,16 +1597,14 @@ pub(crate) fn handle_actions(
     }
 
     if hit!(btn_room_manage) {
-        let next = !ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
-        ROOM_MANAGE_OPEN.store(next, Ordering::Relaxed);
+        state.studio.room_manage_open = !state.studio.room_manage_open;
         sync(ui, cx, state, core.as_deref());
         out.push(UiAction::Redraw);
         return out;
     }
 
     if hit!(btn_studio_save_preset) {
-        let next = !PRESET_OPEN.load(Ordering::Relaxed);
-        PRESET_OPEN.store(next, Ordering::Relaxed);
+        state.studio.preset_open = !state.studio.preset_open;
         sync(ui, cx, state, core.as_deref());
         out.push(UiAction::Redraw);
         return out;

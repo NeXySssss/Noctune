@@ -279,7 +279,11 @@ pub enum CoreNotification {
     },
     StatsTracksResolved(Vec<Track>),
     SearchLoaded(SearchResponse),
-    SearchFailed(String),
+    SearchFailed {
+        query: String,
+        request_id: Option<u64>,
+        error: String,
+    },
     SearchPageLoaded {
         query: String,
         kind: String,

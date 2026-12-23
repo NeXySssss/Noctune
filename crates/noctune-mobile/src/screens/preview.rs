@@ -4,7 +4,7 @@
 use crate::runtime;
 use crate::screens::{
     apply_palette_all, apply_route_visibility, dj, equalizer, home, jam, library, overlays,
-    player, queue, replace_layout, stats, studio, settings, sync_liquid_glass_runtime,
+    player, queue, replace_layout, search, stats, studio, settings, sync_liquid_glass_runtime,
 };
 use crate::state::{
     fmt_time, render_snapshot, EntryAction, ListEntry, MobileInterface, MobileState, NavRoute,
@@ -58,8 +58,14 @@ fn sample_lyrics(track_id: &str) -> TrackLyrics {
             (14.0, "И рельсы держат тихий ровный ритм"),
             (28.0, "Ночной поезд через пустой город"),
             (42.0, "Несёт нас мимо сонных фонарей"),
-            (56.0, "Вокруг темно, но тёплый янтарь"),
+            (56.0, "Вокруг темно, но тёплый отблеск стёкол"),
             (70.0, "Останется звучать до самого утра"),
+            (84.0, "Дыхание мостов над тёмной рекой"),
+            (98.0, "И эхо голосов в пустом вагоне"),
+            (112.0, "Стирает грань меж сном и тишиной"),
+            (126.0, "Пока рассвет не вспыхнет на перроне"),
+            (140.0, "Огни перрона снова впереди"),
+            (154.0, "И музыка ведёт сквозь эту ночь"),
         ]
         .into_iter()
         .map(|(time_secs, text)| LyricLine {
@@ -69,6 +75,51 @@ fn sample_lyrics(track_id: &str) -> TrackLyrics {
         .collect(),
         writers: Vec::new(),
     }
+}
+
+fn synthetic_preview_covers(
+    prefix: &str,
+    swatches: &[(u8, u8, u8)],
+) -> (Vec<String>, std::collections::HashMap<String, std::path::PathBuf>) {
+    let dir = std::env::temp_dir().join("noctune-preview-covers");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut uris = Vec::with_capacity(swatches.len());
+    let mut map = std::collections::HashMap::with_capacity(swatches.len() * 2);
+    for (i, &(r, g, b)) in swatches.iter().enumerate() {
+        let raw_uri = format!("synthetic.local/{prefix}/{i}");
+        let path = dir.join(format!("{prefix}_{i}.png"));
+        if !path.exists() {
+            let _ = write_solid_png(&path, 64, 64, r, g, b);
+        }
+        map.insert(noctune_api::format_cover_url(&raw_uri, 200), path.clone());
+        map.insert(noctune_api::format_cover_url(&raw_uri, 400), path);
+        uris.push(raw_uri);
+    }
+    (uris, map)
+}
+
+fn expanded_preview_tracks(base: &[Track], count: usize, prefix: &str) -> (Vec<Track>, std::collections::HashMap<String, std::path::PathBuf>) {
+    const SWATCHES: [(u8, u8, u8); 7] = [
+        (228, 52, 92),
+        (54, 132, 232),
+        (36, 196, 148),
+        (168, 76, 236),
+        (242, 128, 48),
+        (32, 178, 212),
+        (214, 64, 128),
+    ];
+    let (uris, map) = synthetic_preview_covers(prefix, &SWATCHES);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut tr = base[i % base.len()].clone();
+        tr.id = format!("{prefix}-{i}");
+        if i >= base.len() {
+            tr.title = format!("{} · Версия {}", tr.title, i / base.len() + 1);
+        }
+        tr.cover_uri = Some(uris[i % uris.len()].clone());
+        out.push(tr);
+    }
+    (out, map)
 }
 
 fn sample_stats_report() -> ListeningStatsReport {
@@ -170,18 +221,20 @@ pub(crate) fn apply_queue_preview_fixture(
     state.interface = preview_interface;
 
     let tracks = sample_queue();
+    let (queue_tracks, queue_covers) = expanded_preview_tracks(&tracks, 14, "queue");
     let st = PlayerUiState {
-        current_track: tracks.first().cloned(),
+        current_track: queue_tracks.first().cloned(),
         is_playing: true,
         dj_enabled: true,
         dj_transition_secs: 8.0,
         dj_beatmatch: true,
-        queue: tracks.clone(),
+        queue: queue_tracks.clone(),
         ..Default::default()
     };
 
     {
         let mut snap = render_snapshot().write();
+        snap.cover_paths.extend(queue_covers);
         snap.queue_index = st.queue_index;
         snap.queue_has_current = MobileState::current_in_queue(&st);
         snap.queue_entries = Arc::new(
@@ -193,7 +246,7 @@ pub(crate) fn apply_queue_preview_fixture(
                     subtitle: track.artist_names(),
                     meta: fmt_time(track.duration_secs()),
                     is_ai: false,
-                    cover_url: None,
+                    cover_url: track.cover_url(200),
                     is_liked: i == 2,
                     can_like: true,
                     source_badge: None,
@@ -235,6 +288,19 @@ pub(crate) fn apply_queue_preview_fixture(
     state.palette_key = Some(palette.key());
     render_snapshot().write().palette = palette;
     apply_palette_all(ui, cx, &palette);
+    if matches!(
+        preview_interface,
+        MobileInterface::Classic | MobileInterface::LiquidGlass
+    ) {
+        let captions = state.effective_nav_labels(None);
+        for id in crate::screens::NAV_ITEMS {
+            let tab = ui.widget(cx, id);
+            tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.pill.caption))
+                .set_visible(cx, captions);
+        }
+    }
     sync_liquid_glass_runtime(ui, cx, reduce_transparency);
 
     match scene.as_str() {
@@ -286,7 +352,7 @@ pub(crate) fn apply_queue_preview_fixture(
                 preview_interface,
                 MobileInterface::Classic | MobileInterface::LiquidGlass
             ) {
-                let captions = app_settings.mobile_nav_labels;
+                let captions = state.effective_nav_labels(Some(&app_settings));
                 for id in crate::screens::NAV_ITEMS {
                     let tab = ui.widget(cx, id);
                     tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
@@ -363,10 +429,9 @@ pub(crate) fn apply_queue_preview_fixture(
         }
         "library" => {
             state.route = NavRoute::Library;
-            apply_route_visibility(ui, cx, state);
             {
                 let mut snap = render_snapshot().write();
-                let shared = Arc::new(tracks);
+                let shared = Arc::new(queue_tracks.clone());
                 snap.current_track_id = Some(shared[0].id.clone());
                 snap.library_entries = Arc::new(
                     snap.queue_entries
@@ -383,11 +448,47 @@ pub(crate) fn apply_queue_preview_fixture(
                         .collect(),
                 );
             }
-            library::sync(ui, cx, state, None);
-        }
-        "search" => {
-            state.route = NavRoute::Search;
             apply_route_visibility(ui, cx, state);
+            library::sync(ui, cx, state, None);
+            player::sync(ui, cx, state, None);
+        }
+        "search" | "search_empty" => {
+            state.route = NavRoute::Search;
+            let populate = scene == "search";
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(queue_tracks[0].id.clone());
+                if populate {
+                    let shared = Arc::new(queue_tracks.clone());
+                    snap.search_has_response = true;
+                    snap.search_in_progress = false;
+                    snap.search_failed = false;
+                    snap.search_entries = Arc::new(
+                        snap.queue_entries
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(index, mut row)| {
+                                row.action = EntryAction::PlayTrackInList {
+                                    tracks: shared.clone(),
+                                    index,
+                                };
+                                row
+                            })
+                            .collect(),
+                    );
+                } else {
+                    snap.search_has_response = false;
+                    snap.search_entries = Arc::default();
+                }
+            }
+            if populate {
+                state.search_query = "Ночной".into();
+                ui.text_input(cx, ids!(search_field.input))
+                    .set_text(cx, "Ночной");
+            }
+            apply_route_visibility(ui, cx, state);
+            search::sync(ui, cx, state, None);
             for (i, id) in [
                 ids!(filter_0),
                 ids!(filter_1),
@@ -399,11 +500,33 @@ pub(crate) fn apply_queue_preview_fixture(
             {
                 set_seg_active(ui, cx, id, i == state.search_filter);
             }
+            player::sync(ui, cx, state, None);
         }
         "home" => {
             state.route = NavRoute::Home;
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(queue_tracks[0].id.clone());
+                snap.new_release_cards = Arc::new(
+                    queue_tracks
+                        .iter()
+                        .take(6)
+                        .enumerate()
+                        .map(|(i, tr)| crate::state::CardEntry {
+                            title: tr.display_title(),
+                            subtitle: tr.artist_names(),
+                            cover_url: tr.cover_url(200),
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::new(queue_tracks.clone()),
+                                index: i,
+                            },
+                        })
+                        .collect(),
+                );
+            }
             apply_route_visibility(ui, cx, state);
             home::sync(ui, cx, state, None);
+            player::sync(ui, cx, state, None);
             ui.view(cx, ids!(playlists_section)).set_visible(cx, false);
         }
         "jam" => {
@@ -454,7 +577,77 @@ pub(crate) fn apply_queue_preview_fixture(
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
-                core_st.current_track = Some(tracks[0].clone());
+                core_st.current_track = Some(queue_tracks[0].clone());
+                core_st.duration_secs = 218.0;
+                core_st.position_secs = 83.0;
+                core_st.is_playing = true;
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
+            }
+            state.connect.enabled = true;
+            state.connect.connected = true;
+            state.connect.is_remote = true;
+            state.connect.active_device_name = "Studio Mac".into();
+            state.connect.status_text = "В сети".into();
+            state.connect.devices = vec![
+                crate::state::ConnectDeviceUiItem {
+                    device_id: "mac-1".into(),
+                    device_name: "Studio Mac".into(),
+                    device_kind: noctune_core::DeviceKind::Desktop,
+                    device_kind_label: "ПК",
+                    is_self: false,
+                    is_active: true,
+                    is_sleeping: false,
+                    volume: 0.78,
+                    muted: false,
+                },
+                crate::state::ConnectDeviceUiItem {
+                    device_id: "iphone-1".into(),
+                    device_name: "Этот iPhone".into(),
+                    device_kind: noctune_core::DeviceKind::Ios,
+                    device_kind_label: "iPhone",
+                    is_self: true,
+                    is_active: false,
+                    is_sleeping: false,
+                    volume: 1.0,
+                    muted: false,
+                },
+                crate::state::ConnectDeviceUiItem {
+                    device_id: "spk-1".into(),
+                    device_name: "Колонка Гостиная".into(),
+                    device_kind: noctune_core::DeviceKind::Speaker,
+                    device_kind_label: "Колонка",
+                    is_self: false,
+                    is_active: false,
+                    is_sleeping: false,
+                    volume: 0.65,
+                    muted: false,
+                },
+            ];
+            state.route = NavRoute::Home;
+            state.now_playing_open = over_player;
+            render_snapshot().write().current_track_id = Some(queue_tracks[0].id.clone());
+            apply_route_visibility(ui, cx, state);
+            home::sync(ui, cx, state, runtime::get_core().as_deref());
+            player::sync(ui, cx, state, runtime::get_core().as_deref());
+            state.connect.root_mode = crate::state::ConnectSheetMode::Devices;
+            overlays::open_connect_sheet(
+                ui,
+                cx,
+                state,
+                sheet_driver,
+                crate::state::ConnectSheetMode::Devices,
+                runtime::get_core().as_deref(),
+            );
+        }
+        "choice" | "choice_player" => {
+            let over_player = scene == "choice_player";
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.current_track = Some(queue_tracks[0].clone());
                 core_st.duration_secs = 218.0;
                 core_st.position_secs = 83.0;
                 core_st.is_playing = true;
@@ -465,26 +658,26 @@ pub(crate) fn apply_queue_preview_fixture(
             }
             state.route = NavRoute::Home;
             state.now_playing_open = over_player;
-            render_snapshot().write().current_track_id = Some(tracks[0].id.clone());
+            render_snapshot().write().current_track_id = Some(queue_tracks[0].id.clone());
             apply_route_visibility(ui, cx, state);
             home::sync(ui, cx, state, runtime::get_core().as_deref());
             player::sync(ui, cx, state, runtime::get_core().as_deref());
-            overlays::open_connect_sheet(
-                ui,
-                cx,
-                state,
-                sheet_driver,
-                crate::state::ConnectSheetMode::Devices,
-                runtime::get_core().as_deref(),
-            );
+            if let crate::state::UiAction::OpenChoices {
+                title,
+                hint,
+                options,
+            } = settings::color_picker_action(palette.accent_id)
+            {
+                overlays::open_choices(ui, cx, state, sheet_driver, &title, &hint, options);
+            }
         }
         "actions" | "actions_player" => {
             let over_player = scene == "actions_player";
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
-                core_st.current_track = Some(tracks[0].clone());
-                core_st.liked_tracks = tracks.clone();
+                core_st.current_track = Some(queue_tracks[0].clone());
+                core_st.liked_tracks = queue_tracks.clone();
                 core_st.duration_secs = 218.0;
                 core_st.position_secs = 83.0;
                 core_st.is_playing = true;
@@ -498,12 +691,12 @@ pub(crate) fn apply_queue_preview_fixture(
             if let Some(core) = runtime::get_core() {
                 let core_st = core.state.read();
                 state.rebuild_lists(&core_st);
-                render_snapshot().write().current_track_id = Some(tracks[0].id.clone());
+                render_snapshot().write().current_track_id = Some(queue_tracks[0].id.clone());
             }
             apply_route_visibility(ui, cx, state);
             library::sync(ui, cx, state, runtime::get_core().as_deref());
             player::sync(ui, cx, state, runtime::get_core().as_deref());
-            overlays::open_track_actions(ui, cx, state, tracks[0].clone(), Some((0, 1)));
+            overlays::open_track_actions(ui, cx, state, queue_tracks[0].clone(), Some((0, 1)));
         }
         "glass_contrast" => {
             // Synthesize pure-white (#FFFFFF), pure-black (#000000), and vibrant cover rows
@@ -575,6 +768,19 @@ pub(crate) fn apply_queue_preview_fixture(
                 .set_first_id_and_scroll(0, 0.0);
         }
         _ => {}
+    }
+    if matches!(
+        preview_interface,
+        MobileInterface::Classic | MobileInterface::LiquidGlass
+    ) {
+        let captions = state.effective_nav_labels(None);
+        for id in crate::screens::NAV_ITEMS {
+            let tab = ui.widget(cx, id);
+            tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.pill.caption))
+                .set_visible(cx, captions);
+        }
     }
     sync_liquid_glass_runtime(ui, cx, reduce_transparency);
     ui.redraw(cx);

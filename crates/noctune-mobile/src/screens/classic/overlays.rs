@@ -189,10 +189,9 @@ script_mod! {
                 }
             }
 
-            // >= 48dp drag grip touch area positioned cleanly at the top edge
             choice_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.30}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{width: 36 height: 4 draw_bg.color: #x9d94a6 draw_bg.border_radius: 1.0}
                 press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
             }
@@ -546,8 +545,8 @@ script_mod! {
             }
 
             connect_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.30}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{width: 36 height: 4 draw_bg.color: #x9d94a6 draw_bg.border_radius: 1.0}
                 press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
             }

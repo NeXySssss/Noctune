@@ -84,7 +84,7 @@ script_mod! {
         height: Fill
     }
 
-    mod.widgets.IconDevices = Vector{
+    mod.widgets.IconDevices = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 5h12a2 2 0 0 1 2 2v3M4 5v11h5M13 10h7a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM16.5 18.5h0.01"
@@ -787,6 +787,26 @@ impl NowPlayingOverlay {
                 lbl.draw_text.text_style.font_size = title_size;
             }
         }
+        // In LiquidGlass narrow viewports (e.g. 320x568), compact the right Clear capsule children
+        // to 38dp width (preserving 48dp touch height) so `np_quality_pill` never crushes to zero.
+        let right_pill = self.view.widget(cx, ids!(np_pill_actions));
+        if right_pill.widget_uid() != WidgetUid(0) {
+            let item_w = if ultra_narrow { 38.0 } else { 48.0 };
+            for btn_id in [
+                ids!(np_eq) as &[LiveId],
+                ids!(btn_np_devices),
+                ids!(btn_np_more),
+            ] {
+                if let Some(mut v) = right_pill.view(cx, btn_id).borrow_mut() {
+                    v.walk.width = Size::Fixed(item_w);
+                }
+            }
+            if let Some(mut qpill) = self.view.view(cx, ids!(np_pill_quality.pill)).borrow_mut() {
+                let hpad = if ultra_narrow { 8.0 } else { 12.0 };
+                qpill.layout.padding.left = hpad;
+                qpill.layout.padding.right = hpad;
+            }
+        }
     }
 }
 
@@ -1325,7 +1345,7 @@ fn settle_player(
         let has_track = runtime::get_core()
             .map(|c| c.state.read().current_track.is_some())
             .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-        crate::screens::apply_liquid_glass_deck_visibility(ui, cx, state.route, has_track, true);
+        crate::screens::sync_liquid_glass_chrome(ui, cx, state, has_track);
         crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
     }
     crate::screens::sync_route_stage_config(ui, cx, state);
@@ -1372,13 +1392,7 @@ pub(crate) fn pull_player(
                 let has_track = runtime::get_core()
                     .map(|c| c.state.read().current_track.is_some())
                     .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-                crate::screens::apply_liquid_glass_deck_visibility(
-                    ui,
-                    cx,
-                    state.route,
-                    has_track,
-                    true,
-                );
+                crate::screens::sync_liquid_glass_chrome(ui, cx, state, has_track);
                 crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
             }
             crate::screens::sync_route_stage_config(ui, cx, state);
@@ -1799,21 +1813,17 @@ pub(crate) fn sync(
             .set_visible(cx, !state.now_playing_open);
         ui.view(cx, ids!(now_playing_overlay))
             .set_visible(cx, state.now_playing_open);
-        if state.interface == crate::state::MobileInterface::LiquidGlass {
-            let has_track = core
-                .map(|c| c.state.read().current_track.is_some())
-                .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-            crate::screens::apply_liquid_glass_deck_visibility(
-                ui,
-                cx,
-                state.route,
-                has_track,
-                state.now_playing_open || state.auth_visible,
-            );
-            if prev_np_visible != state.now_playing_open {
-                crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
-            }
+        if state.interface == crate::state::MobileInterface::LiquidGlass
+            && prev_np_visible != state.now_playing_open
+        {
+            crate::screens::clear_liquid_glass_held_snapshots(ui, cx);
         }
+    }
+    if state.interface == crate::state::MobileInterface::LiquidGlass {
+        let has_track = core
+            .map(|c| c.state.read().current_track.is_some())
+            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+        crate::screens::sync_liquid_glass_chrome(ui, cx, state, has_track);
     }
     if state.interface == crate::state::MobileInterface::Classic {
         classic::sync(ui, cx, state, core);
@@ -2053,7 +2063,12 @@ pub(crate) fn sync(
 
     let eq_enabled = st.settings.eq.enabled;
     let offset_ms = st.settings.mobile_lyrics_offset_ms;
+    let glow_track = st.current_track.clone();
     drop(st);
+
+    if crate::screens::is_liquid_glass(ui, cx) {
+        apply_glow(ui, cx, &state.palette, glow_track.as_ref());
+    }
 
     if let Some((url400, url300, url200, current_cover_path)) = cover_candidates {
         let resolved_cover = {
@@ -2113,6 +2128,101 @@ pub(crate) fn sync(
         .set_text(cx, &offset_txt);
 }
 
+fn mix_vec4_rgb(a: Vec4f, b: Vec4f, t: f32) -> Vec4f {
+    let t = t.clamp(0.0, 1.0);
+    vec4f(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t,
+        1.0,
+    )
+}
+
+fn parse_derived_hex(hex: &str) -> Option<Vec4f> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(s, 16).ok()?;
+    Some(crate::theme::srgb(v))
+}
+
+/// Compute luminous dominant & secondary ambient wash colors for `LiquidGlassNowPlayingOverlay`
+/// so top `Clear` pills and bottom `np_rail` refract rich album color while preserving WCAG text
+/// contrast.
+pub(crate) fn compute_player_glow_colors(
+    palette: &ThemePalette,
+    track: Option<&Track>,
+) -> (Vec4f, Vec4f) {
+    let base = palette.bg_outer;
+    let accent = palette.accent_primary;
+    let (raw_primary, raw_secondary) = if let Some(tr) = track {
+        let [r, g, b] = noctune_core::lights::extract_track_rgb(tr);
+        let primary = vec4f(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0);
+        let secondary = tr
+            .derived_colors
+            .as_ref()
+            .and_then(|dc| {
+                dc.average
+                    .as_deref()
+                    .and_then(parse_derived_hex)
+                    .or_else(|| dc.mini_player.as_deref().and_then(parse_derived_hex))
+            })
+            .filter(|c| (c.x - primary.x).abs() + (c.y - primary.y).abs() + (c.z - primary.z).abs() > 0.12)
+            .unwrap_or_else(|| mix_vec4_rgb(primary, accent, 0.45));
+        (mix_vec4_rgb(primary, accent, 0.22), secondary)
+    } else {
+        // Palette-derived dual-lobe wash when no track metadata is loaded yet
+        let secondary = vec4f(
+            (accent.z * 0.55 + base.x * 0.45).clamp(0.0, 1.0),
+            (accent.x * 0.30 + accent.y * 0.45 + 0.12).clamp(0.0, 1.0),
+            (accent.y * 0.35 + accent.z * 0.65 + 0.22).clamp(0.0, 1.0),
+            1.0,
+        );
+        (accent, secondary)
+    };
+    // Calibrate over `bg_outer` to stay luminous & vivid behind glass yet safe for #f5f3ee text.
+    let clamp_luma = |c: Vec4f, max_luma: f32| {
+        let luma = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+        if luma > max_luma && luma > 0.001 {
+            let s = max_luma / luma;
+            vec4f(c.x * s, c.y * s, c.z * s, 1.0)
+        } else {
+            c
+        }
+    };
+    let glow_primary = clamp_luma(mix_vec4_rgb(base, raw_primary, 0.42), 0.34);
+    let glow_secondary = clamp_luma(mix_vec4_rgb(base, raw_secondary, 0.32), 0.26);
+    (glow_primary, glow_secondary)
+}
+
+pub(crate) fn apply_glow(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    palette: &ThemePalette,
+    track: Option<&Track>,
+) {
+    let (glow_primary, glow_secondary) = compute_player_glow_colors(palette, track);
+    let mut np = ui.widget(cx, ids!(now_playing_overlay));
+    script_apply_eval!(cx, np, {
+        draw_bg +: {
+            bg_color: #(palette.bg_outer)
+            glow_color: #(glow_primary)
+            glow_secondary: #(glow_secondary)
+        }
+    });
+    let fade_bg = mix_vec4_rgb(palette.bg_outer, glow_primary, 0.62);
+    let mut lyrics_fade = ui.widget(cx, ids!(lyrics_top_fade));
+    if lyrics_fade.widget_uid() != WidgetUid(0) {
+        script_apply_eval!(cx, lyrics_fade, {
+            draw_bg +: {
+                bg_color: #(fade_bg)
+                hairline: #(srgba(0xffffff, 0.12))
+            }
+        });
+    }
+}
+
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     if crate::screens::is_classic(ui, cx) {
         classic::apply_palette(ui, cx, palette);
@@ -2132,13 +2242,18 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(mini_current.mini_artist))
         .set_text_color(cx, palette.text_secondary);
 
-    let mut np = ui.widget(cx, ids!(now_playing_overlay));
-    script_apply_eval!(cx, np, {
-        draw_bg +: {
-            bg_color: #(palette.bg_outer)
-            glow_color: #(palette.accent_surface)
-        }
-    });
+    if is_lg {
+        let track = runtime::get_core().and_then(|c| c.state.read().current_track.clone());
+        apply_glow(ui, cx, palette, track.as_ref());
+    } else {
+        let mut np = ui.widget(cx, ids!(now_playing_overlay));
+        script_apply_eval!(cx, np, {
+            draw_bg +: {
+                bg_color: #(palette.bg_outer)
+                glow_color: #(palette.accent_surface)
+            }
+        });
+    }
 
     tint_with_border(
         cx,
@@ -2167,11 +2282,20 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(np_devices_dot)),
         palette.accent_primary,
     );
+    let glass = palette.glass_palette();
     tint_with_border(
         cx,
         ui.widget(cx, ids!(np_remote_banner)),
-        palette.bg_hover,
-        palette.accent_primary,
+        if is_lg {
+            glass.glass_inner_card_bg
+        } else {
+            palette.bg_hover
+        },
+        if is_lg {
+            srgba(palette.accent_hex, 0.48)
+        } else {
+            palette.accent_primary
+        },
     );
     tint(
         cx,
@@ -2202,16 +2326,32 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint_with_border(
         cx,
         ui.widget(cx, ids!(lyrics_return.pill)),
-        palette.bg_hover,
-        Vec4f::default(),
+        if is_lg {
+            glass.glass_inner_card_bg
+        } else {
+            palette.bg_hover
+        },
+        if is_lg {
+            glass.glass_inner_card_border
+        } else {
+            Vec4f::default()
+        },
     );
     ui.label(cx, ids!(lyrics_return.pill.label))
         .set_text_color(cx, palette.ivory);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(lyrics_retry)),
-        palette.bg_card,
-        Vec4f::default(),
+        if is_lg {
+            glass.glass_inner_card_bg
+        } else {
+            palette.bg_card
+        },
+        if is_lg {
+            glass.glass_inner_card_border
+        } else {
+            Vec4f::default()
+        },
     );
     ui.label(cx, ids!(lyrics_retry.label))
         .set_text_color(cx, palette.ivory);

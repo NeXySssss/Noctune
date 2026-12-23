@@ -899,7 +899,7 @@ impl NoctuneApp {
                 }
                 self.search_result = Some(sr);
             }
-            CoreNotification::SearchFailed(err) => {
+            CoreNotification::SearchFailed { error: err, .. } => {
                 self.search_loading = false;
                 self.search_loading_more = false;
                 self.search_error = Some(err);

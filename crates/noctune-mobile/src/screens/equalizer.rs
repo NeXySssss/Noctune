@@ -74,7 +74,7 @@ script_mod! {
             width: Fill height: Fill
             flow: Down
 
-            View{
+            eq_scroll_body := View{
                 width: Fill height: Fit
                 padding: Inset{left: 24 right: 24 top: 2 bottom: 20}
                 flow: Down spacing: 4
@@ -279,6 +279,39 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_eq_reset_top.reset_top_lbl))
         .set_text_color(cx, palette.text_secondary);
 
+    let mut eq_group = ui.widget(cx, ids!(eq_group));
+    if palette.is_liquid_glass {
+        let border = crate::theme::srgba(0xffffff, 0.10);
+        script_apply_eval!(cx, eq_group, {
+            draw_bg +: {
+                color: #(palette.bg_card)
+                border_radius: 12.0
+                border_size: 1.0
+                border_color: #(border)
+            }
+        });
+        if let Some(mut v) = eq_group.as_view().borrow_mut() {
+            v.layout.padding = Inset {
+                top: 2.0,
+                right: 14.0,
+                bottom: 2.0,
+                left: 14.0,
+            };
+        }
+    } else {
+        script_apply_eval!(cx, eq_group, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_radius: 0.0
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        if let Some(mut v) = eq_group.as_view().borrow_mut() {
+            v.layout.padding = Inset::default();
+        }
+    }
+
     crate::screens::apply_switch_palette(ui, cx, ids!(pref_eq), palette);
     tint(
         cx,
@@ -298,26 +331,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     }
 
     for id in RANGES {
-        let seg = ui.widget(cx, id);
-        seg.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        tint(
-            cx,
-            seg.widget(cx, ids!(idle.base_wrap.base_line)),
-            palette.hairline,
-        );
-        seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.base_wrap.base_line)),
-            palette.hairline,
-        );
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        crate::widgets::primitives::apply_seg_palette(cx, ui.widget(cx, id), palette);
     }
 
     tint(cx, ui.widget(cx, ids!(eq_pre_div)), palette.hairline_hi);

@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::theme::ThemePalette;
 use crate::widgets::lists::visible_cover;
-use crate::widgets::{contact, set_seg_active, tapped, tint, tint_with_border};
+use crate::widgets::{contact, set_seg_active, tapped, tint};
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_core::{JamRole, PlayerCore};
@@ -431,6 +431,9 @@ pub(crate) enum LibraryBackOutcome {
 pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> LibraryBackOutcome {
     discard_folder_input(ui, cx);
     if state.moving_playlist.take().is_some() {
+        if let Some(origin) = state.return_route.take() {
+            return LibraryBackOutcome::NavigateTo(origin);
+        }
         return LibraryBackOutcome::IntraPage;
     }
     if state.opened_playlist.take().is_some() {
@@ -456,6 +459,9 @@ pub(crate) fn go_back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> L
         reset_detail_scroll(ui, cx, false);
         return LibraryBackOutcome::IntraPage;
     }
+    if let Some(origin) = state.return_route.take() {
+        return LibraryBackOutcome::NavigateTo(origin);
+    }
     LibraryBackOutcome::IntraPage
 }
 
@@ -475,7 +481,6 @@ fn show_library_section(
     }
     state.moving_playlist = None;
     state.folder = None;
-    state.return_route = None;
     state.opened_playlist = None;
     state.opened_artist = None;
     state.artist_show_all_releases = false;
@@ -551,6 +556,15 @@ fn format_offline_size(bytes: u64) -> String {
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     if state.interface == crate::state::MobileInterface::Classic {
         classic::sync(ui, cx, state, core);
+        if state.moving_playlist.is_some() {
+            ui.view(cx, ids!(lib_tabs_bar)).set_visible(cx, false);
+            ui.view(cx, ids!(folder_controls)).set_visible(cx, true);
+            ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
+            ui.label(cx, ids!(lib_header_label))
+                .set_text(cx, "Новая папка");
+        } else if state.return_route.is_some() {
+            ui.view(cx, ids!(btn_lib_back)).set_visible(cx, true);
+        }
         return;
     }
     let empty_message = match state.active_lib_sub() {
@@ -579,8 +593,11 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         )
     };
 
-    let opened_pl = state.opened_playlist.as_ref();
-    let opened_art = if opened_pl.is_none() {
+    let choosing = state.moving_playlist.is_some();
+    let opened_pl = (!choosing)
+        .then_some(state.opened_playlist.as_ref())
+        .flatten();
+    let opened_art = if !choosing && opened_pl.is_none() {
         state.opened_artist.as_ref()
     } else {
         None
@@ -677,9 +694,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         )
     };
 
-    let choosing = state.moving_playlist.is_some();
     let in_folder = state.folder.is_some() && !choosing;
-    let is_opened_detail = opened_pl.is_some() || opened_art.is_some();
+    let is_opened_detail = !choosing && (opened_pl.is_some() || opened_art.is_some());
     let show_m7_tabs = !is_opened_detail && state.folder.is_none() && !choosing;
 
     ui.view(cx, ids!(lib_tabs_bar)).set_visible(cx, show_m7_tabs);
@@ -743,7 +759,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         cx,
         browsing && !in_folder && !choosing && provider_mode.uses_youtube(),
     );
-    ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
+    ui.view(cx, ids!(folder_controls))
+        .set_visible(cx, browsing || choosing);
     ui.view(cx, ids!(remove_empty_folder))
         .set_visible(cx, browsing && in_folder && empty_folder);
     ui.label(cx, ids!(btn_folder_save.lbl)).set_text(
@@ -964,12 +981,19 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         );
         ui.label(cx, ids!(lib_pl_sub)).set_text(cx, &sub);
     } else {
-        ui.view(cx, ids!(btn_lib_back))
-            .set_visible(cx, browsing && (in_folder || choosing));
-        let sub_lbl = match active_sub {
-            LibrarySubTab::Playlists if choosing => "Новая папка".to_owned(),
-            LibrarySubTab::Playlists => in_folder_name.unwrap_or_else(|| "Медиатека".to_owned()),
-            _ => "Медиатека".to_owned(),
+        ui.view(cx, ids!(btn_lib_back)).set_visible(
+            cx,
+            choosing || (browsing && in_folder) || state.return_route.is_some(),
+        );
+        let sub_lbl = if choosing {
+            "Новая папка".to_owned()
+        } else {
+            match active_sub {
+                LibrarySubTab::Playlists => {
+                    in_folder_name.unwrap_or_else(|| "Медиатека".to_owned())
+                }
+                _ => "Медиатека".to_owned(),
+            }
         };
         ui.label(cx, ids!(lib_header_label)).set_text(cx, &sub_lbl);
 
@@ -1046,7 +1070,11 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint(
         cx,
         ui.widget(cx, ids!(lib_tabs_baseline)),
-        palette.hairline,
+        if palette.is_liquid_glass {
+            Vec4f::default()
+        } else {
+            palette.hairline
+        },
     );
     tint(
         cx,
@@ -1066,34 +1094,32 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         (ids!(btn_lib_offline), true),
         (ids!(btn_lib_history), false),
     ] {
-        let chip = ui.view(cx, id);
-        let idle_col = if is_offline {
-            palette.mint
-        } else {
-            palette.text_muted
-        };
-        let active_col = if is_offline {
-            palette.mint
-        } else {
-            palette.ivory
-        };
-        chip.label(cx, ids!(idle.lbl)).set_text_color(cx, idle_col);
-        chip.label(cx, ids!(active.lbl))
-            .set_text_color(cx, active_col);
-        tint(
-            cx,
-            chip.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        let chip = ui.widget(cx, id);
+        crate::widgets::primitives::apply_seg_palette(cx, chip.clone(), palette);
+        if is_offline {
+            chip.label(cx, ids!(idle.lbl)).set_text_color(cx, palette.mint);
+            chip.label(cx, ids!(active.lbl))
+                .set_text_color(cx, palette.mint);
+        }
+        let hpad = if palette.is_liquid_glass { 8.0 } else { 2.0 };
+        for sub in [ids!(idle) as &[LiveId], ids!(active)] {
+            if let Some(mut v) = chip.view(cx, sub).borrow_mut() {
+                v.layout.padding.left = hpad;
+                v.layout.padding.right = hpad;
+            }
+        }
     }
 
     ui.label(cx, ids!(lib_import_yt_kicker))
         .set_text_color(cx, palette.text_muted);
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(btn_lib_import_yt)),
+        palette,
         palette.bg_card,
         palette.hairline_hi,
+        1.0,
+        10.0,
     );
     ui.label(cx, ids!(btn_lib_import_yt.content.label))
         .set_text_color(cx, palette.accent_primary);
@@ -1109,7 +1135,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(remove_empty_folder.content.label))
         .set_text_color(cx, palette.danger_fg);
 
-    tint(cx, ui.widget(cx, ids!(lib_cover_wrap)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(lib_cover_wrap)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        8.0,
+    );
     ui.label(cx, ids!(lib_pl_title))
         .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(lib_pl_sub))
@@ -1123,7 +1157,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.view(cx, ids!(btn_lib_play.lib_play_light))
         .set_visible(cx, false);
 
-    tint(cx, ui.widget(cx, ids!(btn_lib_mix)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(btn_lib_mix)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        10.0,
+    );
     ui.label(cx, ids!(btn_lib_mix.lib_mix_lbl))
         .set_text_color(cx, palette.ivory);
 }

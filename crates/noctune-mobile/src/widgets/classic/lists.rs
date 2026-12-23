@@ -67,7 +67,7 @@ script_mod! {
             scroll_bar: ScrollBar{}
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
-            Empty := CachedView{mod.widgets.ClassicEmptyRow{}}
+            Empty := mod.widgets.ClassicEmptyRow{}
         }
     }
 
@@ -79,7 +79,7 @@ script_mod! {
             scroll_bar: ScrollBar{}
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
-            Empty := CachedView{mod.widgets.ClassicEmptyRow{}}
+            Empty := mod.widgets.ClassicEmptyRow{}
         }
     }
 
@@ -91,7 +91,7 @@ script_mod! {
             scroll_bar: ScrollBar{}
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
-            Empty := CachedView{mod.widgets.ClassicEmptyRow{}}
+            Empty := mod.widgets.ClassicEmptyRow{}
         }
     }
 
@@ -104,7 +104,7 @@ script_mod! {
             scroll_bar: ScrollBar{}
             Line := mod.widgets.ClassicLyricsRow{}
             ActiveLine := mod.widgets.ClassicLyricsRow{}
-            Empty := CachedView{mod.widgets.ClassicEmptyRow{}}
+            Empty := mod.widgets.ClassicEmptyRow{}
         }
     }
 

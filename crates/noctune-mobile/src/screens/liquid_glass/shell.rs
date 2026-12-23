@@ -17,36 +17,96 @@ mod dsl {
         mod.widgets.LiquidGlassQueuePage = View{
             visible: false
             width: Fill height: Fill
-            flow: Down spacing: 0
+            flow: Overlay
             mod.widgets.QueuePageContent{}
-            queue_rail := mod.widgets.LiquidGlassPlayerRail{
-                margin: Inset{left: 12 right: 12 top: 2 bottom: 8}
-                overlay_under: false
-                sample_backdrop: false
+            queue_rail_wrap := View{
+                width: Fill height: Fill
+                flow: Overlay
+                align: Align{y: 1.0}
+                queue_rail_scrim := View{
+                    width: Fill height: 22
+                    show_bg: true
+                    draw_bg +: {
+                        bg_color: instance(#x101420)
+                        pixel: fn() {
+                            let a = smoothstep(0.0, 0.85, self.pos.y)
+                            return vec4(self.bg_color.rgb * a, a)
+                        }
+                    }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 12 right: 12 bottom: 8}
+                    queue_rail := mod.widgets.LiquidGlassPlayerRail{
+                        solid_mode: true
+                        overlay_under: true
+                        sample_backdrop: true
+                    }
+                }
             }
         }
 
         mod.widgets.LiquidGlassDjPage = View{
             visible: false
             width: Fill height: Fill
-            flow: Down spacing: 0
+            flow: Overlay
             mod.widgets.DjPageContent{}
-            dj_rail := mod.widgets.LiquidGlassPlayerRail{
-                margin: Inset{left: 12 right: 12 top: 2 bottom: 8}
-                overlay_under: false
-                sample_backdrop: false
+            dj_rail_wrap := View{
+                width: Fill height: Fill
+                flow: Overlay
+                align: Align{y: 1.0}
+                dj_rail_scrim := View{
+                    width: Fill height: 22
+                    show_bg: true
+                    draw_bg +: {
+                        bg_color: instance(#x101420)
+                        pixel: fn() {
+                            let a = smoothstep(0.0, 0.85, self.pos.y)
+                            return vec4(self.bg_color.rgb * a, a)
+                        }
+                    }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 12 right: 12 bottom: 8}
+                    dj_rail := mod.widgets.LiquidGlassPlayerRail{
+                        solid_mode: true
+                        overlay_under: true
+                        sample_backdrop: true
+                    }
+                }
             }
         }
 
         mod.widgets.LiquidGlassEqualizerPage = View{
             visible: false
             width: Fill height: Fill
-            flow: Down spacing: 0
+            flow: Overlay
             mod.widgets.EqualizerPageContent{}
-            eq_rail := mod.widgets.LiquidGlassPlayerRail{
-                margin: Inset{left: 12 right: 12 top: 2 bottom: 8}
-                overlay_under: false
-                sample_backdrop: false
+            eq_rail_wrap := View{
+                width: Fill height: Fill
+                flow: Overlay
+                align: Align{y: 1.0}
+                eq_rail_scrim := View{
+                    width: Fill height: 22
+                    show_bg: true
+                    draw_bg +: {
+                        bg_color: instance(#x101420)
+                        pixel: fn() {
+                            let a = smoothstep(0.0, 0.85, self.pos.y)
+                            return vec4(self.bg_color.rgb * a, a)
+                        }
+                    }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 12 right: 12 bottom: 8}
+                    eq_rail := mod.widgets.LiquidGlassPlayerRail{
+                        solid_mode: true
+                        overlay_under: true
+                        sample_backdrop: true
+                    }
+                }
             }
         }
 
@@ -347,11 +407,11 @@ mod dsl {
 
             track_actions := mod.widgets.LiquidGlassTrackActionsSheet{}
             connect_sheet := mod.widgets.LiquidGlassConnectSheet{}
+            choice_sheet := mod.widgets.LiquidGlassChoiceSheet{}
             toast_layer := mod.widgets.LiquidGlassToastBar{
                 padding.top: mod.widgets.SAFE_INSET_PAD_TOP
             }
             auth_overlay := mod.widgets.AuthOverlay{}
-            choice_sheet := mod.widgets.LiquidGlassChoiceSheet{}
         }
     }
     }

@@ -236,27 +236,37 @@ script_mod! {
             padding: Inset{left: 24 right: 24}
             flow: Down spacing: 0
 
-            row_home_likes := CollectionRow{
-                content.row_top.icon_box +: { IconHeartFilled{ width: 16 height: 16 } }
-                content.row_top.body.title.text: "Мне нравится"
-                content.row_top.body.sub.text: ""
-            }
-            go_ai := CollectionRow{
-                content.row_top.icon_box +: { IconSpark{ width: 16 height: 16 } }
-                content.row_top.body.title.text: "Плейлист с ИИ"
-                content.row_top.body.sub.text: "по описанию"
-                press_pad.a11y_name: "Создать плейлист с ИИ"
-            }
-            row_home_dj := CollectionRow{
-                content.row_top.icon_box +: { IconSlidersOn{ width: 16 height: 16 } }
-                content.row_top.body.title.text: "DJ-сет"
-                content.row_top.body.sub.text: "плавные переходы"
-            }
-            row_home_smart := CollectionRow{
-                content.row_top.icon_box +: { IconShuffleOff{ width: 16 height: 16 } }
-                content.row_top.body.title.text: "Умный микс"
-                content.row_top.body.sub.text: "любимое и новое"
-                content.div_wrap.visible: false
+            home_coll_card := RoundedView{
+                width: Fill height: Fit
+                flow: Down spacing: 0
+                padding: 0
+                draw_bg.color: #x00000000
+                draw_bg.border_radius: 0.0
+                draw_bg.border_size: 0.0
+                draw_bg.border_color: #x00000000
+
+                row_home_likes := CollectionRow{
+                    content.row_top.icon_box +: { IconHeartFilled{ width: 16 height: 16 } }
+                    content.row_top.body.title.text: "Мне нравится"
+                    content.row_top.body.sub.text: ""
+                }
+                go_ai := CollectionRow{
+                    content.row_top.icon_box +: { IconSpark{ width: 16 height: 16 } }
+                    content.row_top.body.title.text: "Плейлист с ИИ"
+                    content.row_top.body.sub.text: "по описанию"
+                    press_pad.a11y_name: "Создать плейлист с ИИ"
+                }
+                row_home_dj := CollectionRow{
+                    content.row_top.icon_box +: { IconSlidersOn{ width: 16 height: 16 } }
+                    content.row_top.body.title.text: "DJ-сет"
+                    content.row_top.body.sub.text: "плавные переходы"
+                }
+                row_home_smart := CollectionRow{
+                    content.row_top.icon_box +: { IconShuffleOff{ width: 16 height: 16 } }
+                    content.row_top.body.title.text: "Умный микс"
+                    content.row_top.body.sub.text: "любимое и новое"
+                    content.div_wrap.visible: false
+                }
             }
         }
 
@@ -357,7 +367,7 @@ script_mod! {
         width: Fill height: Fill
         flow: Down spacing: 0
         clip_x: true clip_y: true
-        mod.widgets.HomeBody{}
+        home_scroll_body := mod.widgets.HomeBody{}
     }
 }
 
@@ -466,6 +476,14 @@ impl Widget for HomeBody {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+    }
+}
+
+pub(crate) fn set_body_bottom_pad(ui: &WidgetRef, cx: &mut Cx, bottom: f64) {
+    if let Some(mut body) = ui.widget(cx, ids!(home_scroll_body)).borrow_mut::<HomeBody>() {
+        if (body.view.layout.padding.bottom - bottom).abs() > 0.5 {
+            body.view.layout.padding.bottom = bottom;
+        }
     }
 }
 
@@ -750,12 +768,47 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(shortcut_stats_lbl))
         .set_text_color(cx, palette.ivory);
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(wave_hero_card)),
+        palette,
         palette.bg_card,
         palette.hairline_hi,
+        1.0,
+        14.0,
     );
+    let mut coll_card = ui.widget(cx, ids!(home_coll_card));
+    if palette.is_liquid_glass {
+        let border = crate::theme::srgba(0xffffff, 0.10);
+        script_apply_eval!(cx, coll_card, {
+            draw_bg +: {
+                color: #(palette.bg_card)
+                border_radius: 12.0
+                border_size: 1.0
+                border_color: #(border)
+            }
+        });
+        if let Some(mut v) = coll_card.as_view().borrow_mut() {
+            v.layout.padding = Inset {
+                top: 2.0,
+                right: 12.0,
+                bottom: 2.0,
+                left: 12.0,
+            };
+        }
+    } else {
+        script_apply_eval!(cx, coll_card, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_radius: 0.0
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        if let Some(mut v) = coll_card.as_view().borrow_mut() {
+            v.layout.padding = Inset::default();
+        }
+    }
     ui.label(cx, ids!(wave_kicker_lbl))
         .set_text_color(cx, palette.accent_primary);
     tint(cx, ui.widget(cx, ids!(wave_resume_div)), palette.hairline);
@@ -841,8 +894,12 @@ pub(crate) fn handle_actions(
         return out;
     }
     if tapped(ui.widget(cx, ids!(row_home_likes)), actions, cx) {
+        state.moving_playlist = None;
+        state.folder = None;
         state.opened_playlist = None;
         state.opened_artist = None;
+        state.artist_show_all_releases = false;
+        state.artist_albums_loading = false;
         state.return_route = Some(NavRoute::Home);
         state.lib_sub = LibrarySubTab::Likes;
         out.push(UiAction::Navigate(NavRoute::Library));

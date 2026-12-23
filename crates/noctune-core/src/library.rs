@@ -1620,7 +1620,11 @@ impl PlayerCore {
         let yt_enabled = self.is_youtube_enabled();
         let cli_opt = self.client();
         if cli_opt.is_none() && !yt_enabled {
-            self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+            self.emit(CoreNotification::SearchFailed {
+                query: trimmed.to_string(),
+                request_id: None,
+                error: "Нет активной сессии".into(),
+            });
             return;
         }
 
@@ -1648,7 +1652,11 @@ impl PlayerCore {
                 .map(|e| e.to_string())
                 .or_else(|| yt_res.and_then(|r| r.err()).map(|e| e.to_string()))
                 .unwrap_or_else(|| "Поиск не удался".to_string());
-            self.emit(CoreNotification::SearchFailed(err_msg));
+            self.emit(CoreNotification::SearchFailed {
+                query: trimmed.to_string(),
+                request_id: None,
+                error: err_msg,
+            });
             return;
         }
 
@@ -1686,6 +1694,17 @@ impl PlayerCore {
     }
 
     pub async fn search_page(self: &Arc<Self>, query: String, kind: String, page: u32) {
+        self.search_page_with_request_id(query, kind, page, None)
+            .await;
+    }
+
+    pub async fn search_page_with_request_id(
+        self: &Arc<Self>,
+        query: String,
+        kind: String,
+        page: u32,
+        request_id: Option<u64>,
+    ) {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return;
@@ -1717,8 +1736,14 @@ impl PlayerCore {
                     .and_then(|r| r.err())
                     .map(|e| e.to_string())
                     .unwrap_or_else(|| "Ошибка поиска".to_string());
-                self.emit(CoreNotification::SearchFailed(err_msg.clone()));
-                self.emit(CoreNotification::Toast(format!("Ошибка поиска: {err_msg}")));
+                self.emit(CoreNotification::SearchFailed {
+                    query: trimmed.to_string(),
+                    request_id,
+                    error: err_msg.clone(),
+                });
+                if request_id.is_none() {
+                    self.emit(CoreNotification::Toast(format!("Ошибка поиска: {err_msg}")));
+                }
                 return;
             }
 
@@ -1766,8 +1791,14 @@ impl PlayerCore {
                             )));
                         }
                         Err(e) => {
-                            self.emit(CoreNotification::SearchFailed(e.to_string()));
-                            self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+                            self.emit(CoreNotification::SearchFailed {
+                                query: trimmed.to_string(),
+                                request_id,
+                                error: e.to_string(),
+                            });
+                            if request_id.is_none() {
+                                self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+                            }
                         }
                     }
                     return;
@@ -1821,7 +1852,11 @@ impl PlayerCore {
                 return;
             }
             if page == 0 {
-                self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
+                self.emit(CoreNotification::SearchFailed {
+                    query: trimmed.to_string(),
+                    request_id,
+                    error: "Нет активной сессии".into(),
+                });
             } else {
                 self.emit(CoreNotification::SearchPageFailed("Нет активной сессии".into()));
             }
@@ -1847,11 +1882,17 @@ impl PlayerCore {
             }
             Err(e) => {
                 if page == 0 {
-                    self.emit(CoreNotification::SearchFailed(e.to_string()));
+                    self.emit(CoreNotification::SearchFailed {
+                        query: trimmed.to_string(),
+                        request_id,
+                        error: e.to_string(),
+                    });
                 } else {
                     self.emit(CoreNotification::SearchPageFailed(e.to_string()));
                 }
-                self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+                if request_id.is_none() {
+                    self.emit(CoreNotification::Toast(format!("Ошибка поиска: {e}")));
+                }
             }
         }
     }

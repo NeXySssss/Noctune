@@ -344,9 +344,20 @@ pub struct StudioState {
     pub energy: usize,
     pub room: usize,
     pub preset: usize,
+    pub genres_open: bool,
+    pub clean_open: bool,
+    pub room_manage_open: bool,
+    pub preset_open: bool,
 }
 
 impl StudioState {
+    pub fn reset_drawers(&mut self) {
+        self.genres_open = false;
+        self.clean_open = false;
+        self.room_manage_open = false;
+        self.preset_open = false;
+    }
+
     pub fn matches(&self) -> impl Iterator<Item = &noctune_api::RotorStationItem> {
         self.stations.iter().filter(|item| {
             self.query.is_empty()
@@ -897,6 +908,7 @@ pub struct MobileConnectState {
     pub sheet_height: f64,
     pub sheet_motion: Option<SheetMotion>,
     pub sheet_mode: ConnectSheetMode,
+    pub root_mode: ConnectSheetMode,
     pub busy: bool,
     pub active_input: String,
 }
@@ -926,6 +938,7 @@ impl Default for MobileConnectState {
             sheet_height: 0.0,
             sheet_motion: None,
             sheet_mode: ConnectSheetMode::Devices,
+            root_mode: ConnectSheetMode::Devices,
             busy: false,
             active_input: String::new(),
         }
@@ -933,6 +946,12 @@ impl Default for MobileConnectState {
 }
 
 impl MobileConnectState {
+    /// Returns `true` when the active ConnectSheet drilled into a sub-mode below `root_mode`
+    /// and Back should step back to `root_mode` rather than dismissing the sheet.
+    pub fn connect_can_step_back(&self) -> bool {
+        self.sheet_open && self.sheet_mode != self.root_mode
+    }
+
     pub fn sync_from_config(&mut self, cfg: ConnectConfig) {
         self.enabled = cfg.enabled;
         if self.active_device_name.trim().is_empty() || !self.is_remote {
@@ -1089,9 +1108,17 @@ impl PendingDetailLoad {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDetailRequest {
+    pub request_id: u64,
+    pub origin_route: NavRoute,
+    pub target: PendingDetailLoad,
+}
+
 pub struct MobileState {
     pub route: NavRoute,
     pub interface: MobileInterface,
+    pub mobile_lg_nav_labels: bool,
     pub lib_sub: LibrarySubTab,
     pub lib_positions: [(usize, f64); 5],
     pub eq_origin: Option<NavRoute>,
@@ -1100,6 +1127,7 @@ pub struct MobileState {
     pub queue_from_player: bool,
     pub rail_origin: Option<NavRoute>,
     pub rail_from_player: bool,
+    pub dj_entered_from_queue: bool,
     pub return_route: Option<NavRoute>,
 
     pub now_playing_open: bool,
@@ -1108,6 +1136,7 @@ pub struct MobileState {
     pub pull_height: Option<f64>,
     pub carousel: Option<CarouselMotion>,
     pub karaoke: KaraokeFollower,
+    pub ime_height_dp: f64,
 
     pub choice_open: bool,
     pub choice_height: f64,
@@ -1172,6 +1201,10 @@ pub struct MobileState {
     pub toast_message: Option<String>,
     pub toast_ticks: u32,
     pub pending_detail_load: Option<PendingDetailLoad>,
+    pub detail_request_id: u64,
+    pub pending_detail_request: Option<PendingDetailRequest>,
+    pub search_request_id: u64,
+    pub pending_search_request: Option<(u64, String)>,
     pub media_started: bool,
     pub service_status: Option<bool>,
     pub notif_granted: Option<bool>,
@@ -1196,6 +1229,7 @@ impl Default for MobileState {
         Self {
             route: NavRoute::Home,
             interface: MobileInterface::default(),
+            mobile_lg_nav_labels: true,
             lib_sub: LibrarySubTab::Likes,
             lib_positions: [(0, 0.0); 5],
             eq_origin: None,
@@ -1204,6 +1238,7 @@ impl Default for MobileState {
             queue_from_player: false,
             rail_origin: None,
             rail_from_player: false,
+            dj_entered_from_queue: false,
             return_route: None,
             now_playing_open: false,
             lyrics_open: false,
@@ -1211,6 +1246,7 @@ impl Default for MobileState {
             pull_height: None,
             carousel: None,
             karaoke: KaraokeFollower::default(),
+            ime_height_dp: 0.0,
             choice_open: false,
             choice_height: 0.0,
             sheet_motion: None,
@@ -1268,6 +1304,10 @@ impl Default for MobileState {
             toast_message: None,
             toast_ticks: 0,
             pending_detail_load: None,
+            detail_request_id: 0,
+            pending_detail_request: None,
+            search_request_id: 0,
+            pending_search_request: None,
             media_started: false,
             service_status: None,
             notif_granted: None,
@@ -1328,6 +1368,168 @@ pub(crate) fn playlist_subtitle(pl: &Playlist, with_prefix: bool) -> String {
 impl MobileState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clear transient drag/slide/carousel gesture state on `MobileState`.
+    pub fn reset_active_gestures(&mut self) {
+        self.pull_height = None;
+        self.player_slide = None;
+        self.carousel = None;
+    }
+
+    /// Returns `true` while the soft virtual keyboard (IME) is visible on screen.
+    pub fn is_ime_visible(&self) -> bool {
+        self.ime_height_dp > 1.0
+    }
+
+    /// Effective visibility of bottom-bar tab labels for the active interface.
+    /// `LiquidGlass` shows all 5 labels by default unless explicitly disabled by the user;
+    /// `Classic` uses `settings.mobile_nav_labels` (defaults `false`); `Monolith` never uses captions.
+    pub fn effective_nav_labels(&self, settings: Option<&noctune_cache::AppSettings>) -> bool {
+        match self.interface {
+            MobileInterface::LiquidGlass => settings
+                .and_then(|s| s.mobile_lg_nav_labels)
+                .unwrap_or(self.mobile_lg_nav_labels),
+            MobileInterface::Classic => settings.is_some_and(|s| s.mobile_nav_labels),
+            MobileInterface::Monolith => false,
+        }
+    }
+
+    /// Register a new async Artist / Album / Playlist detail load tagged with a monotonic request ID
+    /// and the originating route, invalidating any previous in-flight detail request.
+    pub fn begin_detail_request(&mut self, target: PendingDetailLoad) -> u64 {
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        let id = self.detail_request_id;
+        self.pending_detail_request = Some(PendingDetailRequest {
+            request_id: id,
+            origin_route: self.route,
+            target,
+        });
+        id
+    }
+
+    /// Invalidate any pending async Artist / Album / Playlist detail request so late responses
+    /// cannot hijack navigation after the user switched routes or opened an auth/blocking state.
+    pub fn cancel_pending_detail_request(&mut self) {
+        if self.pending_detail_request.take().is_some() {
+            self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        }
+    }
+
+    /// Validate and consume an incoming async detail response.
+    /// Drops stale, unsolicited, or hijacking responses when `auth_visible`, `now_playing_open`,
+    /// route changed, or request ID / target no longer matches.
+    pub fn take_matching_detail_request(
+        &mut self,
+        target: &PendingDetailLoad,
+        alt_target: Option<&PendingDetailLoad>,
+    ) -> bool {
+        if self.auth_visible
+            || self.now_playing_open
+            || self.choice_open
+            || self.connect.sheet_open
+            || self.pending_track.is_some()
+        {
+            return false;
+        }
+        let Some(ref pending) = self.pending_detail_request else {
+            return false;
+        };
+        if pending.request_id != self.detail_request_id || self.route != pending.origin_route {
+            return false;
+        }
+        let matched = pending.target.matches(target)
+            || alt_target.is_some_and(|alt| pending.target.matches(alt));
+        if matched {
+            self.pending_detail_request = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume a pending detail request if a failure notification matches the currently active request.
+    pub fn take_matching_detail_failure(&mut self, target: &PendingDetailLoad) -> bool {
+        if self.auth_visible
+            || self.now_playing_open
+            || self.choice_open
+            || self.connect.sheet_open
+            || self.pending_track.is_some()
+        {
+            return false;
+        }
+        let matched = self.pending_detail_request.as_ref().is_some_and(|pending| {
+            pending.request_id == self.detail_request_id && pending.target.matches(target)
+        });
+        if matched {
+            self.pending_detail_request = None;
+        }
+        matched
+    }
+
+    /// Advance `search_request_id` and register the active query for matching async search results.
+    pub fn begin_search_request(&mut self, query: &str) -> u64 {
+        self.search_request_id = self.search_request_id.wrapping_add(1);
+        let id = self.search_request_id;
+        self.pending_search_request = Some((id, query.trim().to_owned()));
+        id
+    }
+
+    /// Advance `search_request_id` and clear any active search request (on clear / edit / mode switch).
+    pub fn invalidate_search_request(&mut self) -> u64 {
+        self.search_request_id = self.search_request_id.wrapping_add(1);
+        self.pending_search_request = None;
+        self.search_request_id
+    }
+
+    /// Validate whether an incoming async search notification still matches the user's current query
+    /// and request generation.
+    pub fn accept_search_response(&self, response_query: &str) -> bool {
+        let active = self.search_query.trim();
+        if active.is_empty() {
+            return false;
+        }
+        let resp_q = response_query.trim();
+        if !resp_q.is_empty() && !resp_q.eq_ignore_ascii_case(active) {
+            return false;
+        }
+        if let Some((req_id, ref pending_q)) = self.pending_search_request {
+            req_id == self.search_request_id && pending_q.trim().eq_ignore_ascii_case(active)
+        } else {
+            self.search_request_id == 0 && !resp_q.is_empty()
+        }
+    }
+
+    /// Validate whether an incoming async search failure still matches the active search request
+    /// generation (and query when provided). Rejects stale failures from earlier queries or cleared search.
+    pub fn accept_search_failure(
+        &self,
+        request_id: Option<u64>,
+        failed_query: Option<&str>,
+    ) -> bool {
+        let active = self.search_query.trim();
+        if active.is_empty() {
+            return false;
+        }
+        if let Some(req_id) = request_id
+            && req_id != self.search_request_id
+        {
+            return false;
+        }
+        if let Some(q) = failed_query {
+            let q = q.trim();
+            if !q.is_empty() && !q.eq_ignore_ascii_case(active) {
+                return false;
+            }
+        }
+        match &self.pending_search_request {
+            Some((pending_id, pending_q)) => {
+                *pending_id == self.search_request_id
+                    && pending_q.trim().eq_ignore_ascii_case(active)
+                    && request_id.is_none_or(|id| id == *pending_id)
+            }
+            None => false,
+        }
     }
 
     pub fn active_lib_sub(&self) -> LibrarySubTab {

@@ -145,6 +145,11 @@ pub fn drain_notifications() -> Vec<CoreNotification> {
     q.drain(..).collect()
 }
 
+#[cfg(test)]
+pub fn push_test_notification(n: CoreNotification) {
+    notif_queue().lock().push_back(n);
+}
+
 /// Spawn an async task on the shared mobile Tokio runtime.
 pub fn spawn<F>(fut: F)
 where

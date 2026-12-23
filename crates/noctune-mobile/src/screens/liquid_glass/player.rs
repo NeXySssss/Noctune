@@ -301,12 +301,12 @@ script_mod! {
                 align: Center
                 cursor: MouseCursor.Hand
                 np_pill_close := mod.widgets.LiquidGlassClearPill{
-                    width: 44 height: 44
+                    width: 48 height: 48
                     solid_mode: true
                     overlay_under: true
                     sample_backdrop: true
                     align: Center
-                    draw_bg.corner_radius: 11.0
+                    draw_bg.corner_radius: 12.0
                     mod.widgets.IconChevronDown{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
                 }
                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 12.0 press_feedback: false a11y_name: "Свернуть плеер" }
@@ -319,14 +319,14 @@ script_mod! {
                 np_quality_pill := mod.widgets.TabItem{
                     width: Fit height: 48
                     np_pill_quality := mod.widgets.LiquidGlassClearPill{
-                        width: Fit height: 44
+                        width: Fit height: 48
                         solid_mode: true
                         overlay_under: true
                         sample_backdrop: true
                         align: Center
-                        draw_bg.corner_radius: 11.0
+                        draw_bg.corner_radius: 12.0
                         pill := View{
-                            width: Fit height: 44
+                            width: Fit height: 48
                             padding: Inset{left: 12 right: 12}
                             flow: Right spacing: 6
                             align: Center
@@ -344,22 +344,22 @@ script_mod! {
                             }
                         }
                     }
-                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 11.0 press_feedback: false a11y_name: "Источник и версии с YouTube" }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 12.0 press_feedback: false a11y_name: "Источник и версии с YouTube" }
                 }
             }
 
             np_pill_actions := mod.widgets.LiquidGlassClearPill{
-                width: Fit height: 44
+                width: Fit height: 48
                 padding: Inset{left: 2 right: 2}
                 flow: Right spacing: 0
                 align: Align{y: 0.5}
                 solid_mode: true
                 overlay_under: true
                 sample_backdrop: true
-                draw_bg.corner_radius: 11.0
+                draw_bg.corner_radius: 12.0
 
                 np_eq := mod.widgets.TabItem{
-                    width: 44 height: 48
+                    width: 48 height: 48
                     View{
                         width: Fit height: Fit
                         flow: Right spacing: 4 align: Center
@@ -376,14 +376,14 @@ script_mod! {
                             draw_bg.border_radius: 1.0
                         }
                     }
-                    press_pad := mod.widgets.TouchPad{ radius: 10.0 a11y_name: "Эквалайзер" }
+                    press_pad := mod.widgets.TouchPad{ radius: 11.0 a11y_name: "Эквалайзер" }
                 }
 
                 btn_np_devices := mod.widgets.TabItem{
-                    width: 44 height: 48
+                    width: 48 height: 48
                     View{
                         width: Fit height: Fit flow: Right spacing: 3 align: Center
-                        mod.widgets.IconDevices{ width: 20 height: 20 }
+                        mod.widgets.IconDevices{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
                         np_devices_dot := RoundedView{
                             visible: false
                             width: 5 height: 5
@@ -391,13 +391,13 @@ script_mod! {
                             draw_bg.border_radius: 1.25
                         }
                     }
-                    press_pad := mod.widgets.TouchPad{ radius: 10.0 a11y_name: "Устройства Noctune Connect" }
+                    press_pad := mod.widgets.TouchPad{ radius: 11.0 a11y_name: "Устройства Noctune Connect" }
                 }
 
                 btn_np_more := mod.widgets.HeaderIcon{
-                    width: 44 height: 48
+                    width: 48 height: 48
                     mod.widgets.IconMoreDots{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
-                    press_pad.radius: 10.0
+                    press_pad.radius: 11.0
                     press_pad.a11y_name: "Действия с треком"
                 }
             }
@@ -501,7 +501,7 @@ script_mod! {
             }
             btn_lyrics_close := mod.widgets.HeaderIcon{
                 width: 48 height: 48
-                mod.widgets.IconClose{ width: 18 height: 18 }
+                mod.widgets.IconClose{ width: 18 height: 18 draw_svg.color: #xf5f3ee }
                 press_pad.a11y_name: "Закрыть текст"
             }
         }
@@ -541,8 +541,30 @@ script_mod! {
                     View{
                         width: Fill height: Fill
                         flow: Right spacing: 10
-                        lyrics_list := mod.widgets.LyricsList{ width: Fill height: Fill }
+                        lyrics_list := mod.widgets.LyricsList{
+                            width: Fill height: Fill
+                            list.padding: Inset{ top: 22 }
+                        }
                         lyrics_v_rail := mod.widgets.LyricsVRail{}
+                    }
+
+                    // Non-interactive top hairline + soft gradient dissolve so scrolled lyrics
+                    // fade cleanly into `lyrics_header` instead of hard-clipping.
+                    lyrics_top_fade := View{
+                        width: Fill height: 24
+                        show_bg: true
+                        draw_bg +: {
+                            bg_color: instance(#x181c2c)
+                            hairline: instance(#xffffff1e)
+                            pixel: fn() {
+                                let py = self.pos.y * self.rect_size.y
+                                let line = 1.0 - step(1.0, py)
+                                let fade_a = (1.0 - smoothstep(0.0, 1.0, self.pos.y)) * 0.92
+                                let base = vec4(self.bg_color.rgb * fade_a, fade_a)
+                                let hl = vec4(self.hairline.rgb * self.hairline.a, self.hairline.a)
+                                return mix(base, hl, line)
+                            }
+                        }
                     }
 
                     View{
@@ -733,13 +755,23 @@ script_mod! {
         flow: Overlay
         show_bg: true
         draw_bg +: {
-            bg_color: instance(#x0b0c10)
-            glow_color: instance(#x2a1d1a)
+            bg_color: instance(#x101420)
+            glow_color: instance(#x522132)
+            glow_secondary: instance(#x1f2d4c)
             pixel: fn() {
                 let uv = self.pos
-                let d = length((uv - vec2(0.5, 0.24)) * vec2(1.0, 1.3))
-                let glow = exp(-d * d * 2.2)
-                let col = mix(self.bg_color.rgb, self.glow_color.rgb, glow * 0.72)
+                // Full-bleed upper cover-color wash reaching y = 0.0 behind Clear top-bar capsules
+                let d_top = length((uv - vec2(0.42, 0.14)) * vec2(0.85, 1.05))
+                let g_top = exp(-d_top * d_top * 1.45)
+                // Secondary luminous bloom across cover art and bottom np_rail
+                let d_mid = length((uv - vec2(0.70, 0.44)) * vec2(0.95, 1.15))
+                let g_mid = exp(-d_mid * d_mid * 1.80)
+                let d_bot = length((uv - vec2(0.46, 0.92)) * vec2(0.80, 1.40))
+                let g_bot = exp(-d_bot * d_bot * 1.60)
+                let top_veil = (1.0 - smoothstep(0.0, 0.48, uv.y)) * 0.44
+                let bot_veil = smoothstep(0.58, 1.0, uv.y) * 0.34
+                let base = mix(self.bg_color.rgb, self.glow_color.rgb, clamp(g_top * 0.84 + top_veil, 0.0, 0.90))
+                let col = mix(base, self.glow_secondary.rgb, clamp(g_mid * 0.56 + g_bot * 0.64 + bot_veil, 0.0, 0.74))
                 return vec4(col.x, col.y, col.z, 1.0)
             }
         }

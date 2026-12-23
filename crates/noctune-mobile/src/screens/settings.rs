@@ -153,7 +153,7 @@ script_mod! {
         show_bg: true
         draw_bg.color: #x08080a
 
-        View{
+        settings_scroll_body := View{
             width: Fill height: Fit
             flow: Down spacing: 4
             padding: Inset{left: 24 right: 24 top: 16 bottom: 32}
@@ -259,79 +259,83 @@ script_mod! {
             }
 
             settings_heading_services := SettingsHeading{ text: "СЕРВИСЫ" }
-            pref_provider_mode := Preference{
-                pref_col.row.title_col.name.text: "Режим сервисов"
-                pref_col.row.title_col.sub.visible: true
-                pref_col.row.title_col.sub.text: "ЯМ + YT, Только ЯМ или Только YT"
-                pref_col.row.value.text: "ЯМ + YT"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Режим музыкальных сервисов"
+            settings_card_services := SettingsGroup{
+                pref_provider_mode := Preference{
+                    pref_col.row.title_col.name.text: "Режим сервисов"
+                    pref_col.row.title_col.sub.visible: true
+                    pref_col.row.title_col.sub.text: "ЯМ + YT, Только ЯМ или Только YT"
+                    pref_col.row.value.text: "ЯМ + YT"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Режим музыкальных сервисов"
+                }
             }
 
             settings_heading_connect := SettingsHeading{ text: "NOCTUNE CONNECT" }
-            pref_connect_enabled := TogglePreference{
-                pref_col.row.title_col.name.text: "Включить Noctune Connect"
-                press_pad.a11y_name: "Включить Noctune Connect"
-            }
-            pref_connect_name := Preference{
-                pref_col.row.title_col.name.text: "Имя устройства"
-                pref_col.row.value.text: "Телефон"
-                press_pad.a11y_name: "Изменить имя устройства Noctune Connect"
-            }
-            pref_connect_mode := Preference{
-                pref_col.row.title_col.name.text: "Сервер"
-                pref_col.row.value.text: "Официальный сервер"
-                press_pad.a11y_name: "Режим сервера Noctune Connect"
-            }
-            pref_connect_url := Preference{
-                visible: false
-                pref_col.row.title_col.name.text: "Адрес своего сервера"
-                pref_col.row.value.text: "Не указан"
-                press_pad.a11y_name: "Адрес своего сервера relay"
-            }
-            View{
-                width: Fill height: Fit
-                padding: Inset{top: 6 bottom: 2}
-                flow: Right spacing: 8
-                btn_connect_qr := IvoryBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Сканировать QR"
-                    press_pad.a11y_name: "Сканировать QR Noctune Connect"
+            settings_card_connect := SettingsGroup{
+                pref_connect_enabled := TogglePreference{
+                    pref_col.row.title_col.name.text: "Включить Noctune Connect"
+                    press_pad.a11y_name: "Включить Noctune Connect"
                 }
-                btn_connect_code := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Ввести код"
-                    press_pad.a11y_name: "Ввести 8-значный код подключения"
+                pref_connect_name := Preference{
+                    pref_col.row.title_col.name.text: "Имя устройства"
+                    pref_col.row.value.text: "Телефон"
+                    press_pad.a11y_name: "Изменить имя устройства Noctune Connect"
                 }
-            }
-            View{
-                width: Fill height: Fit
-                padding: Inset{top: 4 bottom: 6}
-                flow: Right spacing: 8
-                btn_connect_show_qr := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Показать QR"
-                    press_pad.a11y_name: "Показать QR для подключения"
+                pref_connect_mode := Preference{
+                    pref_col.row.title_col.name.text: "Сервер"
+                    pref_col.row.value.text: "Официальный сервер"
+                    press_pad.a11y_name: "Режим сервера Noctune Connect"
                 }
-                btn_connect_create_code := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Создать код"
-                    press_pad.a11y_name: "Создать 8-значный код подключения"
+                pref_connect_url := Preference{
+                    visible: false
+                    pref_col.row.title_col.name.text: "Адрес своего сервера"
+                    pref_col.row.value.text: "Не указан"
+                    press_pad.a11y_name: "Адрес своего сервера relay"
                 }
-            }
-            pref_connect_devices := Preference{
-                pref_col.row.title_col.name.text: "Доверенные устройства"
-                pref_col.row.value.text: "0 устройств"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Список доверенных устройств Noctune Connect"
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 6 bottom: 2}
+                    flow: Right spacing: 8
+                    btn_connect_qr := IvoryBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR Noctune Connect"
+                    }
+                    btn_connect_code := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Ввести код"
+                        press_pad.a11y_name: "Ввести 8-значный код подключения"
+                    }
+                }
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 4 bottom: 6}
+                    flow: Right spacing: 8
+                    btn_connect_show_qr := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Показать QR"
+                        press_pad.a11y_name: "Показать QR для подключения"
+                    }
+                    btn_connect_create_code := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Создать код"
+                        press_pad.a11y_name: "Создать 8-значный код подключения"
+                    }
+                }
+                pref_connect_devices := Preference{
+                    pref_col.row.title_col.name.text: "Доверенные устройства"
+                    pref_col.row.value.text: "0 устройств"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Список доверенных устройств Noctune Connect"
+                }
             }
             connect_status_note := Note{
                 padding: Inset{top: 2 bottom: 6}
@@ -340,49 +344,51 @@ script_mod! {
             }
 
             settings_heading_sync := SettingsHeading{ text: "СИНХРОНИЗАЦИЯ" }
-            pref_sync_mode := Preference{
-                pref_col.row.title_col.name.text: "Облачная синхронизация"
-                pref_col.row.value.text: "Выкл"
-                press_pad.a11y_name: "Режим облачной синхронизации"
-            }
-            View{
-                width: Fill height: Fit
-                padding: Inset{top: 6 bottom: 6}
-                flow: Right spacing: 8
-                btn_sync_qr := IvoryBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Сканировать QR"
-                    press_pad.a11y_name: "Сканировать QR синхронизации с компьютера"
+            settings_card_sync := SettingsGroup{
+                pref_sync_mode := Preference{
+                    pref_col.row.title_col.name.text: "Облачная синхронизация"
+                    pref_col.row.value.text: "Выкл"
+                    press_pad.a11y_name: "Режим облачной синхронизации"
                 }
-                btn_sync_now := MatteBtn{
-                    width: Fit height: 48
-                    content.padding: Inset{left: 14 right: 14}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Обновить"
-                    press_pad.a11y_name: "Синхронизировать сейчас"
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 6 bottom: 6}
+                    flow: Right spacing: 8
+                    btn_sync_qr := IvoryBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Сканировать QR"
+                        press_pad.a11y_name: "Сканировать QR синхронизации с компьютера"
+                    }
+                    btn_sync_now := MatteBtn{
+                        width: Fit height: 48
+                        content.padding: Inset{left: 14 right: 14}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Обновить"
+                        press_pad.a11y_name: "Синхронизировать сейчас"
+                    }
                 }
-            }
-            pref_sync_paste := Preference{
-                pref_col.row.title_col.name.text: "Код переноса с ПК"
-                pref_col.row.value.text: "Вставить"
-                press_pad.a11y_name: "Вставить код синхронизации из буфера"
-            }
-            pref_sync_auto := TogglePreference{
-                pref_col.row.title_col.name.text: "Автосинхронизация"
-                press_pad.a11y_name: "Автосинхронизация"
-            }
-            pref_sync_profile := TogglePreference{
-                pref_col.row.title_col.name.text: "Настройки, папки и пресеты"
-                press_pad.a11y_name: "Синхронизировать настройки и папки"
-            }
-            pref_sync_yt_auth := TogglePreference{
-                pref_col.row.title_col.name.text: "Вход YouTube Music (E2E)"
-                pref_col.row.title_col.sub.visible: true
-                pref_col.row.title_col.sub.text: "Шифруется на устройстве"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Синхронизировать вход YouTube Music"
+                pref_sync_paste := Preference{
+                    pref_col.row.title_col.name.text: "Код переноса с ПК"
+                    pref_col.row.value.text: "Вставить"
+                    press_pad.a11y_name: "Вставить код синхронизации из буфера"
+                }
+                pref_sync_auto := TogglePreference{
+                    pref_col.row.title_col.name.text: "Автосинхронизация"
+                    press_pad.a11y_name: "Автосинхронизация"
+                }
+                pref_sync_profile := TogglePreference{
+                    pref_col.row.title_col.name.text: "Настройки, папки и пресеты"
+                    press_pad.a11y_name: "Синхронизировать настройки и папки"
+                }
+                pref_sync_yt_auth := TogglePreference{
+                    pref_col.row.title_col.name.text: "Вход YouTube Music (E2E)"
+                    pref_col.row.title_col.sub.visible: true
+                    pref_col.row.title_col.sub.text: "Шифруется на устройстве"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Синхронизировать вход YouTube Music"
+                }
             }
             sync_status_note := Note{
                 padding: Inset{top: 2 bottom: 6}
@@ -391,53 +397,57 @@ script_mod! {
             }
 
             settings_heading_audio := SettingsHeading{ text: "ЗВУК" }
-            pref_quality := Preference{
-                pref_col.row.title_col.name.text: "Качество звука"
-                pref_col.row.value.text: "FLAC"
-                press_pad.a11y_name: "Качество звука"
-            }
-            pref_adaptive_quality := TogglePreference{
-                pref_col.row.title_col.name.text: "Адаптивное качество"
-                pref_col.row.title_col.sub.visible: true
-                pref_col.row.title_col.sub.text: "Снижать до 192 кбит/с при слабой сети"
-                press_pad.a11y_name: "Адаптивное качество при слабой сети"
-            }
-            btn_norm_toggle := TogglePreference{
-                pref_col.row.title_col.name.text: "Выровнять громкость"
-                press_pad.a11y_name: "Выровнять громкость"
-            }
-            pref_fade := Preference{
-                pref_col.row.title_col.name.text: "Кроссфейд"
-                pref_col.row.value.text: "0 с"
-                press_pad.a11y_name: "Кроссфейд"
-            }
-            open_eq := Preference{
-                pref_col.row.title_col.name.text: "Эквалайзер (32 полосы)"
-                pref_col.row.value.text: "Ровно"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Эквалайзер"
+            settings_card_audio := SettingsGroup{
+                pref_quality := Preference{
+                    pref_col.row.title_col.name.text: "Качество звука"
+                    pref_col.row.value.text: "FLAC"
+                    press_pad.a11y_name: "Качество звука"
+                }
+                pref_adaptive_quality := TogglePreference{
+                    pref_col.row.title_col.name.text: "Адаптивное качество"
+                    pref_col.row.title_col.sub.visible: true
+                    pref_col.row.title_col.sub.text: "Снижать до 192 кбит/с при слабой сети"
+                    press_pad.a11y_name: "Адаптивное качество при слабой сети"
+                }
+                btn_norm_toggle := TogglePreference{
+                    pref_col.row.title_col.name.text: "Выровнять громкость"
+                    press_pad.a11y_name: "Выровнять громкость"
+                }
+                pref_fade := Preference{
+                    pref_col.row.title_col.name.text: "Кроссфейд"
+                    pref_col.row.value.text: "0 с"
+                    press_pad.a11y_name: "Кроссфейд"
+                }
+                open_eq := Preference{
+                    pref_col.row.title_col.name.text: "Эквалайзер (32 полосы)"
+                    pref_col.row.value.text: "Ровно"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Эквалайзер"
+                }
             }
 
             settings_heading_uncensor := SettingsHeading{ text: "ОРИГИНАЛЬНЫЕ И EXPLICIT ВЕРСИИ" }
-            pref_uncensor := TogglePreference{
-                pref_col.row.title_col.name.text: "Автоподбор оригиналов"
-                press_pad.a11y_name: "Автоподбор оригинальных и Explicit версий"
-            }
-            pref_uncensor_manifests := Preference{
-                pref_col.row.title_col.name.text: "Базы подмен"
-                pref_col.row.value.text: "Выкл"
-                press_pad.a11y_name: "Базы подмен Uncensor"
-            }
-            pref_local_audio_dir := Preference{
-                pref_col.row.title_col.name.text: "Папка локальных файлов"
-                pref_col.row.value.text: "local_audio"
-                press_pad.a11y_name: "Папка локальных аудиофайлов"
-            }
-            pref_uncensor_overrides := Preference{
-                pref_col.row.title_col.name.text: "Замены треков"
-                pref_col.row.value.text: "Нет"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Управление заменами треков и сброс"
+            settings_card_uncensor := SettingsGroup{
+                pref_uncensor := TogglePreference{
+                    pref_col.row.title_col.name.text: "Автоподбор оригиналов"
+                    press_pad.a11y_name: "Автоподбор оригинальных и Explicit версий"
+                }
+                pref_uncensor_manifests := Preference{
+                    pref_col.row.title_col.name.text: "Базы подмен"
+                    pref_col.row.value.text: "Выкл"
+                    press_pad.a11y_name: "Базы подмен Uncensor"
+                }
+                pref_local_audio_dir := Preference{
+                    pref_col.row.title_col.name.text: "Папка локальных файлов"
+                    pref_col.row.value.text: "local_audio"
+                    press_pad.a11y_name: "Папка локальных аудиофайлов"
+                }
+                pref_uncensor_overrides := Preference{
+                    pref_col.row.title_col.name.text: "Замены треков"
+                    pref_col.row.value.text: "Нет"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Управление заменами треков и сброс"
+                }
             }
             uncensor_status_note := Note{
                 padding: Inset{top: 2 bottom: 6}
@@ -446,51 +456,53 @@ script_mod! {
             }
 
             settings_heading_yt := SettingsHeading{ text: "YOUTUBE MUSIC" }
-            pref_yt_enabled := TogglePreference{
-                pref_col.row.title_col.name.text: "YouTube Music"
-                press_pad.a11y_name: "Включить YouTube Music"
-            }
-            pref_yt_proxy := Preference{
-                pref_col.row.title_col.name.text: "SOCKS5 / HTTP прокси"
-                pref_col.row.value.text: "Нет"
-                press_pad.a11y_name: "SOCKS5 или HTTP прокси для YouTube Music"
-            }
-            pref_yt_lan_client := TogglePreference{
-                pref_col.row.title_col.name.text: "Проксировать через ПК / Колонку (LAN)"
-                press_pad.a11y_name: "Проксировать YouTube Music через ПК или Колонку в локальной сети"
-            }
-            pref_yt_fallback := TogglePreference{
-                pref_col.row.title_col.name.text: "Автозамена недоступных (YT)"
-                press_pad.a11y_name: "Автозамена недоступных треков с YouTube Music"
-            }
-            pref_yt_uncensor := TogglePreference{
-                pref_col.row.title_col.name.text: "Авто-разблокировка Uncensor (YT)"
-                press_pad.a11y_name: "Автопоиск оригинальных версий на YouTube Music"
-            }
-            pref_yt_unified_search := TogglePreference{
-                pref_col.row.title_col.name.text: "Единый поиск (ЯМ + YT)"
-                press_pad.a11y_name: "Единый поиск по Яндекс Музыке и YouTube Music"
-            }
-            pref_yt_wave_mix := Preference{
-                pref_col.row.title_col.name.text: "Доля YT в Супер-Волне"
-                pref_col.row.value.text: "25%"
-                press_pad.a11y_name: "Доля треков YouTube Music в Супер-Волне"
-            }
-            pref_yt_auth := Preference{
-                pref_col.row.title_col.name.text: "Аккаунт YouTube Music"
-                pref_col.row.value.text: "Гость"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Аккаунт YouTube Music"
-            }
-            yt_check_wrap := View{
-                width: Fill height: Fit
-                padding: Inset{top: 4 bottom: 4}
-                btn_yt_check := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 10 right: 10}
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
-                    content.label.text: "Проверить соединение"
-                    press_pad.a11y_name: "Проверить соединение с YouTube Music"
+            settings_card_yt := SettingsGroup{
+                pref_yt_enabled := TogglePreference{
+                    pref_col.row.title_col.name.text: "YouTube Music"
+                    press_pad.a11y_name: "Включить YouTube Music"
+                }
+                pref_yt_proxy := Preference{
+                    pref_col.row.title_col.name.text: "SOCKS5 / HTTP прокси"
+                    pref_col.row.value.text: "Нет"
+                    press_pad.a11y_name: "SOCKS5 или HTTP прокси для YouTube Music"
+                }
+                pref_yt_lan_client := TogglePreference{
+                    pref_col.row.title_col.name.text: "Проксировать через ПК / Колонку (LAN)"
+                    press_pad.a11y_name: "Проксировать YouTube Music через ПК или Колонку в локальной сети"
+                }
+                pref_yt_fallback := TogglePreference{
+                    pref_col.row.title_col.name.text: "Автозамена недоступных (YT)"
+                    press_pad.a11y_name: "Автозамена недоступных треков с YouTube Music"
+                }
+                pref_yt_uncensor := TogglePreference{
+                    pref_col.row.title_col.name.text: "Авто-разблокировка Uncensor (YT)"
+                    press_pad.a11y_name: "Автопоиск оригинальных версий на YouTube Music"
+                }
+                pref_yt_unified_search := TogglePreference{
+                    pref_col.row.title_col.name.text: "Единый поиск (ЯМ + YT)"
+                    press_pad.a11y_name: "Единый поиск по Яндекс Музыке и YouTube Music"
+                }
+                pref_yt_wave_mix := Preference{
+                    pref_col.row.title_col.name.text: "Доля YT в Супер-Волне"
+                    pref_col.row.value.text: "25%"
+                    press_pad.a11y_name: "Доля треков YouTube Music в Супер-Волне"
+                }
+                pref_yt_auth := Preference{
+                    pref_col.row.title_col.name.text: "Аккаунт YouTube Music"
+                    pref_col.row.value.text: "Гость"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Аккаунт YouTube Music"
+                }
+                yt_check_wrap := View{
+                    width: Fill height: Fit
+                    padding: Inset{top: 4 bottom: 8}
+                    btn_yt_check := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 10 right: 10}
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.25}
+                        content.label.text: "Проверить соединение"
+                        press_pad.a11y_name: "Проверить соединение с YouTube Music"
+                    }
                 }
             }
             yt_status_note := Note{
@@ -500,92 +512,96 @@ script_mod! {
             }
 
             settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
-            pref_interface := Preference{
-                pref_col.row.title_col.name.text: "Интерфейс"
-                pref_col.row.value.text: "Monolith"
-                press_pad.a11y_name: "Интерфейс"
-            }
-            pref_accent := Preference{
-                pref_col.row.title_col.name.text: "Акцент"
-                pref_col.row.swatch.visible: true
-                pref_col.row.value.text: "Янтарь"
-                press_pad.a11y_name: "Акцент"
-            }
-            pref_bg := Preference{
-                pref_col.row.title_col.name.text: "Фон"
-                pref_col.row.value.width: Fit
-                pref_col.row.value.text: "Monolith OLED"
-                press_pad.a11y_name: "Фон"
-            }
-            pref_reset_colors := Preference{
-                pref_col.row.title_col.name.text: "Цвета по умолчанию"
-                pref_col.row.value.text: "Сбросить"
-                press_pad.a11y_name: "Цвета по умолчанию"
-            }
-            pref_motion := TogglePreference{
-                pref_col.row.title_col.name.text: "Меньше движения"
-                press_pad.a11y_name: "Меньше движения"
-            }
-            pref_reduce_transparency := TogglePreference{
-                pref_col.row.title_col.name.text: "Снизить прозрачность"
-                press_pad.a11y_name: "Снизить прозрачность"
-            }
-            pref_nav_labels := TogglePreference{
-                visible: false
-                pref_col.row.title_col.name.text: "Подписи нижней панели"
-                press_pad.a11y_name: "Подписи нижней панели"
-            }
-            pref_ios_live_activity := TogglePreference{
-                visible: false
-                pref_col.row.title_col.name.text: "Dynamic Island и Live Activity"
-                press_pad.a11y_name: "Dynamic Island и Live Activity"
-            }
-            motion_hint := Note{
-                visible: false
-                padding: Inset{top: 2 bottom: 4}
-                text: "Снег и анимация кота приостановлены."
-            }
-            pref_follow := TogglePreference{
-                pref_col.row.title_col.name.text: "Следить за текстом"
-                press_pad.a11y_name: "Следить за текстом"
-            }
-            pref_offset := Preference{
-                pref_col.row.title_col.name.text: "Сдвиг текста"
-                pref_col.row.value.text: "0 мс"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Сдвиг текста"
+            settings_card_theme := SettingsGroup{
+                pref_interface := Preference{
+                    pref_col.row.title_col.name.text: "Интерфейс"
+                    pref_col.row.value.text: "Monolith"
+                    press_pad.a11y_name: "Интерфейс"
+                }
+                pref_accent := Preference{
+                    pref_col.row.title_col.name.text: "Акцент"
+                    pref_col.row.swatch.visible: true
+                    pref_col.row.value.text: "Янтарь"
+                    press_pad.a11y_name: "Акцент"
+                }
+                pref_bg := Preference{
+                    pref_col.row.title_col.name.text: "Фон"
+                    pref_col.row.value.width: Fit
+                    pref_col.row.value.text: "Monolith OLED"
+                    press_pad.a11y_name: "Фон"
+                }
+                pref_reset_colors := Preference{
+                    pref_col.row.title_col.name.text: "Цвета по умолчанию"
+                    pref_col.row.value.text: "Сбросить"
+                    press_pad.a11y_name: "Цвета по умолчанию"
+                }
+                pref_motion := TogglePreference{
+                    pref_col.row.title_col.name.text: "Меньше движения"
+                    press_pad.a11y_name: "Меньше движения"
+                }
+                pref_reduce_transparency := TogglePreference{
+                    pref_col.row.title_col.name.text: "Снизить прозрачность"
+                    press_pad.a11y_name: "Снизить прозрачность"
+                }
+                pref_nav_labels := TogglePreference{
+                    visible: false
+                    pref_col.row.title_col.name.text: "Подписи нижней панели"
+                    press_pad.a11y_name: "Подписи нижней панели"
+                }
+                pref_ios_live_activity := TogglePreference{
+                    visible: false
+                    pref_col.row.title_col.name.text: "Dynamic Island и Live Activity"
+                    press_pad.a11y_name: "Dynamic Island и Live Activity"
+                }
+                motion_hint := Note{
+                    visible: false
+                    padding: Inset{top: 2 bottom: 4}
+                    text: "Снег и анимация кота приостановлены."
+                }
+                pref_follow := TogglePreference{
+                    pref_col.row.title_col.name.text: "Следить за текстом"
+                    press_pad.a11y_name: "Следить за текстом"
+                }
+                pref_offset := Preference{
+                    pref_col.row.title_col.name.text: "Сдвиг текста"
+                    pref_col.row.value.text: "0 мс"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Сдвиг текста"
+                }
             }
 
             settings_heading_storage := SettingsHeading{ text: "ПАМЯТЬ И УСТРОЙСТВА" }
-            pref_offline := Preference{
-                pref_col.row.title_col.name.text: "Загрузки"
-                pref_col.row.value.text: "—"
-                press_pad.a11y_name: "Загрузки"
-            }
-            pref_budget := Preference{
-                pref_col.row.title_col.name.text: "Лимит обложек"
-                pref_col.row.value.text: "1024 МБ"
-                press_pad.a11y_name: "Лимит обложек"
-            }
-            pref_clear := Preference{
-                pref_col.row.title_col.name.text: "Очистить кэш"
-                pref_col.row.value.text: "—"
-                press_pad.a11y_name: "Очистить кэш"
-            }
-            pref_ynison := TogglePreference{
-                pref_col.row.title_col.name.text: "Устройства Яндекса"
-                pref_col.row.title_col.sub.visible: false
-                pref_col.row.title_col.sub.text: ""
-                press_pad.a11y_name: "Устройства Яндекса"
-            }
-            pref_stats := TogglePreference{
-                pref_col.row.title_col.name.text: "История для итогов"
-                press_pad.a11y_name: "История для итогов"
-            }
-            pref_measure := TogglePreference{
-                pref_col.row.title_col.name.text: "Диагностика"
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Диагностика"
+            settings_card_storage := SettingsGroup{
+                pref_offline := Preference{
+                    pref_col.row.title_col.name.text: "Загрузки"
+                    pref_col.row.value.text: "—"
+                    press_pad.a11y_name: "Загрузки"
+                }
+                pref_budget := Preference{
+                    pref_col.row.title_col.name.text: "Лимит обложек"
+                    pref_col.row.value.text: "1024 МБ"
+                    press_pad.a11y_name: "Лимит обложек"
+                }
+                pref_clear := Preference{
+                    pref_col.row.title_col.name.text: "Очистить кэш"
+                    pref_col.row.value.text: "—"
+                    press_pad.a11y_name: "Очистить кэш"
+                }
+                pref_ynison := TogglePreference{
+                    pref_col.row.title_col.name.text: "Устройства Яндекса"
+                    pref_col.row.title_col.sub.visible: false
+                    pref_col.row.title_col.sub.text: ""
+                    press_pad.a11y_name: "Устройства Яндекса"
+                }
+                pref_stats := TogglePreference{
+                    pref_col.row.title_col.name.text: "История для итогов"
+                    press_pad.a11y_name: "История для итогов"
+                }
+                pref_measure := TogglePreference{
+                    pref_col.row.title_col.name.text: "Диагностика"
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Диагностика"
+                }
             }
             perf_status := Note{
                 visible: false
@@ -595,44 +611,46 @@ script_mod! {
             }
 
             settings_heading_winter := SettingsHeading{ text: "ЗИМНИЕ ЭФФЕКТЫ И ANDROID AUTO" }
-            pref_snow := TogglePreference{
-                pref_col.row.title_col.name.text: "Снег"
-                press_pad.a11y_name: "Снег"
-            }
-            pref_lights := TogglePreference{
-                pref_col.row.title_col.name.text: "Гирлянда"
-                press_pad.a11y_name: "Гирлянда"
-            }
-            pref_cat := TogglePreference{
-                pref_col.row.title_col.name.text: "Кот чинит лампочки"
-                press_pad.a11y_name: "Кот чинит лампочки"
-            }
-            pref_coat := Preference{
-                pref_col.row.title_col.name.text: "Окрас кота"
-                pref_col.row.value.text: "Рыжий"
-                press_pad.a11y_name: "Окрас кота"
-            }
-            pref_notifications := Preference{
-                pref_col.row.title_col.name.text: "Уведомления"
-                pref_col.row.value.text: "Проверить"
-                press_pad.a11y_name: "Разрешение на уведомления"
-            }
-            pref_camera := Preference{
-                pref_col.row.title_col.name.text: "Камера (QR-сканер)"
-                pref_col.row.value.text: "Проверить"
-                press_pad.a11y_name: "Разрешение на камеру"
-            }
-            pref_debug_report := Preference{
-                pref_col.row.title_col.name.text: "Собрать дебаг-отчёт"
-                pref_col.row.value.text: "Скопировать"
-                press_pad.a11y_name: "Собрать и скопировать отладочный отчёт"
-            }
-            service_info := Preference{
-                pref_col.row.title_col.name.text: "Android Auto · Фон"
-                pref_col.row.value.text: "АВТО"
-                pref_col.row.disclosure.visible: false
-                pref_col.pref_div.visible: false
-                press_pad.a11y_name: "Android Auto"
+            settings_card_winter := SettingsGroup{
+                pref_snow := TogglePreference{
+                    pref_col.row.title_col.name.text: "Снег"
+                    press_pad.a11y_name: "Снег"
+                }
+                pref_lights := TogglePreference{
+                    pref_col.row.title_col.name.text: "Гирлянда"
+                    press_pad.a11y_name: "Гирлянда"
+                }
+                pref_cat := TogglePreference{
+                    pref_col.row.title_col.name.text: "Кот чинит лампочки"
+                    press_pad.a11y_name: "Кот чинит лампочки"
+                }
+                pref_coat := Preference{
+                    pref_col.row.title_col.name.text: "Окрас кота"
+                    pref_col.row.value.text: "Рыжий"
+                    press_pad.a11y_name: "Окрас кота"
+                }
+                pref_notifications := Preference{
+                    pref_col.row.title_col.name.text: "Уведомления"
+                    pref_col.row.value.text: "Проверить"
+                    press_pad.a11y_name: "Разрешение на уведомления"
+                }
+                pref_camera := Preference{
+                    pref_col.row.title_col.name.text: "Камера (QR-сканер)"
+                    pref_col.row.value.text: "Проверить"
+                    press_pad.a11y_name: "Разрешение на камеру"
+                }
+                pref_debug_report := Preference{
+                    pref_col.row.title_col.name.text: "Собрать дебаг-отчёт"
+                    pref_col.row.value.text: "Скопировать"
+                    press_pad.a11y_name: "Собрать и скопировать отладочный отчёт"
+                }
+                service_info := Preference{
+                    pref_col.row.title_col.name.text: "Android Auto · Фон"
+                    pref_col.row.value.text: "АВТО"
+                    pref_col.row.disclosure.visible: false
+                    pref_col.pref_div.visible: false
+                    press_pad.a11y_name: "Android Auto"
+                }
             }
             winter_note := Note{
                 padding: Inset{top: 8}
@@ -727,7 +745,14 @@ pub(crate) fn sync_preferences(
         (ids!(pref_cat), s.holiday_cat_repairs),
         (ids!(pref_motion), s.mobile_reduce_motion),
         (ids!(pref_reduce_transparency), s.mobile_reduce_transparency),
-        (ids!(pref_nav_labels), s.mobile_nav_labels),
+        (
+            ids!(pref_nav_labels),
+            if crate::screens::is_liquid_glass(ui, cx) {
+                s.mobile_lg_nav_labels.unwrap_or(true)
+            } else {
+                s.mobile_nav_labels
+            },
+        ),
         (ids!(pref_ios_live_activity), s.ios_live_activity),
         (ids!(pref_follow), s.mobile_follow_lyrics),
         (ids!(pref_stats), s.modules.listening_stats),
@@ -1276,6 +1301,12 @@ pub(crate) fn sync(
             state.metrics.enabled,
             state.perf_summary.as_deref(),
         );
+        set_switch_visual(
+            ui,
+            cx,
+            ids!(pref_nav_labels),
+            state.effective_nav_labels(Some(&st.settings)),
+        );
     } else {
         if state.route == NavRoute::Settings && state.provider_mode.is_youtube_only() {
             ui.label(cx, ids!(account_kicker))
@@ -1294,6 +1325,7 @@ pub(crate) fn sync(
                 .set_text(cx, "Войти в YT");
         }
         let mut defaults = AppSettings::default();
+        defaults.mobile_interface = state.interface;
         defaults.set_provider_mode(state.provider_mode);
         sync_preferences(
             ui,
@@ -1301,6 +1333,12 @@ pub(crate) fn sync(
             &defaults,
             state.metrics.enabled,
             state.perf_summary.as_deref(),
+        );
+        set_switch_visual(
+            ui,
+            cx,
+            ids!(pref_nav_labels),
+            state.effective_nav_labels(Some(&defaults)),
         );
     }
 }
@@ -1316,12 +1354,59 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(settings_version))
         .set_text_color(cx, palette.text_muted);
 
-    tint_with_border(
+    crate::widgets::primitives::tint_card_surface(
         cx,
         ui.widget(cx, ids!(account_card)),
+        palette,
         palette.bg_card,
         Vec4f::default(),
+        0.0,
+        12.0,
     );
+    for card_id in [
+        ids!(settings_card_services) as &[LiveId],
+        ids!(settings_card_connect),
+        ids!(settings_card_sync),
+        ids!(settings_card_audio),
+        ids!(settings_card_uncensor),
+        ids!(settings_card_yt),
+        ids!(settings_card_theme),
+        ids!(settings_card_storage),
+        ids!(settings_card_winter),
+    ] {
+        let mut card = ui.widget(cx, card_id);
+        if palette.is_liquid_glass {
+            let border = srgba(0xffffff, 0.10);
+            script_apply_eval!(cx, card, {
+                draw_bg +: {
+                    color: #(palette.bg_card)
+                    border_radius: 12.0
+                    border_size: 1.0
+                    border_color: #(border)
+                }
+            });
+            if let Some(mut v) = card.as_view().borrow_mut() {
+                v.layout.padding = Inset {
+                    top: 2.0,
+                    right: 14.0,
+                    bottom: 2.0,
+                    left: 14.0,
+                };
+            }
+        } else {
+            script_apply_eval!(cx, card, {
+                draw_bg +: {
+                    color: #(Vec4f::default())
+                    border_radius: 0.0
+                    border_size: 0.0
+                    border_color: #(Vec4f::default())
+                }
+            });
+            if let Some(mut v) = card.as_view().borrow_mut() {
+                v.layout.padding = Inset::default();
+            }
+        }
+    }
     tint_with_border(
         cx,
         ui.widget(cx, ids!(account_avatar_wrap)),
@@ -1710,7 +1795,13 @@ pub(crate) fn handle_actions(
         }];
     }
     if tap!(pref_nav_labels) {
-        core.mutate_settings(|s| s.mobile_nav_labels = !s.mobile_nav_labels);
+        if state.interface == crate::state::MobileInterface::LiquidGlass {
+            state.mobile_lg_nav_labels = !state.mobile_lg_nav_labels;
+            let next = state.mobile_lg_nav_labels;
+            core.mutate_settings(|s| s.mobile_lg_nav_labels = Some(next));
+        } else {
+            core.mutate_settings(|s| s.mobile_nav_labels = !s.mobile_nav_labels);
+        }
         return vec![UiAction::SyncUi];
     }
     if tap!(pref_quality) {
@@ -1902,8 +1993,12 @@ pub(crate) fn handle_actions(
         }];
     }
     if tap!(pref_offline) {
+        state.moving_playlist = None;
+        state.folder = None;
         state.opened_playlist = None;
         state.opened_artist = None;
+        state.artist_show_all_releases = false;
+        state.artist_albums_loading = false;
         state.return_route = Some(NavRoute::Settings);
         state.lib_sub = LibrarySubTab::Offline;
         return vec![UiAction::Navigate(NavRoute::Library)];

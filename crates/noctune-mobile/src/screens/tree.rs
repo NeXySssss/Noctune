@@ -56,7 +56,7 @@ script_mod! {
         scroll_bars.scroll_bar_y.bounce_at_start: false
         scroll_bars.scroll_bar_y.bounce_at_end: false
         visible: false width: Fill height: Fill flow: Down
-        View{
+        tree_scroll_body := View{
             width: Fill height: Fit flow: Down align: Align{x: 0.5}
             padding: Inset{top: 8 bottom: 24}
             View{
@@ -255,6 +255,15 @@ pub(crate) fn sync(
             .view(cx, ids!(active))
             .set_visible(cx, active);
     }
+}
+
+pub(crate) fn apply_palette(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    palette: &crate::theme::ThemePalette,
+) {
+    ui.label(cx, ids!(tree_hint))
+        .set_text_color(cx, palette.accent_primary);
 }
 
 pub(crate) fn handle_actions(

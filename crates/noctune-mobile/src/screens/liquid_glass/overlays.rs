@@ -11,12 +11,12 @@ script_mod! {
     mod.widgets.LiquidGlassTrackActionsSheet = SolidView{
         visible: false
         width: Fill height: Fill
-        flow: Overlay
-        draw_bg.color: #x0000008c
-        align: Align{y: 1.0}
+        flow: Down
+        draw_bg.color: #x0000006b
 
         actions_scrim := View{
             width: Fill height: Fill
+            flow: Overlay
             press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть меню действий" }
         }
 
@@ -74,14 +74,14 @@ script_mod! {
                 }
                 btn_actions_back := mod.widgets.HeaderIcon{
                     width: 48 height: 48
-                    mod.widgets.IconClose{}
+                    mod.widgets.IconClose{ draw_svg.color: #xf5f3ee }
                     press_pad.a11y_name: "Закрыть"
                 }
             }
 
             actions_header_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff1a }
 
-            track_actions_scroll := ScrollYView{
+            actions_scroll := ScrollYView{
                 width: Fill height: Fill
                 scroll_bars: ScrollBars{ show_scroll_x: false show_scroll_y: false }
                 View{
@@ -146,17 +146,17 @@ script_mod! {
                     }
 
                     sleep_strip_wrap := View{
-                        visible: false
+                        visible: true
                         width: Fill height: Fit
-                        padding: Inset{top: 6 bottom: 8}
+                        padding: Inset{top: 4 bottom: 2}
                         sleep_strip := RoundedView{
-                            width: Fill height: Fit
-                            padding: 4
-                            flow: Right spacing: 4
-                            draw_bg.color: #xffffff12
-                            draw_bg.border_radius: 7.0
-                            draw_bg.border_size: 0.0
-                            draw_bg.border_color: #x00000000
+                            width: Fill height: 48
+                            padding: Inset{left: 4 right: 4}
+                            flow: Right spacing: 4 align: Align{y: 0.5}
+                            draw_bg.color: #xffffff16
+                            draw_bg.border_radius: 9.0
+                            draw_bg.border_size: 1.0
+                            draw_bg.border_color: #xffffff24
 
                             sleep_after := mod.widgets.SleepStripBtn{ label.text: "ПОСЛЕ" press_pad.a11y_name: "Пауза после трека" }
                             sleep_15 := mod.widgets.SleepStripBtn{ label.text: "15 М" press_pad.a11y_name: "Таймер сна 15 минут" }
@@ -208,22 +208,19 @@ script_mod! {
         }
     }
 
-    mod.widgets.LiquidGlassChoiceSheet = View{
+    mod.widgets.LiquidGlassChoiceSheet = SolidView{
         visible: false
         width: Fill height: Fill
         flow: Down
+        draw_bg.color: #x0000006b
 
-        choice_scrim := SolidView{
-            width: Fill height: Fill flow: Overlay
-            draw_bg.color: #x000000a6
+        choice_scrim := View{
+            width: Fill height: Fill
+            flow: Overlay
             press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть выбор" }
         }
 
-        choice_panel_scrim := SolidView{
-            width: Fill height: Fit
-            draw_bg.color: #x000000a6
-
-            choice_panel := mod.widgets.LiquidGlassSheetPane{
+        choice_panel := mod.widgets.LiquidGlassSheetPane{
             width: Fill height: 420
             solid_mode: true
             margin: Inset{
@@ -241,7 +238,7 @@ script_mod! {
 
             View{
                 width: Fill height: Fill
-                padding: Inset{top: 28}
+                padding: Inset{top: 26}
                 flow: Down spacing: 8
                 choice_title := Label{
                     width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
@@ -254,10 +251,10 @@ script_mod! {
                     width: Fill height: Fit
                     padding: Inset{left: 14 right: 14 top: 10 bottom: 12}
                     flow: Down spacing: 10
-                    draw_bg.color: #x202430
-                    draw_bg.border_radius: 8.0
-                    draw_bg.border_size: 0.0
-                    draw_bg.border_color: #x00000000
+                    draw_bg.color: #xffffff16
+                    draw_bg.border_radius: 10.0
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #xffffff24
 
                     yt_input_field := mod.widgets.TextField{
                         height: 48
@@ -294,37 +291,34 @@ script_mod! {
                     content.align: Center
                     content.label.width: Fit
                     content.label.text: "Отмена"
-                    draw_bg.color: #xffffff18
-                    draw_bg.border_size: 0.0
+                    draw_bg.color: #xffffff16
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #xffffff24
                 }
             }
 
             choice_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.25}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{ width: 36 height: 4 draw_bg.color: #xffffff45 draw_bg.border_radius: 1.0 }
                 press_pad := mod.widgets.TouchPad{ pull_player: true a11y_name: "Потяните вниз, чтобы закрыть" }
             }
         }
-        }
     }
 
-    mod.widgets.LiquidGlassConnectSheet = View{
+    mod.widgets.LiquidGlassConnectSheet = SolidView{
         visible: false
         width: Fill height: Fill
         flow: Down
+        draw_bg.color: #x0000006b
 
-        connect_scrim := SolidView{
-            width: Fill height: Fill flow: Overlay
-            draw_bg.color: #x000000a6
+        connect_scrim := View{
+            width: Fill height: Fill
+            flow: Overlay
             press_pad := mod.widgets.TouchPad{ press_feedback: false a11y_name: "Закрыть панель устройств" }
         }
 
-        connect_panel_scrim := SolidView{
-            width: Fill height: Fit
-            draw_bg.color: #x000000a6
-
-            connect_panel := mod.widgets.LiquidGlassSheetPane{
+        connect_panel := mod.widgets.LiquidGlassSheetPane{
             width: Fill height: 540
             solid_mode: true
             margin: Inset{
@@ -342,7 +336,7 @@ script_mod! {
 
             View{
                 width: Fill height: Fill
-                padding: Inset{top: 28}
+                padding: Inset{top: 26}
                 flow: Down spacing: 8
 
                 View{
@@ -351,7 +345,7 @@ script_mod! {
                     btn_connect_back := mod.widgets.HeaderIcon{
                         visible: false
                         width: 48 height: 48
-                        mod.widgets.IconBack{ width: 18 height: 18 }
+                        mod.widgets.IconBack{ width: 18 height: 18 draw_svg.color: #xf5f3ee }
                         press_pad.a11y_name: "Назад к устройствам"
                     }
                     connect_title := Label{
@@ -364,10 +358,11 @@ script_mod! {
                         width: Fit height: 26
                         padding: Inset{left: 10 right: 10}
                         align: Center
-                        draw_bg.color: #xffffff14
+                        draw_bg.color: #xffffff16
                         draw_bg.border_radius: 6.5
-                        draw_bg.border_size: 0.0
-                        connect_status_label := Label{
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffffff24
+                        label := Label{
                             width: Fit padding: 0 max_lines: 1
                             text: "Локально"
                             draw_text.color: #xc4c0ba
@@ -376,7 +371,7 @@ script_mod! {
                     }
                     btn_connect_close := mod.widgets.HeaderIcon{
                         width: 48 height: 48
-                        mod.widgets.IconClose{}
+                        mod.widgets.IconClose{ draw_svg.color: #xf5f3ee }
                         press_pad.a11y_name: "Закрыть"
                     }
                 }
@@ -391,49 +386,50 @@ script_mod! {
                         flow: Down spacing: 8
                         padding: Inset{top: 4 bottom: 8}
 
-                        connect_remote_banner := RoundedView{
-                            visible: false
-                            width: Fill height: Fit
-                            padding: Inset{left: 12 right: 8 top: 8 bottom: 8}
-                            flow: Right spacing: 8 align: Align{y: 0.5}
-                            draw_bg.color: #xffffff14
-                            draw_bg.border_radius: 8.0
-                            draw_bg.border_size: 1.0
-                            draw_bg.border_color: #xff6b2c66
-                            connect_remote_label := Label{
-                                width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
-                                text: ""
-                                draw_text.color: #xf5f3ee
-                                draw_text.text_style: theme.font_regular{font_size: 9.25}
-                            }
-                            btn_connect_listen_here := RoundedView{
-                                width: Fit height: 48
-                                padding: Inset{left: 12 right: 12}
-                                flow: Overlay align: Center cursor: MouseCursor.Hand
-                                draw_bg.color: #xf5f3ee
-                                draw_bg.border_radius: 8.0
-                                draw_bg.border_size: 0.0
-                                label := Label{
-                                    width: Fit padding: 0 max_lines: 1
-                                    text: "Здесь"
-                                    draw_text.color: #x0b0c10
-                                    draw_text.text_style: theme.font_bold{font_size: 9.25}
-                                }
-                                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Слушать здесь" }
-                            }
-                        }
-
                         connect_devices_view := View{
                             width: Fill height: Fit
                             flow: Down spacing: 8
+
+                            connect_remote_banner := RoundedView{
+                                visible: false
+                                width: Fill height: Fit
+                                padding: Inset{left: 12 right: 8 top: 8 bottom: 8}
+                                flow: Right spacing: 8 align: Align{y: 0.5}
+                                draw_bg.color: #xffffff16
+                                draw_bg.border_radius: 9.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff36
+                                connect_remote_label := Label{
+                                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                                    text: ""
+                                    draw_text.color: #xf5f3ee
+                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                }
+                                btn_connect_listen_here := RoundedView{
+                                    width: Fit height: 48
+                                    padding: Inset{left: 12 right: 12}
+                                    flow: Overlay align: Center cursor: MouseCursor.Hand
+                                    draw_bg.color: #xf5f3ee
+                                    draw_bg.border_radius: 8.0
+                                    draw_bg.border_size: 0.0
+                                    label := Label{
+                                        width: Fit padding: 0 max_lines: 1
+                                        text: "Здесь"
+                                        draw_text.color: #x0b0c10
+                                        draw_text.text_style: theme.font_bold{font_size: 9.25}
+                                    }
+                                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Слушать здесь" }
+                                }
+                            }
 
                             connect_active_card := RoundedView{
                                 width: Fill height: Fit
                                 padding: Inset{left: 14 right: 14 top: 12 bottom: 12}
                                 flow: Down spacing: 4
-                                draw_bg.color: #xffffff14
-                                draw_bg.border_radius: 9.0
-                                draw_bg.border_size: 0.0
+                                draw_bg.color: #xffffff16
+                                draw_bg.border_radius: 10.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff24
                                 connect_active_kicker := Label{
                                     width: Fill padding: 0
                                     text: "СЕЙЧАС ИГРАЕТ"
@@ -475,22 +471,22 @@ script_mod! {
                                 draw_text.text_style: theme.font_code{font_size: 8.25}
                             }
 
-                            connect_dev_0 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_1 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_2 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_3 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_4 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_5 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_6 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_7 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_8 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_9 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_10 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_11 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_12 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_13 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_14 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
-                            connect_dev_15 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_0 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_1 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_2 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_3 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_4 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_5 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_6 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_7 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_8 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_9 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_10 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_11 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_12 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_13 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_14 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
+                            connect_dev_15 := mod.widgets.SheetActionRow{ visible: false height: 52 row_shell.row_body.icon +: { icon_default := View{ visible: true width: Fit height: Fit mod.widgets.IconDevices{ width: 18 height: 18 draw_svg.color: #xf5f3ee } } icon_speaker := View{ visible: false width: Fit height: Fit mod.widgets.IconSpeaker{ width: 18 height: 18 } } } }
 
                             connect_empty_note := mod.widgets.Note{
                                 padding: Inset{top: 2 bottom: 2}
@@ -527,9 +523,10 @@ script_mod! {
                                 width: Fill height: Fit
                                 padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
                                 flow: Down spacing: 10 align: Align{x: 0.5}
-                                draw_bg.color: #xffffff12
-                                draw_bg.border_radius: 8.0
-                                draw_bg.border_size: 0.0
+                                draw_bg.color: #xffffff16
+                                draw_bg.border_radius: 10.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff24
 
                                 connect_qr_view := mod.widgets.QrCodeView{ width: 220 height: 220 }
                                 btn_connect_copy_qr := mod.widgets.MatteBtn{
@@ -545,15 +542,16 @@ script_mod! {
                                 width: Fill height: Fit
                                 padding: Inset{left: 14 right: 14 top: 14 bottom: 14}
                                 flow: Down spacing: 6 align: Align{x: 0.5}
-                                draw_bg.color: #xffffff12
-                                draw_bg.border_radius: 8.0
-                                draw_bg.border_size: 0.0
+                                draw_bg.color: #xffffff16
+                                draw_bg.border_radius: 10.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff24
 
                                 connect_spake2_code := Label{
                                     width: Fill padding: 0
                                     align: Align{x: 0.5}
                                     text: "—"
-                                    draw_text.color: #xff6b2c
+                                    draw_text.color: #xf5f3ee
                                     draw_text.text_style: theme.font_code{font_size: 18.0}
                                 }
                                 connect_spake2_timer := Label{
@@ -576,9 +574,10 @@ script_mod! {
                                 width: Fill height: Fit
                                 padding: Inset{left: 14 right: 14 top: 10 bottom: 12}
                                 flow: Down spacing: 10
-                                draw_bg.color: #xffffff12
-                                draw_bg.border_radius: 8.0
-                                draw_bg.border_size: 0.0
+                                draw_bg.color: #xffffff16
+                                draw_bg.border_radius: 10.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff24
 
                                 connect_input_field := mod.widgets.TextField{
                                     height: 48
@@ -621,12 +620,11 @@ script_mod! {
             }
 
             connect_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.25}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{ width: 36 height: 4 draw_bg.color: #xffffff45 draw_bg.border_radius: 1.0 }
                 press_pad := mod.widgets.TouchPad{ pull_player: true a11y_name: "Потяните вниз, чтобы закрыть" }
             }
-        }
         }
     }
 }

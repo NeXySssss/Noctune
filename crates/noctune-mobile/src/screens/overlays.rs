@@ -1099,8 +1099,8 @@ script_mod! {
             }
 
             choice_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.25}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{width: 36 height: 3 draw_bg.color: #xffffff36 draw_bg.border_radius: 0.75}
                 press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
             }
@@ -1421,8 +1421,8 @@ script_mod! {
             }
 
             connect_grip := View{
-                width: Fill height: 48 flow: Overlay
-                align: Align{x: 0.5 y: 0.25}
+                width: Fill height: 24 flow: Overlay
+                align: Align{x: 0.5 y: 0.5}
                 RoundedView{width: 36 height: 3 draw_bg.color: #xffffff36 draw_bg.border_radius: 0.75}
                 press_pad := mod.widgets.TouchPad{pull_player: true a11y_name: "Потяните вниз, чтобы закрыть"}
             }
@@ -1449,15 +1449,58 @@ fn update_toast_placement(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
     }
 }
 
+fn refresh_liquid_glass_sheet_capture(ui: &WidgetRef, cx: &mut Cx, pane_id: &[LiveId]) {
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        let pane = ui.noctune_glass_pane(cx, pane_id);
+        pane.clear_held_snapshot();
+        if !pane.is_solid_mode() {
+            makepad_widgets::gauss_view::arm_gauss_capture(cx);
+        }
+    }
+}
+
+pub(crate) fn compute_sheet_ime_lift(
+    ime_height_dp: f64,
+    sheet_height: f64,
+    available_height: f64,
+    has_text_input: bool,
+) -> f64 {
+    if !has_text_input || ime_height_dp <= 1.0 {
+        return 0.0;
+    }
+    let max_lift = (available_height - sheet_height - 16.0).max(0.0);
+    ime_height_dp.min(max_lift)
+}
+
+fn choice_ime_lift(ui: &WidgetRef, cx: &Cx, state: &MobileState, sheet_height: f64) -> f64 {
+    let available = available_overlay_height(ui, cx, state);
+    compute_sheet_ime_lift(
+        state.ime_height_dp,
+        sheet_height,
+        available,
+        state.yt_input_modal.is_some(),
+    )
+}
+
+fn connect_ime_lift(ui: &WidgetRef, cx: &Cx, state: &MobileState, sheet_height: f64) -> f64 {
+    let available = available_overlay_height(ui, cx, state);
+    let has_input = matches!(
+        state.connect.sheet_mode,
+        ConnectSheetMode::JoinInput
+            | ConnectSheetMode::EditDeviceName
+            | ConnectSheetMode::EditPrivateUrl
+    );
+    compute_sheet_ime_lift(state.ime_height_dp, sheet_height, available, has_input)
+}
+
 pub(crate) fn show_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, msg: &str) {
     state.toast_ticks = 16;
     state.toast_message = Some(msg.to_owned());
     update_toast_placement(ui, cx, state);
     ui.label(cx, ids!(toast_label)).set_text(cx, msg);
     if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(toast_bar))
-            .clear_held_snapshot();
+        refresh_liquid_glass_sheet_capture(ui, cx, ids!(toast_bar));
         ui.view(cx, ids!(toast_layer)).set_visible(cx, true);
     }
     crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), true);
@@ -1669,13 +1712,7 @@ pub(crate) fn show_auth_overlay(
         let has_track = runtime::get_core()
             .map(|c| c.state.read().current_track.is_some())
             .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-        crate::screens::apply_liquid_glass_deck_visibility(
-            ui,
-            cx,
-            state.route,
-            has_track,
-            state.now_playing_open || state.auth_visible,
-        );
+        crate::screens::sync_liquid_glass_chrome(ui, cx, state, has_track);
     }
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
@@ -2008,11 +2045,7 @@ pub(crate) fn open_track_actions(
     apply_track_actions_view_data(ui, cx, state, &data);
 
     state.pending_track = Some((track, slot));
-    if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(track_actions_panel))
-            .clear_held_snapshot();
-    }
+    refresh_liquid_glass_sheet_capture(ui, cx, ids!(track_actions_panel));
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
@@ -2060,7 +2093,7 @@ pub(crate) fn compute_track_actions_height(
             + usize::from(removable);
         8.0 + 12.0 + 64.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
     };
-    let max_h = (available - 24.0).max(200.0);
+    let max_h = (available - 24.0).max(160.0).min(available.max(160.0));
     wanted.min(max_h)
 }
 
@@ -2075,6 +2108,8 @@ fn apply_track_actions_geometry(
 ) {
     let available = available_overlay_height(ui, cx, state);
     let panel = ui.widget(cx, ids!(track_actions_panel));
+    let mut walk = panel.walk(cx);
+    let avail_for_panel = (available - walk.margin.bottom.max(0.0)).max(160.0);
     let bottom_pad = crate::screens::panel_bottom_padding(ui, cx, ids!(track_actions_panel))
         .unwrap_or(10.0);
     let is_classic = crate::screens::is_classic(ui, cx);
@@ -2085,9 +2120,8 @@ fn apply_track_actions_geometry(
         show_uncensor,
         show_yt_versions,
         bottom_pad,
-        available,
+        avail_for_panel,
     );
-    let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
     crate::screens::set_panel_walk(ui, cx, ids!(track_actions_panel), walk);
 }
@@ -2100,17 +2134,17 @@ pub(crate) fn close_track_actions(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobil
     ui.redraw(cx);
 }
 
-fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
+fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32, ime_lift: f64) {
     let panel = ui.widget(cx, ids!(choice_panel));
     let mut walk = panel.walk(cx);
     walk.margin.top = offset;
-    walk.margin.bottom = -offset;
+    walk.margin.bottom = ime_lift - offset;
     crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
     if crate::screens::is_liquid_glass(ui, cx) {
-        let scrim_col = vec4f(0.0, 0.0, 0.0, scrim_alpha);
-        tint(cx, ui.widget(cx, ids!(choice_scrim)), scrim_col);
-        tint(cx, ui.widget(cx, ids!(choice_panel_scrim)), scrim_col);
+        let lg_alpha = (scrim_alpha * (0.42 / SHEET_SCRIM_MAX_ALPHA)).clamp(0.0, 0.42);
+        let scrim_col = vec4f(0.0, 0.0, 0.0, lg_alpha);
+        tint(cx, ui.widget(cx, ids!(choice_sheet)), scrim_col);
     } else {
         tint(
             cx,
@@ -2183,7 +2217,8 @@ fn apply_open_choice_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, 
         Some(motion) => (motion.offset(), motion.scrim_alpha()),
         None => (0.0, SHEET_SCRIM_MAX_ALPHA),
     };
-    place_sheet(ui, cx, offset, scrim_alpha);
+    let lift = choice_ime_lift(ui, cx, state, height);
+    place_sheet(ui, cx, offset, scrim_alpha, lift);
 }
 
 pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
@@ -2200,11 +2235,7 @@ pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobile
         motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
     }
     ui.label(cx, ids!(choice_hint)).set_visible(cx, has_hint);
-    if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(choice_panel))
-            .clear_held_snapshot();
-    }
+    refresh_liquid_glass_sheet_capture(ui, cx, ids!(choice_panel));
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
     apply_open_choice_geometry(ui, cx, state, height);
 }
@@ -2245,11 +2276,7 @@ pub(crate) fn open_choices(
     walk.height = Size::Fixed(height);
     crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
-    if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(choice_panel))
-            .clear_held_snapshot();
-    }
+    refresh_liquid_glass_sheet_capture(ui, cx, ids!(choice_panel));
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
     let list = ui.portal_list(cx, ids!(choice_list.list));
     list.stop_scrolling();
@@ -2257,7 +2284,8 @@ pub(crate) fn open_choices(
 
     let reduce_motion = render_snapshot().read().reduce_motion;
     let motion = SheetMotion::open(height, reduce_motion);
-    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+    let lift = choice_ime_lift(ui, cx, state, height);
+    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
     if motion.is_finished() {
         state.sheet_motion = None;
         driver.frame = None;
@@ -2337,16 +2365,13 @@ pub(crate) fn open_yt_input_sheet(
     let height = choice_sheet_height(ui, cx, state, 0, hint);
     state.choice_height = height;
     apply_open_choice_geometry(ui, cx, state, height);
-    if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(choice_panel))
-            .clear_held_snapshot();
-    }
+    refresh_liquid_glass_sheet_capture(ui, cx, ids!(choice_panel));
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
 
     let reduce_motion = render_snapshot().read().reduce_motion;
     let motion = SheetMotion::open(height, reduce_motion);
-    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+    let lift = choice_ime_lift(ui, cx, state, height);
+    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
     if motion.is_finished() {
         state.sheet_motion = None;
         driver.frame = None;
@@ -2444,7 +2469,7 @@ pub(crate) fn close_choices(
     state.yt_input_modal = None;
     ui.view(cx, ids!(yt_input_box)).set_visible(cx, false);
     ui.widget(cx, ids!(choice_list)).set_visible(cx, true);
-    place_sheet(ui, cx, 0.0, 0.0);
+    place_sheet(ui, cx, 0.0, 0.0, 0.0);
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, false);
     render_snapshot().write().choice_entries = Arc::new(Vec::new());
     crate::screens::sync_route_stage_config(ui, cx, state);
@@ -2466,7 +2491,8 @@ pub(crate) fn dismiss_sheet(
     if motion.is_finished() {
         close_choices(ui, cx, state, driver);
     } else {
-        place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+        let lift = choice_ime_lift(ui, cx, state, state.choice_height);
+        place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
         state.sheet_motion = Some(motion);
         driver.frame = Some(cx.new_next_frame());
     }
@@ -2486,14 +2512,15 @@ pub(crate) fn on_next_frame(
             let offset = motion.offset();
             let scrim = motion.scrim_alpha();
             let closing = motion.closing;
+            let lift = choice_ime_lift(ui, cx, state, state.choice_height);
             if still_running {
-                place_sheet(ui, cx, offset, scrim);
+                place_sheet(ui, cx, offset, scrim, lift);
                 driver.frame = Some(cx.new_next_frame());
             } else if closing {
                 close_choices(ui, cx, state, driver);
             } else {
                 state.sheet_motion = None;
-                place_sheet(ui, cx, 0.0, scrim);
+                place_sheet(ui, cx, 0.0, scrim, lift);
             }
         }
     }
@@ -2504,30 +2531,37 @@ pub(crate) fn on_next_frame(
             let offset = motion.offset();
             let scrim = motion.scrim_alpha();
             let closing = motion.closing;
+            let lift = connect_ime_lift(ui, cx, state, state.connect.sheet_height);
             if still_running {
-                place_connect_sheet(ui, cx, offset, scrim);
+                place_connect_sheet(ui, cx, offset, scrim, lift);
                 driver.connect_frame = Some(cx.new_next_frame());
             } else if closing {
                 close_connect_sheet(ui, cx, state, driver);
             } else {
                 state.connect.sheet_motion = None;
-                place_connect_sheet(ui, cx, 0.0, scrim);
+                place_connect_sheet(ui, cx, 0.0, scrim, lift);
             }
         }
     }
 }
 
-fn place_connect_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
+fn place_connect_sheet(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    offset: f64,
+    scrim_alpha: f32,
+    ime_lift: f64,
+) {
     let panel = ui.widget(cx, ids!(connect_panel));
     let mut walk = panel.walk(cx);
     walk.margin.top = offset;
-    walk.margin.bottom = -offset;
+    walk.margin.bottom = ime_lift - offset;
     crate::screens::set_panel_walk(ui, cx, ids!(connect_panel), walk);
 
     if crate::screens::is_liquid_glass(ui, cx) {
-        let scrim_col = vec4f(0.0, 0.0, 0.0, scrim_alpha);
-        tint(cx, ui.widget(cx, ids!(connect_scrim)), scrim_col);
-        tint(cx, ui.widget(cx, ids!(connect_panel_scrim)), scrim_col);
+        let lg_alpha = (scrim_alpha * (0.42 / SHEET_SCRIM_MAX_ALPHA)).clamp(0.0, 0.42);
+        let scrim_col = vec4f(0.0, 0.0, 0.0, lg_alpha);
+        tint(cx, ui.widget(cx, ids!(connect_sheet)), scrim_col);
     } else {
         tint(
             cx,
@@ -2567,7 +2601,8 @@ fn apply_open_connect_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState,
         Some(motion) => (motion.offset(), motion.scrim_alpha()),
         None => (0.0, SHEET_SCRIM_MAX_ALPHA),
     };
-    place_connect_sheet(ui, cx, offset, scrim_alpha);
+    let lift = connect_ime_lift(ui, cx, state, height);
+    place_connect_sheet(ui, cx, offset, scrim_alpha, lift);
 }
 
 pub(crate) fn set_connect_input_text(ui: &WidgetRef, cx: &mut Cx, text: &str) {
@@ -2620,16 +2655,13 @@ pub(crate) fn open_connect_sheet(
     sync_connect_sheet(ui, cx, state, core);
 
     if !already_open {
-        if crate::screens::is_liquid_glass(ui, cx) {
-            use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-            ui.noctune_glass_pane(cx, ids!(connect_panel))
-                .clear_held_snapshot();
-        }
+        refresh_liquid_glass_sheet_capture(ui, cx, ids!(connect_panel));
         cx.set_key_focus(Area::Empty);
         cx.hide_text_ime();
         let reduce_motion = render_snapshot().read().reduce_motion;
         let motion = SheetMotion::open(height, reduce_motion);
-        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+        let lift = connect_ime_lift(ui, cx, state, height);
+        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
         if motion.is_finished() {
             state.connect.sheet_motion = None;
             driver.connect_frame = None;
@@ -2653,11 +2685,7 @@ pub(crate) fn resync_open_connect(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobil
         motion.height = height.max(0.0);
         motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
     }
-    if crate::screens::is_liquid_glass(ui, cx) {
-        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
-        ui.noctune_glass_pane(cx, ids!(connect_panel))
-            .clear_held_snapshot();
-    }
+    refresh_liquid_glass_sheet_capture(ui, cx, ids!(connect_panel));
     ui.view(cx, ids!(connect_sheet)).set_visible(cx, true);
     apply_open_connect_geometry(ui, cx, state, height);
 }
@@ -2673,7 +2701,7 @@ pub(crate) fn close_connect_sheet(
     state.connect.sheet_open = false;
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
-    place_connect_sheet(ui, cx, 0.0, 0.0);
+    place_connect_sheet(ui, cx, 0.0, 0.0, 0.0);
     ui.view(cx, ids!(connect_sheet)).set_visible(cx, false);
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
@@ -2699,7 +2727,8 @@ pub(crate) fn dismiss_connect_sheet(
     if motion.is_finished() {
         close_connect_sheet(ui, cx, state, driver);
     } else {
-        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+        let lift = connect_ime_lift(ui, cx, state, state.connect.sheet_height);
+        place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
         state.connect.sheet_motion = Some(motion);
         driver.connect_frame = Some(cx.new_next_frame());
     }
@@ -2721,7 +2750,7 @@ fn sync_connect_sheet(
 
     let is_devices = c.sheet_mode == ConnectSheetMode::Devices;
     ui.view(cx, ids!(btn_connect_back))
-        .set_visible(cx, !is_devices);
+        .set_visible(cx, c.connect_can_step_back());
     ui.view(cx, ids!(connect_devices_view))
         .set_visible(cx, is_devices);
     ui.view(cx, ids!(connect_pair_view))
@@ -2979,7 +3008,8 @@ pub(crate) fn handle_connect_actions(
                 .take()
                 .unwrap_or_else(|| SheetMotion::open(state.connect.sheet_height, reduce_motion));
             motion.set_drag_offset(f64::from(dy));
-            place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+            let lift = connect_ime_lift(ui, cx, state, state.connect.sheet_height);
+            place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
             state.connect.sheet_motion = Some(motion);
             return Vec::new();
         }
@@ -2993,7 +3023,8 @@ pub(crate) fn handle_connect_actions(
             if motion.is_finished() && motion.closing {
                 close_connect_sheet(ui, cx, state, driver);
             } else {
-                place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+                let lift = connect_ime_lift(ui, cx, state, state.connect.sheet_height);
+                place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
                 if !motion.is_finished() {
                     state.connect.sheet_motion = Some(motion);
                     driver.connect_frame = Some(cx.new_next_frame());
@@ -3011,10 +3042,12 @@ pub(crate) fn handle_connect_actions(
         return Vec::new();
     }
 
-    if state.connect.sheet_mode != ConnectSheetMode::Devices
-        && tapped(ui.widget(cx, ids!(btn_connect_back)), actions, cx)
-    {
-        return vec![UiAction::OpenConnectSheet(ConnectSheetMode::Devices)];
+    if tapped(ui.widget(cx, ids!(btn_connect_back)), actions, cx) {
+        if state.connect.connect_can_step_back() {
+            return vec![UiAction::OpenConnectSheet(state.connect.root_mode)];
+        }
+        dismiss_connect_sheet(ui, cx, state, driver);
+        return Vec::new();
     }
 
     if state.connect.sheet_mode == ConnectSheetMode::Devices {
@@ -3119,7 +3152,8 @@ pub(crate) fn handle_choice_actions(
                 .take()
                 .unwrap_or_else(|| SheetMotion::open(state.choice_height, reduce_motion));
             motion.set_drag_offset(f64::from(dy));
-            place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+            let lift = choice_ime_lift(ui, cx, state, state.choice_height);
+            place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
             state.sheet_motion = Some(motion);
             return Vec::new();
         }
@@ -3132,7 +3166,8 @@ pub(crate) fn handle_choice_actions(
             if motion.is_finished() && motion.closing {
                 close_choices(ui, cx, state, driver);
             } else {
-                place_sheet(ui, cx, motion.offset(), motion.scrim_alpha());
+                let lift = choice_ime_lift(ui, cx, state, state.choice_height);
+                place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
                 if !motion.is_finished() {
                     state.sheet_motion = Some(motion);
                     driver.frame = Some(cx.new_next_frame());
@@ -3244,9 +3279,34 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         return;
     }
     let is_lg = crate::screens::is_liquid_glass(ui, cx);
+    let glass = palette.glass_palette();
+    let inner_bg = if is_lg {
+        glass.glass_inner_card_bg
+    } else {
+        palette.bg_hover
+    };
+    let inner_border = if is_lg {
+        glass.glass_inner_card_border
+    } else {
+        Vec4f::default()
+    };
+    let sec_bg = if is_lg {
+        glass.glass_inner_card_bg
+    } else {
+        palette.bg_card
+    };
+    let sec_border = if is_lg {
+        glass.glass_inner_card_border
+    } else {
+        palette.hairline_hi
+    };
+    let remote_border = if is_lg {
+        crate::theme::srgba(palette.accent_hex, 0.48)
+    } else {
+        palette.accent_primary
+    };
     if is_lg {
         use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
-        let glass = palette.glass_palette();
         ui.noctune_glass_pane(cx, ids!(toast_bar))
             .apply_glass_palette(cx, &glass, GlassMaterialRole::Sheet);
         ui.noctune_glass_pane(cx, ids!(choice_panel))
@@ -3289,14 +3349,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint_with_border(
         cx,
         ui.widget(cx, ids!(choice_cancel)),
-        palette.bg_hover,
-        Vec4f::default(),
+        inner_bg,
+        inner_border,
     );
     ui.label(cx, ids!(choice_cancel.label))
         .set_text_color(cx, palette.ivory);
 
     let scrim_bg = if is_lg {
-        vec4f(0.0, 0.0, 0.0, 140.0 / 255.0)
+        vec4f(0.0, 0.0, 0.0, 0.42)
     } else {
         let mut bg = palette.bg_outer;
         bg.w = 0.85;
@@ -3331,8 +3391,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint_with_border(
         cx,
         ui.widget(cx, ids!(sleep_strip)),
-        palette.bg_hover,
-        Vec4f::default(),
+        inner_bg,
+        inner_border,
     );
     ui.label(cx, ids!(btn_remove_entry.label))
         .set_text_color(cx, palette.danger_fg);
@@ -3342,15 +3402,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint_with_border(
         cx,
         ui.widget(cx, ids!(connect_status_pill)),
-        palette.bg_hover,
-        Vec4f::default(),
+        inner_bg,
+        inner_border,
     );
     tint(cx, ui.widget(cx, ids!(connect_header_div)), palette.hairline_hi);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(connect_remote_banner)),
-        palette.bg_hover,
-        palette.accent_primary,
+        inner_bg,
+        remote_border,
     );
     ui.label(cx, ids!(connect_remote_label))
         .set_text_color(cx, palette.ivory);
@@ -3365,8 +3425,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint_with_border(
         cx,
         ui.widget(cx, ids!(connect_active_card)),
-        palette.bg_hover,
-        Vec4f::default(),
+        inner_bg,
+        inner_border,
     );
     ui.label(cx, ids!(connect_active_kicker))
         .set_text_color(cx, palette.text_muted);
@@ -3393,7 +3453,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(connect_input_box),
         ids!(yt_input_box),
     ] {
-        tint_with_border(cx, ui.widget(cx, box_id), palette.bg_hover, Vec4f::default());
+        tint_with_border(cx, ui.widget(cx, box_id), inner_bg, inner_border);
     }
     ui.label(cx, ids!(connect_spake2_code))
         .set_text_color(cx, palette.accent_primary);
@@ -3439,12 +3499,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_yt_modal_paste),
         ids!(btn_yt_modal_clear),
     ] {
-        tint_with_border(
-            cx,
-            ui.widget(cx, sec_id),
-            palette.bg_card,
-            palette.hairline_hi,
-        );
+        tint_with_border(cx, ui.widget(cx, sec_id), sec_bg, sec_border);
         ui.label(cx, &[sec_id[0], id!(label)])
             .set_text_color(cx, palette.ivory);
     }
@@ -3592,6 +3647,76 @@ pub(crate) fn handle_actions(
 ) -> Vec<UiAction> {
     let mut out = Vec::new();
 
+    if state.auth_visible {
+        if (state.auth_dismissible || state.local_access)
+            && tapped(ui.widget(cx, ids!(btn_auth_close)), actions, cx)
+        {
+            out.push(UiAction::CancelAuth(String::new()));
+            out.push(UiAction::ShowAuthOverlay {
+                visible: false,
+                dismissible: false,
+            });
+            return out;
+        }
+        if state.auth_pick_style {
+            if tapped(ui.widget(cx, ids!(btn_pick_monolith)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::Monolith));
+                return out;
+            }
+            if tapped(ui.widget(cx, ids!(btn_pick_liquid_glass)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::LiquidGlass));
+                return out;
+            }
+            if tapped(ui.widget(cx, ids!(btn_pick_classic)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::Classic));
+                return out;
+            }
+            for (dot_id, accent_id, _) in WELCOME_ACCENTS {
+                if tapped(ui.widget(cx, dot_id), actions, cx) {
+                    out.push(UiAction::PickAuthAccent(accent_id));
+                    return out;
+                }
+            }
+            if tapped(ui.widget(cx, ids!(btn_welcome_continue)), actions, cx) {
+                out.push(UiAction::CompleteOnboarding);
+                return out;
+            }
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_auth_style)), actions, cx) {
+            out.push(UiAction::OpenStylePicker);
+            return out;
+        }
+        if state.auth_code.is_some()
+            && (tapped(ui.widget(cx, ids!(btn_copy_code)), actions, cx)
+                || tapped(ui.widget(cx, ids!(auth_code_tap)), actions, cx))
+        {
+            out.push(UiAction::CopyAuthCode);
+            return out;
+        }
+        if state.local_access && tapped(ui.widget(cx, ids!(btn_local)), actions, cx) {
+            out.push(UiAction::EnterLocalAccess);
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_open_oauth)), actions, cx) {
+            if let Some(url) = state.confirm_url.clone() {
+                out.push(UiAction::OpenOAuthUrl(url));
+            }
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_login)), actions, cx) {
+            out.push(UiAction::StartAuth);
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_auth_yt_only)), actions, cx) {
+            out.push(UiAction::SetProviderMode(
+                noctune_cache::MusicProviderMode::YoutubeOnly,
+            ));
+            return out;
+        }
+        return out;
+    }
+
     if state.pending_track.is_some() {
         for (id, mins_opt) in SLEEP_STRIP_BTNS {
             if tapped(ui.widget(cx, id), actions, cx) {
@@ -3725,75 +3850,6 @@ pub(crate) fn handle_actions(
             out.push(UiAction::SyncUi);
         }
         return out;
-    }
-
-    if state.auth_visible {
-        if (state.auth_dismissible || state.local_access)
-            && tapped(ui.widget(cx, ids!(btn_auth_close)), actions, cx)
-        {
-            out.push(UiAction::CancelAuth(String::new()));
-            out.push(UiAction::ShowAuthOverlay {
-                visible: false,
-                dismissible: false,
-            });
-            return out;
-        }
-        if state.auth_pick_style {
-            if tapped(ui.widget(cx, ids!(btn_pick_monolith)), actions, cx) {
-                out.push(UiAction::PickAuthInterface(MobileInterface::Monolith));
-                return out;
-            }
-            if tapped(ui.widget(cx, ids!(btn_pick_liquid_glass)), actions, cx) {
-                out.push(UiAction::PickAuthInterface(MobileInterface::LiquidGlass));
-                return out;
-            }
-            if tapped(ui.widget(cx, ids!(btn_pick_classic)), actions, cx) {
-                out.push(UiAction::PickAuthInterface(MobileInterface::Classic));
-                return out;
-            }
-            for (dot_id, accent_id, _) in WELCOME_ACCENTS {
-                if tapped(ui.widget(cx, dot_id), actions, cx) {
-                    out.push(UiAction::PickAuthAccent(accent_id));
-                    return out;
-                }
-            }
-            if tapped(ui.widget(cx, ids!(btn_welcome_continue)), actions, cx) {
-                out.push(UiAction::CompleteOnboarding);
-                return out;
-            }
-            return out;
-        }
-        if tapped(ui.widget(cx, ids!(btn_auth_style)), actions, cx) {
-            out.push(UiAction::OpenStylePicker);
-            return out;
-        }
-        if state.auth_code.is_some()
-            && (tapped(ui.widget(cx, ids!(btn_copy_code)), actions, cx)
-                || tapped(ui.widget(cx, ids!(auth_code_tap)), actions, cx))
-        {
-            out.push(UiAction::CopyAuthCode);
-            return out;
-        }
-        if state.local_access && tapped(ui.widget(cx, ids!(btn_local)), actions, cx) {
-            out.push(UiAction::EnterLocalAccess);
-            return out;
-        }
-        if tapped(ui.widget(cx, ids!(btn_open_oauth)), actions, cx) {
-            if let Some(url) = state.confirm_url.clone() {
-                out.push(UiAction::OpenOAuthUrl(url));
-            }
-            return out;
-        }
-        if tapped(ui.widget(cx, ids!(btn_login)), actions, cx) {
-            out.push(UiAction::StartAuth);
-            return out;
-        }
-        if tapped(ui.widget(cx, ids!(btn_auth_yt_only)), actions, cx) {
-            out.push(UiAction::SetProviderMode(
-                noctune_cache::MusicProviderMode::YoutubeOnly,
-            ));
-            return out;
-        }
     }
 
     out

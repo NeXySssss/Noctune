@@ -7,6 +7,13 @@ use crate::runtime;
 use crate::state::render_snapshot;
 use crate::theme::{srgba, ThemePalette};
 use crate::widgets::touch_pad::tapped;
+use makepad_widgets::makepad_draw::svg::{
+    parse_path_data, LineCap, LineJoin, SvgDocument, SvgNode, SvgPaint, SvgPath, SvgStyle,
+    Transform2d, ViewBox,
+};
+use makepad_widgets::makepad_draw::vector::VectorPath;
+use makepad_widgets::makepad_draw::DrawSvg;
+use makepad_widgets::vector::VectorPathShape;
 use makepad_widgets::*;
 use noctune_audio::DjTransitionStyle;
 
@@ -21,6 +28,127 @@ pub fn tint_with_border(cx: &mut Cx, mut widget: WidgetRef, color: Vec4f, border
             border_color: #(border_color)
         }
     });
+}
+
+/// Apply a crisp hairline-bordered rounded card surface in `LiquidGlass` (`palette.is_liquid_glass`),
+/// while keeping `Monolith`'s flat borderless style untouched when `!palette.is_liquid_glass`.
+pub fn tint_card_surface(
+    cx: &mut Cx,
+    mut widget: WidgetRef,
+    palette: &ThemePalette,
+    mono_bg: Vec4f,
+    mono_border: Vec4f,
+    mono_border_size: f32,
+    lg_radius: f32,
+) {
+    if palette.is_liquid_glass {
+        let border = srgba(0xffffff, 0.10);
+        script_apply_eval!(cx, widget, {
+            draw_bg +: {
+                color: #(palette.bg_card)
+                border_size: 1.0
+                border_color: #(border)
+                border_radius: #(lg_radius)
+            }
+        });
+    } else {
+        script_apply_eval!(cx, widget, {
+            draw_bg +: {
+                color: #(mono_bg)
+                border_size: #(mono_border_size)
+                border_color: #(mono_border)
+            }
+        });
+    }
+}
+
+/// Apply `SegBtn` / `SegChip` palette: Monolith keeps flat underlined hairlines; `LiquidGlass`
+/// elevates the active tab into an accent-tinted rounded capsule pill.
+pub fn apply_seg_palette(cx: &mut Cx, seg: WidgetRef, palette: &ThemePalette) {
+    if palette.is_liquid_glass {
+        let glass = palette.glass_palette();
+        let active_border = srgba(palette.accent_hex, 0.45);
+        let mut idle = seg.widget(cx, ids!(idle));
+        script_apply_eval!(cx, idle, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        seg.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_secondary);
+        tint(cx, seg.widget(cx, ids!(idle.base_wrap.base_line)), Vec4f::default());
+
+        let mut active = seg.widget(cx, ids!(active));
+        if let Some(mut v) = active.as_view().borrow_mut() {
+            v.walk.height = Size::Fixed(34.0);
+            v.walk.margin.top = 0.0;
+            v.walk.margin.bottom = 0.0;
+        }
+        script_apply_eval!(cx, active, {
+            draw_bg +: {
+                color: #(glass.liquid_glass_capsule_active_bg)
+                border_radius: 10.0
+                border_size: 1.0
+                border_color: #(active_border)
+            }
+        });
+        seg.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(cx, seg.widget(cx, ids!(active.base_wrap.base_line)), Vec4f::default());
+        seg.view(cx, ids!(active.indicator_wrap))
+            .set_visible(cx, false);
+    } else {
+        let mut idle = seg.widget(cx, ids!(idle));
+        script_apply_eval!(cx, idle, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        seg.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_muted);
+        tint(cx, seg.widget(cx, ids!(idle.base_wrap.base_line)), palette.hairline);
+
+        let mut active = seg.widget(cx, ids!(active));
+        if let Some(mut v) = active.as_view().borrow_mut() {
+            v.walk.height = if matches!(v.walk.width, Size::Fit { .. }) {
+                Size::Fixed(48.0)
+            } else {
+                Size::fill()
+            };
+            v.walk.margin.top = 0.0;
+            v.walk.margin.bottom = 0.0;
+        }
+        script_apply_eval!(cx, active, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_radius: 0.0
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        seg.label(cx, ids!(active.lbl))
+            .set_text_color(cx, palette.ivory);
+        tint(cx, seg.widget(cx, ids!(active.base_wrap.base_line)), palette.hairline);
+        seg.view(cx, ids!(active.indicator_wrap))
+            .set_visible(cx, true);
+        tint(
+            cx,
+            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
+            palette.accent_primary,
+        );
+    }
+}
+
+/// Set an explicit GPU tint color on a [`TintVector`] widget (overriding `Path` fill/stroke
+/// directly through `DrawSvg::color` with zero shader recompilation).
+pub fn set_vector_tint(cx: &mut Cx, widget: WidgetRef, color: Vec4f) {
+    if let Some(mut v) = widget.borrow_mut::<TintVector>() {
+        v.set_tint(cx, color);
+    }
 }
 
 pub fn set_seg_active(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) {
@@ -271,11 +399,20 @@ script_mod! {
         height: 28
     }
 
-    // ===== DYNAMIC ACCENT VECTOR & MOTIF WIDGETS =====
+    // ===== DYNAMIC ACCENT / TINTABLE VECTOR & MOTIF WIDGETS =====
+    mod.widgets.TintVectorBase = #(TintVector::register_widget(vm))
+    mod.widgets.TintVector = set_type_default() do mod.widgets.TintVectorBase{
+        width: Fit
+        height: Fit
+        tint: vec4(-1.0, -1.0, -1.0, -1.0)
+        draw_svg +: {}
+    }
+
     mod.widgets.AccentVectorBase = #(AccentVector::register_widget(vm))
     mod.widgets.AccentVector = set_type_default() do mod.widgets.AccentVectorBase{
         width: Fit
         height: Fit
+        draw_svg +: {}
     }
 
     set_type_default() do #(DrawVinylRecord::script_shader(vm)){
@@ -359,25 +496,25 @@ script_mod! {
     }
 
     // ===== CRISP MINIMALIST VECTOR ICONS (ZERO EMOJI / ZERO TOFU) =====
-    mod.widgets.IconPlayDark = Vector{
+    mod.widgets.IconPlayDark = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{d: "M7.5 4.8L19.5 12L7.5 19.2Z" fill: #x08080a stroke: false}
     }
-    mod.widgets.IconPauseDark = Vector{
+    mod.widgets.IconPauseDark = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{d: "M6.5 5h4v14h-4zM13.5 5h4v14h-4z" fill: #x08080a stroke: false}
     }
-    mod.widgets.IconPlayWhite = Vector{
+    mod.widgets.IconPlayWhite = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M7.5 4.8L19.5 12L7.5 19.2Z" fill: #xf3efe8 stroke: false}
     }
-    mod.widgets.IconPauseWhite = Vector{
+    mod.widgets.IconPauseWhite = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M6.5 5h4v14h-4zM13.5 5h4v14h-4z" fill: #xf3efe8 stroke: false}
     }
     mod.widgets.IconPlay = mod.widgets.IconPlayWhite
     mod.widgets.IconPause = mod.widgets.IconPauseWhite
-    mod.widgets.IconPlayBig = Vector{
+    mod.widgets.IconPlayBig = mod.widgets.TintVector{
         width: 24 height: 24 viewbox: vec4(0 0 24 24)
         Path{d: "M7.5 4.5L19.8 12L7.5 19.5Z" fill: #xf3efe8 stroke: false}
     }
@@ -385,15 +522,15 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M4 13h3v7H4zM10.5 5h3v15h-3zM17 9h3v11h-3z" fill: #xff6b2c stroke: false}
     }
-    mod.widgets.IconNext = Vector{
+    mod.widgets.IconNext = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{d: "M5 5.5L14.5 12L5 18.5ZM16.5 5.5h2.4v13h-2.4z" fill: #xf3efe8 stroke: false}
     }
-    mod.widgets.IconPrev = Vector{
+    mod.widgets.IconPrev = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{d: "M19 5.5L9.5 12L19 18.5ZM5.1 5.5h2.4v13H5.1z" fill: #xf3efe8 stroke: false}
     }
-    mod.widgets.IconHeartOutline = Vector{
+    mod.widgets.IconHeartOutline = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{
             d: "M12 20.4l-1.45-1.32C5.4 14.36 2 11.28 2 7.5 2 4.42 4.42 2 7.5 2c1.74 0 3.41.81 4.5 2.09C13.09 2.81 14.76 2 16.5 2 19.58 2 22 4.42 22 7.5c0 3.78-3.4 6.86-8.55 11.54L12 20.4z"
@@ -422,16 +559,16 @@ script_mod! {
         Path{ d: "M4 20V13M10 20V5M16 20V9M21 20V15" fill: false stroke: #xff6b2c stroke_width: 2.3 stroke_linecap: "round" }
     }
     mod.widgets.IconStatsOn = mod.widgets.IconStats
-    mod.widgets.IconStatsOff = Vector{
+    mod.widgets.IconStatsOff = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M4 20V13M10 20V5M16 20V9M21 20V15" fill: false stroke: #x8a8680 stroke_width: 2.3 stroke_linecap: "round" }
     }
 
-    mod.widgets.IconSpark = Vector{
+    mod.widgets.IconSpark = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7Z" fill: #xf3efe8 stroke: false }
     }
-    mod.widgets.IconSparkDark = Vector{
+    mod.widgets.IconSparkDark = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{ d: "M12 2.5L14.3 9.7L21.5 12L14.3 14.3L12 21.5L9.7 14.3L2.5 12L9.7 9.7Z" fill: #x08080a stroke: false }
     }
@@ -454,7 +591,7 @@ script_mod! {
         }
     }
 
-    mod.widgets.IconMoon = Vector{
+    mod.widgets.IconMoon = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{
             d: "M20 14.8A8.5 8.5 0 0 1 9.2 4a8.5 8.5 0 1 0 10.8 10.8z"
@@ -462,14 +599,14 @@ script_mod! {
         }
     }
 
-    mod.widgets.IconHomeOff = Vector{
+    mod.widgets.IconHomeOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"
             fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconHomeOn = Vector{
+    mod.widgets.IconHomeOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"
@@ -478,7 +615,7 @@ script_mod! {
     }
     mod.widgets.IconHome = mod.widgets.IconHomeOff
 
-    mod.widgets.IconSearchOff = Vector{
+    mod.widgets.IconSearchOff = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14zM20 20l-4.2-4.2"
@@ -494,14 +631,14 @@ script_mod! {
     }
     mod.widgets.IconSearch = mod.widgets.IconSearchOn
 
-    mod.widgets.IconLibraryOff = Vector{
+    mod.widgets.IconLibraryOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h10M4 18h7M17 11v7.5a2.5 2.5 0 1 1-2-2.45V11h5v-2h-3z"
             fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconLibraryOn = Vector{
+    mod.widgets.IconLibraryOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h10M4 18h7M17 11v7.5a2.5 2.5 0 1 1-2-2.45V11h5v-2h-3z"
@@ -510,24 +647,24 @@ script_mod! {
     }
     mod.widgets.IconLibrary = mod.widgets.IconLibraryOff
 
-    mod.widgets.IconJamOn = Vector{
+    mod.widgets.IconJamOn = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{ d: "M3 10V14M7.5 6V18M12 3V21M16.5 8V16M21 10V14" fill: false stroke: #xf3efe8 stroke_width: 2.4 stroke_linecap: "round" }
     }
-    mod.widgets.IconJamOff = Vector{
+    mod.widgets.IconJamOff = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{ d: "M3 10V14M7.5 6V18M12 3V21M16.5 8V16M21 10V14" fill: false stroke: #x8a8680 stroke_width: 2.4 stroke_linecap: "round" }
     }
     mod.widgets.IconJam = mod.widgets.IconJamOff
 
-    mod.widgets.IconDjOff = Vector{
+    mod.widgets.IconDjOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z"
             fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconDjOn = Vector{
+    mod.widgets.IconDjOn = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{
             d: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z"
@@ -541,14 +678,14 @@ script_mod! {
             fill: false stroke: #xff6b2c stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconSlidersOff = Vector{
+    mod.widgets.IconSlidersOff = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4"
             fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
-    mod.widgets.IconSlidersOn = Vector{
+    mod.widgets.IconSlidersOn = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4"
@@ -557,7 +694,7 @@ script_mod! {
     }
     mod.widgets.IconSettings = mod.widgets.IconSlidersOff
 
-    mod.widgets.IconChevronRight = Vector{
+    mod.widgets.IconChevronRight = mod.widgets.TintVector{
         width: 15 height: 15 viewbox: vec4(0 0 24 24)
         Path{d: "M9 6l6 6l-6 6" fill: false stroke: #x8a8680 stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -565,11 +702,11 @@ script_mod! {
         width: 15 height: 15 viewbox: vec4(0 0 24 24)
         Path{d: "M9 6l6 6l-6 6" fill: false stroke: #xff6b2c stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconChevronDown = Vector{
+    mod.widgets.IconChevronDown = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{d: "M6 9l6 6l6-6" fill: false stroke: #x9c9891 stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconLyricsOff = Vector{
+    mod.widgets.IconLyricsOff = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{d: "M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-7l-5 3v-3a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3zM7 9h10M7 13h6" fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -579,7 +716,7 @@ script_mod! {
     }
     mod.widgets.IconLyrics = mod.widgets.IconLyricsOff
 
-    mod.widgets.IconShuffleOff = Vector{
+    mod.widgets.IconShuffleOff = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -587,13 +724,13 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill: false stroke: #xff6b2c stroke_width: 1.9 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconShuffleViolet = Vector{
+    mod.widgets.IconShuffleViolet = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5" fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
     mod.widgets.IconShuffle = mod.widgets.IconShuffleOff
 
-    mod.widgets.IconRepeatOff = Vector{
+    mod.widgets.IconRepeatOff = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M17 2l4 4l-4 4M3 11V9a4 4 0 0 1 4-4h14M7 22l-4-4l4-4M21 13v2a4 4 0 0 1-4 4H3" fill: false stroke: #x8a8680 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -603,33 +740,33 @@ script_mod! {
     }
     mod.widgets.IconRepeat = mod.widgets.IconRepeatOff
 
-    mod.widgets.IconMore = Vector{
+    mod.widgets.IconMore = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M5 12h0.1M12 12h0.1M19 12h0.1" fill: false stroke: #x8a8680 stroke_width: 2.6 stroke_linecap: "round"}
     }
     mod.widgets.IconMoreDots = mod.widgets.IconMore
-    mod.widgets.IconQueue = Vector{
+    mod.widgets.IconQueue = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M4 6h16M4 12h12M4 18h8M18 14v6M15 17h6" fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconPlayNext = Vector{
+    mod.widgets.IconPlayNext = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M4 6h13M4 12h10M4 18h8M16 14l5 3.5L16 21Z" fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconDownload = Vector{
+    mod.widgets.IconDownload = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M12 4v11M7 11l5 5l5-5M5 20h14" fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconDownloadMint = Vector{
+    mod.widgets.IconDownloadMint = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M12 4v11M7 11l5 5l5-5M5 20h14" fill: false stroke: #x38d9a9 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconBack = Vector{
+    mod.widgets.IconBack = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{d: "M20 12H4M11 5l-7 7 7 7" fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
     mod.widgets.IconArrowLeft = mod.widgets.IconBack
-    mod.widgets.IconArrowRight = Vector{
+    mod.widgets.IconArrowRight = mod.widgets.TintVector{
         width: 22 height: 22 viewbox: vec4(0 0 24 24)
         Path{d: "M4 12h16M13 5l7 7-7 7" fill: false stroke: #xf3efe8 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -637,7 +774,7 @@ script_mod! {
         width: 16 height: 16 viewbox: vec4(0 0 24 24)
         Path{d: "M12 19V5M6 11l6-6 6 6" fill: false stroke: #xff6b2c stroke_width: 2.0 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconClose = Vector{
+    mod.widgets.IconClose = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M6 6L18 18M6 18L18 6" fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round"}
     }
@@ -645,11 +782,11 @@ script_mod! {
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M5 12.5l4.5 4.5L19 7.5" fill: false stroke: #xff6b2c stroke_width: 2.2 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconPlus = Vector{
+    mod.widgets.IconPlus = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{d: "M12 5v14M5 12h14" fill: false stroke: #xf3efe8 stroke_width: 2.0 stroke_linecap: "round"}
     }
-    mod.widgets.IconTrash = Vector{
+    mod.widgets.IconTrash = mod.widgets.TintVector{
         width: 18 height: 18 viewbox: vec4(0 0 24 24)
         Path{d: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" fill: false stroke: #xf06a6a stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"}
     }
@@ -657,7 +794,7 @@ script_mod! {
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
         Path{d: "M9 17V5l11-2v12M9 17a3 3 0 1 1-3-2a3 3 0 0 1 3 2zM20 15a3 3 0 1 1-3-2a3 3 0 0 1 3 2z" fill: false stroke: #xff6b2c stroke_width: 1.6 stroke_linecap: "round" stroke_linejoin: "round"}
     }
-    mod.widgets.IconSpeaker = Vector{
+    mod.widgets.IconSpeaker = mod.widgets.TintVector{
         width: 20 height: 20 viewbox: vec4(0 0 24 24)
         Path{
             d: "M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"
@@ -1829,25 +1966,235 @@ script_mod! {
     }
 }
 
-#[derive(Script, Widget)]
-pub struct AccentVector {
-    #[deref]
-    vector: makepad_widgets::vector::Vector,
-    #[rust]
-    applied_accent: Option<Vec4f>,
+const NO_TINT_SENTINEL: Vec4f = Vec4f {
+    x: -1.0,
+    y: -1.0,
+    z: -1.0,
+    w: -1.0,
+};
+
+fn script_color_u32_to_rgba(c: u32) -> (f32, f32, f32, f32) {
+    let r = ((c >> 24) & 0xff) as f32 / 255.0;
+    let g = ((c >> 16) & 0xff) as f32 / 255.0;
+    let b = ((c >> 8) & 0xff) as f32 / 255.0;
+    let a = (c & 0xff) as f32 / 255.0;
+    (r, g, b, a)
 }
 
-impl ScriptHook for AccentVector {
+fn resolve_vector_paint(value: &ScriptValue) -> Option<SvgPaint> {
+    if value.is_nil() {
+        return None;
+    }
+    if let Some(b) = value.as_bool() {
+        return (!b).then_some(SvgPaint::None);
+    }
+    if let Some(c) = value.as_color() {
+        let (r, g, b, a) = script_color_u32_to_rgba(c);
+        return Some(SvgPaint::Color(r, g, b, a));
+    }
+    None
+}
+
+fn vector_path_to_svg_node(vm: &mut ScriptVm, shape: &VectorPathShape) -> SvgNode {
+    let mut style = SvgStyle::default();
+    if let Some(fill) = resolve_vector_paint(&shape.fill) {
+        style.fill = Some(fill);
+    }
+    if let Some(stroke) = resolve_vector_paint(&shape.stroke) {
+        style.stroke = Some(stroke);
+    }
+    style.stroke_width = shape.stroke_width.as_number().map_or(0.0, |n| n as f32);
+    style.stroke_opacity = shape.stroke_opacity.as_number().map_or(1.0, |n| n as f32);
+    style.opacity = shape.opacity.as_number().map_or(1.0, |n| n as f32);
+    style.fill_opacity = shape.fill_opacity.unwrap_or(1.0);
+    style.stroke_linecap = vm
+        .heap()
+        .string_with(shape.stroke_linecap, |_, s| match s {
+            "round" => LineCap::Round,
+            "square" => LineCap::Square,
+            _ => LineCap::Butt,
+        })
+        .unwrap_or(LineCap::Butt);
+    style.stroke_linejoin = vm
+        .heap()
+        .string_with(shape.stroke_linejoin, |_, s| match s {
+            "round" => LineJoin::Round,
+            "bevel" => LineJoin::Bevel,
+            _ => LineJoin::Miter,
+        })
+        .unwrap_or(LineJoin::Miter);
+    style.shader_id = shape.shader_id;
+
+    let mut path = VectorPath::new();
+    vm.heap().string_with(shape.d, |_, d| {
+        parse_path_data(d, &mut path);
+    });
+
+    SvgNode::Path(SvgPath {
+        id: None,
+        style,
+        transform: Transform2d::identity(),
+        path,
+        animations: Vec::new(),
+        animate_transforms: Vec::new(),
+    })
+}
+
+fn build_vector_svg_doc(
+    vm: &mut ScriptVm,
+    value: ScriptValue,
+    viewbox: Vec4f,
+    doc: &mut SvgDocument,
+    draw_svg: &mut DrawSvg,
+) {
+    if viewbox.z > 0.0 || viewbox.w > 0.0 {
+        doc.viewbox = Some(ViewBox {
+            x: viewbox.x,
+            y: viewbox.y,
+            width: viewbox.z,
+            height: viewbox.w,
+        });
+        doc.width = Some(viewbox.z);
+        doc.height = Some(viewbox.w);
+    }
+    if let Some(obj) = value.as_object() {
+        vm.vec_with(obj, |vm, vec| {
+            for kv in vec {
+                if let Some(val_obj) = kv.value.as_object()
+                    && vm.heap().object_type_id(val_obj)
+                        == Some(VectorPathShape::script_type_id_static())
+                {
+                    let shape = VectorPathShape::script_from_value(vm, kv.value);
+                    doc.root.push(vector_path_to_svg_node(vm, &shape));
+                }
+            }
+        });
+    }
+    draw_svg.set_doc_bounds(doc);
+    if let Some(ref vb) = doc.viewbox {
+        draw_svg.content_bounds = (vb.x, vb.y, vb.x + vb.width, vb.y + vb.height);
+        draw_svg.content_size = dvec2(vb.width as f64, vb.height as f64);
+    }
+}
+
+fn draw_svg_doc_in_walk(
+    cx: &mut Cx2d,
+    walk: Walk,
+    doc: &mut SvgDocument,
+    draw_svg: &mut DrawSvg,
+) -> DrawStep {
+    if doc.root.is_empty() {
+        return DrawStep::done();
+    }
+    let sw = draw_svg.content_size.x;
+    let sh = draw_svg.content_size.y;
+    if sw <= 0.0 || sh <= 0.0 {
+        return DrawStep::done();
+    }
+    let walk = cx.resolve_walk(walk, ResolveAt::BeforeBegin);
+    let walk = Walk {
+        width: match walk.width {
+            Size::Fit { .. } => Size::Fixed(sw),
+            other => other,
+        },
+        height: match walk.height {
+            Size::Fit { .. } => Size::Fixed(sh),
+            other => other,
+        },
+        ..walk
+    };
+    let rect = cx.walk_turtle(walk);
+    draw_svg.svg_doc = Some(std::mem::take(doc));
+    draw_svg.has_animations = false;
+    draw_svg.render_to_rect(cx, &rect, 0.0);
+    *doc = draw_svg.svg_doc.take().unwrap_or_default();
+    DrawStep::done()
+}
+
+/// Vector icon widget owning [`DrawSvg`] directly so tint colors (`tint: #x...`,
+/// `draw_svg.color: #x...`, `draw_svg +: { color: #x... }`, or runtime [`Self::set_tint`])
+/// write straight into the GPU `DrawSvg::color` instance attribute with zero VM evals and
+/// zero shader recompilation.
+#[derive(Script, Widget)]
+pub struct TintVector {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[live]
+    pub viewbox: Vec4f,
+    /// Optional explicit tint override (`vec4(-1,-1,-1,-1)` keeps each `Path`'s authored color
+    /// unless `draw_svg.color` itself was overridden).
+    #[live(vec4(-1.0, -1.0, -1.0, -1.0))]
+    pub tint: Vec4f,
+    #[redraw]
+    #[live]
+    pub draw_svg: DrawSvg,
+    #[rust]
+    doc: SvgDocument,
+}
+
+impl TintVector {
+    /// Override the rendered icon color directly on the GPU `DrawSvg::color` instance slot.
+    pub fn set_tint(&mut self, cx: &mut Cx, color: Vec4f) {
+        if self.tint == color && self.draw_svg.color == color {
+            return;
+        }
+        self.tint = color;
+        self.draw_svg.color = color;
+        self.draw_svg.draw_super.draw_vars.set_instance_on_area(
+            cx,
+            live_id!(color),
+            &[color.x, color.y, color.z, color.w],
+        );
+        self.draw_svg.draw_super.redraw(cx);
+    }
+
+    /// Clear any explicit tint override so the icon falls back to its authored `Path` colors.
+    pub fn clear_tint(&mut self, cx: &mut Cx) {
+        self.set_tint(cx, NO_TINT_SENTINEL);
+    }
+
+    /// Return the active GPU color slot (`x < 0.0` means authored `Path` colors are used).
+    #[must_use]
+    pub fn effective_color(&self) -> Vec4f {
+        if self.tint.x >= 0.0 {
+            self.tint
+        } else {
+            self.draw_svg.color
+        }
+    }
+}
+
+impl TintVectorRef {
+    pub fn set_tint(&self, cx: &mut Cx, color: Vec4f) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_tint(cx, color);
+        }
+    }
+
+    pub fn clear_tint(&self, cx: &mut Cx) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.clear_tint(cx);
+        }
+    }
+}
+
+impl ScriptHook for TintVector {
     fn on_before_apply(
         &mut self,
-        vm: &mut ScriptVm,
+        _vm: &mut ScriptVm,
         apply: &Apply,
-        scope: &mut Scope,
-        value: ScriptValue,
+        _scope: &mut Scope,
+        _value: ScriptValue,
     ) {
-        self.vector.on_before_apply(vm, apply, scope, value);
         if !apply.is_eval() {
-            self.applied_accent = None;
+            self.doc = SvgDocument::default();
+            self.draw_svg.cache_valid = false;
         }
     }
 
@@ -1855,27 +2202,85 @@ impl ScriptHook for AccentVector {
         &mut self,
         vm: &mut ScriptVm,
         apply: &Apply,
-        scope: &mut Scope,
+        _scope: &mut Scope,
         value: ScriptValue,
     ) {
-        self.vector.on_after_apply(vm, apply, scope, value);
+        if !apply.is_eval() {
+            build_vector_svg_doc(vm, value, self.viewbox, &mut self.doc, &mut self.draw_svg);
+        }
+        if self.tint.x >= 0.0 {
+            self.draw_svg.color = self.tint;
+        }
+    }
+}
+
+impl Widget for TintVector {
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
+
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        if self.tint.x >= 0.0 {
+            self.draw_svg.color = self.tint;
+        }
+        draw_svg_doc_in_walk(cx, walk, &mut self.doc, &mut self.draw_svg)
+    }
+}
+
+/// Vector icon widget that automatically paints in `render_snapshot().palette.accent_primary`
+/// via direct `DrawSvg::color` GPU instance coloring (zero `script_apply_eval!`, zero stuck
+/// `#ff6b2c` orange when crimson/cyan/emerald/mono accents are active).
+#[derive(Script, Widget)]
+pub struct AccentVector {
+    #[uid]
+    uid: WidgetUid,
+    #[source]
+    source: ScriptObjectRef,
+    #[walk]
+    walk: Walk,
+    #[layout]
+    layout: Layout,
+    #[live]
+    pub viewbox: Vec4f,
+    #[redraw]
+    #[live]
+    pub draw_svg: DrawSvg,
+    #[rust]
+    doc: SvgDocument,
+}
+
+impl ScriptHook for AccentVector {
+    fn on_before_apply(
+        &mut self,
+        _vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        _value: ScriptValue,
+    ) {
+        if !apply.is_eval() {
+            self.doc = SvgDocument::default();
+            self.draw_svg.cache_valid = false;
+        }
+    }
+
+    fn on_after_apply(
+        &mut self,
+        vm: &mut ScriptVm,
+        apply: &Apply,
+        _scope: &mut Scope,
+        value: ScriptValue,
+    ) {
+        if !apply.is_eval() {
+            build_vector_svg_doc(vm, value, self.viewbox, &mut self.doc, &mut self.draw_svg);
+        }
+        self.draw_svg.color = render_snapshot().read().palette.accent_primary;
     }
 }
 
 impl Widget for AccentVector {
-    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        self.vector.handle_event(cx, event, scope);
-    }
+    fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let accent = render_snapshot().read().palette.accent_primary;
-        if self.applied_accent != Some(accent) {
-            self.applied_accent = Some(accent);
-            script_apply_eval!(cx, self.vector, {
-                draw_svg +: { color: #(accent) }
-            });
-        }
-        self.vector.draw_walk(cx, scope, walk)
+    fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
+        self.draw_svg.color = render_snapshot().read().palette.accent_primary;
+        draw_svg_doc_in_walk(cx, walk, &mut self.doc, &mut self.draw_svg)
     }
 }
 
@@ -2257,5 +2662,338 @@ impl Widget for ArtCard {
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
         self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::*;
+    use crate::theme::srgb;
+
+    fn draw_widget_once(cx: &mut Cx, pass: &DrawPass, list: &mut DrawList2d, widget: &WidgetRef) {
+        let event = DrawEvent::default();
+        let mut draw = CxDraw::new(cx, &event);
+        let mut cx2d = Cx2d::new(&mut draw);
+        cx2d.begin_pass(pass, None);
+        list.begin_always(&mut cx2d);
+        cx2d.begin_root_turtle(dvec2(200.0, 200.0), Layout::flow_down());
+        let mut scope = Scope::empty();
+        let _ = widget.draw_all(&mut cx2d, &mut scope);
+        cx2d.end_pass_sized_turtle();
+        list.end(&mut cx2d);
+        cx2d.end_pass(pass);
+    }
+
+    #[test]
+    fn accent_and_tint_vectors_upload_exact_gpu_color_instance_without_shader_errors() {
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+
+        let prev_palette = render_snapshot().read().palette;
+        let crimson = ThemePalette::liquid_glass("crimson", "graphite");
+        render_snapshot().write().palette = crimson;
+
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::script_mod(vm);
+            crate::widgets::touch_pad::script_mod(vm);
+            crate::widgets::seek_bar::script_mod(vm);
+            super::script_mod(vm);
+            let _ = makepad_platform::shader_error::take();
+            let val = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: 200 height: 200 flow: Down
+                    heart := IconHeartFilled{}
+                    wave := IconWave{}
+                    search_on := IconSearch{}
+                    stats := IconStats{}
+                    spark := IconSparkAmber{}
+                    check := IconCheck{}
+                    folder := IconFolder{}
+                    shuffle := IconShuffleOn{}
+                    repeat := IconRepeatOn{}
+                    chev_amber := IconChevronRightAmber{}
+                    chev_light := IconChevronDown{ width: 20 height: 20 draw_svg.color: #xf5f3ee }
+                    dots_muted := IconMoreDots{ width: 20 height: 20 tint: #xc6c2bc }
+                    dock_home := IconHomeOff{ width: 20 height: 20 tint: #xc6c2bc }
+                    chev_default := IconChevronDown{}
+                }
+            });
+            WidgetRef::script_from_value(vm, val)
+        });
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        draw_widget_once(&mut cx, &pass, &mut list, &root);
+
+        let err = makepad_platform::shader_error::take();
+        assert!(err.is_none(), "vector shader failed to compile: {err:?}");
+
+        // 1. Every AccentVector (filled & stroked) uploads exact crimson accent into GPU instance
+        //    buffer and parses each Path exactly once (no double-apply duplication).
+        for icon_id in [
+            ids!(heart),
+            ids!(wave),
+            ids!(search_on),
+            ids!(stats),
+            ids!(spark),
+            ids!(check),
+            ids!(folder),
+            ids!(shuffle),
+            ids!(repeat),
+            ids!(chev_amber),
+        ] {
+            let icon = root.widget(&cx, icon_id);
+            let Some(inner) = icon.borrow::<AccentVector>() else {
+                panic!("{icon_id:?} did not instantiate AccentVector");
+            };
+            assert_eq!(inner.doc.root.len(), 1, "{icon_id:?} duplicated Path nodes");
+            let mut gpu_rgba = [0.0f32; 4];
+            let ok = inner
+                .draw_svg
+                .draw_super
+                .draw_vars
+                .get_instance_on_area(&cx, live_id!(color), &mut gpu_rgba);
+            assert!(ok, "{icon_id:?} missing GPU color instance on draw area");
+            assert!(
+                (gpu_rgba[0] - crimson.accent_primary.x).abs() < 0.01
+                    && (gpu_rgba[1] - crimson.accent_primary.y).abs() < 0.01
+                    && (gpu_rgba[2] - crimson.accent_primary.z).abs() < 0.01
+                    && (gpu_rgba[3] - 1.0).abs() < 0.01,
+                "{icon_id:?} GPU color stayed stuck instead of crimson: got {gpu_rgba:?}, expected {:?}",
+                crimson.accent_primary
+            );
+        }
+
+        // 2. Switching accent live to cyan updates AccentVector on the very next draw!
+        let cyan = ThemePalette::liquid_glass("cyber", "graphite");
+        render_snapshot().write().palette = cyan;
+        draw_widget_once(&mut cx, &pass, &mut list, &root);
+        {
+            let heart = root.widget(&cx, ids!(heart));
+            let Some(inner) = heart.borrow::<AccentVector>() else {
+                panic!("heart missing AccentVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                (gpu_rgba[0] - cyan.accent_primary.x).abs() < 0.01
+                    && (gpu_rgba[1] - cyan.accent_primary.y).abs() < 0.01
+                    && (gpu_rgba[2] - cyan.accent_primary.z).abs() < 0.01,
+                "heart failed to switch to cyan: got {gpu_rgba:?}, expected {:?}",
+                cyan.accent_primary
+            );
+        }
+
+        // 3. TintVector supports BOTH `draw_svg.color: #xf5f3ee` AND `tint: #xc6c2bc`,
+        //    plus untinted default sentinel (`x < 0.0`) AND runtime `set_vector_tint`.
+        let expected_light = srgb(0xf5f3ee);
+        {
+            let chev = root.widget(&cx, ids!(chev_light));
+            let Some(inner) = chev.borrow::<TintVector>() else {
+                panic!("chev_light missing TintVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                (gpu_rgba[0] - expected_light.x).abs() < 0.01
+                    && (gpu_rgba[1] - expected_light.y).abs() < 0.01
+                    && (gpu_rgba[2] - expected_light.z).abs() < 0.01,
+                "IconChevronDown draw_svg.color failed: got {gpu_rgba:?}"
+            );
+        }
+        let expected_muted = srgb(0xc6c2bc);
+        for muted_id in [ids!(dots_muted), ids!(dock_home)] {
+            let icon = root.widget(&cx, muted_id);
+            let Some(inner) = icon.borrow::<TintVector>() else {
+                panic!("{muted_id:?} missing TintVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                (gpu_rgba[0] - expected_muted.x).abs() < 0.01
+                    && (gpu_rgba[1] - expected_muted.y).abs() < 0.01
+                    && (gpu_rgba[2] - expected_muted.z).abs() < 0.01,
+                "{muted_id:?} tint failed: got {gpu_rgba:?}"
+            );
+        }
+        {
+            let def = root.widget(&cx, ids!(chev_default));
+            let Some(inner) = def.borrow::<TintVector>() else {
+                panic!("chev_default missing TintVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                gpu_rgba[0] < 0.0,
+                "untinted TintVector must keep sentinel x < 0.0 so Monolith authored colors stay intact: {gpu_rgba:?}"
+            );
+        }
+
+        // Runtime `set_vector_tint` updates the area instance immediately.
+        let emerald = srgb(0x1ed760);
+        let chev_default_ref = root.widget(&cx, ids!(chev_default));
+        set_vector_tint(&mut cx, chev_default_ref, emerald);
+        {
+            let def = root.widget(&cx, ids!(chev_default));
+            let Some(inner) = def.borrow::<TintVector>() else {
+                panic!("chev_default missing TintVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                (gpu_rgba[0] - emerald.x).abs() < 0.01
+                    && (gpu_rgba[1] - emerald.y).abs() < 0.01
+                    && (gpu_rgba[2] - emerald.z).abs() < 0.01,
+                "set_vector_tint failed to update GPU area instance: {gpu_rgba:?}"
+            );
+        }
+
+        let err_after = makepad_platform::shader_error::take();
+        assert!(err_after.is_none(), "shader error after vector tint update: {err_after:?}");
+        render_snapshot().write().palette = prev_palette;
+    }
+
+    #[test]
+    fn classic_nav_icons_and_empty_row_vinyl_tint_live_without_stale_orange() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+
+        let prev_palette = render_snapshot().read().palette;
+        let crimson = ThemePalette::liquid_glass("crimson", "graphite");
+        render_snapshot().write().palette = crimson;
+
+        let root = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            crate::theme::script_mod(vm);
+            crate::widgets::touch_pad::script_mod(vm);
+            crate::widgets::seek_bar::script_mod(vm);
+            super::script_mod(vm);
+            super::classic::script_mod(vm);
+            let _ = makepad_platform::shader_error::take();
+            let val = script_eval!(vm, {
+                use mod.prelude.widgets.*
+                use mod.widgets.*
+                View{
+                    width: 200 height: 200 flow: Down
+                    lg_home := ClassicIconHomeOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
+                    lg_search := ClassicIconSearchOff{ width: 19 height: 19 draw_svg.color: #xc6c2bc }
+                    lg_lib := ClassicIconLibraryOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
+                    lg_jam := ClassicIconJamOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
+                    lg_set := ClassicIconSlidersOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
+                    classic_home_untinted := ClassicIconHomeOff{}
+                    classic_home_on_untinted := ClassicIconHomeOn{}
+                    empty := EmptyRow{}
+                }
+            });
+            WidgetRef::script_from_value(vm, val)
+        });
+
+        let pass = DrawPass::new(&mut cx);
+        let mut list = DrawList2d::new(&mut cx);
+        draw_widget_once(&mut cx, &pass, &mut list, &root);
+
+        let expected_silver = srgb(0xc6c2bc);
+        for id in [
+            ids!(lg_home),
+            ids!(lg_search),
+            ids!(lg_lib),
+            ids!(lg_jam),
+            ids!(lg_set),
+        ] {
+            let icon = root.widget(&cx, id);
+            let Some(inner) = icon.borrow::<TintVector>() else {
+                panic!("{id:?} must instantiate TintVector so draw_svg.color tints on GPU");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                (gpu_rgba[0] - expected_silver.x).abs() < 0.01
+                    && (gpu_rgba[1] - expected_silver.y).abs() < 0.01
+                    && (gpu_rgba[2] - expected_silver.z).abs() < 0.01,
+                "{id:?} did not tint to #xc6c2bc: got {gpu_rgba:?}"
+            );
+        }
+
+        // Classic untinted icons must preserve sentinel x < 0.0 (authored Path colors intact).
+        for id in [ids!(classic_home_untinted), ids!(classic_home_on_untinted)] {
+            let icon = root.widget(&cx, id);
+            let Some(inner) = icon.borrow::<TintVector>() else {
+                panic!("{id:?} must instantiate TintVector");
+            };
+            let mut gpu_rgba = [0.0f32; 4];
+            assert!(inner.draw_svg.draw_super.draw_vars.get_instance_on_area(
+                &cx,
+                live_id!(color),
+                &mut gpu_rgba
+            ));
+            assert!(
+                gpu_rgba[0] < 0.0,
+                "untinted Classic icon {id:?} must preserve authored color sentinel: got {gpu_rgba:?}"
+            );
+        }
+
+        // EmptyRow VinylRecord draws crimson immediately and updates to cyan on next draw.
+        let mut found_vinyl = false;
+        let empty_w = root.widget(&cx, ids!(empty));
+        empty_w.children(&mut |_, child| {
+            if let Some(v) = child.borrow::<VinylRecord>() {
+                found_vinyl = true;
+                assert!(
+                    (v.draw_bg.accent.x - crimson.accent_primary.x).abs() < 0.01
+                        && (v.draw_bg.accent.y - crimson.accent_primary.y).abs() < 0.01
+                        && (v.draw_bg.accent.z - crimson.accent_primary.z).abs() < 0.01,
+                    "EmptyRow VinylRecord leaked non-crimson accent: {:?}",
+                    v.draw_bg.accent
+                );
+            }
+        });
+        assert!(found_vinyl, "EmptyRow must contain VinylRecord");
+
+        let cyan = ThemePalette::liquid_glass("cyber", "graphite");
+        render_snapshot().write().palette = cyan;
+        draw_widget_once(&mut cx, &pass, &mut list, &root);
+        empty_w.children(&mut |_, child| {
+            if let Some(v) = child.borrow::<VinylRecord>() {
+                assert!(
+                    (v.draw_bg.accent.x - cyan.accent_primary.x).abs() < 0.01
+                        && (v.draw_bg.accent.y - cyan.accent_primary.y).abs() < 0.01
+                        && (v.draw_bg.accent.z - cyan.accent_primary.z).abs() < 0.01,
+                    "EmptyRow VinylRecord did not recolor live to cyan: {:?}",
+                    v.draw_bg.accent
+                );
+            }
+        });
+
+        render_snapshot().write().palette = prev_palette;
     }
 }

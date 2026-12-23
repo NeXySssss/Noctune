@@ -37,11 +37,15 @@ script_mod! {
             }
         }
 
-        // Frameless bottom-bordered search bar (amber search icon + input + 48dp clear)
-        View{
+        // Frameless bottom-bordered search bar in Monolith, crisp rounded card pill in LiquidGlass
+        search_bar_card := RoundedView{
             width: Fill height: Fit
             margin: Inset{left: 24 right: 24 top: 2 bottom: 6}
             flow: Down spacing: 0
+            draw_bg.color: #x00000000
+            draw_bg.border_radius: 0.0
+            draw_bg.border_size: 0.0
+            draw_bg.border_color: #x00000000
 
             View{
                 width: Fill height: 48
@@ -149,6 +153,7 @@ pub(crate) fn reset_scroll(ui: &WidgetRef, cx: &mut Cx) {
 
 pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.search_query.clear();
+    state.invalidate_search_request();
     state.search_resp = None;
     state.unified_search = None;
     state.search_pages = [0; 4];
@@ -157,7 +162,8 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.search_loading_more = false;
     ui.text_input(cx, ids!(search_field.input)).set_text(cx, "");
     ui.view(cx, ids!(btn_search_clear)).set_visible(cx, false);
-    ui.view(cx, ids!(btn_search_back)).set_visible(cx, false);
+    ui.view(cx, ids!(btn_search_back))
+        .set_visible(cx, state.interface == crate::state::MobileInterface::Classic);
     ui.label(cx, ids!(search_status_label)).set_visible(cx, false);
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
@@ -223,6 +229,8 @@ pub(crate) fn format_search_status(
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     if state.interface == crate::state::MobileInterface::Classic {
         classic::sync(ui, cx, state, core);
+        // Classic Search is pushed from Home: always keep its Back button visible.
+        ui.view(cx, ids!(btn_search_back)).set_visible(cx, true);
         return;
     }
     let mode = core
@@ -243,11 +251,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 
     let input_text = ui.text_input(cx, ids!(search_field.input)).text();
     let has_text = !input_text.is_empty();
-    let show_back = has_text || state.search_resp.is_some() || state.unified_search.is_some();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
-    ui.view(cx, ids!(btn_search_back))
-        .set_visible(cx, show_back);
+    // Monolith / LiquidGlass Search is a root bottom-nav tab: clearing uses `btn_search_clear` (X).
+    ui.view(cx, ids!(btn_search_back)).set_visible(cx, false);
 
     let (palette, in_progress, has_response, has_entries) = {
         let snap = render_snapshot().read();
@@ -303,11 +310,46 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(search_underline)),
         palette.hairline_hi,
     );
-    tint(
-        cx,
-        ui.widget(cx, ids!(search_tabs_baseline)),
-        palette.hairline,
-    );
+    let mut bar_card = ui.widget(cx, ids!(search_bar_card));
+    if palette.is_liquid_glass {
+        let border = crate::theme::srgba(0xffffff, 0.12);
+        script_apply_eval!(cx, bar_card, {
+            draw_bg +: {
+                color: #(palette.bg_card)
+                border_radius: 12.0
+                border_size: 1.0
+                border_color: #(border)
+            }
+        });
+        if let Some(mut v) = bar_card.as_view().borrow_mut() {
+            v.layout.padding = Inset {
+                top: 0.0,
+                right: 4.0,
+                bottom: 0.0,
+                left: 12.0,
+            };
+        }
+        ui.view(cx, ids!(search_underline)).set_visible(cx, false);
+        tint(cx, ui.widget(cx, ids!(search_tabs_baseline)), Vec4f::default());
+    } else {
+        script_apply_eval!(cx, bar_card, {
+            draw_bg +: {
+                color: #(Vec4f::default())
+                border_radius: 0.0
+                border_size: 0.0
+                border_color: #(Vec4f::default())
+            }
+        });
+        if let Some(mut v) = bar_card.as_view().borrow_mut() {
+            v.layout.padding = Inset::default();
+        }
+        ui.view(cx, ids!(search_underline)).set_visible(cx, true);
+        tint(
+            cx,
+            ui.widget(cx, ids!(search_tabs_baseline)),
+            palette.hairline,
+        );
+    }
     let mut input = ui.widget(cx, ids!(search_field.input));
     script_apply_eval!(cx, input, {
         draw_text +: { color: #(palette.ivory), color_empty: #(palette.text_muted) }
@@ -319,16 +361,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(filter_2),
         ids!(filter_3),
     ] {
-        let chip = ui.view(cx, id);
-        chip.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        chip.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            chip.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        let chip = ui.widget(cx, id);
+        crate::widgets::primitives::apply_seg_palette(cx, chip.clone(), palette);
+        let hpad = if palette.is_liquid_glass { 8.0 } else { 2.0 };
+        for sub in [ids!(idle) as &[LiveId], ids!(active)] {
+            if let Some(mut v) = chip.view(cx, sub).borrow_mut() {
+                v.layout.padding.left = hpad;
+                v.layout.padding.right = hpad;
+            }
+        }
     }
 }
 
@@ -354,6 +395,7 @@ pub(crate) fn handle_actions(
     if input.changed(actions).is_some() {
         let text = input.text();
         state.search_query = text.clone();
+        state.invalidate_search_request();
         state.search_resp = None;
         state.unified_search = None;
         state.search_pages = [0; 4];

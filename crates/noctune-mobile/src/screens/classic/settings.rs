@@ -341,7 +341,7 @@ script_mod! {
                     settings_div_4 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_reset_colors := ClassicPreference{ row.name.text: "Цвета по умолчанию" row.value.text: "Сбросить" press_pad.a11y_name: "Цвета по умолчанию" }
                     settings_div_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
-                    pref_nav_labels := ClassicTogglePreference{ row.name.text: "Подписи внизу" press_pad.a11y_name: "Подписи нижней панели" }
+                    pref_nav_labels := ClassicTogglePreference{ row.name.text: "Подписи нижней панели" press_pad.a11y_name: "Подписи нижней панели" }
                     pref_motion := ClassicTogglePreference{ row.name.text: "Меньше движения" press_pad.a11y_name: "Меньше движения" }
                     pref_reduce_transparency := ClassicTogglePreference{ row.name.text: "Снизить прозрачность" press_pad.a11y_name: "Снизить прозрачность" }
                     pref_ios_live_activity := ClassicTogglePreference{ visible: false row.name.text: "Dynamic Island и Live Activity" press_pad.a11y_name: "Dynamic Island и Live Activity" }

@@ -667,6 +667,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub mobile_reduce_transparency: bool,
     pub mobile_nav_labels: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_lg_nav_labels: Option<bool>,
     pub mobile_interface: MobileInterface,
     #[serde(default)]
     pub mobile_onboarding_done: bool,
@@ -824,6 +826,7 @@ impl Default for AppSettings {
             mobile_reduce_motion: false,
             mobile_reduce_transparency: false,
             mobile_nav_labels: false,
+            mobile_lg_nav_labels: None,
             mobile_interface: MobileInterface::default(),
             mobile_onboarding_done: false,
             mobile_notif_prompted: false,
@@ -1994,6 +1997,30 @@ mod tests {
         saved.switch_mobile_interface(MobileInterface::Monolith);
         assert_eq!(saved.theme_accent, "crimson");
         assert_eq!(saved.theme_bg, "monolith");
+    }
+
+    #[test]
+    fn mobile_lg_nav_labels_persists_independently_of_classic() {
+        let legacy: AppSettings = serde_json::from_str(r#"{"mobile_nav_labels":false}"#).unwrap();
+        assert!(!legacy.mobile_nav_labels);
+        assert_eq!(legacy.mobile_lg_nav_labels, None);
+
+        let mut settings = AppSettings {
+            mobile_lg_nav_labels: Some(false),
+            mobile_nav_labels: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let restored: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.mobile_lg_nav_labels, Some(false));
+        assert!(restored.mobile_nav_labels);
+
+        settings.mobile_lg_nav_labels = Some(true);
+        settings.mobile_nav_labels = false;
+        let restored_on: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored_on.mobile_lg_nav_labels, Some(true));
+        assert!(!restored_on.mobile_nav_labels);
     }
 
     #[test]

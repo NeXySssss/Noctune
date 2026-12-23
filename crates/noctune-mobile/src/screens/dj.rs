@@ -69,7 +69,7 @@ script_mod! {
             dj_body := ScrollYView{
                 width: Fill height: Fill flow: Down
                 clip_x: true clip_y: true
-                View{
+                dj_scroll_body := View{
                     width: Fill height: Fit flow: Down spacing: 5
                     padding: Inset{left: 24 right: 24 top: 0 bottom: 24}
 
@@ -359,7 +359,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(dj_subtitle))
         .set_text_color(cx, palette.text_secondary);
 
-    tint(cx, ui.widget(cx, ids!(dj_curve)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(dj_curve)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        12.0,
+    );
     ui.label(cx, ids!(dj_curve.top_labels.outgoing_lbl))
         .set_text_color(cx, palette.accent_primary);
     ui.label(cx, ids!(dj_curve.top_labels.incoming_lbl))
@@ -382,26 +390,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .chain(DJ_MODES.iter().map(|(id, _)| *id))
         .chain(DJ_DURATIONS.iter().map(|(id, _)| *id))
     {
-        let seg = ui.widget(cx, id);
-        seg.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        tint(
-            cx,
-            seg.widget(cx, ids!(idle.base_wrap.base_line)),
-            palette.hairline,
-        );
-        seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.base_wrap.base_line)),
-            palette.hairline,
-        );
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        crate::widgets::primitives::apply_seg_palette(cx, ui.widget(cx, id), palette);
     }
 
     crate::screens::apply_switch_palette(ui, cx, ids!(btn_dj_toggle), palette);
@@ -420,7 +409,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_dj_mix_now.label))
         .set_text_color(cx, palette.cta_fg);
 
-    tint(cx, ui.widget(cx, ids!(btn_sort_mix)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(btn_sort_mix)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        10.0,
+    );
     ui.label(cx, ids!(btn_sort_mix.label))
         .set_text_color(cx, palette.ivory);
 

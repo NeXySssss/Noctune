@@ -321,11 +321,11 @@ mod dsl {
         now_playing_overlay := mod.widgets.NowPlayingOverlay{}
         track_actions := mod.widgets.TrackActionsSheet{}
         connect_sheet := mod.widgets.ConnectSheet{}
+        choice_sheet := mod.widgets.ChoiceSheet{}
         toast_layer := mod.widgets.ToastBar{
             padding.top: mod.widgets.SAFE_INSET_PAD_TOP
         }
         auth_overlay := mod.widgets.AuthOverlay{}
-        choice_sheet := mod.widgets.ChoiceSheet{}
     }
     }
 }
@@ -695,8 +695,32 @@ pub fn classic_deck_height(
     nav_h + mini_h
 }
 
+/// Compute `(show_mini, show_nav, show_any, show_nav_div)` for the floating `LiquidGlassDockPane`.
+/// Keeps `mini_player` visible on `NavRoute::Stats` when a track is playing so navigating
+/// `Home -> Итоги` does not shrink the floating glass dock from `133dp` to `74dp`.
+pub fn liquid_glass_deck_visibility(
+    route: NavRoute,
+    has_current_track: bool,
+) -> (bool, bool, bool, bool) {
+    let show_nav = matches!(
+        route,
+        NavRoute::Home
+            | NavRoute::Search
+            | NavRoute::Library
+            | NavRoute::Jam
+            | NavRoute::Stats
+            | NavRoute::Settings
+            | NavRoute::Tree
+    );
+    let show_mini = has_current_track && show_nav;
+    let show_any = show_mini || show_nav;
+    let show_nav_div = show_mini && show_nav;
+    (show_mini, show_nav, show_any, show_nav_div)
+}
+
 pub fn liquid_glass_deck_height(route: NavRoute, has_current_track: bool) -> f64 {
-    let (show_mini, show_nav, _, show_nav_div) = deck_visibility(route, has_current_track);
+    let (show_mini, show_nav, _, show_nav_div) =
+        liquid_glass_deck_visibility(route, has_current_track);
     if !show_mini && !show_nav {
         return 0.0;
     }
@@ -713,24 +737,85 @@ pub fn liquid_glass_deck_height(route: NavRoute, has_current_track: bool) -> f64
     h
 }
 
+fn set_scroll_body_bottom_pad(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], bottom: f64) {
+    if let Some(mut v) = ui.view(cx, id).borrow_mut() {
+        if (v.layout.padding.bottom - bottom).abs() > 0.5 {
+            v.layout.padding.bottom = bottom;
+        }
+    }
+}
+
 pub(crate) fn apply_page_deck_insets(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     has_current_track: bool,
 ) {
+    let is_lg = state.interface == MobileInterface::LiquidGlass;
     for (page_id, route) in ALL_PAGE_ROUTES {
         let target = match state.interface {
             MobileInterface::Classic => {
                 classic_deck_height(route, has_current_track, state.queue_show_played)
             }
             MobileInterface::Monolith => monolith_deck_height(route, has_current_track),
-            MobileInterface::LiquidGlass => liquid_glass_deck_height(route, has_current_track),
+            // LiquidGlass pages span 100% height so scrolling content visibly blurs behind the
+            // floating glass dock / player rail; bottom clearance is applied inside each scroller.
+            MobileInterface::LiquidGlass => 0.0,
         };
         if let Some(mut v) = ui.view(cx, page_id).borrow_mut() {
             if (v.layout.padding.bottom - target).abs() > 0.5 {
                 v.layout.padding.bottom = target;
             }
+        }
+    }
+
+    if is_lg {
+        let home_h = liquid_glass_deck_height(NavRoute::Home, has_current_track);
+        let search_h = liquid_glass_deck_height(NavRoute::Search, has_current_track);
+        let lib_h = liquid_glass_deck_height(NavRoute::Library, has_current_track);
+        let jam_h = liquid_glass_deck_height(NavRoute::Jam, has_current_track);
+        let settings_h = liquid_glass_deck_height(NavRoute::Settings, has_current_track);
+        let stats_h = liquid_glass_deck_height(NavRoute::Stats, has_current_track);
+        let tree_h = liquid_glass_deck_height(NavRoute::Tree, has_current_track);
+
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(search_list), search_h);
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(library_list), lib_h);
+        let queue_has_actions = ui.view(cx, ids!(queue_bottom_actions)).visible();
+        let queue_actions_margin = if state.is_ime_visible() { 0.0 } else { 68.0 };
+        if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut() {
+            if (actions.walk.margin.bottom - queue_actions_margin).abs() > 0.5 {
+                actions.walk.margin.bottom = queue_actions_margin;
+                actions.redraw(cx);
+            }
+        }
+        let queue_spacer = if state.is_ime_visible() {
+            if queue_has_actions { 76.0 } else { 0.0 }
+        } else if queue_has_actions {
+            144.0
+        } else {
+            76.0
+        };
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(queue_list), queue_spacer);
+
+        home::set_body_bottom_pad(ui, cx, home_h.max(28.0));
+        set_scroll_body_bottom_pad(ui, cx, ids!(jam_scroll_body), jam_h.max(32.0));
+        set_scroll_body_bottom_pad(ui, cx, ids!(settings_scroll_body), settings_h.max(32.0));
+        set_scroll_body_bottom_pad(ui, cx, ids!(stats_scroll_body), stats_h.max(32.0));
+        set_scroll_body_bottom_pad(ui, cx, ids!(tree_scroll_body), tree_h.max(24.0));
+        set_scroll_body_bottom_pad(ui, cx, ids!(dj_scroll_body), 86.0);
+        set_scroll_body_bottom_pad(ui, cx, ids!(eq_scroll_body), 86.0);
+    } else {
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(search_list), 0.0);
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(library_list), 0.0);
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(queue_list), 0.0);
+        if state.interface == MobileInterface::Monolith {
+            home::set_body_bottom_pad(ui, cx, 28.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(jam_scroll_body), 32.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(settings_scroll_body), 32.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(stats_scroll_body), 32.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(tree_scroll_body), 24.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(dj_scroll_body), 24.0);
+            set_scroll_body_bottom_pad(ui, cx, ids!(eq_scroll_body), 20.0);
         }
     }
 }
@@ -833,7 +918,7 @@ pub(crate) fn apply_liquid_glass_deck_visibility(
     hidden_by_overlay: bool,
 ) {
     let (show_mini, show_nav, show_any, show_nav_div) =
-        deck_visibility(route, has_current_track);
+        liquid_glass_deck_visibility(route, has_current_track);
     let deck_visible = show_any && !hidden_by_overlay;
     ui.view(cx, ids!(liquid_glass_deck_wrap))
         .set_visible(cx, deck_visible);
@@ -846,6 +931,62 @@ pub(crate) fn apply_liquid_glass_deck_visibility(
         .set_visible(cx, show_nav && !hidden_by_overlay);
 }
 
+pub(crate) fn apply_liquid_glass_rails_visibility(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    transitioning: bool,
+) {
+    if state.interface != MobileInterface::LiquidGlass {
+        return;
+    }
+    let suppressed = transitioning
+        || state.now_playing_open
+        || state.auth_visible
+        || state.player_slide.is_some()
+        || state.pull_height.is_some()
+        || state.is_ime_visible();
+    for (target_route, wrap_id, rail_id) in [
+        (NavRoute::Queue, ids!(queue_rail_wrap) as &[LiveId], ids!(queue_rail) as &[LiveId]),
+        (NavRoute::DjMix, ids!(dj_rail_wrap), ids!(dj_rail)),
+        (NavRoute::Equalizer, ids!(eq_rail_wrap), ids!(eq_rail)),
+    ] {
+        let vis = !suppressed && state.route == target_route;
+        ui.view(cx, wrap_id).set_visible(cx, vis);
+        set_panel_visible(ui, cx, rail_id, vis);
+    }
+}
+
+pub(crate) fn sync_liquid_glass_chrome(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    state: &MobileState,
+    has_current_track: bool,
+) {
+    if state.interface != MobileInterface::LiquidGlass {
+        return;
+    }
+    let stage = ui.route_stage(cx, ids!(content_area));
+    let transitioning = stage.is_transitioning();
+    let hidden_by_overlay = state.now_playing_open
+        || state.auth_visible
+        || state.player_slide.is_some()
+        || state.pull_height.is_some()
+        || state.is_ime_visible();
+    let pop_to_deck_visible = stage.is_pop_transition()
+        && liquid_glass_deck_visibility(state.route, has_current_track).2;
+    if hidden_by_overlay || !transitioning || pop_to_deck_visible {
+        apply_liquid_glass_deck_visibility(
+            ui,
+            cx,
+            state.route,
+            has_current_track,
+            hidden_by_overlay,
+        );
+    }
+    apply_liquid_glass_rails_visibility(ui, cx, state, transitioning);
+}
+
 pub(crate) fn apply_liquid_glass_deck_palette(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -854,10 +995,17 @@ pub(crate) fn apply_liquid_glass_deck_palette(
     use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
     let glass = palette.glass_palette();
     tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
-    let mut scrim = ui.widget(cx, ids!(dock_bottom_scrim));
-    script_apply_eval!(cx, scrim, {
-        draw_bg +: { bg_color: #(palette.bg_outer) }
-    });
+    for scrim_id in [
+        ids!(dock_bottom_scrim) as &[LiveId],
+        ids!(queue_rail_scrim),
+        ids!(dj_rail_scrim),
+        ids!(eq_rail_scrim),
+    ] {
+        let mut scrim = ui.widget(cx, scrim_id);
+        script_apply_eval!(cx, scrim, {
+            draw_bg +: { bg_color: #(palette.bg_outer) }
+        });
+    }
     ui.noctune_glass_pane(cx, ids!(liquid_glass_deck))
         .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
     tint(
@@ -887,6 +1035,7 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     library::apply_palette(ui, cx, palette);
     studio::apply_palette(ui, cx, palette);
     stats::apply_palette(ui, cx, palette);
+    tree::apply_palette(ui, cx, palette);
     jam::apply_palette(ui, cx, palette);
     settings::apply_palette(ui, cx, palette);
     profile::apply_palette(ui, cx, palette);
@@ -998,20 +1147,20 @@ pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) 
             }
         }
         NavRoute::DjMix => {
-            let from_player = state.rail_from_player || state.queue_from_player;
-            if from_player {
+            if state.dj_entered_from_queue {
+                (true, Some(live_id!(page_queue)))
+            } else {
                 let origin = state
                     .rail_origin
                     .or(state.queue_origin)
-                    .unwrap_or(NavRoute::Home);
+                    .or(state.eq_origin)
+                    .unwrap_or(NavRoute::Queue);
                 (true, Some(page_id_for_route(origin)))
-            } else {
-                (true, Some(live_id!(page_queue)))
             }
         }
         NavRoute::Library => {
             if state.moving_playlist.is_some() {
-                (true, None)
+                (true, state.return_route.map(page_id_for_route))
             } else if state.opened_playlist.is_some() {
                 if state.opened_artist.is_some() {
                     (true, None)
@@ -1140,23 +1289,30 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
     let has_track = runtime::get_core()
         .map(|c| c.state.read().current_track.is_some())
         .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
-    let pop_to_deck_visible = stage.is_pop_transition() && deck_visibility(route, has_track).2;
-    if !transitioning || pop_to_deck_visible {
+    let ime_visible = state.is_ime_visible();
+    let pop_to_deck_visible = stage.is_pop_transition()
+        && match state.interface {
+            MobileInterface::LiquidGlass => liquid_glass_deck_visibility(route, has_track).2,
+            _ => deck_visibility(route, has_track).2,
+        };
+    if state.interface == MobileInterface::LiquidGlass {
+        sync_liquid_glass_chrome(ui, cx, state, has_track);
+    } else if !transitioning || pop_to_deck_visible {
         match state.interface {
             MobileInterface::Classic => {
-                let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
+                ui.view(cx, ids!(classic_deck)).set_visible(cx, !ime_visible);
+                let show_mini =
+                    !ime_visible && classic_show_mini(route, has_track, state.queue_show_played);
                 ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
             }
             MobileInterface::Monolith => {
-                apply_monolith_deck_visibility(ui, cx, route, has_track);
+                if ime_visible {
+                    ui.view(cx, ids!(monolith_deck)).set_visible(cx, false);
+                } else {
+                    apply_monolith_deck_visibility(ui, cx, route, has_track);
+                }
             }
-            MobileInterface::LiquidGlass => {
-                let hidden_by_overlay = state.now_playing_open
-                    || state.auth_visible
-                    || state.player_slide.is_some()
-                    || state.pull_height.is_some();
-                apply_liquid_glass_deck_visibility(ui, cx, route, has_track, hidden_by_overlay);
-            }
+            MobileInterface::LiquidGlass => {}
         }
     }
     apply_page_deck_insets(ui, cx, state, has_track);
@@ -1221,7 +1377,13 @@ pub(crate) fn sync_all(
         state.interface,
         MobileInterface::Classic | MobileInterface::LiquidGlass
     ) {
-        let captions = core.is_some_and(|c| c.state.read().settings.mobile_nav_labels);
+        let captions = match core {
+            Some(c) => {
+                let st = c.state.read();
+                state.effective_nav_labels(Some(&st.settings))
+            }
+            None => state.effective_nav_labels(None),
+        };
         for id in NAV_ITEMS {
             let tab = ui.widget(cx, id);
             tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
@@ -1316,7 +1478,7 @@ mod tests {
         assert_eq!(liquid_glass_deck_height(NavRoute::Settings, true), 133.0);
         assert_eq!(liquid_glass_deck_height(NavRoute::Tree, true), 133.0);
         assert_eq!(liquid_glass_deck_height(NavRoute::Stats, false), 74.0);
-        assert_eq!(liquid_glass_deck_height(NavRoute::Stats, true), 74.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Stats, true), 133.0);
         for hidden in [
             NavRoute::Studio,
             NavRoute::Queue,

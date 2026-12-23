@@ -219,32 +219,37 @@ script_mod! {
             }
         }
 
-        queue_list := mod.widgets.QueueList{}
+        queue_body_stage := View{
+            width: Fill height: Fill
+            flow: Down spacing: 0
 
-        queue_bottom_actions := View{
-            width: Fill height: Fit flow: Down spacing: 0
-            queue_actions_divider := SolidView{
-                width: Fill height: 1
-                margin: Inset{left: 24 right: 24}
-                draw_bg.color: #xffffff0f
-            }
-            View{
-                width: Fill height: Fit
-                padding: Inset{left: 24 right: 24 top: 10 bottom: 10}
-                flow: Right spacing: 8
-                btn_queue_add_rec := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.text: "+ Рекомендации"
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
-                    press_pad.a11y_name: "Добавить рекомендации в очередь"
+            queue_list := mod.widgets.QueueList{}
+
+            queue_bottom_actions := View{
+                width: Fill height: Fit flow: Down spacing: 0
+                queue_actions_divider := SolidView{
+                    width: Fill height: 1
+                    margin: Inset{left: 24 right: 24}
+                    draw_bg.color: #xffffff0f
                 }
-                btn_queue_save := MatteBtn{
-                    width: Fill height: 48
-                    content.padding: Inset{left: 8 right: 8}
-                    content.label.text: "В плейлист"
-                    content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
-                    press_pad.a11y_name: "Сохранить очередь в плейлист"
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 24 right: 24 top: 10 bottom: 10}
+                    flow: Right spacing: 8
+                    btn_queue_add_rec := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.text: "+ Рекомендации"
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                        press_pad.a11y_name: "Добавить рекомендации в очередь"
+                    }
+                    btn_queue_save := MatteBtn{
+                        width: Fill height: 48
+                        content.padding: Inset{left: 8 right: 8}
+                        content.label.text: "В плейлист"
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                        press_pad.a11y_name: "Сохранить очередь в плейлист"
+                    }
                 }
             }
         }
@@ -372,6 +377,14 @@ fn sync_state_locked(
     );
     ui.view(cx, ids!(queue_bottom_actions))
         .set_visible(cx, !guest);
+    if state.interface == crate::state::MobileInterface::LiquidGlass {
+        crate::widgets::lists::set_list_bottom_spacer(
+            ui,
+            cx,
+            ids!(queue_list),
+            if guest { 76.0 } else { 144.0 },
+        );
+    }
 
     if !guest && !state.queue_show_played {
         let palette = render_snapshot().read().palette;
@@ -467,7 +480,22 @@ fn sync_state_locked(
     for (item_id, target) in PLAYER_RAIL_ITEMS {
         set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Queue);
     }
+    sync_liquid_glass_bottom_actions_margin(ui, cx, state);
     cover_lookup
+}
+
+fn sync_liquid_glass_bottom_actions_margin(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    let target = if state.interface == crate::state::MobileInterface::LiquidGlass {
+        if state.is_ime_visible() { 0.0 } else { 68.0 }
+    } else {
+        0.0
+    };
+    if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut()
+        && (actions.walk.margin.bottom - target).abs() > 0.5
+    {
+        actions.walk.margin.bottom = target;
+        actions.redraw(cx);
+    }
 }
 
 #[allow(dead_code)]
@@ -531,6 +559,7 @@ pub(crate) fn sync(
         for (item_id, target) in PLAYER_RAIL_ITEMS {
             set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Queue);
         }
+        sync_liquid_glass_bottom_actions_margin(ui, cx, state);
     }
 }
 
@@ -543,22 +572,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.accent_primary);
 
     for id in [ids!(tab_queue_next), ids!(tab_queue_played)] {
-        let tab = ui.widget(cx, id);
-        tab.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        tint(cx, tab.widget(cx, ids!(idle.base_wrap.base_line)), palette.hairline);
-        tab.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            tab.widget(cx, ids!(active.base_wrap.base_line)),
-            palette.hairline,
-        );
-        tint(
-            cx,
-            tab.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        crate::widgets::primitives::apply_seg_palette(cx, ui.widget(cx, id), palette);
     }
 
     ui.label(cx, ids!(queue_now_state))
@@ -570,14 +584,30 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(queue_now_artist))
         .set_text_color(cx, palette.text_secondary);
 
-    tint(cx, ui.widget(cx, ids!(btn_queue_bridge)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(btn_queue_bridge)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        12.0,
+    );
     ui.label(cx, ids!(queue_bridge_title))
         .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(queue_bridge_sub))
         .set_text_color(cx, palette.mint);
     ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
 
-    tint(cx, ui.widget(cx, ids!(queue_form)), palette.bg_card);
+    crate::widgets::primitives::tint_card_surface(
+        cx,
+        ui.widget(cx, ids!(queue_form)),
+        palette,
+        palette.bg_card,
+        Vec4f::default(),
+        0.0,
+        12.0,
+    );
     ui.label(cx, ids!(queue_form_kicker))
         .set_text_color(cx, palette.text_muted);
     tint(
@@ -604,15 +634,48 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_queue_clear_all.clear_lbl))
         .set_text_color(cx, palette.text_secondary);
 
+    // In LiquidGlass, let `queue_list` span 100% height behind both `queue_bottom_actions` and
+    // floating live-glass `queue_rail` so tracks visibly refract & blur behind the rail while the
+    // two CTA buttons stay cleanly pinned above the 74dp rail zone.
+    if let Some(mut stage) = ui.view(cx, ids!(queue_body_stage)).borrow_mut() {
+        if palette.is_liquid_glass {
+            stage.layout.flow = Flow::Overlay;
+            stage.layout.align = Align { x: 0.0, y: 1.0 };
+        } else {
+            stage.layout.flow = Flow::Down;
+            stage.layout.align = Align { x: 0.0, y: 0.0 };
+        }
+    }
+    if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut() {
+        actions.walk.margin.bottom = if palette.is_liquid_glass { 68.0 } else { 0.0 };
+    }
+    ui.view(cx, ids!(queue_actions_divider))
+        .set_visible(cx, !palette.is_liquid_glass);
     tint(
         cx,
         ui.widget(cx, ids!(queue_actions_divider)),
         palette.hairline,
     );
-    tint(cx, ui.widget(cx, ids!(btn_queue_add_rec)), palette.bg_card);
+    for btn_id in [ids!(btn_queue_add_rec) as &[LiveId], ids!(btn_queue_save)] {
+        if palette.is_liquid_glass {
+            let mut btn = ui.widget(cx, btn_id);
+            let mut bg = palette.bg_card;
+            bg.w = 0.94;
+            let border = crate::theme::srgba(0xffffff, 0.14);
+            script_apply_eval!(cx, btn, {
+                draw_bg +: {
+                    color: #(bg)
+                    border_size: 1.0
+                    border_color: #(border)
+                    border_radius: 10.0
+                }
+            });
+        } else {
+            tint(cx, ui.widget(cx, btn_id), palette.bg_card);
+        }
+    }
     ui.label(cx, ids!(btn_queue_add_rec.label))
         .set_text_color(cx, palette.ivory);
-    tint(cx, ui.widget(cx, ids!(btn_queue_save)), palette.bg_card);
     ui.label(cx, ids!(btn_queue_save.label))
         .set_text_color(cx, palette.ivory);
 
