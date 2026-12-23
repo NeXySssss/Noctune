@@ -11,6 +11,55 @@ ABI="${1:-aarch64,x86_64}"
 OUT_APK="${2:-$ROOT_DIR/dist/noctune-android.apk}"
 mkdir -p "$(dirname "$OUT_APK")"
 
+# Locate cargo-makepad's bundled Android SDK (installed by `cargo makepad android install-toolchain`)
+SDK_DIR="${MAKEPAD_ANDROID_SDK_DIR:-}"
+if [[ -z "$SDK_DIR" ]]; then
+  for cand in \
+    "$HOME/.makepad"/android_* \
+    "$HOME/.cargo/makepad-android-sdk" \
+    "$HOME/.makepad/android-sdk" \
+    "$HOME/Android/Sdk" \
+    "$ROOT_DIR/target/makepad-android-sdk"; do
+    if [[ -d "$cand/platforms" && -d "$cand/build-tools" ]]; then
+      SDK_DIR="$cand"
+      break
+    fi
+  done
+fi
+if [[ -z "$SDK_DIR" || ! -d "$SDK_DIR" ]]; then
+  echo "ERROR: Android SDK directory not found; set MAKEPAD_ANDROID_SDK_DIR" >&2
+  exit 1
+fi
+
+# Auto-detect Android NDK clang sysroot so `rquickjs-sys` bindgen can cross-compile on Linux.
+NDK_SYSROOT=""
+for ndk_base in \
+  "${ANDROID_NDK_HOME:-}" \
+  "${ANDROID_NDK_ROOT:-}" \
+  "$SDK_DIR/ndk" \
+  "$HOME/.makepad"/android_*/ndk \
+  "$HOME/Android/Sdk/ndk"; do
+  [[ -n "$ndk_base" && -d "$ndk_base" ]] || continue
+  if [[ -d "$ndk_base/toolchains/llvm/prebuilt/linux-x86_64/sysroot" ]]; then
+    NDK_SYSROOT="$ndk_base/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+    break
+  fi
+  found="$(find "$ndk_base" -maxdepth 6 -path '*/toolchains/llvm/prebuilt/linux-x86_64/sysroot' -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -n "$found" ]]; then
+    NDK_SYSROOT="$found"
+    break
+  fi
+done
+if [[ -n "$NDK_SYSROOT" ]]; then
+  echo "==> Using Android NDK sysroot for bindgen: $NDK_SYSROOT"
+  if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android:-}" ]]; then
+    export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android28 --sysroot=${NDK_SYSROOT}"
+  fi
+  if [[ -z "${BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android:-}" ]]; then
+    export BINDGEN_EXTRA_CLANG_ARGS_x86_64_linux_android="--target=x86_64-linux-android28 --sysroot=${NDK_SYSROOT}"
+  fi
+fi
+
 echo "==> [1/4] Building Makepad Rust APK for $ABI (no Gradle, no JVM UI)..."
 # cargo-makepad injects `-Z allow-features=` with `rustup run stable`, expecting RUSTC_BOOTSTRAP=1
 export RUSTC_BOOTSTRAP=1
@@ -41,26 +90,6 @@ if [[ -z "$RAW_APK" || ! -f "$RAW_APK" ]]; then
   exit 1
 fi
 echo "==> Base Makepad APK: $RAW_APK"
-
-# Locate cargo-makepad's bundled Android SDK (installed by `cargo makepad android install-toolchain`)
-SDK_DIR="${MAKEPAD_ANDROID_SDK_DIR:-}"
-if [[ -z "$SDK_DIR" ]]; then
-  for cand in \
-    "$HOME/.makepad"/android_* \
-    "$HOME/.cargo/makepad-android-sdk" \
-    "$HOME/.makepad/android-sdk" \
-    "$HOME/Android/Sdk" \
-    "$ROOT_DIR/target/makepad-android-sdk"; do
-    if [[ -d "$cand/platforms" && -d "$cand/build-tools" ]]; then
-      SDK_DIR="$cand"
-      break
-    fi
-  done
-fi
-if [[ -z "$SDK_DIR" || ! -d "$SDK_DIR" ]]; then
-  echo "ERROR: Android SDK directory not found; set MAKEPAD_ANDROID_SDK_DIR" >&2
-  exit 1
-fi
 
 ANDROID_JAR="$(find "$SDK_DIR/platforms" -name 'android.jar' | sort -V | tail -n 1)"
 BUILD_TOOLS="$(find "$SDK_DIR/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"

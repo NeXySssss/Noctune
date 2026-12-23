@@ -167,7 +167,7 @@ script_mod! {
                 }
                 settings_version := Label{
                     width: Fit padding: 0
-                    text: "0.8.10"
+                    text: "0.9.0"
                     draw_text.color: #x8a8680
                     draw_text.text_style: theme.font_code{font_size: 8.25}
                 }

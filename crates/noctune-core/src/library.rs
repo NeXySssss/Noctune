@@ -4786,7 +4786,7 @@ pub(crate) async fn fetch_lrclib_lyrics(
         http.get("https://lrclib.net/api/get")
             .header(
                 reqwest::header::USER_AGENT,
-                "Noctune/0.8.10 (https://noctune.app)",
+                concat!("Noctune/", env!("CARGO_PKG_VERSION"), " (https://noctune.app)"),
             )
             .query(&params)
             .send(),

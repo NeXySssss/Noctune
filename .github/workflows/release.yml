@@ -272,7 +272,7 @@ jobs:
       - name: Install build utilities
         run: |
           sudo apt-get update
-          sudo apt-get install -y zip unzip
+          sudo apt-get install -y zip unzip libclang-dev
       - name: Install cargo-makepad (pinned rev)
         run: |
           cargo install --locked --git https://github.com/makepad/makepad --rev 15cf31c3a0f67f762acf7c382b8322554b6415d3 cargo-makepad
@@ -312,5 +312,6 @@ jobs:
       - name: Check iOS aarch64-apple-ios library build
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot $(xcrun --sdk iphoneos --show-sdk-path)"
           NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release --target aarch64-apple-ios -p noctune-mobile --lib
           ls -lh target/aarch64-apple-ios/release/libnoctune_mobile.rlib
