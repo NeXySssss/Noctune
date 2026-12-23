@@ -23,15 +23,13 @@ use noctune_cache::{
 };
 use noctune_connect_proto::{DeviceKind, YtGatewayInfo};
 use noctune_ytmusic::{
-    ChainedYtStreamResolver, NativeYtStreamResolver, YtAlbum, YtArtistDetail, YtAudioFormat,
-    YtCookieAuth, YtEndpointConfig, YtGatewayRouter, YtHomeItem, YtHomeShelf, YtLanPeer, YtLyrics,
-    YtMusicClient, YtPlaylist, YtResolvedStream, YtStreamResolver, YtTrack, YtTransportConfig,
-    YtTransportStatus, normalize_yt_proxy_url,
+    ChainedYtStreamResolver, CookieRotatedCallback, NativeYtStreamResolver, YtAlbum,
+    YtArtistDetail, YtAudioFormat, YtCookieAuth, YtEndpointConfig, YtGatewayRouter, YtHomeItem,
+    YtHomeShelf, YtLanPeer, YtLyrics, YtMusicClient, YtPlaylist, YtResolvedStream,
+    YtStreamResolver, YtTrack, YtTransportConfig, YtTransportStatus, normalize_yt_proxy_url,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use noctune_ytmusic::{
-    CookieRotatedCallback, YtDlpStreamResolver, YtLanGatewayConfig, YtLanGatewayServer,
-};
+use noctune_ytmusic::{YtDlpStreamResolver, YtLanGatewayConfig, YtLanGatewayServer};
 
 use crate::types::{TrackSource, UnifiedTrackGroup};
 
@@ -77,7 +75,6 @@ pub struct YtService {
     inflight_resolves: Arc<SyncMutex<HashMap<String, InflightResolveRx>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     lan_gateway: AsyncMutex<Option<ActiveLanGateway>>,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     cookie_rotated_cb: RwLock<Option<CookieRotatedCallback>>,
     cached_gateway_addrs: RwLock<Option<(Vec<String>, String)>>,
     last_lan_peers: RwLock<Vec<YtLanPeer>>,
@@ -180,7 +177,6 @@ impl YtService {
             inflight_resolves: Arc::new(SyncMutex::new(HashMap::new())),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lan_gateway: AsyncMutex::new(None),
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             cookie_rotated_cb: RwLock::new(None),
             cached_gateway_addrs: RwLock::new(None),
             last_lan_peers: RwLock::new(Vec::new()),
@@ -275,10 +271,14 @@ impl YtService {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_cookie_rotated_callback(&self, cb: Option<CookieRotatedCallback>) {
         *self.cookie_rotated_cb.write() = cb.clone();
-        self.chained_resolver.set_yt_dlp_cookie_rotated_cb(cb);
+        self.native_resolver.set_cookie_rotated_cb(cb.clone());
+        self.chained_resolver.set_cookie_rotated_cb(cb);
+    }
+
+    pub async fn warm_native_tv_player(&self) {
+        self.chained_resolver.warm_tv_player().await;
     }
 
     /// Update the active YouTube Music cookie header in-place after Google rotates
@@ -602,6 +602,18 @@ impl YtService {
 
         let headers = vec![("User-Agent".to_string(), fmt.user_agent.clone())];
         let routed = self.router.route_request(&fmt.url, &headers).await?;
+        let routed_head_url = match fmt.head_url.as_deref() {
+            Some(hurl) => match self.router.route_request(hurl, &headers).await {
+                Ok(rh)
+                    if rh.via_lan_gateway == routed.via_lan_gateway
+                        && rh.headers == routed.headers =>
+                {
+                    Some(rh.request_url)
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let proxy_url = if routed.via_lan_gateway {
             None
         } else {
@@ -610,6 +622,7 @@ impl YtService {
 
         let media = TrackMediaInput::YtStreamUrl {
             url: routed.request_url,
+            head_url: routed_head_url,
             codec_hint: Some(fmt.container.clone()),
             proxy_url,
             headers: routed.headers,
@@ -1417,6 +1430,7 @@ mod tests {
                 let m4a = YtAudioFormat {
                     itag: 141,
                     url: format!("https://rr1.googlevideo.com/videoplayback?id={vid}&itag=141"),
+                    head_url: None,
                     mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".to_string(),
                     codec: "aac".to_string(),
                     container: "m4a".to_string(),
@@ -1431,6 +1445,7 @@ mod tests {
                 let opus = YtAudioFormat {
                     itag: 251,
                     url: format!("https://rr1.googlevideo.com/videoplayback?id={vid}&itag=251"),
+                    head_url: None,
                     mime_type: "audio/webm; codecs=\"opus\"".to_string(),
                     codec: "opus".to_string(),
                     container: "webm".to_string(),
@@ -1487,6 +1502,7 @@ mod tests {
                 ref proxy_url,
                 ref headers,
                 content_length,
+                ..
             } => {
                 assert!(url.contains("itag=141"));
                 assert_eq!(codec_hint.as_deref(), Some("m4a"));
@@ -1719,6 +1735,9 @@ mod tests {
     async fn live_yt_wave_stream_resolves_and_decodes_real_audio() {
         let mut yt_cfg = noctune_cache::AppSettings::load().yt_music;
         yt_cfg.enabled = true;
+        // Explicitly disable yt-dlp fallback to PROVE 100% pure native Rust + QuickJS + pyv=true!
+        yt_cfg.yt_dlp_fallback = false;
+        yt_cfg.yt_dlp_fallback_explicit = true;
         let svc = YtService::new(&yt_cfg, None);
         if svc.client().get_account_info().await.is_err() {
             for cand in noctune_ytmusic::extract_browser_candidates(None, None).await {
@@ -1729,6 +1748,12 @@ mod tests {
                 }
             }
         }
+        let t_warm = std::time::Instant::now();
+        svc.warm_native_tv_player().await;
+        eprintln!(
+            "[LIVE NATIVE RUST] warm_native_tv_player finished in {}ms",
+            t_warm.elapsed().as_millis()
+        );
 
         // 1. Real YT Radio page (exact Wave seed path)
         let (tracks, cont) = svc
@@ -1744,62 +1769,78 @@ mod tests {
         );
         assert!(!tracks.is_empty(), "YT Radio must return tracks");
 
-        // 2. Resolve Track #0 & actually open + decode PCM with Symphonia!
-        let t0 = std::time::Instant::now();
+        // 2. Cold random tracks (#0, #1, #2): time resolve + open Chunk 0 + first 4 KiB audio!
+        for (idx, tr) in tracks.iter().take(3).enumerate() {
+            let vid = tr.video_id.clone();
+            let t_all = std::time::Instant::now();
+            let resolved = svc
+                .resolve_playable_m4a_or_opus(&vid)
+                .await
+                .expect("Pure native Rust stream resolution must succeed without yt-dlp");
+            let resolve_ms = t_all.elapsed().as_millis();
+            assert!(
+                resolved.format.is_aac_m4a(),
+                "Must resolve Symphonia-playable M4A/AAC"
+            );
+
+            let media = resolved.media.clone();
+            let t_open = std::time::Instant::now();
+            let read_bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+                let mut src = noctune_audio::source::open_media_source(&media)?;
+                let mut head = [0u8; 4096];
+                let n = std::io::Read::read(&mut src, &mut head)?;
+                Ok(n)
+            })
+            .await
+            .expect("blocking join")
+            .expect("HTTP open + Chunk 0 read must succeed");
+            let open_ms = t_open.elapsed().as_millis();
+            eprintln!(
+                "[LIVE NATIVE RUST] track[{idx}] ({vid}): resolve={resolve_ms}ms open_chunk0={open_ms}ms TOTAL={}ms itag={} dual_head={} head={}B",
+                t_all.elapsed().as_millis(),
+                resolved.format.itag,
+                resolved.format.head_url.is_some(),
+                read_bytes
+            );
+            assert!(read_bytes >= 512);
+        }
+
+        // 3. Verify explicit seek past 1.0 MiB + full Symphonia AAC decode on track[0] (0..EOF!)
         let resolved0 = svc
             .resolve_playable_m4a_or_opus(&tracks[0].video_id)
             .await
-            .expect("Track #0 stream resolution must succeed");
-        eprintln!(
-            "[LIVE WAVE] track[0] resolved in {}ms: itag={} codec={} container={} dur_ms={}",
-            t0.elapsed().as_millis(),
-            resolved0.format.itag,
-            resolved0.format.codec,
-            resolved0.format.container,
-            resolved0.duration_ms
-        );
-        assert!(resolved0.format.is_aac_m4a(), "Must resolve Symphonia-playable M4A/AAC");
-
+            .expect("cached track[0]");
         let media0 = resolved0.media.clone();
-        let dur0 = resolved0.duration_ms.max(180_000);
-        let t_open = std::time::Instant::now();
-        let (read_bytes, dj) = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, noctune_audio::TrackDjAnalysis)> {
-            let mut src = noctune_audio::source::open_media_source(&media0)?;
-            let mut head = [0u8; 4096];
-            let n = std::io::Read::read(&mut src, &mut head)?;
-            drop(src);
-            let analysis = noctune_audio::dj::analyze_track_media(&media0, dur0)?;
-            Ok((n, analysis))
+        let media0_seek = resolved0.media.clone();
+        let seek_read = tokio::task::spawn_blocking(move || -> anyhow::Result<(u64, usize)> {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let mut src = noctune_audio::source::open_media_source(&media0_seek)?;
+            let total = src.byte_len().unwrap_or(0);
+            let target = (1536 * 1024u64).min(total.saturating_sub(4096));
+            src.seek(SeekFrom::Start(target))?;
+            let mut buf = [0u8; 4096];
+            let n = src.read(&mut buf)?;
+            Ok((total, n))
         })
         .await
-        .expect("blocking join")
-        .expect("Symphonia open + AAC decode must succeed");
+        .expect("blocking seek join")
+        .expect("Seek past 1 MiB must succeed via primary pyv=false URL");
         eprintln!(
-            "[LIVE WAVE] Symphonia decoded track[0] in {}ms! head={}B bpm={:.1} key={} energy={:.2}",
-            t_open.elapsed().as_millis(),
-            read_bytes,
-            dj.bpm,
-            dj.key_name,
-            dj.energy
+            "[LIVE NATIVE RUST] Seek past 1 MiB OK: total={}B read={}B",
+            seek_read.0, seek_read.1
         );
-        assert!(read_bytes >= 512);
-        assert!(dj.bpm > 40.0);
+        assert!(seek_read.1 >= 512);
 
-        // 3. Resolve Track #1 to verify native cooldown fast-path
-        if let Some(second) = tracks.get(1) {
-            let t1 = std::time::Instant::now();
-            let resolved1 = svc
-                .resolve_playable_m4a_or_opus(&second.video_id)
-                .await
-                .expect("Track #1 stream resolution must succeed");
-            eprintln!(
-                "[LIVE WAVE] track[1] resolved in {}ms: itag={} codec={}",
-                t1.elapsed().as_millis(),
-                resolved1.format.itag,
-                resolved1.format.codec
-            );
-            assert!(resolved1.format.is_aac_m4a());
-        }
+        let dur0 = resolved0.duration_ms.max(180_000);
+        let dj = tokio::task::spawn_blocking(move || noctune_audio::dj::analyze_track_media(&media0, dur0))
+            .await
+            .expect("blocking join")
+            .expect("Symphonia AAC decode must succeed");
+        eprintln!(
+            "[LIVE NATIVE RUST] Symphonia AAC decode OK: bpm={:.1} key={} energy={:.2}",
+            dj.bpm, dj.key_name, dj.energy
+        );
+        assert!(dj.bpm > 40.0);
     }
 
     #[tokio::test]
@@ -1822,6 +1863,7 @@ mod tests {
                     let fmt = YtAudioFormat {
                         itag: 140,
                         url: format!("https://example.invalid/audio/{vid}"),
+                        head_url: None,
                         mime_type: "audio/mp4".into(),
                         codec: "aac".into(),
                         container: "m4a".into(),

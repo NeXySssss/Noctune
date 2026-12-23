@@ -209,6 +209,11 @@ pub struct YtSearchResults {
 pub struct YtAudioFormat {
     pub itag: u32,
     pub url: String,
+    /// Optional instant-start head URL (`adPlaybackContext.pyv = true`) valid for bytes `0..1 MiB`
+    /// (`Chunks 0..7`, ~65s of 128 kbps AAC) when the primary `url` (`pyv = false`, full `0..EOF`)
+    /// is gated behind a transient ~2.5s server-side pre-roll ad HTTP 403 window on non-Premium accounts.
+    #[serde(default)]
+    pub head_url: Option<String>,
     pub mime_type: String,
     pub codec: String,
     pub container: String,

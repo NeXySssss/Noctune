@@ -804,7 +804,6 @@ impl PlayerCore {
             yt_browser_refresh_lock: Arc::new(tokio::sync::Mutex::new(None)),
         });
 
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let weak_core = Arc::downgrade(&core);
             core.yt.set_cookie_rotated_callback(Some(Arc::new(move |merged_cookie| {
@@ -812,6 +811,12 @@ impl PlayerCore {
                     c.apply_rotated_yt_cookie(merged_cookie);
                 }
             })));
+            if init_yt_enabled {
+                let yt_warm = core.yt.clone();
+                tokio::spawn(async move {
+                    yt_warm.warm_native_tv_player().await;
+                });
+            }
         }
 
         // Project initial cached library strictly for the active provider mode.

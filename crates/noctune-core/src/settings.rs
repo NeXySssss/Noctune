@@ -791,6 +791,10 @@ impl PlayerCore {
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
+        let yt_warm = self.yt.clone();
+        self.rt_handle.spawn(async move {
+            yt_warm.warm_native_tv_player().await;
+        });
         if switched_to_hybrid {
             self.emit(CoreNotification::ProviderModeChanged(
                 noctune_cache::MusicProviderMode::Hybrid,

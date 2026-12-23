@@ -3409,6 +3409,7 @@ mod tests {
 
         let net_media = TrackMediaInput::YtStreamUrl {
             url: "https://rr1.googlevideo.com/videoplayback".into(),
+            head_url: None,
             codec_hint: Some("m4a".into()),
             proxy_url: None,
             headers: Vec::new(),

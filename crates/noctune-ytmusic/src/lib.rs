@@ -2,6 +2,8 @@ pub mod auth;
 pub mod error;
 pub mod gateway;
 pub mod innertube;
+#[cfg(feature = "native-js-solver")]
+pub mod js_solver;
 pub mod models;
 pub mod resolver;
 pub mod transport;
@@ -32,11 +34,11 @@ pub use models::{
     YtMoodGenreSection, YtPlaylist, YtResolvedStream, YtSearchResults, YtTrack, YtTrackCategory,
 };
 pub use resolver::{
-    ChainedYtStreamResolver, NativeYtStreamResolver, YtResolverFuture, YtStreamResolver,
-    merge_rotated_cookies, select_preferred_m4a, select_preferred_opus,
+    ChainedYtStreamResolver, CookieRotatedCallback, NativeYtStreamResolver, YtResolverFuture,
+    YtStreamResolver, merge_rotated_cookies, select_preferred_m4a, select_preferred_opus,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use resolver::{CookieRotatedCallback, YtDlpStreamResolver};
+pub use resolver::YtDlpStreamResolver;
 pub use transport::{
     DEFAULT_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, RoutedHttpRequest,
     UNREACHABLE_PEER_TTL, YtGatewayRouter, YtLanPeer, YtPeerKind, YtTransportConfig,

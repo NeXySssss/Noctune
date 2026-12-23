@@ -3,6 +3,10 @@ name = "noctune-ytmusic"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["native-js-solver"]
+native-js-solver = ["dep:rquickjs"]
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true
@@ -27,6 +31,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+rquickjs = { version = "0.15", optional = true }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tokio = { workspace = true, features = ["process"] }

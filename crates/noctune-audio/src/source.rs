@@ -12,6 +12,12 @@ use symphonia::core::io::MediaSource;
 use noctune_api::{decode_hex_key, decrypt_encraw_in_place};
 
 const CHUNK_SIZE: u64 = 128 * 1024; // 128 KiB HTTP Range chunks (exact multiple of 16 for AES-CTR!)
+/// YouTube `adPlaybackContext.pyv = true` URLs serve HTTP 206 immediately at `t = 0` (bypassing
+/// the ~2.5s pre-roll ad HTTP 403 gate on non-Premium accounts), capped at exactly 1.00 MiB
+/// (`Chunks 0..=7`, ~65s of 128 kbps AAC). Chunks at or past this byte offset seamlessly switch
+/// to the primary `pyv = false` URL (`0..EOF`).
+const YT_PYV_HEAD_LIMIT_BYTES: u64 = 1024 * 1024;
+const YT_DUAL_URL_403_WINDOW: Duration = Duration::from_secs(9);
 const MAX_CACHED_CHUNKS: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
     16
 } else {
@@ -417,9 +423,12 @@ pub enum TrackMediaInput {
         master_url: String,
         codec_hint: Option<String>,
     },
-    /// YouTube Music stream URL with optional isolated proxy, custom headers, and content length.
+    /// YouTube Music stream URL with optional instant-start head URL (`0..1 MiB`), isolated proxy,
+    /// custom headers, and content length.
     YtStreamUrl {
         url: String,
+        #[serde(default)]
+        head_url: Option<String>,
         codec_hint: Option<String>,
         proxy_url: Option<String>,
         headers: Vec<(String, String)>,
@@ -588,6 +597,9 @@ impl ChunkCache {
 struct SharedStream {
     client: Client,
     url: String,
+    /// Optional instant-start YouTube `pyv=true` URL valid strictly below `YT_PYV_HEAD_LIMIT_BYTES`.
+    head_url: Option<String>,
+    opened_at: Instant,
     key: Option<[u8; 16]>,
     headers: Vec<(String, String)>,
     total_len: u64,
@@ -638,15 +650,65 @@ impl SharedStream {
             return Ok(Vec::new());
         }
         let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
+        let range = format!("bytes={start}-{end}");
+
+        // Fast path for Chunks 0..=7 (< 1 MiB): use the instant-start `head_url` (`pyv=true`) first,
+        // seamlessly falling back to the primary `url` (`pyv=false`) if `head_url` fails.
+        if end < YT_PYV_HEAD_LIMIT_BYTES
+            && let Some(ref hurl) = self.head_url
+        {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Stream closed",
+                ));
+            }
+            match http_get_range_bytes(
+                &self.client,
+                hurl,
+                &range,
+                &self.headers,
+                Some(self.total_len),
+            ) {
+                Ok((mut data, _, _)) => {
+                    if let Some(ref k) = self.key {
+                        decrypt_encraw_in_place(k, start, &mut data);
+                    }
+                    return Ok(data);
+                }
+                Err(ChunkFetchError::Cancelled) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Stream open cancelled",
+                    ));
+                }
+                Err(ChunkFetchError::FatalStatus(code)) => {
+                    tracing::debug!(
+                        chunk_idx,
+                        code,
+                        "YT head_url chunk returned HTTP {code}, falling back to primary url"
+                    );
+                }
+                Err(ChunkFetchError::Transient(msg)) => {
+                    tracing::debug!(
+                        chunk_idx,
+                        "YT head_url chunk transient error ({msg}), falling back to primary url"
+                    );
+                }
+            }
+        }
+
         const URGENT_BACKOFF_MS: [u64; 7] = [250, 500, 1000, 1500, 2000, 3000, 4000];
         const BG_BACKOFF_MS: [u64; 2] = [300, 900];
+        const YT_DUAL_403_WARMUP_MS: [u64; 10] = [250, 350, 450, 550, 650, 750, 850, 950, 1000, 1000];
         let backoffs: &[u64] = if urgent {
             &URGENT_BACKOFF_MS
         } else {
             &BG_BACKOFF_MS
         };
-        let mut last_err = None;
-        for delay_ms in backoffs.iter().copied().map(Some).chain([None]) {
+        let mut transient_idx = 0usize;
+        let mut dual_403_idx = 0usize;
+        loop {
             if self.closed.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -656,7 +718,7 @@ impl SharedStream {
             match http_get_range_bytes(
                 &self.client,
                 &self.url,
-                &format!("bytes={start}-{end}"),
+                &range,
                 &self.headers,
                 Some(self.total_len),
             ) {
@@ -665,6 +727,26 @@ impl SharedStream {
                         decrypt_encraw_in_place(k, start, &mut data);
                     }
                     return Ok(data);
+                }
+                Err(ChunkFetchError::FatalStatus(403))
+                    if self.head_url.is_some()
+                        && self.opened_at.elapsed() < YT_DUAL_URL_403_WINDOW
+                        && dual_403_idx < YT_DUAL_403_WARMUP_MS.len() =>
+                {
+                    let ms = YT_DUAL_403_WARMUP_MS[dual_403_idx];
+                    dual_403_idx += 1;
+                    tracing::debug!(
+                        chunk_idx,
+                        attempt = dual_403_idx,
+                        delay_ms = ms,
+                        "YT dual-URL primary chunk HTTP 403 warmup retry"
+                    );
+                    if self.sleep_cancellable(Duration::from_millis(ms)) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Stream closed",
+                        ));
+                    }
                 }
                 Err(ChunkFetchError::FatalStatus(code)) => {
                     return Err(io::Error::new(
@@ -679,19 +761,21 @@ impl SharedStream {
                     ));
                 }
                 Err(ChunkFetchError::Transient(msg)) => {
-                    last_err = Some(io::Error::other(msg));
+                    if transient_idx < backoffs.len() {
+                        let ms = backoffs[transient_idx];
+                        transient_idx += 1;
+                        if self.sleep_cancellable(Duration::from_millis(ms)) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Stream closed",
+                            ));
+                        }
+                    } else {
+                        return Err(io::Error::other(msg));
+                    }
                 }
             }
-            if let Some(ms) = delay_ms
-                && self.sleep_cancellable(Duration::from_millis(ms))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Stream closed",
-                ));
-            }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::other("Chunk download failed")))
     }
 
     /// Ensure `chunk_idx` is cached. If the background prefetcher is already downloading it,
@@ -834,6 +918,7 @@ impl StreamingHttpSource {
         Self::open_with_client(
             STREAM_HTTP.1.clone(),
             url,
+            None,
             key_hex,
             Vec::new(),
             None,
@@ -852,6 +937,7 @@ impl StreamingHttpSource {
         Self::open_with_client(
             STREAM_HTTP.1.clone(),
             url,
+            None,
             key_hex,
             Vec::new(),
             None,
@@ -869,7 +955,16 @@ impl StreamingHttpSource {
         proxy_url: Option<String>,
         stalled: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
-        Self::open_http_with_cancel(url, key_hex, headers, known_total_len, proxy_url, stalled, None)
+        Self::open_http_dual_with_cancel(
+            url,
+            None,
+            key_hex,
+            headers,
+            known_total_len,
+            proxy_url,
+            stalled,
+            None,
+        )
     }
 
     pub fn open_http_with_cancel(
@@ -881,13 +976,39 @@ impl StreamingHttpSource {
         stalled: Option<Arc<AtomicBool>>,
         cancel: Option<&OpenCancelToken>,
     ) -> Result<Self> {
+        Self::open_http_dual_with_cancel(
+            url,
+            None,
+            key_hex,
+            headers,
+            known_total_len,
+            proxy_url,
+            stalled,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_http_dual_with_cancel(
+        url: String,
+        head_url: Option<String>,
+        key_hex: Option<String>,
+        headers: Vec<(String, String)>,
+        known_total_len: Option<u64>,
+        proxy_url: Option<String>,
+        stalled: Option<Arc<AtomicBool>>,
+        cancel: Option<&OpenCancelToken>,
+    ) -> Result<Self> {
         let client = yt_http_client(proxy_url.as_deref())?;
         // YouTube `googlevideo.com` URLs from authenticated `TVHTML5` sessions frequently return
         // transient HTTP 403 responses in the first ~2.0-2.5s during GVS session warmup before
-        // serving HTTP 206 cleanly for the entire track.
+        // serving HTTP 206 cleanly for the entire track. When `head_url` (`pyv=true`) is present,
+        // Chunk 0..7 open instantaneously with zero 403s while `url` (`pyv=false`) warms up for
+        // `1 MiB..EOF`.
         Self::open_with_client(
             client,
             url,
+            head_url,
             key_hex,
             headers,
             known_total_len,
@@ -901,6 +1022,7 @@ impl StreamingHttpSource {
     fn open_with_client(
         client: Client,
         url: String,
+        mut head_url: Option<String>,
         key_hex: Option<String>,
         headers: Vec<(String, String)>,
         known_total_len: Option<u64>,
@@ -926,20 +1048,17 @@ impl StreamingHttpSource {
             cancel.is_some_and(OpenCancelToken::is_cancelled)
         };
 
-        // Fetch first chunk (0..CHUNK_SIZE-1) with retry on transient cellular errors
-        // (and short cancellable warmup retry on initial HTTP 403 for YouTube `googlevideo.com` URLs).
+        // Fetch first chunk (0..CHUNK_SIZE-1):
+        // 1) If Dual-URL `head_url` (`pyv=true`) is present, try it first for instant HTTP 206
+        //    at `t = 0` with zero ad-gate 403 warmup delay.
+        // 2) Otherwise (or if `head_url` fails), fetch from `url` with transient & 403 warmup retry.
         let end = CHUNK_SIZE - 1;
         let range = format!("bytes=0-{end}");
-        const OPEN_BACKOFF_MS: [u64; 3] = [300, 800, 1500];
-        const YT_403_WARMUP_MS: [u64; 6] = [250, 350, 450, 550, 650, 800];
         let mut initial = None;
-        let mut last_err = None;
-        let mut transient_idx = 0usize;
-        let mut yt_403_idx = 0usize;
-        loop {
+        if let Some(ref hurl) = head_url {
             match http_get_range_bytes_cancellable(
                 &client,
-                &url,
+                hurl,
                 &range,
                 &headers,
                 known_total_len,
@@ -947,38 +1066,76 @@ impl StreamingHttpSource {
             ) {
                 Ok(triple) => {
                     initial = Some(triple);
-                    break;
                 }
                 Err(ChunkFetchError::Cancelled) => {
                     anyhow::bail!("Stream open cancelled by newer track switch");
                 }
-                Err(ChunkFetchError::FatalStatus(403))
-                    if retry_initial_403 && yt_403_idx < YT_403_WARMUP_MS.len() =>
-                {
-                    let ms = YT_403_WARMUP_MS[yt_403_idx];
-                    yt_403_idx += 1;
-                    tracing::debug!(
-                        "YT initial chunk HTTP 403 warmup retry {yt_403_idx}/{} in {ms}ms",
-                        YT_403_WARMUP_MS.len()
-                    );
-                    if sleep_until_or_cancel(ms) {
-                        anyhow::bail!("Stream open cancelled during YT 403 warmup");
-                    }
-                }
                 Err(ChunkFetchError::FatalStatus(code)) => {
-                    return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
-                        .context(format!("HTTP Range initial request failed: HTTP {code}")));
+                    tracing::debug!(
+                        code,
+                        "YT head_url initial chunk returned HTTP {code}, falling back to primary url"
+                    );
+                    head_url = None;
                 }
                 Err(ChunkFetchError::Transient(msg)) => {
-                    last_err = Some(msg);
-                    if transient_idx < OPEN_BACKOFF_MS.len() {
-                        let ms = OPEN_BACKOFF_MS[transient_idx];
-                        transient_idx += 1;
-                        if sleep_until_or_cancel(ms) {
-                            anyhow::bail!("Stream open cancelled during retry backoff");
-                        }
-                    } else {
+                    tracing::debug!(
+                        "YT head_url initial chunk transient error ({msg}), falling back to primary url"
+                    );
+                    head_url = None;
+                }
+            }
+        }
+
+        const OPEN_BACKOFF_MS: [u64; 3] = [300, 800, 1500];
+        const YT_403_WARMUP_MS: [u64; 6] = [250, 350, 450, 550, 650, 800];
+        let mut last_err = None;
+        let mut transient_idx = 0usize;
+        let mut yt_403_idx = 0usize;
+        if initial.is_none() {
+            loop {
+                match http_get_range_bytes_cancellable(
+                    &client,
+                    &url,
+                    &range,
+                    &headers,
+                    known_total_len,
+                    cancel,
+                ) {
+                    Ok(triple) => {
+                        initial = Some(triple);
                         break;
+                    }
+                    Err(ChunkFetchError::Cancelled) => {
+                        anyhow::bail!("Stream open cancelled by newer track switch");
+                    }
+                    Err(ChunkFetchError::FatalStatus(403))
+                        if retry_initial_403 && yt_403_idx < YT_403_WARMUP_MS.len() =>
+                    {
+                        let ms = YT_403_WARMUP_MS[yt_403_idx];
+                        yt_403_idx += 1;
+                        tracing::debug!(
+                            "YT initial chunk HTTP 403 warmup retry {yt_403_idx}/{} in {ms}ms",
+                            YT_403_WARMUP_MS.len()
+                        );
+                        if sleep_until_or_cancel(ms) {
+                            anyhow::bail!("Stream open cancelled during YT 403 warmup");
+                        }
+                    }
+                    Err(ChunkFetchError::FatalStatus(code)) => {
+                        return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
+                            .context(format!("HTTP Range initial request failed: HTTP {code}")));
+                    }
+                    Err(ChunkFetchError::Transient(msg)) => {
+                        last_err = Some(msg);
+                        if transient_idx < OPEN_BACKOFF_MS.len() {
+                            let ms = OPEN_BACKOFF_MS[transient_idx];
+                            transient_idx += 1;
+                            if sleep_until_or_cancel(ms) {
+                                anyhow::bail!("Stream open cancelled during retry backoff");
+                            }
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
@@ -1017,6 +1174,8 @@ impl StreamingHttpSource {
         let shared = Arc::new(SharedStream {
             client,
             url,
+            head_url,
+            opened_at: Instant::now(),
             key,
             headers,
             total_len,
@@ -1371,13 +1530,15 @@ pub fn open_media_source_with_cancel(
         }
         TrackMediaInput::YtStreamUrl {
             url,
+            head_url,
             proxy_url,
             headers,
             content_length,
             ..
         } => {
-            let src = StreamingHttpSource::open_http_with_cancel(
+            let src = StreamingHttpSource::open_http_dual_with_cancel(
                 url.clone(),
+                head_url.clone(),
                 None,
                 headers.clone(),
                 *content_length,
@@ -1547,6 +1708,7 @@ mod tests {
     fn extension_hint_handles_youtube_containers_and_urls() {
         let mk = |url: &str, codec_hint: Option<&str>| TrackMediaInput::YtStreamUrl {
             url: url.to_string(),
+            head_url: None,
             codec_hint: codec_hint.map(str::to_string),
             proxy_url: None,
             headers: Vec::new(),
@@ -1733,6 +1895,7 @@ mod tests {
         ];
         let input = TrackMediaInput::YtStreamUrl {
             url: format!("http://{addr}/ytstream"),
+            head_url: None,
             codec_hint: Some("m4a".into()),
             proxy_url: None,
             headers: headers.clone(),
@@ -1840,6 +2003,7 @@ mod tests {
 
         let input = TrackMediaInput::YtStreamUrl {
             url: format!("http://{addr}/videoplayback"),
+            head_url: None,
             codec_hint: Some("m4a".into()),
             proxy_url: None,
             headers: Vec::new(),
@@ -1897,6 +2061,7 @@ mod tests {
 
         let input = TrackMediaInput::YtStreamUrl {
             url: format!("http://{addr}/videoplayback"),
+            head_url: None,
             codec_hint: Some("m4a".into()),
             proxy_url: None,
             headers: Vec::new(),
@@ -1911,6 +2076,140 @@ mod tests {
             "cancelled 403 warmup must abort promptly, took {elapsed:?}"
         );
 
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn yt_dual_url_serves_head_instantly_and_hands_off_past_1mib() {
+        use std::io::{Read as _, Seek as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 1280 KiB (10 chunks: Chunks 0..=7 served by head_url < 1 MiB, Chunks 8..=9 by primary url)
+        let total_size = 10 * CHUNK_SIZE as usize;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 8) ^ 0x5A) & 0xFF) as u8)
+            .collect();
+        let payload_srv = payload.clone();
+        let head_hits = Arc::new(AtomicUsize::new(0));
+        let head_hits_srv = head_hits.clone();
+        let full_hits = Arc::new(AtomicUsize::new(0));
+        let full_hits_srv = full_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = [0u8; 4096];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&req_buf[..n]);
+                        let (start, end) = req
+                            .lines()
+                            .find_map(|line| {
+                                let l = line.trim();
+                                if l.to_ascii_lowercase().starts_with("range: bytes=") {
+                                    let spec = l.split('=').nth(1)?;
+                                    let (s, e) = spec.split_once('-')?;
+                                    let s_num = s.trim().parse::<usize>().ok()?;
+                                    let e_num = e
+                                        .trim()
+                                        .parse::<usize>()
+                                        .ok()
+                                        .unwrap_or(payload_srv.len() - 1)
+                                        .min(payload_srv.len() - 1);
+                                    Some((s_num, e_num))
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or((0, payload_srv.len() - 1));
+
+                        if req.contains("GET /pyv_head") {
+                            head_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            // Simulate YouTube pyv=true 1 MiB cap
+                            if end >= YT_PYV_HEAD_LIMIT_BYTES as usize {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            } else {
+                                let slice = &payload_srv[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload_srv.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(slice);
+                            }
+                        } else if req.contains("GET /full_track") {
+                            let attempt = full_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            // Simulate GVS pre-roll ad 403 on first 2 requests to primary URL
+                            if attempt < 2 {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            } else {
+                                let slice = &payload_srv[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload_srv.len(),
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(slice);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let input = TrackMediaInput::YtStreamUrl {
+            url: format!("http://{addr}/full_track"),
+            head_url: Some(format!("http://{addr}/pyv_head")),
+            codec_hint: Some("m4a".into()),
+            proxy_url: None,
+            headers: Vec::new(),
+            content_length: Some(total_size as u64),
+        };
+
+        let t0 = Instant::now();
+        let mut src = open_media_source(&input).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "Dual-URL Chunk 0 open must return instantaneously via head_url"
+        );
+        assert!(head_hits.load(Ordering::Acquire) >= 1);
+
+        // Read the entire 1280 KiB file seamlessly across the 1 MiB handoff boundary
+        let mut out = Vec::with_capacity(total_size);
+        src.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+
+        // Seek back below 1 MiB and forward past 1 MiB
+        let tail_offset = 9 * CHUNK_SIZE + 1234;
+        assert_eq!(src.seek(SeekFrom::Start(tail_offset)).unwrap(), tail_offset);
+        let mut tail_buf = vec![0u8; 2048];
+        src.read_exact(&mut tail_buf).unwrap();
+        assert_eq!(
+            tail_buf.as_slice(),
+            &payload[tail_offset as usize..tail_offset as usize + 2048]
+        );
+        assert!(full_hits.load(Ordering::Acquire) >= 3);
+
+        drop(src);
         stop.store(true, Ordering::Release);
         let _ = server.join();
     }
