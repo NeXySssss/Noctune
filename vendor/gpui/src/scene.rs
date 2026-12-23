@@ -62,6 +62,7 @@ bitflags::bitflags! {
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    pub sync_to_display: bool,
     pub(crate) paint_operations: Vec<PaintOperation>,
     primitive_bounds: BoundsTree,
     layer_stack: Vec<usize>,

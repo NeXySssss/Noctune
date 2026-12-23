@@ -10,6 +10,55 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAs
 use noctune_core::PlayerCore;
 
 const BUTTON_WIDTH: f32 = 46.0;
+
+#[derive(Default)]
+pub(crate) struct DisplayClock {
+    monitor: usize,
+    checked: Option<std::time::Instant>,
+    mode_checked: Option<std::time::Instant>,
+    pub(crate) hz: Option<u32>,
+}
+
+impl DisplayClock {
+    pub(crate) fn update(&mut self, window: &impl HasWindowHandle) {
+        use windows_sys::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+            MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        };
+        let now = std::time::Instant::now();
+        if self.checked.is_some_and(|t| now.duration_since(t).as_millis() < 250) {
+            return;
+        }
+        self.checked = Some(now);
+        let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+            self.hz = None;
+            self.mode_checked = None;
+            return;
+        };
+        // SAFETY: GPUI owns the live HWND. Windows picks the monitor containing
+        // the largest area of the window, including during a cross-display drag.
+        let monitor = unsafe { MonitorFromWindow(handle.hwnd.get() as _, MONITOR_DEFAULTTONEAREST) };
+        if self.monitor == monitor as usize
+            && self.mode_checked.is_some_and(|t| now.duration_since(t).as_secs() < 2)
+        {
+            return;
+        }
+        self.monitor = monitor as usize;
+        self.mode_checked = Some(now);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        let mut mode = DEVMODEW::default();
+        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        // SAFETY: both structures are initialized with their respective sizes.
+        // GetMonitorInfoW supplies the terminated device name for the second call.
+        let valid = !monitor.is_null() && unsafe {
+            GetMonitorInfoW(monitor, &mut info.monitorInfo) != 0
+                && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0
+        };
+        // 0 and 1 mean driver default. Let DXGI synchronize on its own then.
+        self.hz = (valid && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency);
+    }
+}
 const TOOLTIP: &str = "Noctune";
 pub(crate) const CONTROLS_WIDTH: f32 = 3.0 * BUTTON_WIDTH;
 
@@ -163,6 +212,48 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
 }
 
 #[cfg(test)]
+#[test]
+#[ignore = "requires an interactive desktop with real display modes"]
+fn windows_display_clock_follows_window() {
+    use raw_window_handle::{Win32WindowHandle, WindowHandle};
+    use std::{num::NonZeroIsize, ptr::null_mut};
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MoveWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        },
+    };
+    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, rect: *mut RECT, data: isize) -> i32 {
+        // SAFETY: EnumDisplayMonitors calls synchronously with a valid monitor rectangle.
+        unsafe { (*(data as *mut Vec<(HMONITOR, RECT)>)).push((m, *rect)) };
+        1
+    }
+    let mut displays: Vec<(HMONITOR, RECT)> = Vec::new();
+    let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+    // SAFETY: only move this test's hidden popup, never the running player.
+    unsafe {
+        let data = &mut displays as *mut _ as isize;
+        assert_ne!(EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(collect), data), 0);
+        assert!(!displays.is_empty());
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP,
+            0, 0, 16, 16, null_mut(), null_mut(), null_mut(), std::ptr::null(),
+        );
+        let raw = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
+        let window = WindowHandle::borrow_raw(RawWindowHandle::Win32(raw));
+        let mut clock = DisplayClock::default();
+        for (monitor, bounds) in displays {
+            assert_ne!(MoveWindow(hwnd, bounds.left + 8, bounds.top + 8, 16, 16, 0), 0);
+            clock.checked = None;
+            clock.update(&window);
+            assert_eq!(clock.monitor, monitor as usize);
+            println!("Display at {}, {}: {} Hz", bounds.left, bounds.top, clock.hz.unwrap());
+        }
+        assert_ne!(DestroyWindow(hwnd), 0);
+    }
+}
+
 #[test]
 #[ignore = "requires an interactive Windows desktop with Explorer"]
 fn windows_tray_hide_and_restore() -> anyhow::Result<()> {

@@ -291,6 +291,8 @@ pub struct NoctuneApp {
 
     // Animation clock shared by scrolling, karaoke and decorative motion.
     last_frame_at: Instant,
+    #[cfg(windows)]
+    display_clock: crate::desktop::DisplayClock,
     anim_clock: f32,
     frame_pending: bool,
     cache_usage: Option<(u64, u64)>,
@@ -656,6 +658,8 @@ impl NoctuneApp {
             viewport_h: 900.0,
             dragging_resize: None,
             last_frame_at: Instant::now(),
+            #[cfg(windows)]
+            display_clock: Default::default(),
             anim_clock: 0.0,
             frame_pending: false,
             cache_usage: None,
@@ -2339,7 +2343,20 @@ impl NoctuneApp {
     }
     /// Advance motion by elapsed time at the window's selected frame rate.
     fn step_vsync_frame(&mut self, window: &mut Window) {
-        window.set_user_frame_interval(desktop_frame_interval(self.ui.settings.desktop_fps));
+        #[cfg(windows)]
+        let monitor_hz = {
+            let sync = self.ui.settings.desktop_vsync;
+            window.set_display_sync(sync);
+            if sync {
+                self.display_clock.update(window);
+                self.display_clock.hz
+            } else {
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let monitor_hz = None;
+        window.set_user_frame_interval(frame_interval_for_display(self.ui.settings.desktop_fps, monitor_hz));
         let now = Instant::now();
         // Advance on native VSync frames and passive playback ticks.
         let dt = if self.frame_pending
@@ -2662,6 +2679,21 @@ impl NoctuneApp {
             window.request_animation_frame();
         }
     }
+}
+
+fn frame_interval_for_display(fps: u16, hz: Option<u32>) -> Option<Duration> {
+    let display = hz.filter(|&h| h > 1).map(|h| Duration::from_secs_f64(1.0 / f64::from(h)));
+    desktop_frame_interval(fps).max(display)
+}
+
+#[test]
+fn display_sync_respects_lower_manual_caps_and_monitor_changes() {
+    assert_eq!(frame_interval_for_display(0, Some(60)), desktop_frame_interval(60));
+    assert_eq!(frame_interval_for_display(240, Some(120)), desktop_frame_interval(120));
+    assert_eq!(frame_interval_for_display(30, Some(144)), desktop_frame_interval(30));
+    assert_eq!(frame_interval_for_display(0, Some(144)), Some(Duration::from_secs_f64(1. / 144.)));
+    assert_eq!(frame_interval_for_display(0, None), None);
+    assert_eq!(frame_interval_for_display(0, Some(1)), None);
 }
 
 fn desktop_frame_interval(fps: u16) -> Option<Duration> {

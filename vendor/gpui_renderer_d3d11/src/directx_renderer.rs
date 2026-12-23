@@ -313,13 +313,13 @@ impl D3D11Renderer {
     }
 
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self, sync_to_display: bool) -> Result<()> {
         let result = unsafe {
             self.resources
                 .as_ref()
                 .expect("resources missing")
                 .swap_chain
-                .Present(0, DXGI_PRESENT(0))
+                .Present(u32::from(sync_to_display), DXGI_PRESENT(0))
         };
         result.ok().context("Presenting swap chain failed")
     }
@@ -411,7 +411,7 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.render(scene, background_appearance)?;
-        self.present()
+        self.present(scene.sync_to_display)
     }
 
     /// Clear the render target for `background_appearance` and encode every

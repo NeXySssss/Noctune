@@ -1585,6 +1585,7 @@ pub struct Window {
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
     user_frame_interval: Rc<Cell<Option<Duration>>>,
+    sync_to_display: bool,
     drawing_suspended: Rc<Cell<bool>>,
     frame_samples: Option<std::collections::VecDeque<std::time::Instant>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
@@ -2808,6 +2809,7 @@ impl Window {
             needs_present,
             scene_animation_interval,
             user_frame_interval,
+            sync_to_display: false,
             drawing_suspended,
             frame_samples: None,
             input_rate_tracker,
@@ -3421,6 +3423,11 @@ impl Window {
     /// Recent renderer submissions, including frames that reuse a cached scene.
     pub fn frame_samples(&self) -> impl Iterator<Item = std::time::Instant> + '_ {
         self.frame_samples.iter().flatten().copied()
+    }
+
+    /// Ask supported renderers to synchronize each presentation with the display.
+    pub fn set_display_sync(&mut self, enabled: bool) {
+        self.sync_to_display = enabled;
     }
 
     /// Pace all ordinary draws, including input and retained animations.
@@ -4468,6 +4475,7 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
+        self.rendered_frame.scene.sync_to_display = self.sync_to_display;
         self.platform_window.draw(&self.rendered_frame.scene);
         if let Some(samples) = &mut self.frame_samples {
             let now = std::time::Instant::now();

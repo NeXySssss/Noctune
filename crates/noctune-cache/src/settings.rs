@@ -653,6 +653,7 @@ pub struct AppSettings {
     pub show_scrollbar: bool,
     #[serde(default)]
     pub desktop_fps: u16,
+    pub desktop_vsync: bool,
     #[serde(default)]
     pub last_seen_release: String,
     pub ui_scale: f32,
@@ -817,6 +818,7 @@ impl Default for AppSettings {
             discord_show_time: true,
             show_scrollbar: false,
             desktop_fps: 0,
+            desktop_vsync: true,
             last_seen_release: String::new(),
             ui_scale: 1.0,
             theme_accent: "gold".to_owned(),
@@ -1612,6 +1614,16 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vsync_defaults_on_and_respects_saved_override() {
+        assert!(super::AppSettings::default().desktop_vsync);
+        let old: super::AppSettings = serde_json::from_str(r#"{"desktop_fps":60}"#).unwrap();
+        assert!(old.desktop_vsync);
+        assert_eq!(old.desktop_fps, 60);
+        let saved: super::AppSettings = serde_json::from_str(r#"{"desktop_vsync":false}"#).unwrap();
+        assert!(!saved.desktop_vsync);
+    }
+
     use super::{
         AppSettings, CloudSyncBackend, CloudSyncConfig, LayoutMode, ModulesConfig, NoctuneBackup,
         TrackBookmark, WavePresetDraft, format_jam_pairing_uri, parse_jam_pairing_input,

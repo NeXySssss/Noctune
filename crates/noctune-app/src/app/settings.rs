@@ -472,6 +472,21 @@ impl NoctuneApp {
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
                     .child(div().flex().flex_col().gap_2()
                         .child(div().text_sm().child("Частота кадров интерфейса"))
+                        .when(cfg!(windows), |d| d.child(
+                            div().id("desktop-vsync").flex().items_center().justify_between()
+                                .gap_3().py_2().cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let enabled = !this.ui.settings.desktop_vsync;
+                                    this.ui.settings.desktop_vsync = enabled;
+                                    this.core.mutate_settings(|settings| settings.desktop_vsync = enabled);
+                                    cx.notify();
+                                }))
+                                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                    .child(div().text_sm().child("VSync · Синхронизация с монитором"))
+                                    .child(div().text_xs().text_color(theme::text_secondary())
+                                        .child("Следует за окном при смене монитора. Лимит FPS ниже частоты экрана сохраняется.")))
+                                .child(macos_toggle("desktop-vsync-toggle", s.desktop_vsync))
+                        ))
                         .child(div().flex().flex_wrap().gap_2().children(
                             [(0u16, "Без ограничений"), (240, "240 FPS"), (120, "120 FPS"),
                              (60, "60 FPS"), (30, "30 FPS")].into_iter().map(|(fps, label)| {
@@ -482,10 +497,9 @@ impl NoctuneApp {
                                     .bg(if selected { theme::accent_gold() } else { theme::bg_chip() })
                                     .text_color(if selected { theme::text_on_accent() } else { theme::text_primary() })
                                     .when(!selected, |d| d.hover(|s| s.bg(theme::bg_chip_hover())))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.ui.settings.desktop_fps != fps {
                                             this.ui.settings.desktop_fps = fps;
-                                            window.set_user_frame_interval(super::desktop_frame_interval(fps));
                                             this.core.set_desktop_fps(fps);
                                             cx.notify();
                                         }
