@@ -445,7 +445,7 @@ script_mod! {
         // Compact lyrics header (visible only in lyrics_open mode)
         lyrics_header := View{
             visible: false
-            width: Fill height: 52
+            width: Fill height: 58
             flow: Right spacing: 10
             align: Align{y: 0.5}
 
@@ -469,19 +469,33 @@ script_mod! {
             View{
                 width: Fill height: Fit
                 flow: Down spacing: 2
-                lyrics_title := Label{
-                    width: Fill padding: 0
-                    max_lines: 1 text_overflow: Ellipsis
-                    text: ""
-                    draw_text.color: #xf5f3ee
-                    draw_text.text_style: theme.font_bold{font_size: 11.25}
+                btn_lyrics_title := View{
+                    width: Fill height: 28
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    lyrics_title := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #xf5f3ee
+                        draw_text.text_style: theme.font_bold{font_size: 11.25}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                 }
-                lyrics_artist := Label{
-                    width: Fill padding: 0
-                    max_lines: 1 text_overflow: Ellipsis
-                    text: ""
-                    draw_text.color: #xc4c0ba
-                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                btn_lyrics_artist := View{
+                    width: Fill height: 26
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    lyrics_artist := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #xc4c0ba
+                        draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
                 }
             }
             btn_lyrics_offset := mod.widgets.TabItem{
@@ -614,7 +628,7 @@ script_mod! {
                     flow: Right spacing: 2
                     align: Align{y: 0.5}
                     caption_clip := View{
-                        width: Fill height: 102 flow: Overlay clip_x: true clip_y: true
+                        width: Fill height: 112 flow: Overlay clip_x: true clip_y: true
                         align: Align{y: 0.5}
                         caption_current := mod.widgets.CaptionCard{}
                         caption_neighbor := mod.widgets.CaptionCard{ visible: false }

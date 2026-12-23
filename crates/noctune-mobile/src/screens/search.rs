@@ -141,6 +141,11 @@ pub(crate) fn query_text(ui: &WidgetRef, cx: &mut Cx) -> String {
     ui.text_input(cx, ids!(search_field.input)).text()
 }
 
+pub(crate) fn set_query_text(ui: &WidgetRef, cx: &mut Cx, text: &str) {
+    ui.text_input(cx, ids!(search_field.input))
+        .set_text(cx, text);
+}
+
 pub(crate) fn has_clear_button(ui: &WidgetRef, cx: &mut Cx) -> bool {
     ui.view(cx, ids!(btn_search_clear)).visible()
 }

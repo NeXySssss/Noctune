@@ -165,6 +165,26 @@ struct LocalScanOutcome {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProviderCapabilities {
+    has_ym: bool,
+    has_yt: bool,
+}
+
+impl ProviderCapabilities {
+    fn can_load_id(self, id: &str) -> bool {
+        if id.starts_with(noctune_api::YT_ID_PREFIX) {
+            self.has_yt
+        } else {
+            self.has_ym
+        }
+    }
+
+    fn can_search(self) -> bool {
+        self.has_ym || self.has_yt
+    }
+}
+
 #[derive(Script)]
 pub struct App {
     #[live]
@@ -317,9 +337,16 @@ impl App {
         if self.state.pending_track.is_some() {
             screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
         }
-        if self.state.now_playing_open {
+        if self.state.now_playing_open || self.state.lyrics_open {
             self.state.now_playing_open = false;
+            self.state.lyrics_open = false;
             screens::player::finish_slide(&self.ui, cx, &mut self.state, &mut self.player_driver);
+            screens::player::sync(
+                &self.ui,
+                cx,
+                &self.state,
+                runtime::get_core().as_deref(),
+            );
         }
     }
 
@@ -485,6 +512,29 @@ impl App {
                 screens::overlays::open_track_actions(&self.ui, cx, &mut self.state, track, slot);
                 self.state.confirm_download_removal = prev_confirm;
             } else {
+                let artist_targets = crate::state::track_artist_targets(&track);
+                let show_go_artist = !artist_targets.is_empty();
+                let show_go_album = crate::state::track_album_id(&track).is_some();
+                self.ui
+                    .label(cx, ids!(action_title))
+                    .set_text(cx, &track.display_title());
+                self.ui
+                    .label(cx, ids!(action_artist))
+                    .set_text(cx, &track.artist_names());
+                self.ui
+                    .view(cx, ids!(btn_go_artist))
+                    .set_visible(cx, show_go_artist);
+                self.ui.label(cx, ids!(btn_go_artist.label)).set_text(
+                    cx,
+                    if artist_targets.len() > 1 {
+                        "Артисты…"
+                    } else {
+                        "Перейти к артисту"
+                    },
+                );
+                self.ui
+                    .view(cx, ids!(btn_go_album))
+                    .set_visible(cx, show_go_album);
                 let screen_h = cx.display_context.screen_size.y;
                 let top_inset = cx.display_context.safe_area_insets.top;
                 let available = if screen_h > 1.0 {
@@ -503,6 +553,8 @@ impl App {
                     slot.is_some(),
                     false,
                     false,
+                    show_go_artist,
+                    show_go_album,
                     bottom_pad,
                     avail_for_panel,
                 );
@@ -871,6 +923,7 @@ impl App {
         let was_rail = is_rail_route(self.state.route);
         let is_rail = is_rail_route(route);
         if is_rail && !was_rail {
+            let returning_to_rail = self.state.rail_origin.is_some();
             let origin = self
                 .state
                 .rail_origin
@@ -891,7 +944,9 @@ impl App {
             self.state.queue_from_player = from_player;
             self.state.eq_origin = Some(origin);
             self.state.eq_from_player = from_player;
-            self.state.dj_entered_from_queue = false;
+            if !(returning_to_rail && route == NavRoute::DjMix) {
+                self.state.dj_entered_from_queue = false;
+            }
             if route == NavRoute::Queue {
                 screens::queue::show_played_queue(&self.ui, cx, &mut self.state, false);
             }
@@ -902,13 +957,17 @@ impl App {
                 self.state.dj_entered_from_queue = false;
             }
         } else if !is_rail {
-            self.state.rail_origin = None;
-            self.state.rail_from_player = false;
-            self.state.queue_origin = None;
-            self.state.queue_from_player = false;
-            self.state.eq_origin = None;
-            self.state.eq_from_player = false;
-            self.state.dj_entered_from_queue = false;
+            let preserve_rail_stack = route == NavRoute::Library
+                && self.state.return_route.is_some_and(is_rail_route);
+            if !preserve_rail_stack {
+                self.state.rail_origin = None;
+                self.state.rail_from_player = false;
+                self.state.queue_origin = None;
+                self.state.queue_from_player = false;
+                self.state.eq_origin = None;
+                self.state.eq_from_player = false;
+                self.state.dj_entered_from_queue = false;
+            }
         }
         if route != NavRoute::Queue {
             screens::queue::close_queue_form(&self.ui, cx, &mut self.state);
@@ -1861,6 +1920,7 @@ impl App {
         if self.state.route != NavRoute::Library {
             self.state.return_route = Some(self.state.route);
         }
+        self.state.moving_playlist = None;
         self.state.opened_playlist = None;
         self.state.opened_artist = Some(info);
         self.state.artist_show_all_releases = false;
@@ -2011,6 +2071,7 @@ impl App {
             self.state.return_route = Some(self.state.route);
             self.state.opened_artist = None;
         }
+        self.state.moving_playlist = None;
         let artists_str = album
             .artists
             .iter()
@@ -2046,6 +2107,7 @@ impl App {
             self.state.return_route = Some(self.state.route);
             self.state.opened_artist = None;
         }
+        self.state.moving_playlist = None;
         self.state.opened_playlist = Some(OpenedCollection {
             title: pl.title.clone(),
             kind_label: "ПЛЕЙЛИСТ".to_owned(),
@@ -2224,6 +2286,123 @@ impl App {
         screens::search::clear(&self.ui, cx, &mut self.state);
     }
 
+    fn provider_capabilities(&self) -> ProviderCapabilities {
+        if let Some(core) = runtime::get_core() {
+            ProviderCapabilities {
+                has_ym: core.client().is_some(),
+                has_yt: core.is_youtube_enabled(),
+            }
+        } else if self.state.local_access {
+            ProviderCapabilities {
+                has_ym: false,
+                has_yt: false,
+            }
+        } else {
+            ProviderCapabilities {
+                has_ym: self.state.provider_mode.uses_yandex(),
+                has_yt: self.state.provider_mode.uses_youtube(),
+            }
+        }
+    }
+
+    fn open_search_with_query(&mut self, cx: &mut Cx, query: String, filter_idx: usize) {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.state.search_filter = filter_idx.min(3);
+        screens::search::set_query_text(&self.ui, cx, &trimmed);
+        self.navigate(cx, NavRoute::Search);
+        self.submit_search(cx, Some(trimmed));
+        screens::search::sync(&self.ui, cx, &self.state, runtime::get_core().as_deref());
+    }
+
+    fn open_artist_target(&mut self, cx: &mut Cx, id: String, name: String) {
+        let caps = self.provider_capabilities();
+        let clean_id = id.trim().to_owned();
+        let clean_name = name.trim().to_owned();
+        if !clean_id.is_empty() && caps.can_load_id(&clean_id) {
+            self.dismiss_overlays_for_navigation(cx);
+            let target = PendingDetailLoad::Artist(clean_id.clone());
+            self.state.begin_detail_request(target.clone());
+            self.show_loading_toast(cx, "Загружаем артиста…", target);
+            if let Some(core) = runtime::get_core() {
+                runtime::spawn(async move {
+                    core.load_artist(clean_id).await;
+                });
+            }
+            return;
+        }
+        if caps.can_search() {
+            if !clean_name.is_empty() {
+                self.dismiss_overlays_for_navigation(cx);
+                self.open_search_with_query(cx, clean_name, 1);
+            } else {
+                self.show_toast(cx, "Артист не указан");
+            }
+            return;
+        }
+        self.show_toast(cx, "Недоступно без сети или аккаунта");
+    }
+
+    fn open_track_artist(&mut self, cx: &mut Cx, track: Track) {
+        if !self.provider_capabilities().can_search() {
+            self.show_toast(cx, "Недоступно без сети или аккаунта");
+            return;
+        }
+        let artists = crate::state::track_artist_targets(&track);
+        if artists.len() > 1 {
+            let options = artists
+                .into_iter()
+                .map(|(id, name)| {
+                    ChoiceEntry::new(
+                        ChoiceValue::OpenArtist {
+                            id,
+                            name: name.clone(),
+                        },
+                        name,
+                        false,
+                    )
+                })
+                .collect();
+            self.open_choices_modal(cx, "Выберите артиста", "", options);
+        } else if let Some((id, name)) = artists.into_iter().next() {
+            self.open_artist_target(cx, id, name);
+        } else {
+            self.show_toast(cx, "Артист не указан");
+        }
+    }
+
+    fn open_track_album(&mut self, cx: &mut Cx, track: Track) {
+        let caps = self.provider_capabilities();
+        if let Some(album_id) = crate::state::track_album_id(&track)
+            && caps.can_load_id(&album_id)
+        {
+            self.dismiss_overlays_for_navigation(cx);
+            let target = PendingDetailLoad::Album(album_id.clone());
+            self.state.begin_detail_request(target.clone());
+            self.show_loading_toast(cx, "Загружаем альбом…", target);
+            if let Some(core) = runtime::get_core() {
+                runtime::spawn(async move {
+                    core.load_album(album_id).await;
+                });
+            }
+            return;
+        }
+        if caps.can_search() {
+            let title = track.display_title();
+            let trimmed = title.trim();
+            if !trimmed.is_empty() {
+                self.dismiss_overlays_for_navigation(cx);
+                self.open_search_with_query(cx, trimmed.to_owned(), 0);
+            } else {
+                self.show_toast(cx, "Альбом не указан");
+            }
+            return;
+        }
+        self.show_toast(cx, "Недоступно без сети или аккаунта");
+    }
+
     fn request_stats(&mut self, cx: &mut Cx, days: Option<i64>) {
         if self.state.stats_busy {
             return;
@@ -2252,10 +2431,15 @@ impl App {
     }
 
     fn apply_choice(&mut self, cx: &mut Cx, value: ChoiceValue) {
+        if let ChoiceValue::OpenArtist { id, name } = value {
+            self.open_artist_target(cx, id, name);
+            return;
+        }
         let Some(core) = runtime::get_core() else {
             return;
         };
         match value {
+            ChoiceValue::OpenArtist { .. } => {}
             ChoiceValue::Interface(interface) => {
                 let already_showing = self.state.interface == interface
                     && screens::active_interface(&self.ui, cx) == Some(interface);
@@ -3176,6 +3360,8 @@ impl App {
                     self.navigate(cx, NavRoute::Library);
                 }
                 UiAction::ExecuteEntry(action) => self.execute_entry_action(cx, action),
+                UiAction::OpenTrackArtist(track) => self.open_track_artist(cx, track),
+                UiAction::OpenTrackAlbum(track) => self.open_track_album(cx, track),
                 UiAction::OpenTrackActions { track, slot } => {
                     self.open_track_actions_modal(cx, track, slot);
                 }
@@ -5077,6 +5263,7 @@ impl App {
                         .take_matching_detail_request(&primary, alt.as_ref())
                     {
                         self.apply_artist_loaded(info, false);
+                        screens::library::discard_folder_input(&self.ui, cx);
                         screens::library::reset_detail_scroll(&self.ui, cx, true);
                         self.navigate(cx, NavRoute::Library);
                         need_rebuild = false;
@@ -5102,6 +5289,7 @@ impl App {
                     self.clear_loading_toast_for(cx, &target);
                     if self.state.take_matching_detail_request(&target, None) {
                         if self.apply_album_loaded(album, false) {
+                            screens::library::discard_folder_input(&self.ui, cx);
                             screens::library::reset_detail_scroll(&self.ui, cx, false);
                             self.navigate(cx, NavRoute::Library);
                             need_rebuild = false;
@@ -5119,6 +5307,7 @@ impl App {
                     self.clear_loading_toast_for(cx, &target);
                     if self.state.take_matching_detail_request(&target, None) {
                         if self.apply_playlist_loaded(pl, false) {
+                            screens::library::discard_folder_input(&self.ui, cx);
                             screens::library::reset_detail_scroll(&self.ui, cx, false);
                             self.navigate(cx, NavRoute::Library);
                             need_rebuild = false;
@@ -6393,6 +6582,30 @@ impl AppMain for App {
 
         self.match_event(cx, event);
         self.ui.handle_event(cx, event, &mut Scope::empty());
+        // Defense-in-depth safety net: if the pointer/touch definitively ended while
+        // `pull_height` is still active AND no matching `TouchAction::Release` is queued
+        // in `cx.new_actions`, recover immediately so a dropped/OS-cancelled touch can
+        // never strand `pull_height` or freeze the UI.
+        if self.state.pull_height.is_some() {
+            let pointer_released = match event {
+                Event::MouseUp(_) | Event::FingerCancel(_) => true,
+                Event::TouchUpdate(te) => {
+                    !te.touches.is_empty()
+                        && te.touches.iter().all(|t| {
+                            matches!(
+                                t.state,
+                                makepad_widgets::makepad_platform::event::TouchState::Stop
+                            )
+                        })
+                }
+                _ => false,
+            };
+            if pointer_released
+                && !screens::player::has_pending_pull_release(&self.ui, cx, &self.state)
+            {
+                self.cancel_active_gestures(cx);
+            }
+        }
         if matches!(event, Event::Draw(_)) {
             self.enforce_image_cache_budget(cx);
         }
@@ -9671,22 +9884,30 @@ mod tests {
                 assert_eq!(app.ui.label(&cx, ids!(btn_save_track.meta)).text(), "FLAC");
             }
 
-            // Dynamic height grows strictly when adding optional rows (never clips YT versions)
+            // Dynamic height grows strictly when adding optional rows (never clips YT versions / nav rows)
             let h_base = screens::overlays::compute_track_actions_height(
-                is_classic, false, false, false, false, 12.0, 900.0,
+                is_classic, false, false, false, false, false, false, 12.0, 900.0,
+            );
+            let h_nav = screens::overlays::compute_track_actions_height(
+                is_classic, false, false, false, false, true, true, 12.0, 900.0,
             );
             let h_yt = screens::overlays::compute_track_actions_height(
-                is_classic, false, false, false, true, 12.0, 900.0,
+                is_classic, false, false, false, true, true, true, 12.0, 900.0,
             );
             let h_both = screens::overlays::compute_track_actions_height(
-                is_classic, false, false, true, true, 12.0, 900.0,
+                is_classic, false, false, true, true, true, true, 12.0, 900.0,
             );
             let h_rem = screens::overlays::compute_track_actions_height(
-                is_classic, false, true, true, true, 12.0, 900.0,
+                is_classic, false, true, true, true, true, true, 12.0, 900.0,
             );
-            assert!(h_yt > h_base);
+            assert!(h_nav > h_base);
+            assert!(h_yt > h_nav);
             assert!(h_both > h_yt);
             assert!(h_rem > h_both);
+            let h_landscape = screens::overlays::compute_track_actions_height(
+                is_classic, false, true, true, true, true, true, 12.0, 390.0,
+            );
+            assert!(h_landscape <= 390.0);
         }
 
         // Hot-switch reset: Hybrid -> YandexOnly closes YT playlist/artist & clears search/studio/wave
@@ -11064,6 +11285,7 @@ mod tests {
 
     fn test_tap_point(app: &mut App, cx: &mut Cx, pos: Vec2d) {
         use makepad_widgets::event::{MouseButton, MouseDownEvent, MouseUpEvent};
+        cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, CxWindowPool::id_zero()));
         let down = Event::MouseDown(MouseDownEvent {
             abs: pos,
             button: MouseButton::PRIMARY,
@@ -11087,6 +11309,7 @@ mod tests {
         if !acts_up.is_empty() {
             app.handle_event(cx, &Event::Actions(acts_up));
         }
+        cx.fingers = Default::default();
     }
 
     fn rect_center(r: Rect) -> Vec2d {
@@ -11113,7 +11336,8 @@ mod tests {
         assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
         app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
 
-        // (a) LiquidGlass TrackActionsSheet: tap inside `action_title` stays open; tap in `actions_scrim` closes.
+        // (a) LiquidGlass TrackActionsSheet: tap non-interactive `actions_header_div` inside panel stays open;
+        //     tap in `actions_scrim` closes.
         app.state.pending_track = Some((
             Track {
                 id: "t1".into(),
@@ -11128,16 +11352,16 @@ mod tests {
 
         let ta_scrim_r = app.ui.widget(&cx, ids!(actions_scrim)).area().rect(&cx);
         let ta_panel_r = app.ui.widget(&cx, ids!(track_actions_panel)).area().rect(&cx);
-        let ta_title_r = app.ui.widget(&cx, ids!(action_title)).area().rect(&cx);
-        assert!(ta_scrim_r.size.y > 40.0 && ta_title_r.size.x > 10.0);
+        let ta_div_r = app.ui.widget(&cx, ids!(actions_header_div)).area().rect(&cx);
+        assert!(ta_scrim_r.size.y > 40.0 && ta_div_r.size.x > 10.0);
         assert!(
             ta_scrim_r.pos.y + ta_scrim_r.size.y <= ta_panel_r.pos.y + 0.5,
             "actions_scrim must end strictly above track_actions_panel: scrim={ta_scrim_r:?}, panel={ta_panel_r:?}"
         );
-        test_tap_point(&mut app, &mut cx, rect_center(ta_title_r));
+        test_tap_point(&mut app, &mut cx, rect_center(ta_div_r));
         assert!(
             app.state.pending_track.is_some() && app.ui.view(&cx, ids!(track_actions)).visible(),
-            "P0-NEW-1: tapping inside TrackActionsSheet action_title must NOT fall through to actions_scrim"
+            "P0-NEW-1: tapping inside TrackActionsSheet actions_header_div must NOT fall through to actions_scrim"
         );
         test_tap_point(&mut app, &mut cx, rect_center(ta_scrim_r));
         assert!(
@@ -11787,30 +12011,80 @@ mod tests {
                 .finish_immediately(&mut cx);
         }
 
-        // Pull-dock & slide-dock: liquid_glass_deck stays hidden during pull_height / player_slide + sync_all.
-        app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
-        assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
-        app.state.pull_height = Some(844.0);
-        screens::sync_all(&app.ui, &mut cx, &app.state, None);
-        assert!(
-            !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
-            "P1-1: liquid_glass_deck must stay hidden while pull_height is active + sync_all"
-        );
-        app.state.pull_height = None;
-        app.state.player_slide = Some(crate::motion::PlayerSlideMotion::start(
-            true, 0.0, 844.0, false,
-        ));
-        screens::sync_all(&app.ui, &mut cx, &app.state, None);
-        assert!(
-            !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
-            "P1-1: liquid_glass_deck must stay hidden while player_slide is active + sync_all"
-        );
-        app.state.player_slide = None;
-        screens::sync_all(&app.ui, &mut cx, &app.state, None);
-        assert!(
-            screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
-            "P1-1: liquid_glass_deck must restore once pull/slide finishes"
-        );
+        // Pull-dock & slide-dock: during pull_height / player_slide, `liquid_glass_deck` stays visible
+        // with `is_inline_body_pass() == true` (so `mini_open_hit` keeps receiving FingerMove/FingerUp
+        // while the dock draws inline strictly below `player_shade` / `now_playing_overlay`, NEVER
+        // floating in `OverlayTier::Under`), and hides cleanly once settled with `now_playing_open == true`.
+        {
+            use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+            assert!(
+                !app.ui
+                    .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                    .is_inline_body_pass()
+            );
+
+            app.state.pull_height = Some(844.0);
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                "liquid_glass_deck must stay visible during pull_height so mini_open_hit receives FingerUp"
+            );
+            assert!(
+                app.ui.view(&cx, ids!(mini_player)).visible()
+                    && app.ui.view(&cx, ids!(mini_open_hit)).visible(),
+                "mini_open_hit must remain reachable during pull_height"
+            );
+            assert!(
+                app.ui
+                    .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                    .is_inline_body_pass(),
+                "liquid_glass_deck must draw in inline_body_pass during pull_height (never OverlayTier::Under)"
+            );
+
+            app.state.pull_height = None;
+            app.state.player_slide = Some(crate::motion::PlayerSlideMotion::start(
+                true, 0.0, 844.0, false,
+            ));
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                "liquid_glass_deck must stay visible during player_slide"
+            );
+            assert!(
+                app.ui
+                    .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                    .is_inline_body_pass(),
+                "liquid_glass_deck must stay in inline_body_pass during player_slide"
+            );
+
+            app.state.player_slide = None;
+            app.state.now_playing_open = true;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                "liquid_glass_deck must hide once settled with now_playing_open == true"
+            );
+            assert!(
+                !app.ui
+                    .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                    .is_inline_body_pass(),
+                "inline_body_pass must clear once settled"
+            );
+
+            app.state.now_playing_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                "liquid_glass_deck must restore once player closes"
+            );
+            assert!(
+                !app.ui
+                    .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                    .is_inline_body_pass()
+            );
+        }
 
         render_snapshot().write().current_track_id = None;
     }
@@ -12027,5 +12301,1321 @@ mod tests {
         assert_eq!(app.ui.label(&cx, ids!(studio_switch.label)).text(), "AI-плейлист");
 
         render_snapshot().write().reduce_motion = false;
+    }
+
+    fn test_dispatch_event(app: &mut App, cx: &mut Cx, event: &Event) {
+        let acts = cx.capture_actions(|cx| app.handle_event(cx, event));
+        if !acts.is_empty() {
+            app.handle_event(cx, &Event::Actions(acts));
+        }
+    }
+
+    fn test_advance_player_slide(app: &mut App, cx: &mut Cx) {
+        for i in 0..80 {
+            let Some(frame) = app.player_driver.slide_frame else {
+                break;
+            };
+            let mut set = std::collections::HashSet::new();
+            set.insert(frame);
+            let ev = Event::NextFrame(NextFrameEvent {
+                frame: i as u64 + 1,
+                time: (i as f64 + 1.0) * 0.016,
+                set,
+            });
+            test_dispatch_event(app, cx, &ev);
+        }
+    }
+
+    #[test]
+    fn issue1_real_coordinate_pull_player_up_down_and_safety_net_across_all_themes() {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        use makepad_widgets::event::{
+            MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, TouchPoint, TouchState,
+            TouchUpdateEvent,
+        };
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        let sample_track = Track {
+            id: "pull-track-1".into(),
+            title: "Pull Up Test".into(),
+            artists: vec![noctune_api::Artist {
+                id: "art-1".into(),
+                name: "Test Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        {
+            let mut snap = render_snapshot().write();
+            snap.current_track_id = Some(sample_track.id.clone());
+            snap.current_track = Some(sample_track);
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+
+        let mut t = 1.0_f64;
+        for interface in [
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            let is_lg = interface == crate::state::MobileInterface::LiquidGlass;
+            assert!(app.show_interface(&mut cx, interface));
+            app.state.now_playing_open = false;
+            app.state.pull_height = None;
+            app.state.player_slide = None;
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            let mini_r = app.ui.widget(&cx, ids!(mini_open_hit)).area().rect(&cx);
+            assert!(
+                mini_r.size.x > 40.0 && mini_r.size.y > 24.0,
+                "{interface:?}: mini_open_hit rect invalid: {mini_r:?}"
+            );
+            let start = rect_center(mini_r);
+
+            // 1. Full drag-up (-160dp) from bottom mini-player -> MUST NEVER FREEZE, opens cleanly.
+            t += 1.0;
+            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, CxWindowPool::id_zero()));
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseDown(MouseDownEvent {
+                    abs: start,
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    time: t,
+                }),
+            );
+            for dy in [-24.0, -64.0, -112.0, -160.0] {
+                t += 0.016;
+                test_dispatch_event(
+                    &mut app,
+                    &mut cx,
+                    &Event::MouseMove(MouseMoveEvent {
+                        abs: dvec2(start.x, start.y + dy),
+                        lock_delta: dvec2(0.0, 0.0),
+                        window_id: CxWindowPool::id_zero(),
+                        modifiers: KeyModifiers::default(),
+                        time: t,
+                        handled: std::cell::Cell::new(Area::Empty),
+                    }),
+                );
+                assert!(
+                    app.state.pull_height.is_some(),
+                    "{interface:?}: pull_height must engage on drag-up dy={dy}"
+                );
+                if is_lg {
+                    assert!(
+                        screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                        "LiquidGlass: deck must stay visible mid-drag so mini_open_hit keeps FingerMove/FingerUp"
+                    );
+                    assert!(
+                        app.ui.view(&cx, ids!(mini_player)).visible()
+                            && app.ui.view(&cx, ids!(mini_open_hit)).visible(),
+                        "LiquidGlass: mini_open_hit must stay visible mid-drag"
+                    );
+                    assert!(
+                        app.ui
+                            .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                            .is_inline_body_pass(),
+                        "LiquidGlass: deck must draw in inline_body_pass mid-drag (never OverlayTier::Under)"
+                    );
+                }
+                // Redraw mid-drag while player_shade + now_playing_overlay are visible!
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            }
+            t += 0.016;
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseUp(MouseUpEvent {
+                    abs: dvec2(start.x, start.y - 160.0),
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    time: t,
+                }),
+            );
+            cx.fingers = Default::default();
+            assert!(
+                app.state.pull_height.is_none(),
+                "{interface:?}: pull_height MUST clear on MouseUp (no P0 freeze!)"
+            );
+            assert!(
+                app.state.now_playing_open,
+                "{interface:?}: -160dp drag-up must commit player open"
+            );
+            test_advance_player_slide(&mut app, &mut cx);
+            assert!(app.state.player_slide.is_none());
+            assert!(app.state.now_playing_open);
+            assert!(app.ui.view(&cx, ids!(now_playing_overlay)).visible());
+            if is_lg {
+                assert!(
+                    !screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)),
+                    "LiquidGlass: settled open player must hide liquid_glass_deck"
+                );
+                assert!(
+                    !app.ui
+                        .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                        .is_inline_body_pass(),
+                    "LiquidGlass: inline_body_pass must clear once settled"
+                );
+            }
+
+            // 2. Drag-down (+220dp) on open player cover stage -> closes cleanly.
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let cover_r = app.ui.widget(&cx, ids!(np_cover_stage)).area().rect(&cx);
+            assert!(cover_r.size.x > 60.0 && cover_r.size.y > 60.0);
+            let cover_start = rect_center(cover_r);
+            t += 1.0;
+            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, CxWindowPool::id_zero()));
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseDown(MouseDownEvent {
+                    abs: cover_start,
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    time: t,
+                }),
+            );
+            for dy in [36.0, 120.0, 220.0] {
+                t += 0.016;
+                test_dispatch_event(
+                    &mut app,
+                    &mut cx,
+                    &Event::MouseMove(MouseMoveEvent {
+                        abs: dvec2(cover_start.x, cover_start.y + dy),
+                        lock_delta: dvec2(0.0, 0.0),
+                        window_id: CxWindowPool::id_zero(),
+                        modifiers: KeyModifiers::default(),
+                        time: t,
+                        handled: std::cell::Cell::new(Area::Empty),
+                    }),
+                );
+                assert!(app.state.pull_height.is_some());
+                if is_lg {
+                    assert!(
+                        app.ui
+                            .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                            .is_inline_body_pass()
+                    );
+                }
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            }
+            t += 0.016;
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseUp(MouseUpEvent {
+                    abs: dvec2(cover_start.x, cover_start.y + 220.0),
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    time: t,
+                }),
+            );
+            cx.fingers = Default::default();
+            assert!(app.state.pull_height.is_none());
+            assert!(
+                !app.state.now_playing_open,
+                "{interface:?}: +220dp drag-down must close player"
+            );
+            test_advance_player_slide(&mut app, &mut cx);
+            assert!(app.state.player_slide.is_none());
+            if is_lg {
+                assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+                assert!(
+                    !app.ui
+                        .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                        .is_inline_body_pass()
+                );
+            }
+
+            // 3. Short drag-up (-18dp, slow velocity) + MouseUp -> snaps closed cleanly.
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let mini_r2 = app.ui.widget(&cx, ids!(mini_open_hit)).area().rect(&cx);
+            let s2 = rect_center(mini_r2);
+            t += 1.0;
+            cx.fingers.first_mouse_button = Some((MouseButton::PRIMARY, CxWindowPool::id_zero()));
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseDown(MouseDownEvent {
+                    abs: s2,
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    time: t,
+                }),
+            );
+            t += 0.25;
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseMove(MouseMoveEvent {
+                    abs: dvec2(s2.x, s2.y - 18.0),
+                    lock_delta: dvec2(0.0, 0.0),
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    time: t,
+                    handled: std::cell::Cell::new(Area::Empty),
+                }),
+            );
+            assert!(app.state.pull_height.is_some());
+            t += 0.25;
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::MouseUp(MouseUpEvent {
+                    abs: dvec2(s2.x, s2.y - 18.0),
+                    button: MouseButton::PRIMARY,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    time: t,
+                }),
+            );
+            cx.fingers = Default::default();
+            assert!(app.state.pull_height.is_none());
+            assert!(
+                !app.state.now_playing_open,
+                "{interface:?}: short -18dp slow drag-up must snap closed"
+            );
+            test_advance_player_slide(&mut app, &mut cx);
+            assert!(app.state.player_slide.is_none());
+            if is_lg {
+                assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+                assert!(
+                    !app.ui
+                        .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                        .is_inline_body_pass(),
+                    "LiquidGlass: inline_body_pass must restore false after snap-close"
+                );
+            }
+
+            // 4. Real iOS TouchUpdate drag-up (-160dp) on mini_open_hit -> opens cleanly without freezing.
+            if is_lg {
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let mini_rt = app.ui.widget(&cx, ids!(mini_open_hit)).area().rect(&cx);
+                let st = rect_center(mini_rt);
+                let make_touch = |state: TouchState, pos: Vec2d, ts: f64| {
+                    TouchPoint {
+                        state,
+                        uid: 91,
+                        time: ts,
+                        rotation_angle: 0.0,
+                        force: 0.0,
+                        radius: dvec2(4.0, 4.0),
+                        handled: std::cell::Cell::new(Area::Empty),
+                        sweep_lock: std::cell::Cell::new(Area::Empty),
+                        abs: pos,
+                    }
+                };
+                t += 1.0;
+                let tp_start = vec![make_touch(TouchState::Start, st, t)];
+                test_dispatch_event(
+                    &mut app,
+                    &mut cx,
+                    &Event::TouchUpdate(TouchUpdateEvent {
+                        time: t,
+                        window_id: CxWindowPool::id_zero(),
+                        modifiers: KeyModifiers::default(),
+                        touches: tp_start.clone(),
+                    }),
+                );
+                cx.fingers.process_touch_update_end(&tp_start);
+                for dy in [-28.0, -90.0, -160.0] {
+                    t += 0.016;
+                    let tp_move = vec![make_touch(TouchState::Move, dvec2(st.x, st.y + dy), t)];
+                    test_dispatch_event(
+                        &mut app,
+                        &mut cx,
+                        &Event::TouchUpdate(TouchUpdateEvent {
+                            time: t,
+                            window_id: CxWindowPool::id_zero(),
+                            modifiers: KeyModifiers::default(),
+                            touches: tp_move.clone(),
+                        }),
+                    );
+                    cx.fingers.process_touch_update_end(&tp_move);
+                    assert!(app.state.pull_height.is_some());
+                    assert!(
+                        app.ui
+                            .noctune_glass_pane(&cx, ids!(liquid_glass_deck))
+                            .is_inline_body_pass()
+                    );
+                    test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                }
+                t += 0.016;
+                let tp_stop = vec![make_touch(TouchState::Stop, dvec2(st.x, st.y - 160.0), t)];
+                test_dispatch_event(
+                    &mut app,
+                    &mut cx,
+                    &Event::TouchUpdate(TouchUpdateEvent {
+                        time: t,
+                        window_id: CxWindowPool::id_zero(),
+                        modifiers: KeyModifiers::default(),
+                        touches: tp_stop.clone(),
+                    }),
+                );
+                cx.fingers.process_touch_update_end(&tp_stop);
+                assert!(app.state.pull_height.is_none());
+                assert!(app.state.now_playing_open);
+                test_advance_player_slide(&mut app, &mut cx);
+                app.state.now_playing_open = false;
+                screens::player::finish_slide(
+                    &app.ui,
+                    &mut cx,
+                    &mut app.state,
+                    &mut app.player_driver,
+                );
+            }
+
+            // 5. Hard defense-in-depth safety net: stranded pull_height + TouchUpdate(Stop) auto-recovers.
+            app.state.pull_height = Some(844.0);
+            t += 1.0;
+            let stop_touch = Event::TouchUpdate(TouchUpdateEvent {
+                time: t,
+                window_id: CxWindowPool::id_zero(),
+                modifiers: KeyModifiers::default(),
+                touches: vec![TouchPoint {
+                    state: TouchState::Stop,
+                    uid: 77,
+                    time: t,
+                    rotation_angle: 0.0,
+                    force: 0.0,
+                    radius: dvec2(1.0, 1.0),
+                    handled: std::cell::Cell::new(Area::Empty),
+                    sweep_lock: std::cell::Cell::new(Area::Empty),
+                    abs: dvec2(200.0, 400.0),
+                }],
+            });
+            test_dispatch_event(&mut app, &mut cx, &stop_touch);
+            assert!(
+                app.state.pull_height.is_none(),
+                "{interface:?}: safety net must immediately recover stranded pull_height on TouchUpdate(Stop)"
+            );
+        }
+
+        let mut snap = render_snapshot().write();
+        snap.current_track_id = None;
+        snap.current_track = None;
+        snap.reduce_motion = false;
+    }
+
+    #[test]
+    fn issue2_clickable_artist_and_album_across_player_lyrics_and_track_actions_all_themes() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+
+        let solo_track = Track {
+            id: "tr-solo".into(),
+            title: "Midnight Echoes Across The Horizon (Extended Symphonic Edition)".into(),
+            artists: vec![noctune_api::Artist {
+                id: "art-solo".into(),
+                name: "Solo Artist".into(),
+                ..Default::default()
+            }],
+            albums: vec![noctune_api::Album {
+                id: "alb-solo".into(),
+                title: "Echo LP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let collab_track = Track {
+            id: "tr-collab".into(),
+            title: "Collab Single".into(),
+            artists: vec![
+                noctune_api::Artist {
+                    id: "art-alpha".into(),
+                    name: "Alpha".into(),
+                    ..Default::default()
+                },
+                noctune_api::Artist {
+                    id: "art-beta".into(),
+                    name: "Beta".into(),
+                    ..Default::default()
+                },
+            ],
+            albums: Vec::new(),
+            ..Default::default()
+        };
+        let local_only_track = Track {
+            id: "local-1".into(),
+            title: "Standalone YT Hit".into(),
+            artists: vec![noctune_api::Artist {
+                id: String::new(),
+                name: "Local Singer".into(),
+                ..Default::default()
+            }],
+            albums: Vec::new(),
+            ..Default::default()
+        };
+
+        for interface in [
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            let is_classic = interface == crate::state::MobileInterface::Classic;
+            assert!(app.show_interface(&mut cx, interface));
+
+            // --- A. Full player: single artist -> closes player, begins PendingDetailLoad::Artist,
+            //        ArtistLoaded opens Library with return_route = Some(Jam), Back returns to Jam.
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(solo_track.id.clone());
+                snap.current_track = Some(solo_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Jam, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+
+            // Check caption_clip never clips np_title/np_artist across 320x568, 390x844, 844x390.
+            for (w, h) in [(320.0, 568.0), (844.0, 390.0), (390.0, 844.0)] {
+                cx.display_context.screen_size = dvec2(w, h);
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let clip_r = app.ui.widget(&cx, ids!(caption_clip)).area().rect(&cx);
+                let title_r = app
+                    .ui
+                    .widget(&cx, ids!(caption_current.btn_np_title))
+                    .area()
+                    .rect(&cx);
+                let artist_r = app
+                    .ui
+                    .widget(&cx, ids!(caption_current.btn_np_artist))
+                    .area()
+                    .rect(&cx);
+                assert!(
+                    title_r.size.y > 10.0 && artist_r.size.y > 10.0,
+                    "{interface:?} {w}x{h}: caption hit rects empty: title={title_r:?} artist={artist_r:?}"
+                );
+                assert!(
+                    artist_r.pos.y + artist_r.size.y <= clip_r.pos.y + clip_r.size.y + 1.0,
+                    "{interface:?} {w}x{h}: btn_np_artist clipped below caption_clip: artist={artist_r:?}, clip={clip_r:?}"
+                );
+            }
+
+            let np_artist_r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_artist_r));
+            assert!(
+                !app.state.now_playing_open,
+                "{interface:?}: tapping btn_np_artist must dismiss full player"
+            );
+            assert_eq!(
+                app.state
+                    .pending_detail_request
+                    .as_ref()
+                    .map(|r| &r.target),
+                Some(&PendingDetailLoad::Artist("art-solo".into())),
+                "{interface:?}: tapping btn_np_artist must start PendingDetailLoad::Artist"
+            );
+            let mut artist_info = ArtistBriefInfo::default();
+            artist_info.artist.id = "art-solo".into();
+            artist_info.artist.name = "Solo Artist".into();
+            runtime::push_test_notification(CoreNotification::ArtistLoaded(artist_info));
+            app.process_notifications(&mut cx);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(
+                app.state.opened_artist.as_ref().map(|a| a.artist.id.as_str()),
+                Some("art-solo")
+            );
+            assert_eq!(
+                app.state.return_route,
+                Some(NavRoute::Jam),
+                "{interface:?}: ArtistLoaded from player over Jam must preserve return_route=Jam"
+            );
+            assert!(app.go_back(&mut cx));
+            assert_eq!(app.state.route, NavRoute::Jam);
+
+            // --- B. Full player: 2 artists -> ChoiceSheet "Выберите артиста" -> pick 2nd artist!
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(collab_track.id.clone());
+                snap.current_track = Some(collab_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let np_artist_r2 = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_artist_r2));
+            assert!(
+                app.state.choice_open,
+                "{interface:?}: 2-artist track must open ChoiceSheet"
+            );
+            assert_eq!(
+                app.ui.label(&cx, ids!(choice_title)).text(),
+                "Выберите артиста"
+            );
+            let second_choice = render_snapshot().read().choice_entries[1].value.clone();
+            assert_eq!(
+                second_choice,
+                ChoiceValue::OpenArtist {
+                    id: "art-beta".into(),
+                    name: "Beta".into(),
+                }
+            );
+            app.apply_choice(&mut cx, second_choice);
+            assert!(!app.state.choice_open && !app.state.now_playing_open);
+            assert_eq!(
+                app.state
+                    .pending_detail_request
+                    .as_ref()
+                    .map(|r| &r.target),
+                Some(&PendingDetailLoad::Artist("art-beta".into()))
+            );
+            let mut beta_info = ArtistBriefInfo::default();
+            beta_info.artist.id = "art-beta".into();
+            beta_info.artist.name = "Beta".into();
+            runtime::push_test_notification(CoreNotification::ArtistLoaded(beta_info));
+            app.process_notifications(&mut cx);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(
+                app.state.opened_artist.as_ref().map(|a| a.artist.id.as_str()),
+                Some("art-beta")
+            );
+            assert_eq!(app.state.return_route, Some(NavRoute::Home));
+
+            // --- C. Full player: btn_np_title WITH album -> loads album & preserves return_route.
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(solo_track.id.clone());
+                snap.current_track = Some(solo_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let np_title_r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_title))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_title_r));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(
+                app.state
+                    .pending_detail_request
+                    .as_ref()
+                    .map(|r| &r.target),
+                Some(&PendingDetailLoad::Album("alb-solo".into()))
+            );
+            let mut alb = AlbumWithTracks::default();
+            alb.id = "alb-solo".into();
+            alb.title = "Echo LP".into();
+            alb.volumes = vec![vec![solo_track.clone()]];
+            runtime::push_test_notification(CoreNotification::AlbumLoaded(alb));
+            app.process_notifications(&mut cx);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(
+                app.state
+                    .opened_playlist
+                    .as_ref()
+                    .map(|p| p.title.as_str()),
+                Some("Echo LP")
+            );
+            assert_eq!(app.state.return_route, Some(NavRoute::Settings));
+
+            // --- D. Full player: btn_np_title WITHOUT album & artist WITHOUT id -> Search fallbacks!
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(local_only_track.id.clone());
+                snap.current_track = Some(local_only_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let np_title_no_alb = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_title))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_title_no_alb));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(app.state.route, NavRoute::Search);
+            assert_eq!(app.state.search_query, "Standalone YT Hit");
+            assert_eq!(app.state.search_filter, 0);
+
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let np_artist_no_id = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_artist_no_id));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(app.state.route, NavRoute::Search);
+            assert_eq!(app.state.search_query, "Local Singer");
+            assert_eq!(app.state.search_filter, 1);
+
+            // --- E. Lyrics header (Monolith & LiquidGlass) / CaptionCard in lyrics mode (Classic).
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(solo_track.id.clone());
+                snap.current_track = Some(solo_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = true;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let (lyr_artist_id, lyr_title_id): (&[LiveId], &[LiveId]) = if is_classic {
+                (
+                    ids!(caption_current.btn_np_artist),
+                    ids!(caption_current.btn_np_title),
+                )
+            } else {
+                (ids!(btn_lyrics_artist), ids!(btn_lyrics_title))
+            };
+            let lyr_art_r = app.ui.widget(&cx, lyr_artist_id).area().rect(&cx);
+            assert!(lyr_art_r.size.x > 20.0 && lyr_art_r.size.y > 10.0);
+            test_tap_point(&mut app, &mut cx, rect_center(lyr_art_r));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(
+                app.state
+                    .pending_detail_request
+                    .as_ref()
+                    .map(|r| &r.target),
+                Some(&PendingDetailLoad::Artist("art-solo".into()))
+            );
+
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = true;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let lyr_title_r = app.ui.widget(&cx, lyr_title_id).area().rect(&cx);
+            assert!(lyr_title_r.size.x > 20.0 && lyr_title_r.size.y > 10.0);
+            test_tap_point(&mut app, &mut cx, rect_center(lyr_title_r));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(
+                app.state
+                    .pending_detail_request
+                    .as_ref()
+                    .map(|r| &r.target),
+                Some(&PendingDetailLoad::Album("alb-solo".into()))
+            );
+
+            // --- F. TrackActionsSheet: btn_action_artist, btn_action_title, btn_go_artist, btn_go_album
+            //        (both single-artist and multi-artist).
+            app.state.lyrics_open = false;
+            app.state.now_playing_open = false;
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            for (target_id, expected_load) in [
+                (
+                    ids!(btn_action_artist) as &[LiveId],
+                    PendingDetailLoad::Artist("art-solo".into()),
+                ),
+                (
+                    ids!(btn_action_title),
+                    PendingDetailLoad::Album("alb-solo".into()),
+                ),
+                (
+                    ids!(btn_go_artist),
+                    PendingDetailLoad::Artist("art-solo".into()),
+                ),
+                (
+                    ids!(btn_go_album),
+                    PendingDetailLoad::Album("alb-solo".into()),
+                ),
+            ] {
+                app.state.cancel_pending_detail_request();
+                app.state.pending_track = Some((solo_track.clone(), None));
+                app.resync_open_sheets(&mut cx);
+                assert!(app.ui.view(&cx, ids!(btn_go_artist)).visible());
+                assert_eq!(
+                    app.ui.label(&cx, ids!(btn_go_artist.label)).text(),
+                    "Перейти к артисту"
+                );
+                assert!(app.ui.view(&cx, ids!(btn_go_album)).visible());
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let target_r = app.ui.widget(&cx, target_id).area().rect(&cx);
+                assert!(
+                    target_r.size.x > 20.0 && target_r.size.y > 10.0,
+                    "{interface:?}: TrackActionsSheet target {target_id:?} rect invalid: {target_r:?}"
+                );
+                test_tap_point(&mut app, &mut cx, rect_center(target_r));
+                assert!(
+                    app.state.pending_track.is_none()
+                        && !app.ui.view(&cx, ids!(track_actions)).visible(),
+                    "{interface:?}: tapping {target_id:?} must close TrackActionsSheet"
+                );
+                assert_eq!(
+                    app.state
+                        .pending_detail_request
+                        .as_ref()
+                        .map(|r| &r.target),
+                    Some(&expected_load),
+                    "{interface:?}: tapping {target_id:?} must navigate to {expected_load:?}"
+                );
+            }
+
+            // Multi-artist track in TrackActionsSheet: btn_go_artist shows "Артисты…" and opens ChoiceSheet;
+            // btn_go_album is hidden when track has no album.
+            if !is_classic {
+                app.state.cancel_pending_detail_request();
+                app.state.pending_track = Some((solo_track.clone(), None));
+                app.resync_open_sheets(&mut cx);
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let cover_r = app
+                    .ui
+                    .widget(&cx, ids!(action_cover_wrap))
+                    .area()
+                    .rect(&cx);
+                assert!(cover_r.size.x >= 40.0 && cover_r.size.y >= 40.0);
+                test_tap_point(&mut app, &mut cx, rect_center(cover_r));
+                assert!(app.state.pending_track.is_none());
+                assert_eq!(
+                    app.state
+                        .pending_detail_request
+                        .as_ref()
+                        .map(|r| &r.target),
+                    Some(&PendingDetailLoad::Album("alb-solo".into())),
+                    "{interface:?}: tapping action_cover_wrap must load album"
+                );
+            }
+            app.state.pending_track = Some((collab_track.clone(), None));
+            app.resync_open_sheets(&mut cx);
+            assert!(app.ui.view(&cx, ids!(btn_go_artist)).visible());
+            assert_eq!(
+                app.ui.label(&cx, ids!(btn_go_artist.label)).text(),
+                "Артисты…"
+            );
+            assert!(!app.ui.view(&cx, ids!(btn_go_album)).visible());
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let go_art_r = app.ui.widget(&cx, ids!(btn_go_artist)).area().rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(go_art_r));
+            assert!(
+                app.state.pending_track.is_none(),
+                "{interface:?}: tapping multi-artist btn_go_artist must close TrackActionsSheet (rect={go_art_r:?})"
+            );
+            assert!(
+                app.state.choice_open,
+                "{interface:?}: tapping multi-artist btn_go_artist must open ChoiceSheet"
+            );
+            assert_eq!(
+                app.ui.label(&cx, ids!(choice_title)).text(),
+                "Выберите артиста"
+            );
+            screens::overlays::close_choices(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+        }
+
+        let mut snap = render_snapshot().write();
+        snap.current_track_id = None;
+        snap.current_track = None;
+        snap.reduce_motion = false;
+    }
+
+    #[test]
+    fn issue2_audit_change2_acceptance_all_six_scenarios() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+        cx.update_safe_inset_script_values(SafeAreaInsets::default());
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+
+        let ym_track = Track {
+            id: "tr-ym-1".into(),
+            title: "Long Symphonic Horizon Track Title For Two-Line Wrapping Check".into(),
+            artists: vec![noctune_api::Artist {
+                id: "12345".into(),
+                name: "Yandex Band".into(),
+                ..Default::default()
+            }],
+            albums: vec![noctune_api::Album {
+                id: "alb-999".into(),
+                title: "Yandex LP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let yt_track = Track {
+            id: "yt:dQw4w9WgXcQ".into(),
+            title: "YT Live Session".into(),
+            artists: vec![noctune_api::Artist {
+                id: "yt:UC123".into(),
+                name: "YT Creator".into(),
+                ..Default::default()
+            }],
+            albums: vec![noctune_api::Album {
+                id: "yt:MPREb_123".into(),
+                title: "YT Release".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Direct capability matrix verification.
+        let caps_yt_only = ProviderCapabilities {
+            has_ym: false,
+            has_yt: true,
+        };
+        assert!(!caps_yt_only.can_load_id("12345"));
+        assert!(caps_yt_only.can_load_id("yt:UC123"));
+        assert!(caps_yt_only.can_search());
+        let caps_ym_only = ProviderCapabilities {
+            has_ym: true,
+            has_yt: false,
+        };
+        assert!(caps_ym_only.can_load_id("12345"));
+        assert!(!caps_ym_only.can_load_id("yt:UC123"));
+        assert!(caps_ym_only.can_search());
+        let caps_offline = ProviderCapabilities {
+            has_ym: false,
+            has_yt: false,
+        };
+        assert!(!caps_offline.can_load_id("12345"));
+        assert!(!caps_offline.can_load_id("yt:UC123"));
+        assert!(!caps_offline.can_search());
+
+        for interface in [
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            let is_classic = interface == crate::state::MobileInterface::Classic;
+            assert!(app.show_interface(&mut cx, interface));
+            app.state.provider_mode = noctune_cache::MusicProviderMode::Hybrid;
+            app.state.local_access = false;
+            cx.display_context.screen_size = dvec2(390.0, 844.0);
+            cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+            // 1. P0-CHANGE2-1: Library with moving_playlist = Some("pl:1:2") -> open player ->
+            //    tap btn_np_artist / btn_np_title -> deliver ArtistLoaded / AlbumLoaded ->
+            //    moving_playlist cleared and artist/album page visible (not folder creator).
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(ym_track.id.clone());
+                snap.current_track = Some(ym_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            app.state.lib_sub = LibrarySubTab::Playlists;
+            app.state.moving_playlist = Some("pl:1:2".into());
+            app.ui
+                .text_input(&cx, ids!(folder_input.input))
+                .set_text(&mut cx, "Draft Folder");
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            let np_art_r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_art_r));
+            let mut art_info = ArtistBriefInfo::default();
+            art_info.artist.id = "12345".into();
+            art_info.artist.name = "Yandex Band".into();
+            runtime::push_test_notification(CoreNotification::ArtistLoaded(art_info));
+            app.process_notifications(&mut cx);
+            assert!(
+                app.state.moving_playlist.is_none(),
+                "{interface:?}: ArtistLoaded must clear moving_playlist"
+            );
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert!(app.state.opened_artist.is_some());
+            assert_eq!(
+                app.ui.text_input(&cx, ids!(folder_input.input)).text(),
+                "",
+                "{interface:?}: ArtistLoaded must discard folder input text"
+            );
+            assert!(
+                !app.ui.view(&cx, ids!(folder_controls)).visible(),
+                "{interface:?}: ArtistLoaded must hide folder creator and show artist page"
+            );
+
+            // Same for AlbumLoaded:
+            app.state.opened_artist = None;
+            app.state.moving_playlist = Some("pl:1:2".into());
+            app.ui
+                .text_input(&cx, ids!(folder_input.input))
+                .set_text(&mut cx, "Another Draft");
+            app.state.now_playing_open = true;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let np_title_r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_title))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(np_title_r));
+            let mut alb_info = AlbumWithTracks::default();
+            alb_info.id = "alb-999".into();
+            alb_info.title = "Yandex LP".into();
+            alb_info.volumes = vec![vec![ym_track.clone()]];
+            runtime::push_test_notification(CoreNotification::AlbumLoaded(alb_info));
+            app.process_notifications(&mut cx);
+            assert!(
+                app.state.moving_playlist.is_none(),
+                "{interface:?}: AlbumLoaded must clear moving_playlist"
+            );
+            assert!(app.state.opened_playlist.is_some());
+            assert!(
+                !app.ui.view(&cx, ids!(folder_controls)).visible(),
+                "{interface:?}: AlbumLoaded must hide folder creator and show album page"
+            );
+            // Also verify apply_playlist_loaded clears moving_playlist:
+            app.state.moving_playlist = Some("pl:9:9".into());
+            let mut pl = Playlist::default();
+            pl.title = "Loaded PL".into();
+            pl.tracks = vec![noctune_api::PlaylistTrackEntry {
+                id: ym_track.id.clone(),
+                track: Some(ym_track.clone()),
+                ..Default::default()
+            }];
+            assert!(app.apply_playlist_loaded(pl, false));
+            assert!(app.state.moving_playlist.is_none());
+            app.state.opened_playlist = None;
+
+            // 2. P1-CHANGE2-1: Provider & offline fallbacks.
+            // (a) YoutubeOnly + YM track artist.id = "12345" -> Search with artist name.
+            app.state.provider_mode = noctune_cache::MusicProviderMode::YoutubeOnly;
+            app.state.local_access = false;
+            app.state.cancel_pending_detail_request();
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(ym_track.id.clone());
+                snap.current_track = Some(ym_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(r));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(
+                app.state.route,
+                NavRoute::Search,
+                "{interface:?}: YoutubeOnly + YM artist must fall back to Search"
+            );
+            assert_eq!(app.state.search_filter, 1);
+            assert_eq!(app.state.search_query, "Yandex Band");
+            assert!(app.state.pending_detail_request.is_none());
+
+            // (b) YandexOnly + YT track artist.id = "yt:UC123" -> Search with artist name.
+            app.state.provider_mode = noctune_cache::MusicProviderMode::YandexOnly;
+            app.state.local_access = false;
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(yt_track.id.clone());
+                snap.current_track = Some(yt_track.clone());
+            }
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let r = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(r));
+            assert!(!app.state.now_playing_open);
+            assert_eq!(
+                app.state.route,
+                NavRoute::Search,
+                "{interface:?}: YandexOnly + YT artist must fall back to Search"
+            );
+            assert_eq!(app.state.search_filter, 1);
+            assert_eq!(app.state.search_query, "YT Creator");
+            assert!(app.state.pending_detail_request.is_none());
+
+            // (c) Offline (client == None && !yt_enabled, modeled via local_access = true):
+            //     keeps now_playing_open == true, stays off Search, shows honest toast.
+            app.state.provider_mode = noctune_cache::MusicProviderMode::YandexOnly;
+            app.state.local_access = true;
+            app.state.toast_message = None;
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            let r_art = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_artist))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(r_art));
+            assert!(
+                app.state.now_playing_open,
+                "{interface:?}: offline artist tap must NOT close NowPlayingOverlay"
+            );
+            assert_eq!(
+                app.state.route,
+                NavRoute::Library,
+                "{interface:?}: offline artist tap must stay off Search"
+            );
+            assert_eq!(
+                app.state.toast_message.as_deref(),
+                Some("Недоступно без сети или аккаунта")
+            );
+            app.state.toast_message = None;
+            let r_title = app
+                .ui
+                .widget(&cx, ids!(caption_current.btn_np_title))
+                .area()
+                .rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(r_title));
+            assert!(
+                app.state.now_playing_open,
+                "{interface:?}: offline album tap must NOT close NowPlayingOverlay"
+            );
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(
+                app.state.toast_message.as_deref(),
+                Some("Недоступно без сети или аккаунта")
+            );
+
+            // Restore Hybrid online for subsequent checks.
+            app.state.provider_mode = noctune_cache::MusicProviderMode::Hybrid;
+            app.state.local_access = false;
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(ym_track.id.clone());
+                snap.current_track = Some(ym_track.clone());
+            }
+
+            // 3. P1-CHANGE2-2: From Lyrics (now_playing_open = true, lyrics_open = true),
+            //    tap lyrics artist -> BOTH now_playing_open == false AND lyrics_open == false,
+            //    and cover stage is synced back to visible so reopening shows Cover view.
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = true;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            // 5a. Also assert real >= 24.0dp layout bounding-box height on lyrics header targets
+            //     at 390x844 while Lyrics mode is drawn.
+            if !is_classic {
+                let lt_r = app.ui.widget(&cx, ids!(btn_lyrics_title)).area().rect(&cx);
+                let la_r = app.ui.widget(&cx, ids!(btn_lyrics_artist)).area().rect(&cx);
+                assert!(
+                    lt_r.size.y >= 24.0,
+                    "{interface:?}: btn_lyrics_title height must be >= 24.0dp (got {lt_r:?})"
+                );
+                assert!(
+                    la_r.size.y >= 24.0,
+                    "{interface:?}: btn_lyrics_artist height must be >= 24.0dp (got {la_r:?})"
+                );
+                test_tap_point(&mut app, &mut cx, rect_center(la_r));
+            } else {
+                let la_r = app
+                    .ui
+                    .widget(&cx, ids!(caption_current.btn_np_artist))
+                    .area()
+                    .rect(&cx);
+                test_tap_point(&mut app, &mut cx, rect_center(la_r));
+            }
+            assert!(
+                !app.state.now_playing_open && !app.state.lyrics_open,
+                "{interface:?}: navigating from Lyrics must clear both now_playing_open and lyrics_open"
+            );
+            assert!(
+                app.ui.view(&cx, ids!(np_cover_stage)).visible()
+                    && !app.ui.view(&cx, ids!(np_lyrics_stage)).visible(),
+                "{interface:?}: dismissing from Lyrics must restore np_cover_stage visibility"
+            );
+            app.state.cancel_pending_detail_request();
+
+            // 4. P1-CHANGE2-3: Jam -> Queue -> TrackActions -> btn_go_artist -> ArtistLoaded
+            //    -> Back -> Back => 1st Back returns to Queue, 2nd Back returns to Jam!
+            app.navigate_with(&mut cx, NavRoute::Jam, NavTransition::Instant);
+            app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+            assert_eq!(app.state.rail_origin, Some(NavRoute::Jam));
+            app.state.pending_track = Some((ym_track.clone(), Some((0, 1))));
+            app.resync_open_sheets(&mut cx);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            // 5b. Assert TrackActionsSheet header touch targets >= 24.0dp at 390x844.
+            let act_title_r = app.ui.widget(&cx, ids!(btn_action_title)).area().rect(&cx);
+            let act_artist_r = app.ui.widget(&cx, ids!(btn_action_artist)).area().rect(&cx);
+            assert!(
+                act_title_r.size.y >= 24.0,
+                "{interface:?}: btn_action_title height must be >= 24.0dp (got {act_title_r:?})"
+            );
+            assert!(
+                act_artist_r.size.y >= 24.0,
+                "{interface:?}: btn_action_artist height must be >= 24.0dp (got {act_artist_r:?})"
+            );
+
+            let go_art_r = app.ui.widget(&cx, ids!(btn_go_artist)).area().rect(&cx);
+            test_tap_point(&mut app, &mut cx, rect_center(go_art_r));
+            let mut art_info = ArtistBriefInfo::default();
+            art_info.artist.id = "12345".into();
+            art_info.artist.name = "Yandex Band".into();
+            runtime::push_test_notification(CoreNotification::ArtistLoaded(art_info));
+            app.process_notifications(&mut cx);
+            assert_eq!(app.state.route, NavRoute::Library);
+            assert_eq!(app.state.return_route, Some(NavRoute::Queue));
+            assert_eq!(
+                app.state.rail_origin,
+                Some(NavRoute::Jam),
+                "{interface:?}: rail_origin=Jam must survive Queue -> Library(Artist)"
+            );
+            assert!(app.go_back(&mut cx));
+            assert_eq!(
+                app.state.route,
+                NavRoute::Queue,
+                "{interface:?}: 1st Back must return to Queue"
+            );
+            assert_eq!(
+                app.state.rail_origin,
+                Some(NavRoute::Jam),
+                "{interface:?}: rail_origin=Jam must survive return to Queue"
+            );
+            assert!(app.go_back(&mut cx));
+            assert_eq!(
+                app.state.route,
+                NavRoute::Jam,
+                "{interface:?}: 2nd Back must return to Jam"
+            );
+
+            // 5c. Assert btn_np_artist >= 24.0dp at 390x844 and caption_clip never clips
+            //     btn_np_title / btn_np_artist at 320x568 and 844x390.
+            app.state.now_playing_open = true;
+            app.state.lyrics_open = false;
+            screens::sync_all(&app.ui, &mut cx, &app.state, None);
+            for (w, h) in [(390.0, 844.0), (320.0, 568.0), (844.0, 390.0)] {
+                cx.display_context.screen_size = dvec2(w, h);
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+                let clip_r = app.ui.widget(&cx, ids!(caption_clip)).area().rect(&cx);
+                let title_r = app
+                    .ui
+                    .widget(&cx, ids!(caption_current.btn_np_title))
+                    .area()
+                    .rect(&cx);
+                let artist_r = app
+                    .ui
+                    .widget(&cx, ids!(caption_current.btn_np_artist))
+                    .area()
+                    .rect(&cx);
+                assert!(
+                    title_r.size.y >= 24.0 && artist_r.size.y >= 24.0,
+                    "{interface:?} {w}x{h}: caption touch targets must be >= 24.0dp: title={title_r:?} artist={artist_r:?}"
+                );
+                assert!(
+                    title_r.pos.y >= clip_r.pos.y - 0.5
+                        && artist_r.pos.y + artist_r.size.y <= clip_r.pos.y + clip_r.size.y + 0.5,
+                    "{interface:?} {w}x{h}: caption targets must fit inside caption_clip: title={title_r:?} artist={artist_r:?} clip={clip_r:?}"
+                );
+            }
+            app.state.now_playing_open = false;
+        }
+
+        // 6. LiquidGlassTrackActionsSheet with BOTH artist AND album (show_go_artist = true,
+        //    show_go_album = true) at 390x390 with (24, 24) safe insets ->
+        //    panel.pos.y >= 24.0 and panel.pos.y + panel.size.y <= 366.0.
+        let short_insets = SafeAreaInsets {
+            top: 24.0,
+            bottom: 24.0,
+            left: 0.0,
+            right: 0.0,
+        };
+        cx.display_context.screen_size = dvec2(390.0, 390.0);
+        cx.display_context.safe_area_insets = short_insets;
+        cx.update_safe_inset_script_values(short_insets);
+        let mut short_app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        assert!(short_app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        short_app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+        short_app.state.pending_track = Some((ym_track.clone(), Some((0, 1))));
+        short_app.resync_open_sheets(&mut cx);
+        assert!(short_app.ui.view(&cx, ids!(btn_go_artist)).visible());
+        assert!(short_app.ui.view(&cx, ids!(btn_go_album)).visible());
+        test_draw_frame(&mut cx, &short_app, &pass, &mut draw_list);
+        let panel_r = short_app
+            .ui
+            .widget(&cx, ids!(track_actions_panel))
+            .area()
+            .rect(&cx);
+        assert!(
+            panel_r.pos.y >= 24.0,
+            "LiquidGlassTrackActionsSheet with artist+album crossed safe_top at 390x390 (24,24): panel={panel_r:?}"
+        );
+        assert!(
+            panel_r.pos.y + panel_r.size.y <= 366.0,
+            "LiquidGlassTrackActionsSheet with artist+album crossed safe_bottom at 390x390 (24,24): panel={panel_r:?}"
+        );
+
+        let mut snap = render_snapshot().write();
+        snap.current_track_id = None;
+        snap.current_track = None;
+        snap.reduce_motion = false;
     }
 }

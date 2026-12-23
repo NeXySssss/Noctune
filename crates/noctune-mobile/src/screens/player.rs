@@ -308,7 +308,7 @@ script_mod! {
         // M3 Compact lyrics header (visible only in lyrics_open mode)
         lyrics_header := View{
             visible: false
-            width: Fill height: 52
+            width: Fill height: 58
             flow: Right spacing: 10
             align: Align{y: 0.5}
 
@@ -332,19 +332,33 @@ script_mod! {
             View{
                 width: Fill height: Fit
                 flow: Down spacing: 2
-                lyrics_title := Label{
-                    width: Fill padding: 0
-                    max_lines: 1 text_overflow: Ellipsis
-                    text: ""
-                    draw_text.color: #xf3efe8
-                    draw_text.text_style: theme.font_bold{font_size: 11.25}
+                btn_lyrics_title := View{
+                    width: Fill height: 28
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    lyrics_title := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #xf3efe8
+                        draw_text.text_style: theme.font_bold{font_size: 11.25}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                 }
-                lyrics_artist := Label{
-                    width: Fill padding: 0
-                    max_lines: 1 text_overflow: Ellipsis
-                    text: ""
-                    draw_text.color: #x9c9891
-                    draw_text.text_style: theme.font_regular{font_size: 9.0}
+                btn_lyrics_artist := View{
+                    width: Fill height: 26
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    lyrics_artist := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: ""
+                        draw_text.color: #x9c9891
+                        draw_text.text_style: theme.font_regular{font_size: 9.0}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
                 }
             }
             btn_lyrics_offset := TabItem{
@@ -456,7 +470,7 @@ script_mod! {
                     flow: Right spacing: 2
                     align: Align{y: 0.5}
                     caption_clip := View{
-                        width: Fill height: 102 flow: Overlay clip_x: true clip_y: true
+                        width: Fill height: 112 flow: Overlay clip_x: true clip_y: true
                         align: Align{y: 0.5}
                         caption_current := CaptionCard{}
                         caption_neighbor := CaptionCard{visible: false}
@@ -761,13 +775,13 @@ impl NowPlayingOverlay {
         }
         if let Some(mut caption) = self.view.view(cx, ids!(caption_clip)).borrow_mut() {
             caption.walk.height = Size::Fixed(if compact {
-                84.0
-            } else if ultra_narrow {
-                92.0
-            } else if narrow {
                 96.0
-            } else {
+            } else if ultra_narrow {
+                98.0
+            } else if narrow {
                 102.0
+            } else {
+                112.0
             });
         }
         let title_size = if compact {
@@ -1352,6 +1366,25 @@ fn settle_player(
     driver.slide_frame = Some(cx.new_next_frame());
 }
 
+pub(crate) fn has_pending_pull_release(
+    ui: &WidgetRef,
+    cx: &Cx,
+    state: &MobileState,
+) -> bool {
+    let control = if state.now_playing_open {
+        ids!(np_cover_stage.press_pad)
+    } else {
+        ids!(mini_open_hit.row_pad)
+    };
+    let is_release = |id: &[LiveId]| {
+        matches!(
+            touch_action(ui.widget(cx, id), &cx.new_actions),
+            TouchAction::Release { .. }
+        )
+    };
+    is_release(control) || (state.now_playing_open && is_release(ids!(handle_pad)))
+}
+
 pub(crate) fn pull_player(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -1907,6 +1940,20 @@ pub(crate) fn sync(
     }
 
     let Some(core) = core else {
+        if let Some(tr) = render_snapshot().read().current_track.clone() {
+            let title = tr.display_title();
+            let artist = tr.artist_names();
+            ui.label(cx, ids!(mini_current.mini_title))
+                .set_text(cx, &title);
+            ui.label(cx, ids!(mini_current.mini_artist))
+                .set_text(cx, &artist);
+            ui.label(cx, ids!(caption_current.np_title))
+                .set_text(cx, &title);
+            ui.label(cx, ids!(caption_current.np_artist))
+                .set_text(cx, &artist);
+            ui.label(cx, ids!(lyrics_title)).set_text(cx, &title);
+            ui.label(cx, ids!(lyrics_artist)).set_text(cx, &artist);
+        }
         return;
     };
     let clock = core.playback_clock_snapshot();
@@ -2375,6 +2422,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.widget(cx, ids!(lyrics_v_rail)).redraw(cx);
 }
 
+fn active_current_track() -> Option<Track> {
+    runtime::get_core()
+        .and_then(|c| c.state.read().current_track.clone())
+        .or_else(|| render_snapshot().read().current_track.clone())
+}
+
 pub(crate) fn handle_actions(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -2396,6 +2449,18 @@ pub(crate) fn handle_actions(
     if state.now_playing_open && state.lyrics_open {
         if tapped(ui.widget(cx, ids!(btn_lyrics_close)), actions, cx) {
             return vec![UiAction::ToggleLyrics];
+        }
+        if tapped(ui.widget(cx, ids!(btn_lyrics_artist)), actions, cx) {
+            if let Some(track) = active_current_track() {
+                return vec![UiAction::OpenTrackArtist(track)];
+            }
+            return Vec::new();
+        }
+        if tapped(ui.widget(cx, ids!(btn_lyrics_title)), actions, cx) {
+            if let Some(track) = active_current_track() {
+                return vec![UiAction::OpenTrackAlbum(track)];
+            }
+            return Vec::new();
         }
         if tapped(ui.widget(cx, ids!(btn_lyrics_offset)), actions, cx) {
             let current = runtime::get_core()
@@ -2450,6 +2515,32 @@ pub(crate) fn handle_actions(
             render_snapshot().write().lyrics_track_id = None;
             out.push(UiAction::SyncUi);
             return out;
+        }
+    }
+
+    if state.now_playing_open
+        && (!state.lyrics_open
+            || state.interface == crate::state::MobileInterface::Classic)
+    {
+        if tapped(
+            ui.widget(cx, ids!(caption_current.btn_np_artist)),
+            actions,
+            cx,
+        ) {
+            if let Some(track) = active_current_track() {
+                return vec![UiAction::OpenTrackArtist(track)];
+            }
+            return Vec::new();
+        }
+        if tapped(
+            ui.widget(cx, ids!(caption_current.btn_np_title)),
+            actions,
+            cx,
+        ) {
+            if let Some(track) = active_current_track() {
+                return vec![UiAction::OpenTrackAlbum(track)];
+            }
+            return Vec::new();
         }
     }
 

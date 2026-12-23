@@ -50,16 +50,32 @@ script_mod! {
                 right: mod.widgets.SAFE_INSET_PAD_RIGHT + 18.0
             }
             View{
-                width: Fill height: Fit flow: Down spacing: 4
-                action_title := Label{
-                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
-                    text: "" draw_text.color: #xffffff
-                    draw_text.text_style: theme.font_bold{font_size: 15.75}
+                width: Fill height: Fit flow: Down spacing: 2
+                btn_action_title := View{
+                    width: Fill height: Fit
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    action_title := Label{
+                        width: Fill padding: Inset{top: 4 bottom: 4}
+                        max_lines: 2 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xffffff
+                        draw_text.text_style: theme.font_bold{font_size: 15.75}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                 }
-                action_artist := Label{
-                    width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                    text: "" draw_text.color: #xb7b4cd
-                    draw_text.text_style: theme.font_regular{font_size: 11.25}
+                btn_action_artist := View{
+                    width: Fill height: 26
+                    flow: Overlay
+                    align: Align{y: 0.5}
+                    cursor: MouseCursor.Hand
+                    action_artist := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xb7b4cd
+                        draw_text.text_style: theme.font_regular{font_size: 11.25}
+                    }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
                 }
             }
             actions_scroll := ScrollYView{
@@ -70,6 +86,8 @@ script_mod! {
                     btn_send_jam := ClassicVioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
                     btn_next_up := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
                     btn_append := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
+                    btn_go_artist := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к артисту" press_pad.a11y_name: "Перейти к артисту" }
+                    btn_go_album := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к альбому" press_pad.a11y_name: "Перейти к альбому" }
                     btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
                     btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
                     btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
@@ -603,6 +621,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.on_accent);
     for id in [
         ids!(btn_append),
+        ids!(btn_go_artist),
+        ids!(btn_go_album),
         ids!(btn_track_like),
         ids!(btn_save_track),
         ids!(btn_track_uncensor),

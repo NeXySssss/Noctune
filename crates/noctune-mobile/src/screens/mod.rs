@@ -966,16 +966,26 @@ pub(crate) fn sync_liquid_glass_chrome(
     if state.interface != MobileInterface::LiquidGlass {
         return;
     }
+    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
     let stage = ui.route_stage(cx, ids!(content_area));
     let transitioning = stage.is_transitioning();
-    let hidden_by_overlay = state.now_playing_open
-        || state.auth_visible
-        || state.player_slide.is_some()
-        || state.pull_height.is_some()
-        || state.is_ime_visible();
+    let player_motion_active = state.pull_height.is_some() || state.player_slide.is_some();
+    // Keep `liquid_glass_deck_wrap`, `liquid_glass_deck`, `mini_player`, and `bottom_nav`
+    // visible during `pull_height` / `player_slide` (with `inline_body_pass = true`) so
+    // `mini_open_hit.row_pad` never stops receiving `FingerMove` / `FingerUp` mid-drag,
+    // while `liquid_glass_deck` paints inline in `shell_view`'s body pass strictly BELOW
+    // `player_shade` and the sliding `now_playing_overlay`.
+    let hidden_by_overlay = state.auth_visible
+        || state.is_ime_visible()
+        || (state.now_playing_open && !player_motion_active);
+    let deck_inline_body_pass = player_motion_active && !hidden_by_overlay;
+    let deck_pane = ui.noctune_glass_pane(cx, ids!(liquid_glass_deck));
+    if deck_inline_body_pass {
+        deck_pane.set_inline_body_pass(cx, true);
+    }
     let pop_to_deck_visible = stage.is_pop_transition()
         && liquid_glass_deck_visibility(state.route, has_current_track).2;
-    if hidden_by_overlay || !transitioning || pop_to_deck_visible {
+    if hidden_by_overlay || player_motion_active || !transitioning || pop_to_deck_visible {
         apply_liquid_glass_deck_visibility(
             ui,
             cx,
@@ -983,6 +993,9 @@ pub(crate) fn sync_liquid_glass_chrome(
             has_current_track,
             hidden_by_overlay,
         );
+    }
+    if !deck_inline_body_pass {
+        deck_pane.set_inline_body_pass(cx, false);
     }
     apply_liquid_glass_rails_visibility(ui, cx, state, transitioning);
 }

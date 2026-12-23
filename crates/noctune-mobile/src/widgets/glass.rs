@@ -936,6 +936,8 @@ pub struct NoctuneGlassPane {
     press_amount: f32,
     #[rust]
     press_fade: Option<(NextFrame, Instant)>,
+    #[rust]
+    inline_body_pass: bool,
 }
 
 impl ScriptHook for NoctuneGlassPane {
@@ -946,7 +948,7 @@ impl ScriptHook for NoctuneGlassPane {
         _scope: &mut Scope,
         _value: ScriptValue,
     ) {
-        let effective_solid = self.is_effective_solid();
+        let effective_solid = self.is_effective_solid() || self.inline_body_pass;
         let translucent_parent = !effective_solid && !self.sample_backdrop;
         if effective_solid {
             self.held = None;
@@ -977,6 +979,38 @@ impl NoctuneGlassPane {
     #[must_use]
     pub fn is_effective_solid(&self) -> bool {
         self.solid_mode || self.role.is_solid() || gauss_env_disabled()
+    }
+
+    /// Returns `true` when this pane is temporarily forced to draw inline in the current body
+    /// pass (skipping `OverlayTier::Under`) so sibling body overlays such as the sliding player
+    /// paint strictly above it while child touch targets remain visible and interactive.
+    #[inline]
+    #[must_use]
+    pub fn is_inline_body_pass(&self) -> bool {
+        self.inline_body_pass
+    }
+
+    /// Temporarily force inline body-pass drawing (skipping `begin_overlay_under` / gauss capture)
+    /// while preserving widget visibility and touch delivery for child controls.
+    pub fn set_inline_body_pass(&mut self, cx: &mut Cx, inline: bool) {
+        if self.inline_body_pass == inline {
+            return;
+        }
+        self.inline_body_pass = inline;
+        if inline {
+            self.held = None;
+            self.overlay_began = None;
+            self.inline_began = None;
+            self.sync_mode_uniforms(cx, true, false);
+        } else {
+            let now_solid = self.is_effective_solid();
+            let translucent_parent = !now_solid && !self.sample_backdrop;
+            self.sync_mode_uniforms(cx, now_solid, translucent_parent);
+            if !now_solid && self.view.visible && self.sample_backdrop {
+                arm_gauss_capture(cx);
+            }
+        }
+        cx.redraw_all();
     }
 
     fn set_uniform_1(&mut self, cx: &mut Cx, id: LiveId, val: f32) {
@@ -1061,9 +1095,17 @@ impl NoctuneGlassPane {
         self.set_uniform_1(cx, live_id!(shadow_radius), params.shadow_radius);
         self.set_uniform_1(cx, live_id!(shadow_sigma), params.shadow_sigma);
         self.set_uniform_2(cx, live_id!(shadow_offset), params.shadow_offset);
-        self.sync_mode_uniforms(cx, now_solid, translucent_parent);
+        self.sync_mode_uniforms(
+            cx,
+            now_solid || self.inline_body_pass,
+            if self.inline_body_pass {
+                false
+            } else {
+                translucent_parent
+            },
+        );
 
-        if now_solid {
+        if now_solid || self.inline_body_pass {
             self.held = None;
             self.overlay_began = None;
             self.inline_began = None;
@@ -1088,9 +1130,17 @@ impl NoctuneGlassPane {
         self.solid_mode = solid;
         let now_solid = self.is_effective_solid();
         let translucent_parent = !now_solid && !self.sample_backdrop;
-        self.sync_mode_uniforms(cx, now_solid, translucent_parent);
+        self.sync_mode_uniforms(
+            cx,
+            now_solid || self.inline_body_pass,
+            if self.inline_body_pass {
+                false
+            } else {
+                translucent_parent
+            },
+        );
 
-        if now_solid {
+        if now_solid || self.inline_body_pass {
             self.held = None;
             self.overlay_began = None;
             self.inline_began = None;
@@ -1114,8 +1164,16 @@ impl NoctuneGlassPane {
         self.sample_backdrop = sample_backdrop;
         let solid = self.is_effective_solid();
         let translucent_parent = !solid && !self.sample_backdrop;
-        self.sync_mode_uniforms(cx, solid, translucent_parent);
-        if !sample_backdrop {
+        self.sync_mode_uniforms(
+            cx,
+            solid || self.inline_body_pass,
+            if self.inline_body_pass {
+                false
+            } else {
+                translucent_parent
+            },
+        );
+        if !sample_backdrop || self.inline_body_pass {
             self.held = None;
         } else if !solid && self.view.visible {
             arm_gauss_capture(cx);
@@ -1294,6 +1352,17 @@ impl NoctuneGlassPaneRef {
         }
     }
 
+    pub fn set_inline_body_pass(&self, cx: &mut Cx, inline: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_inline_body_pass(cx, inline);
+        }
+    }
+
+    #[must_use]
+    pub fn is_inline_body_pass(&self) -> bool {
+        self.borrow().is_some_and(|i| i.is_inline_body_pass())
+    }
+
     pub fn set_sample_backdrop(&self, cx: &mut Cx, sample_backdrop: bool) {
         if let Some(mut inner) = self.borrow_mut() {
             inner.set_sample_backdrop(cx, sample_backdrop);
@@ -1453,7 +1522,11 @@ impl WidgetNode for NoctuneGlassPane {
             self.overlay_began = None;
             self.inline_began = None;
             self.press_fade = None;
-        } else if !was_visible && !self.is_effective_solid() && self.sample_backdrop {
+        } else if !was_visible
+            && !self.is_effective_solid()
+            && !self.inline_body_pass
+            && self.sample_backdrop
+        {
             arm_gauss_capture(cx);
         }
     }
@@ -1509,9 +1582,10 @@ impl Widget for NoctuneGlassPane {
             return DrawStep::done();
         }
 
-        // Solid / Reduce Transparency / MAKEPAD_NO_GAUSS mode: draw inline in normal flow,
-        // never open an overlay and never request a window gauss capture.
-        if self.is_effective_solid() {
+        // Solid / Reduce Transparency / MAKEPAD_NO_GAUSS / inline-body-pass mode: draw inline
+        // in the current body pass (strictly below sibling player_shade / now_playing_overlay),
+        // never open an overlay tier and never request a window gauss capture.
+        if self.is_effective_solid() || self.inline_body_pass {
             self.held = None;
             self.overlay_began = None;
             self.inline_began = None;
@@ -2081,6 +2155,11 @@ mod tests {
         assert!(pane_ref.is_solid_mode());
         pane_ref.set_solid_mode(&mut cx, false);
         assert_eq!(pane_ref.is_solid_mode(), gauss_env_disabled());
+        assert!(!pane_ref.is_inline_body_pass());
+        pane_ref.set_inline_body_pass(&mut cx, true);
+        assert!(pane_ref.is_inline_body_pass());
+        pane_ref.set_inline_body_pass(&mut cx, false);
+        assert!(!pane_ref.is_inline_body_pass());
         pane_ref.set_tint_and_solid(
             &mut cx,
             srgb(0x101014),

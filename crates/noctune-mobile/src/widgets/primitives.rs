@@ -598,6 +598,20 @@ script_mod! {
             fill: false stroke: #x9c9891 stroke_width: 1.8 stroke_linecap: "round" stroke_linejoin: "round"
         }
     }
+    mod.widgets.IconArtist = mod.widgets.TintVector{
+        width: 19 height: 19 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M12 4a4 4 0 1 0 0 8a4 4 0 0 0 0-8zM5 20a7 7 0 0 1 14 0"
+            fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
+    mod.widgets.IconAlbum = mod.widgets.TintVector{
+        width: 19 height: 19 viewbox: vec4(0 0 24 24)
+        Path{
+            d: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6z"
+            fill: false stroke: #x9c9891 stroke_width: 1.7 stroke_linecap: "round" stroke_linejoin: "round"
+        }
+    }
 
     mod.widgets.IconHomeOff = mod.widgets.TintVector{
         width: 21 height: 21 viewbox: vec4(0 0 24 24)
@@ -1948,20 +1962,34 @@ script_mod! {
 
     mod.widgets.CaptionCard = View{
         width: Fill height: Fit
-        flow: Down spacing: 4
-        np_title := Label{
-            width: Fill padding: 0
-            max_lines: 2 text_overflow: Ellipsis
-            text: ""
-            draw_text.color: #xf3efe8
-            draw_text.text_style: theme.font_bold{font_size: 18.0}
+        flow: Down spacing: 2
+        btn_np_title := View{
+            width: Fill height: Fit
+            flow: Overlay
+            align: Align{y: 0.5}
+            cursor: MouseCursor.Hand
+            np_title := Label{
+                width: Fill padding: Inset{top: 4 bottom: 4}
+                max_lines: 2 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xf3efe8
+                draw_text.text_style: theme.font_bold{font_size: 18.0}
+            }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
         }
-        np_artist := Label{
-            width: Fill padding: 0
-            max_lines: 1 text_overflow: Ellipsis
-            text: ""
-            draw_text.color: #x9c9891
-            draw_text.text_style: theme.font_regular{font_size: 11.25}
+        btn_np_artist := View{
+            width: Fill height: 26
+            flow: Overlay
+            align: Align{y: 0.5}
+            cursor: MouseCursor.Hand
+            np_artist := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #x9c9891
+                draw_text.text_style: theme.font_regular{font_size: 11.25}
+            }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
         }
     }
 }

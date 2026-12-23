@@ -320,6 +320,7 @@ script_mod! {
 
                 action_cover_wrap := RoundedView{
                     width: 44 height: 44 flow: Overlay align: Center padding: 0
+                    cursor: MouseCursor.Hand
                     draw_bg.color: #x18181c
                     draw_bg.border_radius: 2.5
                     draw_bg.border_size: 0.0
@@ -334,19 +335,36 @@ script_mod! {
                         fit: ImageFit.CropToFill
                         draw_bg.border_radius: 2.5
                     }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 2.5 a11y_name: "Открыть альбом трека" }
                 }
 
                 View{
                     width: Fill height: Fit flow: Down spacing: 2
-                    action_title := Label{
-                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        text: "" draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                    btn_action_title := View{
+                        width: Fill height: 28
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_title := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "" draw_text.color: #xf3efe8
+                            draw_text.text_style: theme.font_bold{font_size: 12.0}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                     }
-                    action_artist := Label{
-                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        text: "" draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 9.5}
+                    btn_action_artist := View{
+                        width: Fill height: 26
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_artist := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "" draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 9.5}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
                     }
                 }
 
@@ -392,6 +410,16 @@ script_mod! {
                         row_shell.row_body.icon +: { mod.widgets.IconSlidersOff{} }
                         row_shell.row_body.label.text: "Свести со следующим"
                         press_pad.a11y_name: "Свести со следующим"
+                    }
+                    btn_go_artist := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconArtist{} }
+                        row_shell.row_body.label.text: "Перейти к артисту"
+                        press_pad.a11y_name: "Перейти к артисту"
+                    }
+                    btn_go_album := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconAlbum{} }
+                        row_shell.row_body.label.text: "Перейти к альбому"
+                        press_pad.a11y_name: "Перейти к альбому"
                     }
                     btn_track_like := mod.widgets.SheetActionRow{
                         visible: false
@@ -1785,6 +1813,8 @@ pub(crate) struct TrackActionsViewData {
     liked: bool,
     show_uncensor: bool,
     show_yt_versions: bool,
+    artist_count: usize,
+    has_album: bool,
     artist_line: String,
     save_meta: String,
     unc_meta: &'static str,
@@ -1857,6 +1887,8 @@ impl TrackActionsViewData {
             String::new()
         };
         let current_cover = is_current.then(|| st.current_cover_path.clone()).flatten();
+        let artist_count = crate::state::track_artist_targets(track).len();
+        let has_album = crate::state::track_album_id(track).is_some();
 
         Self {
             guest,
@@ -1865,6 +1897,8 @@ impl TrackActionsViewData {
             liked,
             show_uncensor,
             show_yt_versions,
+            artist_count,
+            has_album,
             artist_line,
             save_meta,
             unc_meta,
@@ -1891,6 +1925,19 @@ pub(crate) fn apply_track_actions_view_data(
     ui.view(cx, ids!(btn_track_wave))
         .set_visible(cx, !data.guest);
     ui.view(cx, ids!(btn_mix_now)).set_visible(cx, !data.guest);
+    let show_go_artist = data.artist_count > 0;
+    ui.view(cx, ids!(btn_go_artist))
+        .set_visible(cx, show_go_artist);
+    ui.label(cx, ids!(btn_go_artist.label)).set_text(
+        cx,
+        if data.artist_count > 1 {
+            "Артисты…"
+        } else {
+            "Перейти к артисту"
+        },
+    );
+    ui.view(cx, ids!(btn_go_album))
+        .set_visible(cx, data.has_album);
 
     ui.label(cx, ids!(action_artist))
         .set_text(cx, &data.artist_line);
@@ -1980,6 +2027,8 @@ pub(crate) fn apply_track_actions_view_data(
         data.removable,
         data.show_uncensor,
         data.show_yt_versions,
+        show_go_artist,
+        data.has_album,
     );
 }
 
@@ -2073,30 +2122,37 @@ pub(crate) fn compute_track_actions_height(
     removable: bool,
     show_uncensor: bool,
     show_yt_versions: bool,
+    show_go_artist: bool,
+    show_go_album: bool,
     bottom_pad: f64,
     available: f64,
 ) -> f64 {
     let wanted = if is_classic {
-        // top(20) + title/artist(~72) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
+        // top(20) + title/artist(~76) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
         let btn_count = if guest { 1usize } else { 2usize }
             + 2 // track_like + save_track
+            + usize::from(show_go_artist)
+            + usize::from(show_go_album)
             + usize::from(show_uncensor)
             + usize::from(show_yt_versions)
             + usize::from(removable);
-        20.0 + 72.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
+        20.0 + 76.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
     } else {
-        // top(8) + handle(12) + header(64) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
+        // top(8) + handle(12) + header(68) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
         let row_count = if guest { 1usize } else { 4usize }
             + 3 // track_like + save_track + sleep_menu
+            + usize::from(show_go_artist)
+            + usize::from(show_go_album)
             + usize::from(show_uncensor)
             + usize::from(show_yt_versions)
             + usize::from(removable);
-        8.0 + 12.0 + 64.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
+        8.0 + 12.0 + 68.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
     };
     let max_h = (available - 24.0).max(160.0).min(available.max(160.0));
     wanted.min(max_h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_track_actions_geometry(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -2105,6 +2161,8 @@ fn apply_track_actions_geometry(
     removable: bool,
     show_uncensor: bool,
     show_yt_versions: bool,
+    show_go_artist: bool,
+    show_go_album: bool,
 ) {
     let available = available_overlay_height(ui, cx, state);
     let panel = ui.widget(cx, ids!(track_actions_panel));
@@ -2119,6 +2177,8 @@ fn apply_track_actions_geometry(
         removable,
         show_uncensor,
         show_yt_versions,
+        show_go_artist,
+        show_go_album,
         bottom_pad,
         avail_for_panel,
     );
@@ -3376,6 +3436,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_append),
         ids!(btn_track_wave),
         ids!(btn_mix_now),
+        ids!(btn_go_artist),
+        ids!(btn_go_album),
         ids!(btn_track_like),
         ids!(btn_save_track),
         ids!(btn_track_uncensor),
@@ -3718,6 +3780,24 @@ pub(crate) fn handle_actions(
     }
 
     if state.pending_track.is_some() {
+        let go_artist = tapped(ui.widget(cx, ids!(btn_go_artist)), actions, cx)
+            || tapped(ui.widget(cx, ids!(btn_action_artist)), actions, cx);
+        let go_album = tapped(ui.widget(cx, ids!(btn_go_album)), actions, cx)
+            || tapped(ui.widget(cx, ids!(btn_action_title)), actions, cx)
+            || tapped(ui.widget(cx, ids!(action_cover_wrap)), actions, cx);
+        if go_artist || go_album {
+            let pending = state.pending_track.take();
+            close_track_actions(ui, cx, state);
+            if let Some((track, _)) = pending {
+                if go_artist {
+                    out.push(UiAction::OpenTrackArtist(track));
+                } else {
+                    out.push(UiAction::OpenTrackAlbum(track));
+                }
+            }
+            return out;
+        }
+
         for (id, mins_opt) in SLEEP_STRIP_BTNS {
             if tapped(ui.widget(cx, id), actions, cx) {
                 let already_active = runtime::get_core().is_some_and(|core| {

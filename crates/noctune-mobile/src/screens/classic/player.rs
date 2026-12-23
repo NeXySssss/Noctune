@@ -237,7 +237,7 @@ script_mod! {
                     flow: Right spacing: 12
                     align: Align{y: 0.5}
                     caption_clip := View{
-                        width: Fill height: 84 flow: Overlay clip_x: true clip_y: true
+                        width: Fill height: 98 flow: Overlay clip_x: true clip_y: true
                         align: Align{y: 0.5}
                         caption_current := ClassicCaptionCard{}
                         caption_neighbor := ClassicCaptionCard{visible: false}
@@ -446,6 +446,18 @@ pub(crate) fn sync(
         ui.label(cx, ids!(np_remote_label)).set_text(cx, &label);
     }
     let Some(core) = core else {
+        if let Some(tr) = render_snapshot().read().current_track.clone() {
+            let title = tr.display_title();
+            let artist = tr.artist_names();
+            ui.label(cx, ids!(mini_current.mini_title))
+                .set_text(cx, &title);
+            ui.label(cx, ids!(mini_current.mini_artist))
+                .set_text(cx, &artist);
+            ui.label(cx, ids!(caption_current.np_title))
+                .set_text(cx, &title);
+            ui.label(cx, ids!(caption_current.np_artist))
+                .set_text(cx, &artist);
+        }
         return;
     };
     let clock = core.playback_clock_snapshot();

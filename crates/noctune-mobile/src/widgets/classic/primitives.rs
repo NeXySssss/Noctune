@@ -1160,20 +1160,34 @@ script_mod! {
 
     mod.widgets.ClassicCaptionCard = View{
         width: Fill height: Fit
-        flow: Down spacing: 4
-        np_title := Label{
-            width: Fill padding: 0
-            max_lines: 2 text_overflow: Ellipsis
-            text: ""
-            draw_text.color: #xffffff
-            draw_text.text_style: theme.font_bold{font_size: 13.5}
+        flow: Down spacing: 2
+        btn_np_title := View{
+            width: Fill height: Fit
+            flow: Overlay
+            align: Align{y: 0.5}
+            cursor: MouseCursor.Hand
+            np_title := Label{
+                width: Fill padding: Inset{top: 4 bottom: 4}
+                max_lines: 2 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xffffff
+                draw_text.text_style: theme.font_bold{font_size: 13.5}
+            }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
         }
-        np_artist := Label{
-            width: Fill padding: 0
-            max_lines: 1 text_overflow: Ellipsis
-            text: ""
-            draw_text.color: #xccc1d0
-            draw_text.text_style: theme.font_regular{font_size: 11.0}
+        btn_np_artist := View{
+            width: Fill height: 26
+            flow: Overlay
+            align: Align{y: 0.5}
+            cursor: MouseCursor.Hand
+            np_artist := Label{
+                width: Fill padding: 0
+                max_lines: 1 text_overflow: Ellipsis
+                text: ""
+                draw_text.color: #xccc1d0
+                draw_text.text_style: theme.font_regular{font_size: 11.0}
+            }
+            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
         }
     }
 }

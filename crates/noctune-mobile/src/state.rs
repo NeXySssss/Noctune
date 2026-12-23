@@ -296,6 +296,10 @@ pub enum ChoiceValue {
     YtVersionUnpin(String),
     YtImportPlaylistPaste,
     ProviderMode(MusicProviderMode),
+    OpenArtist {
+        id: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -404,6 +408,7 @@ pub struct RenderSnapshot {
     pub queue_has_current: bool,
     pub queue_index: usize,
     pub current_track_id: Option<String>,
+    pub current_track: Option<Track>,
     pub library_empty_message: &'static str,
     pub library_numbered: bool,
     pub library_hide_like: bool,
@@ -680,6 +685,7 @@ impl Default for RenderSnapshot {
             queue_has_current: false,
             queue_index: 0,
             current_track_id: None,
+            current_track: None,
             library_empty_message: "",
             library_numbered: false,
             library_hide_like: false,
@@ -743,6 +749,8 @@ pub enum UiAction {
     OpenOAuthUrl(String),
     EnterLocalAccess,
     ExecuteEntry(EntryAction),
+    OpenTrackArtist(Track),
+    OpenTrackAlbum(Track),
     OpenTrackActions { track: Track, slot: Option<(usize, u64)> },
     CloseTrackActions,
     RequestStats(Option<i64>),
@@ -1609,6 +1617,7 @@ impl MobileState {
         snap.queue_show_played = self.queue_show_played;
         snap.queue_has_current = Self::current_in_queue(st);
         snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
+        snap.current_track = st.current_track.clone();
         snap.current_cover_path = st.current_cover_path.clone();
         snap.provider_mode = st.settings.effective_provider_mode();
         snap.connect_is_remote = self.connect.is_remote;
@@ -2388,7 +2397,48 @@ impl MobileState {
         snap.queue_show_played = self.queue_show_played;
         snap.queue_has_current = Self::current_in_queue(st);
         snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
+        snap.current_track = st.current_track.clone();
     }
+}
+
+/// Extract ordered, deduplicated `(id, name)` artist navigation targets from a track.
+/// Includes artists with either a non-empty `id` or a non-empty `name`; falls back to
+/// `track.artist_names()` only when it is a real name (not the unknown-artist placeholder).
+pub fn track_artist_targets(track: &Track) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for artist in &track.artists {
+        let id = artist.id.trim().to_owned();
+        let name = artist.name.trim().to_owned();
+        if id.is_empty() && name.is_empty() {
+            continue;
+        }
+        let dup = out.iter().any(|(existing_id, existing_name)| {
+            (!id.is_empty() && existing_id == &id)
+                || (id.is_empty()
+                    && existing_id.is_empty()
+                    && existing_name.eq_ignore_ascii_case(&name))
+        });
+        if !dup {
+            let label = if name.is_empty() { id.clone() } else { name };
+            out.push((id, label));
+        }
+    }
+    if out.is_empty() {
+        let fallback = track.artist_names();
+        let trimmed = fallback.trim();
+        if !trimmed.is_empty() && trimmed != "Неизвестный исполнитель" {
+            out.push((String::new(), trimmed.to_owned()));
+        }
+    }
+    out
+}
+
+/// Extract the first non-empty album ID attached to `track`, if any.
+pub fn track_album_id(track: &Track) -> Option<String> {
+    track.albums.iter().find_map(|album| {
+        let id = album.id.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    })
 }
 
 #[cfg(test)]

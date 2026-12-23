@@ -43,6 +43,7 @@ script_mod! {
 
                 action_cover_wrap := RoundedView{
                     width: 48 height: 48 flow: Overlay align: Center padding: 0
+                    cursor: MouseCursor.Hand
                     draw_bg.color: #x1a1d26
                     draw_bg.border_radius: 5.0
                     draw_bg.border_size: 0.5
@@ -57,19 +58,36 @@ script_mod! {
                         fit: ImageFit.CropToFill
                         draw_bg.border_radius: 5.0
                     }
+                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 5.0 a11y_name: "Открыть альбом трека" }
                 }
                 View{
                     width: Fill height: Fit
                     flow: Down spacing: 2
-                    action_title := Label{
-                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        text: "" draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 11.75}
+                    btn_action_title := View{
+                        width: Fill height: 28
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_title := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "" draw_text.color: #xf5f3ee
+                            draw_text.text_style: theme.font_bold{font_size: 11.75}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                     }
-                    action_artist := Label{
-                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
-                        text: "" draw_text.color: #xc4c0ba
-                        draw_text.text_style: theme.font_regular{font_size: 9.25}
+                    btn_action_artist := View{
+                        width: Fill height: 26
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_artist := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "" draw_text.color: #xc4c0ba
+                            draw_text.text_style: theme.font_regular{font_size: 9.25}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
                     }
                 }
                 btn_actions_back := mod.widgets.HeaderIcon{
@@ -114,6 +132,16 @@ script_mod! {
                         row_shell.row_body.icon +: { mod.widgets.IconSlidersOff{} }
                         row_shell.row_body.label.text: "Свести DJ сейчас"
                         press_pad.a11y_name: "Свести DJ сейчас"
+                    }
+                    btn_go_artist := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconArtist{} }
+                        row_shell.row_body.label.text: "Перейти к артисту"
+                        press_pad.a11y_name: "Перейти к артисту"
+                    }
+                    btn_go_album := mod.widgets.SheetActionRow{
+                        row_shell.row_body.icon +: { mod.widgets.IconAlbum{} }
+                        row_shell.row_body.label.text: "Перейти к альбому"
+                        press_pad.a11y_name: "Перейти к альбому"
                     }
                     btn_track_like := mod.widgets.SheetActionRow{
                         row_shell.row_body.icon +: {

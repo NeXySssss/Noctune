@@ -208,10 +208,9 @@ impl TouchPad {
 
     fn cancel_active_gesture(&mut self, cx: &mut Cx) {
         let prev_axis = self.axis;
-        let was_active = self.origin.is_some();
         let was_claimed = self.claimed;
         self.stand_down(cx);
-        if was_active && was_claimed {
+        if was_claimed {
             match prev_axis {
                 Axis::Vertical if self.pull_player => {
                     cx.widget_action(self.uid, TouchAction::Release { dy: 0, vy: 0.0 });
@@ -399,6 +398,7 @@ impl Widget for TouchPad {
                 let dx = fe.abs.x - x;
                 let dy = fe.abs.y - y;
                 let axis = self.axis;
+                let was_claimed = self.claimed;
                 let travel = self.travel.max(dx.hypot(dy));
                 self.active_digit = None;
                 self.axis = Axis::Pending;
@@ -407,11 +407,13 @@ impl Widget for TouchPad {
                 self.velocity.reset();
 
                 let action = match axis {
-                    Axis::Vertical if self.pull_player && !reduce_motion => TouchAction::Release {
-                        dy: dy.round() as i32,
-                        vy,
-                    },
-                    Axis::Horizontal if self.swipe_tracks && !reduce_motion => {
+                    Axis::Vertical if self.pull_player && (was_claimed || !reduce_motion) => {
+                        TouchAction::Release {
+                            dy: dy.round() as i32,
+                            vy,
+                        }
+                    }
+                    Axis::Horizontal if self.swipe_tracks && (was_claimed || !reduce_motion) => {
                         let drop_dx = if dx.abs() > dy.abs() * 1.5 {
                             dx.round() as i32
                         } else {
@@ -493,5 +495,34 @@ mod tests {
         ] {
             assert_eq!(TouchAction::from_contact(c).as_contact(), c);
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn pull_player_touch_pad_always_emits_release_on_cancel_or_sweep() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let mut pad = cx.with_vm(|vm| {
+            makepad_widgets::script_mod(vm);
+            super::script_mod(vm);
+            let value = script_eval!(vm, { mod.widgets.TouchPad{ pull_player: true } });
+            TouchPad::script_from_value(vm, value)
+        });
+        let uid = pad.uid;
+        pad.origin = Some((100.0, 700.0));
+        pad.axis = Axis::Vertical;
+        pad.claimed = true;
+
+        let actions = cx.capture_actions(|cx| {
+            pad.cancel_active_gesture(cx);
+        });
+        let emitted: TouchAction = actions.find_widget_action_cast(uid);
+        assert_eq!(emitted, TouchAction::Release { dy: 0, vy: 0.0 });
+        assert!(!pad.claimed);
+        assert_eq!(pad.axis, Axis::Pending);
+        assert!(pad.origin.is_none());
     }
 }
