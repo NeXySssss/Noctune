@@ -575,6 +575,7 @@ impl App {
         }
         if route == NavRoute::Profile
             && let Some(core) = runtime::get_core()
+            && !core.is_youtube_only()
             && core.state.read().account.is_none()
         {
             runtime::spawn(async move {
@@ -1286,7 +1287,7 @@ impl App {
         let Some(core) = runtime::get_core() else {
             return;
         };
-        if core.client().is_none() {
+        if core.client().is_none() && !core.is_youtube_only() {
             return;
         }
         let stale = self
@@ -1580,9 +1581,10 @@ impl App {
         };
         let (yt_enabled, unified_enabled) = {
             let st = core.state.read();
+            let mode = st.settings.effective_provider_mode();
             (
-                st.settings.yt_music.enabled,
-                st.settings.yt_music.unified_search,
+                mode.uses_youtube() && st.settings.yt_music.enabled,
+                mode.is_youtube_only() || st.settings.yt_music.unified_search,
             )
         };
         let client_opt = core.client();
@@ -2379,6 +2381,32 @@ impl App {
                 );
                 return;
             }
+            ChoiceValue::ProviderMode(mode) => {
+                self.state.provider_mode = mode;
+                if mode.is_youtube_only() {
+                    self.state.auth_pick_style = false;
+                    self.finish_auth(cx, "");
+                    screens::overlays::show_auth_overlay(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        false,
+                        true,
+                    );
+                    self.state.landing = None;
+                    self.state.landing_failed = false;
+                    self.state.landing_fetched_at = None;
+                    self.state.landing_last_attempt = None;
+                }
+                if mode.is_yandex_only() {
+                    self.state.unified_search = None;
+                }
+                let core_bg = core.clone();
+                runtime::spawn(async move {
+                    core_bg.set_provider_mode(mode).await;
+                });
+                self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
+            }
         }
         self.sync_ui(cx);
     }
@@ -2833,17 +2861,31 @@ impl App {
                 }
                 UiAction::RefreshAccountProfile => {
                     if let Some(core) = runtime::get_core() {
-                        self.show_toast(cx, "Обновляем статус профиля…");
-                        runtime::spawn(async move {
-                            match core.refresh_account_status().await {
-                                Ok(_) => core.emit(CoreNotification::Toast(
-                                    "Статус профиля обновлён".into(),
-                                )),
-                                Err(e) => core.emit(CoreNotification::Toast(format!(
-                                    "Не удалось обновить профиль: {e}"
-                                ))),
+                        if core.is_youtube_only() {
+                            if core.is_yt_authenticated() {
+                                self.show_toast(cx, "Проверяем аккаунт YouTube Music…");
+                                runtime::spawn(async move {
+                                    let _ = core.yt_verify_account().await;
+                                });
+                            } else {
+                                self.show_toast(cx, "Проверяем соединение с YouTube Music…");
+                                runtime::spawn(async move {
+                                    let _ = core.check_yt_connectivity().await;
+                                });
                             }
-                        });
+                        } else {
+                            self.show_toast(cx, "Обновляем статус профиля…");
+                            runtime::spawn(async move {
+                                match core.refresh_account_status().await {
+                                    Ok(_) => core.emit(CoreNotification::Toast(
+                                        "Статус профиля обновлён".into(),
+                                    )),
+                                    Err(e) => core.emit(CoreNotification::Toast(format!(
+                                        "Не удалось обновить профиль: {e}"
+                                    ))),
+                                }
+                            });
+                        }
                     }
                 }
                 UiAction::OpenExternalUrl(url) => {
@@ -3588,6 +3630,59 @@ impl App {
                         self.sync_ui(cx);
                     }
                 }
+                UiAction::SetProviderMode(mode) => {
+                    self.state.provider_mode = mode;
+                    if mode.is_youtube_only() {
+                        self.state.auth_pick_style = false;
+                        self.finish_auth(cx, "");
+                        screens::overlays::show_auth_overlay(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            false,
+                            true,
+                        );
+                        self.state.landing = None;
+                        self.state.landing_failed = false;
+                        self.state.landing_fetched_at = None;
+                        self.state.landing_last_attempt = None;
+                    }
+                    if mode.is_yandex_only() {
+                        self.state.unified_search = None;
+                    }
+                    if let Some(core) = runtime::get_core() {
+                        let core_bg = core.clone();
+                        runtime::spawn(async move {
+                            core_bg.set_provider_mode(mode).await;
+                        });
+                    }
+                    self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
+                    self.sync_ui(cx);
+                }
+                UiAction::OpenProviderModePicker => {
+                    let current = runtime::get_core()
+                        .map(|c| c.provider_mode())
+                        .unwrap_or(self.state.provider_mode);
+                    let options = noctune_cache::MusicProviderMode::ALL
+                        .into_iter()
+                        .map(|mode| {
+                            ChoiceEntry::new(
+                                ChoiceValue::ProviderMode(mode),
+                                mode.label_ru(),
+                                mode == current,
+                            )
+                        })
+                        .collect();
+                    screens::overlays::open_choices(
+                        &self.ui,
+                        cx,
+                        &mut self.state,
+                        &mut self.sheet_driver,
+                        "Режим сервисов",
+                        "Выберите источники музыки — переключение работает на лету.",
+                        options,
+                    );
+                }
             }
         }
         self.update_tick_timer(cx);
@@ -4125,6 +4220,27 @@ impl App {
                     self.state.yt_transport_status = status;
                     self.state.yt_status_text = text;
                 }
+                CoreNotification::ProviderModeChanged(mode) => {
+                    self.state.provider_mode = mode;
+                    if mode.is_youtube_only() {
+                        self.state.auth_visible = false;
+                        self.state.auth_dismissible = true;
+                        self.state.auth_pick_style = false;
+                        self.auth_flow = None;
+                        self.state.auth_busy = false;
+                        self.state.auth_code = None;
+                        self.state.auth_copied = false;
+                        self.state.confirm_url = None;
+                        self.state.auth_error.clear();
+                        self.state.landing = None;
+                        self.state.landing_failed = false;
+                        self.state.landing_fetched_at = None;
+                        self.state.landing_last_attempt = None;
+                    }
+                    if mode.is_yandex_only() {
+                        self.state.unified_search = None;
+                    }
+                }
                 CoreNotification::UnifiedSearchLoaded(unified) => {
                     self.state.unified_search = Some(unified);
                 }
@@ -4496,6 +4612,33 @@ impl App {
                     self.state.yt_status_text = text.clone();
                     render_snapshot().write().yt_status_text = text;
                 }
+                CoreNotification::ProviderModeChanged(mode) => {
+                    self.state.provider_mode = mode;
+                    if mode.is_youtube_only() {
+                        self.state.auth_pick_style = false;
+                        if let Some(core) = runtime::get_core()
+                            && !core.state.read().settings.mobile_onboarding_done
+                        {
+                            core.mutate_settings(|s| s.mobile_onboarding_done = true);
+                        }
+                        self.finish_auth(cx, "");
+                        screens::overlays::show_auth_overlay(
+                            &self.ui,
+                            cx,
+                            &mut self.state,
+                            false,
+                            true,
+                        );
+                        self.state.landing = None;
+                        self.state.landing_failed = false;
+                        self.state.landing_fetched_at = None;
+                        self.state.landing_last_attempt = None;
+                    }
+                    if mode.is_yandex_only() {
+                        self.state.unified_search = None;
+                    }
+                    need_rebuild = true;
+                }
                 CoreNotification::UnifiedSearchLoaded(unified) => {
                     if !self.state.search_query.trim().is_empty()
                         && unified
@@ -4651,6 +4794,7 @@ impl App {
                 prefer_original_tracks: st.settings.modules.prefer_original_tracks,
                 uncensor_manifest_count: st.uncensor_manifest_count,
                 current_playback_origin: st.current_playback_origin,
+                provider_mode: st.settings.effective_provider_mode(),
                 yt_enabled: st.settings.yt_music.enabled,
                 yt_use_lan_gateway: st.settings.yt_music.use_lan_gateway,
                 yt_auto_fallback: st.settings.yt_music.auto_fallback,
@@ -4671,6 +4815,7 @@ impl App {
                         || old.prefer_original_tracks != stamp.prefer_original_tracks
                         || old.uncensor_manifest_count != stamp.uncensor_manifest_count
                         || old.current_playback_origin != stamp.current_playback_origin
+                        || old.provider_mode != stamp.provider_mode
                 });
             self.state.playback_stamp = Some(stamp);
             if catalog_changed {
@@ -4780,6 +4925,7 @@ impl App {
         runtime::sync_connect_state_from_core(&mut self.state.connect, &core);
         {
             let st = core.state.read();
+            self.state.provider_mode = st.settings.effective_provider_mode();
             self.state.current_playback_origin = st.current_playback_origin;
             if !st.yt_transport_status_text.is_empty()
                 && self.state.yt_status_text == noctune_core::YtTransportStatus::default().ui_label()
@@ -4969,23 +5115,24 @@ impl MatchEvent for App {
         runtime::ensure_core_started(data_dir);
         self.state.studio.request.track_count = 25;
         self.state.stats_days = Some(7);
-        if load_saved_auth().is_none()
-            && let Some(core) = runtime::get_core()
-        {
-            let first_run = !core.state.read().settings.mobile_onboarding_done;
-            if first_run {
-                let needs_default_monolith = {
-                    let s = &core.state.read().settings;
-                    s.mobile_interface == crate::state::MobileInterface::Classic
-                        && s.mobile_alternate_theme.is_none()
-                };
-                if needs_default_monolith {
-                    core.mutate_settings(apply_first_run_monolith_defaults);
+        if let Some(core) = runtime::get_core() {
+            self.state.provider_mode = core.provider_mode();
+            if load_saved_auth().is_none() && !core.is_youtube_only() {
+                let first_run = !core.state.read().settings.mobile_onboarding_done;
+                if first_run {
+                    let needs_default_monolith = {
+                        let s = &core.state.read().settings;
+                        s.mobile_interface == crate::state::MobileInterface::Classic
+                            && s.mobile_alternate_theme.is_none()
+                    };
+                    if needs_default_monolith {
+                        core.mutate_settings(apply_first_run_monolith_defaults);
+                    }
                 }
+                self.state.auth_pick_style = first_run;
+                self.state.auth_visible = true;
+                self.state.auth_dismissible = false;
             }
-            self.state.auth_pick_style = first_run;
-            self.state.auth_visible = true;
-            self.state.auth_dismissible = false;
         }
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.refresh_platform_permissions();
@@ -7755,7 +7902,8 @@ mod tests {
             draw_frame(&mut cx, &app, &pass, &mut draw_list);
 
             for id in [
-                ids!(pref_yt_enabled) as &[LiveId],
+                ids!(pref_provider_mode) as &[LiveId],
+                ids!(pref_yt_enabled),
                 ids!(pref_yt_proxy),
                 ids!(btn_yt_check),
                 ids!(yt_status_note),
@@ -7767,6 +7915,7 @@ mod tests {
                 ids!(pref_yt_auth),
                 ids!(pref_sync_yt_auth),
                 ids!(btn_track_yt_versions),
+                ids!(btn_auth_yt_only),
             ] {
                 assert_ne!(
                     app.ui.widget(&cx, id).widget_uid(),
@@ -7774,6 +7923,116 @@ mod tests {
                     "Missing YT widget {id:?} in {iface:?}"
                 );
             }
+
+            let provider_mode_pad = app
+                .ui
+                .widget(&cx, ids!(pref_provider_mode.press_pad))
+                .widget_uid();
+            let provider_mode_actions = cx.capture_actions(|cx| {
+                cx.widget_action(
+                    provider_mode_pad,
+                    crate::widgets::touch_pad::TouchAction::Tap,
+                );
+            });
+            let dispatched_mode = screens::settings::handle_actions(
+                &app.ui,
+                &mut cx,
+                &provider_mode_actions,
+                &mut app.state,
+            );
+            assert_eq!(dispatched_mode.len(), 1);
+            assert!(matches!(
+                dispatched_mode[0],
+                UiAction::OpenProviderModePicker
+            ));
+
+            app.dispatch_actions(&mut cx, dispatched_mode);
+            assert!(app.ui.view(&cx, ids!(choice_sheet)).visible());
+            assert_eq!(render_snapshot().read().choice_entries.len(), 3);
+            screens::overlays::close_choices(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.sheet_driver,
+            );
+
+            app.state.auth_pick_style = false;
+            screens::overlays::show_auth_overlay(&app.ui, &mut cx, &mut app.state, true, false);
+            let auth_yt_pad = app
+                .ui
+                .widget(&cx, ids!(btn_auth_yt_only.press_pad))
+                .widget_uid();
+            let auth_yt_actions = cx.capture_actions(|cx| {
+                cx.widget_action(auth_yt_pad, crate::widgets::touch_pad::TouchAction::Tap);
+            });
+            let dispatched_auth_yt = screens::overlays::handle_actions(
+                &app.ui,
+                &mut cx,
+                &auth_yt_actions,
+                &mut app.state,
+            );
+            assert_eq!(dispatched_auth_yt.len(), 1);
+            assert!(matches!(
+                dispatched_auth_yt[0],
+                UiAction::SetProviderMode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            ));
+            app.dispatch_actions(&mut cx, dispatched_auth_yt);
+            assert_eq!(
+                app.state.provider_mode,
+                noctune_cache::MusicProviderMode::YoutubeOnly
+            );
+            assert!(!app.state.auth_visible);
+
+            // In YoutubeOnly mode, account_card action opens YT account sheet and Home/Profile adapt.
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
+            assert_eq!(app.ui.label(&cx, ids!(pref_provider_mode.value)).text(), "Только YT");
+            assert_eq!(
+                app.ui.label(&cx, ids!(account_label)).text(),
+                "YouTube Music · Гость"
+            );
+            assert_eq!(
+                app.ui.label(&cx, ids!(btn_account_action.label)).text(),
+                "Войти в YT"
+            );
+            let account_action_pad = app
+                .ui
+                .widget(&cx, ids!(btn_account_action.press_pad))
+                .widget_uid();
+            let account_actions = cx.capture_actions(|cx| {
+                cx.widget_action(
+                    account_action_pad,
+                    crate::widgets::touch_pad::TouchAction::Tap,
+                );
+            });
+            let dispatched_acc = screens::settings::handle_actions(
+                &app.ui,
+                &mut cx,
+                &account_actions,
+                &mut app.state,
+            );
+            assert_eq!(dispatched_acc.len(), 1);
+            assert!(matches!(dispatched_acc[0], UiAction::YtOpenAuthSheet));
+
+            screens::home::sync(&app.ui, &mut cx, &app.state, None);
+            assert_eq!(
+                app.ui.label(&cx, ids!(wave_title_lbl)).text(),
+                "Волна YouTube Music"
+            );
+
+            screens::profile::sync(&app.ui, &mut cx, &app.state, None);
+            assert_eq!(
+                app.ui.label(&cx, ids!(prof_name)).text(),
+                "YouTube Music · Гость"
+            );
+            assert!(!app.ui.view(&cx, ids!(prof_plus_card)).visible());
+
+            app.state.provider_mode = noctune_cache::MusicProviderMode::YandexOnly;
+            screens::home::sync(&app.ui, &mut cx, &app.state, None);
+            assert_eq!(app.ui.label(&cx, ids!(wave_title_lbl)).text(), "Моя волна");
+            assert!(!app.ui.label(&cx, ids!(wave_sub_lbl)).text().contains("YT"));
+
+            app.state.provider_mode = noctune_cache::MusicProviderMode::Hybrid;
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
 
             let yt_sync_pad = app.ui.widget(&cx, ids!(pref_sync_yt_auth.press_pad)).widget_uid();
             let yt_sync_actions = cx.capture_actions(|cx| {

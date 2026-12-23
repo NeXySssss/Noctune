@@ -177,7 +177,7 @@ impl NoctuneApp {
         {
             urls.insert(u);
         }
-        if let Some(u) = self.ui.account.as_ref().and_then(|a| a.avatar_url()) {
+        if let Some(u) = self.active_profile_avatar_url() {
             urls.insert(u);
         }
         urls
@@ -367,6 +367,92 @@ impl NoctuneApp {
     }
 
 
+    pub(super) fn provider_mode(&self) -> noctune_core::MusicProviderMode {
+        self.ui.settings.effective_provider_mode()
+    }
+
+    pub(super) fn is_youtube_only(&self) -> bool {
+        self.provider_mode().is_youtube_only()
+    }
+
+    pub(super) fn is_yt_ui_enabled(&self) -> bool {
+        self.provider_mode().uses_youtube() && self.ui.settings.yt_music.enabled
+    }
+
+    pub(super) fn is_yt_authenticated(&self) -> bool {
+        let yt = &self.ui.settings.yt_music;
+        !yt.cookie_header.trim().is_empty() || !yt.oauth_token.trim().is_empty()
+    }
+
+    pub(super) fn active_profile_avatar_url(&self) -> Option<String> {
+        if self.is_youtube_only() {
+            let url = self.ui.settings.yt_music.account_avatar_url.trim();
+            (!url.is_empty()).then(|| url.to_string())
+        } else {
+            self.ui.account.as_ref().and_then(|a| a.avatar_url())
+        }
+    }
+
+    pub(super) fn active_profile_display_label(&self) -> String {
+        if self.is_youtube_only() {
+            let name = self.ui.settings.yt_music.account_name.trim();
+            if !name.is_empty() {
+                name.to_string()
+            } else if self.is_yt_authenticated() {
+                "YouTube Music".to_string()
+            } else {
+                "YT Гость".to_string()
+            }
+        } else {
+            self.ui
+                .account
+                .as_ref()
+                .map(|a| a.account.login.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Яндекс".into())
+        }
+    }
+
+    pub(super) fn search_placeholder(&self) -> &'static str {
+        match self.provider_mode() {
+            noctune_core::MusicProviderMode::YoutubeOnly => "Поиск в YouTube Music...",
+            noctune_core::MusicProviderMode::YandexOnly => "Поиск в Яндекс Музыке...",
+            noctune_core::MusicProviderMode::Hybrid => "Поиск треков, артистов, YT Music...",
+        }
+    }
+
+    pub(super) fn wave_label(&self) -> &'static str {
+        if self.is_youtube_only() {
+            "YouTube-волна"
+        } else {
+            "Моя волна"
+        }
+    }
+
+    pub(super) fn set_provider_mode(
+        &mut self,
+        mode: noctune_core::MusicProviderMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui.settings.set_provider_mode(mode);
+        self.auth_provider_mode = mode;
+        if mode.is_yandex_only() {
+            self.unified_search = None;
+        }
+        if mode.is_youtube_only() {
+            self.auth_required = false;
+            self.auth_busy = false;
+            self.cancel_auth_flows();
+            self.auth_error = None;
+        }
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.set_provider_mode(mode).await;
+        });
+        self.show_toast(format!("Режим: {}", mode.label_ru()));
+        cx.notify();
+    }
+
     pub(super) fn handle_notification(&mut self, n: CoreNotification, cx: &mut Context<Self>) {
         match n {
             CoreNotification::AuthReady(acc) => {
@@ -378,6 +464,16 @@ impl NoctuneApp {
                 self.profile_refreshing = false;
                 self.active_field = ActiveField::None;
                 self.holiday_tree_synced_after_auth = false;
+                if !self.auth_provider_mode.is_youtube_only()
+                    && self.ui.settings.effective_provider_mode() != self.auth_provider_mode
+                {
+                    let chosen = self.auth_provider_mode;
+                    self.ui.settings.set_provider_mode(chosen);
+                    let c = self.core.clone();
+                    self.rt.spawn(async move {
+                        c.set_provider_mode(chosen).await;
+                    });
+                }
                 let avatar = acc.avatar_url();
                 self.request_cover(avatar.clone());
                 if let Some(ref u) = avatar {
@@ -445,11 +541,24 @@ impl NoctuneApp {
                 self.fullscreen = false;
                 self.power_bar_open = false;
                 self.close_all_popovers();
-                if self.auth_qr.is_none() && self.auth_device.is_none() && !self.auth_flow_loading
+                if self.auth_provider_mode.is_youtube_only() {
+                    let cur = self.ui.settings.effective_provider_mode();
+                    self.auth_provider_mode = if cur.is_youtube_only() {
+                        noctune_core::MusicProviderMode::Hybrid
+                    } else {
+                        cur
+                    };
+                }
+                if !self.auth_provider_mode.is_youtube_only()
+                    && self.auth_qr.is_none()
+                    && self.auth_device.is_none()
+                    && !self.auth_flow_loading
                 {
                     self.start_active_auth_flow(false, cx);
                 }
-                self.active_field = if self.auth_tab == super::auth::AuthTab::Token {
+                self.active_field = if !self.auth_provider_mode.is_youtube_only()
+                    && self.auth_tab == super::auth::AuthTab::Token
+                {
                     ActiveField::AuthToken
                 } else {
                     ActiveField::None
@@ -1116,8 +1225,16 @@ impl NoctuneApp {
                 let finished_now = self.ui.cloud_sync.syncing && !status.syncing;
                 let has_err = status.last_error.is_some();
                 self.ui.cloud_sync = status;
-                if finished_now && !has_err && self.page == Page::Stats {
-                    self.reload_stats(self.stats_days, cx);
+                if finished_now && !has_err {
+                    self.ui.settings.yt_music = self.core.state.read().settings.yt_music.clone();
+                    if self.auth_required
+                        && self.auth_provider_mode.is_youtube_only()
+                        && self.is_yt_authenticated()
+                    {
+                        self.set_provider_mode(noctune_core::MusicProviderMode::YoutubeOnly, cx);
+                    } else if self.page == Page::Stats {
+                        self.reload_stats(self.stats_days, cx);
+                    }
                 }
             }
             CoreNotification::HolidayTreeArtistsLoaded(artists) => {
@@ -1252,6 +1369,24 @@ impl NoctuneApp {
             CoreNotification::HybridPlaylistImportFailed(err) => {
                 self.yt_import_busy = false;
                 self.yt_import_error = Some(err);
+            }
+            CoreNotification::ProviderModeChanged(mode) => {
+                self.ui.settings.set_provider_mode(mode);
+                self.auth_provider_mode = mode;
+                if mode.is_youtube_only() {
+                    self.auth_required = false;
+                    self.auth_busy = false;
+                    self.cancel_auth_flows();
+                    self.auth_error = None;
+                    self.landing_loaded = false;
+                    self.landing_error = None;
+                    self.rotor_catalog_loaded = false;
+                    self.page = Page::Home;
+                }
+                if mode.is_yandex_only() {
+                    self.unified_search = None;
+                }
+                cx.notify();
             }
             CoreNotification::Toast(msg) => self.show_toast(msg),
             CoreNotification::RaiseWindow | CoreNotification::ToggleWindow => {
@@ -1468,7 +1603,7 @@ impl NoctuneApp {
                 }
             }
             Page::Profile => {
-                if let Some(u) = self.ui.account.as_ref().and_then(|a| a.avatar_url()) {
+                if let Some(u) = self.active_profile_avatar_url() {
                     self.ensure_ambient_for_url(&u, cx);
                 }
             }
@@ -1539,7 +1674,11 @@ impl NoctuneApp {
     }
 
     pub(crate) fn active_unified_search(&self) -> Option<&noctune_core::UnifiedSearchResponse> {
-        if !self.ui.settings.yt_music.enabled || !self.ui.settings.yt_music.unified_search {
+        let mode = self.provider_mode();
+        if mode.is_yandex_only() || !self.ui.settings.yt_music.enabled {
+            return None;
+        }
+        if !mode.is_youtube_only() && !self.ui.settings.yt_music.unified_search {
             return None;
         }
         if !matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
@@ -1738,6 +1877,13 @@ impl NoctuneApp {
                             this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
                             this.yt_auth_show_manual = false;
                             this.yt_cookie_buf.clear();
+                            this.request_cover(this.active_profile_avatar_url());
+                            if this.auth_required && this.auth_provider_mode.is_youtube_only() {
+                                this.set_provider_mode(
+                                    noctune_core::MusicProviderMode::YoutubeOnly,
+                                    cx,
+                                );
+                            }
                         }
                         Err(err) => {
                             this.yt_auth_status_msg = None;
@@ -1859,6 +2005,13 @@ impl NoctuneApp {
                             this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
                             this.yt_auth_show_manual = false;
                             this.yt_cookie_buf.clear();
+                            this.request_cover(this.active_profile_avatar_url());
+                            if this.auth_required && this.auth_provider_mode.is_youtube_only() {
+                                this.set_provider_mode(
+                                    noctune_core::MusicProviderMode::YoutubeOnly,
+                                    cx,
+                                );
+                            }
                         }
                         Err(err) => {
                             this.yt_auth_status_msg = None;
@@ -2571,9 +2724,10 @@ impl NoctuneApp {
         } else {
             self.selected_wave_seeds.clear();
             self.wave_base_seed = None;
+            let wave_title = self.wave_label().to_string();
             self.start_wave_full(
                 vec!["user:onyourwave".into()],
-                "Моя волна".into(),
+                wave_title,
                 Some("Персональный поток".into()),
                 None,
                 cx,

@@ -11,7 +11,7 @@ use noctune_api::{
 use noctune_audio::{DjSetMode, DjTransitionStyle, EqSettings};
 pub use noctune_cache::settings::MobileInterface;
 use noctune_cache::settings::CatCoat;
-use noctune_cache::{ConnectConfig, ConnectRelayMode, RepeatMode};
+use noctune_cache::{ConnectConfig, ConnectRelayMode, MusicProviderMode, RepeatMode};
 use noctune_core::{
     AiPlaylistRequest, DeviceKind, PlaybackOrigin, PlayerUiState, TrackSource,
     UnifiedSearchResponse, YtTrack, YtTransportStatus,
@@ -295,6 +295,7 @@ pub enum ChoiceValue {
     YtVersionPin(usize),
     YtVersionUnpin(String),
     YtImportPlaylistPaste,
+    ProviderMode(MusicProviderMode),
 }
 
 #[derive(Clone, Debug)]
@@ -810,6 +811,8 @@ pub enum UiAction {
     YtToggleAutoUncensor(bool),
     YtToggleUnifiedSearch(bool),
     YtSetWaveMixPercent(u8),
+    SetProviderMode(MusicProviderMode),
+    OpenProviderModePicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1026,6 +1029,7 @@ pub struct PlaybackStamp {
     pub prefer_original_tracks: bool,
     pub uncensor_manifest_count: usize,
     pub current_playback_origin: PlaybackOrigin,
+    pub provider_mode: MusicProviderMode,
     pub yt_enabled: bool,
     pub yt_use_lan_gateway: bool,
     pub yt_auto_fallback: bool,
@@ -1166,6 +1170,7 @@ pub struct MobileState {
     pub perf_summary: Option<String>,
     pub connect: MobileConnectState,
     pub current_playback_origin: PlaybackOrigin,
+    pub provider_mode: MusicProviderMode,
     pub yt_transport_status: YtTransportStatus,
     pub yt_status_text: String,
     pub unified_search: Option<UnifiedSearchResponse>,
@@ -1260,6 +1265,7 @@ impl Default for MobileState {
             perf_summary: None,
             connect: MobileConnectState::default(),
             current_playback_origin: PlaybackOrigin::default(),
+            provider_mode: noctune_cache::AppSettings::default().effective_provider_mode(),
             yt_transport_status: YtTransportStatus::default(),
             yt_status_text: YtTransportStatus::default().ui_label(),
             unified_search: None,
@@ -1506,9 +1512,12 @@ impl MobileState {
         // 2. Search list
         let mut search = Vec::new();
         let trimmed_query = self.search_query.trim();
+        let mode = st.settings.effective_provider_mode();
         let unified_active = self.unified_search.as_ref().filter(|u| {
-            (trimmed_query.is_empty() || u.query.eq_ignore_ascii_case(trimmed_query))
-                && ((st.settings.yt_music.enabled && st.settings.yt_music.unified_search)
+            !mode.is_yandex_only()
+                && (trimmed_query.is_empty() || u.query.eq_ignore_ascii_case(trimmed_query))
+                && (mode.is_youtube_only()
+                    || (st.settings.yt_music.enabled && st.settings.yt_music.unified_search)
                     || self.search_resp.is_none())
         });
         let use_unified_tab = unified_active.is_some()

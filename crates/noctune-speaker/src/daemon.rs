@@ -195,33 +195,39 @@ impl SpeakerDaemon {
         let notify_drain_task = spawn_notify_drainer(notify_rx);
 
         if opts.isolated_dir.is_none() {
-            match core.try_restore_saved_auth().await {
-                Ok(Some(status)) => {
-                    tracing::info!(
-                        uid = status.account.uid,
-                        login = %status.account.login,
-                        "Restored Yandex Music session"
-                    );
-                }
-                Ok(None) => {
-                    if !opts.allow_unauthenticated {
-                        notify_drain_task.abort();
-                        core.shutdown_gracefully().await;
-                        bail!(
-                            "Not logged in to Yandex Music. Run `noctune-speaker login` first."
+            if core.provider_mode().is_youtube_only() {
+                tracing::info!(
+                    "Running in YouTube Music-only mode; skipping Yandex Music authentication"
+                );
+            } else {
+                match core.try_restore_saved_auth().await {
+                    Ok(Some(status)) => {
+                        tracing::info!(
+                            uid = status.account.uid,
+                            login = %status.account.login,
+                            "Restored Yandex Music session"
                         );
                     }
-                    tracing::warn!("Running without Yandex Music authentication");
-                }
-                Err(err) => {
-                    if !opts.allow_unauthenticated {
-                        notify_drain_task.abort();
-                        core.shutdown_gracefully().await;
-                        return Err(err).context(
-                            "Failed restoring Yandex Music session; re-authenticate with `noctune-speaker login`",
-                        );
+                    Ok(None) => {
+                        if !opts.allow_unauthenticated {
+                            notify_drain_task.abort();
+                            core.shutdown_gracefully().await;
+                            bail!(
+                                "Not logged in to Yandex Music. Run `noctune-speaker login` first."
+                            );
+                        }
+                        tracing::warn!("Running without Yandex Music authentication");
                     }
-                    tracing::warn!(error = %err, "Failed restoring Yandex Music session; continuing unauthenticated");
+                    Err(err) => {
+                        if !opts.allow_unauthenticated {
+                            notify_drain_task.abort();
+                            core.shutdown_gracefully().await;
+                            return Err(err).context(
+                                "Failed restoring Yandex Music session; re-authenticate with `noctune-speaker login`",
+                            );
+                        }
+                        tracing::warn!(error = %err, "Failed restoring Yandex Music session; continuing unauthenticated");
+                    }
                 }
             }
         } else if !opts.allow_unauthenticated {

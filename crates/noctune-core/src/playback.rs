@@ -1131,13 +1131,18 @@ impl PlayerCore {
                     None,
                 ));
             }
-            if crate::uncensor::should_trigger_yt_fallback(
-                yt_settings.enabled,
-                yt_settings.auto_fallback,
-                track,
-            ) && let Ok(res) = self
-                .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
-                .await
+            let mode = self.provider_mode();
+            let yt_fallback_ok = mode.is_youtube_only()
+                || (mode.uses_youtube()
+                    && crate::uncensor::should_trigger_yt_fallback(
+                        yt_settings.enabled,
+                        yt_settings.auto_fallback,
+                        track,
+                    ));
+            if yt_fallback_ok
+                && let Ok(res) = self
+                    .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
+                    .await
             {
                 return Ok(res);
             }
@@ -1999,7 +2004,7 @@ impl PlayerCore {
                 }
             }
             let cli_opt = me.client();
-            let yt_enabled = me.state.read().settings.yt_music.enabled;
+            let yt_enabled = me.is_youtube_enabled();
             let cancel = || me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen;
             for target in targets {
                 if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {

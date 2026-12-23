@@ -124,9 +124,10 @@ pub struct NoctuneApp {
     ui: PlayerUiState,
     focus_handle: FocusHandle,
 
-    // Auth (Native Yandex Magic QR + Device Flow + token fallback)
+    // Auth (Native Yandex Magic QR + Device Flow + token fallback + YouTube Music mode)
     auth_required: bool,
     auth_busy: bool,
+    auth_provider_mode: noctune_core::MusicProviderMode,
     token_input: String,
     auth_error: Option<String>,
     auth_tab: auth::AuthTab,
@@ -418,9 +419,12 @@ impl NoctuneApp {
         let mut ui = core.state.read().clone();
         theme::apply_theme(&ui.settings.theme_accent, &ui.settings.theme_bg);
         let init_vol = if ui.muted { 0.0 } else { ui.volume };
+        let init_provider_mode = ui.settings.effective_provider_mode();
         let saved_auth = load_saved_auth();
-        let start_auth_required = ui.account.is_none() && saved_auth.is_none();
-        if ui.account.is_none()
+        let start_auth_required =
+            !init_provider_mode.is_youtube_only() && ui.account.is_none() && saved_auth.is_none();
+        if !init_provider_mode.is_youtube_only()
+            && ui.account.is_none()
             && let Some(saved) = saved_auth {
                 ui.auth_method = if saved.x_token.is_some() {
                     "QR-код (Яндекс ID)"
@@ -484,7 +488,8 @@ impl NoctuneApp {
             ui,
             focus_handle,
             auth_required: start_auth_required,
-            auth_busy: !start_auth_required,
+            auth_busy: !init_provider_mode.is_youtube_only() && !start_auth_required,
+            auth_provider_mode: init_provider_mode,
             token_input: String::new(),
             auth_error: None,
             auth_tab: auth::AuthTab::Qr,
@@ -762,20 +767,16 @@ impl NoctuneApp {
                 .load_holiday_tree_artists(crate::holiday_tree::MAX_ORNAMENTS);
         }
 
-        if app.auth_required {
+        if app.auth_required && !app.auth_provider_mode.is_youtube_only() {
             app.start_active_auth_flow(false, cx);
         }
 
         // Covers are fetched lazily on demand by `cover_img()` for only what is actually visible.
-        // Kick off auto-login (with silent refresh_token renewal) on our dedicated Tokio runtime!
+        // Unified session bootstrap (handles YoutubeOnly mode without Yandex auth, or restores Yandex session).
         {
             let c = core.clone();
             rt.spawn(async move {
-                match c.try_restore_saved_auth().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => c.emit(CoreNotification::AuthRequired(None)),
-                    Err(e) => c.emit(CoreNotification::AuthRequired(Some(e.to_string()))),
-                }
+                c.bootstrap_session().await;
             });
         }
 
@@ -970,6 +971,7 @@ impl NoctuneApp {
                         || snap.current_playback_origin != this.ui.current_playback_origin
                         || snap.yt_transport_status != this.ui.yt_transport_status
                         || snap.yt_transport_status_text != this.ui.yt_transport_status_text
+                        || snap.settings.provider_mode != this.ui.settings.provider_mode
                         || snap.settings.yt_music != this.ui.settings.yt_music
                         || snap.unified_search.as_ref().map(|u| {
                             (&u.query, &u.tracks, u.albums.len(), u.artists.len(), u.playlists.len())
@@ -1068,6 +1070,9 @@ impl NoctuneApp {
                             if !snap.yt_transport_status_text.is_empty() {
                                 this.yt_status_text = snap.yt_transport_status_text.clone();
                             }
+                        }
+                        if snap.settings.provider_mode != this.ui.settings.provider_mode {
+                            this.ui.settings.provider_mode = snap.settings.provider_mode;
                         }
                         if snap.settings.yt_music != this.ui.settings.yt_music {
                             this.ui.settings.yt_music = snap.settings.yt_music.clone();
@@ -1521,15 +1526,23 @@ impl NoctuneApp {
     fn user_avatar_el(&self, size_px: f32) -> gpui::Div {
         let sz = self.s(size_px);
         let rad = sz * 0.5;
-        let url = self.ui.account.as_ref().and_then(|a| a.avatar_url());
-        let initial = self
-            .ui
-            .account
-            .as_ref()
-            .map(|a| a.best_display_name())
-            .and_then(|s| s.chars().next())
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "Я".into());
+        let is_yt_only = self.is_youtube_only();
+        let url = self.active_profile_avatar_url();
+        let initial = if is_yt_only {
+            self.active_profile_display_label()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "Y".into())
+        } else {
+            self.ui
+                .account
+                .as_ref()
+                .map(|a| a.best_display_name())
+                .and_then(|s| s.chars().next())
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "Я".into())
+        };
 
         let base = div()
             .size(px(sz))
@@ -1554,10 +1567,16 @@ impl NoctuneApp {
             }
         }
 
-        base.bg(theme::accent_gold())
+        let (bg, fg) = if is_yt_only {
+            (theme::danger_red(), theme::white())
+        } else {
+            (theme::accent_gold(), theme::text_on_accent())
+        };
+
+        base.bg(bg)
             .text_size(px((sz * 0.44).clamp(10.0, 38.0)))
             .font_weight(FontWeight::BOLD)
-            .text_color(theme::text_on_accent())
+            .text_color(fg)
             .child(initial)
     }
 
@@ -1863,12 +1882,7 @@ impl NoctuneApp {
         {
             return true;
         }
-        self.ui
-            .account
-            .as_ref()
-            .and_then(|a| a.avatar_url())
-            .as_deref()
-            == Some(url)
+        self.active_profile_avatar_url().as_deref() == Some(url)
     }
 
     fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -2417,10 +2431,7 @@ impl NoctuneApp {
                 .unwrap_or_else(theme::bg_card),
             Page::Eq => soft_accent,
             Page::Profile => self
-                .ui
-                .account
-                .as_ref()
-                .and_then(|a| a.avatar_url())
+                .active_profile_avatar_url()
                 .and_then(|u| self.cover_ambients.get(&u).copied())
                 .unwrap_or(soft_accent),
             _ => theme::bg_card(),

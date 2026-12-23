@@ -813,18 +813,44 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let p = state.palette;
     let primary_fg = if is_classic { p.text_primary } else { p.ivory };
 
-    let Some(core) = core else {
+    let (
+        mode,
+        acc_opt,
+        yt_settings,
+        likes_n,
+        playlists_n,
+        albums_n,
+        artists_n,
+        offline_n,
+        quality,
+    ) = if let Some(core) = core {
+        let st = core.state.read();
+        (
+            st.settings.effective_provider_mode(),
+            st.account.clone(),
+            st.settings.yt_music.clone(),
+            st.liked_tracks.len(),
+            st.playlists.len(),
+            st.liked_albums.len(),
+            st.liked_artists.len(),
+            st.offline_tracks.len(),
+            st.settings.quality,
+        )
+    } else if state.provider_mode.is_youtube_only() {
+        (
+            state.provider_mode,
+            None,
+            noctune_cache::YouTubeMusicSettings::default(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            AudioQuality::Lossless,
+        )
+    } else {
         return;
     };
-    let st = core.state.read();
-    let acc_opt = st.account.clone();
-    let likes_n = st.liked_tracks.len();
-    let playlists_n = st.playlists.len();
-    let albums_n = st.liked_albums.len();
-    let artists_n = st.liked_artists.len();
-    let offline_n = st.offline_tracks.len();
-    let quality = st.settings.quality;
-    drop(st);
 
     ui.label(cx, ids!(btn_prof_likes.body.top_row.num))
         .set_text(cx, &likes_n.to_string());
@@ -836,6 +862,134 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         .set_text(cx, &artists_n.to_string());
     ui.label(cx, ids!(btn_prof_offline.body.top_row.num))
         .set_text(cx, &offline_n.to_string());
+
+    if mode.is_youtube_only() {
+        let yt_authed = !yt_settings.cookie_header.trim().is_empty()
+            || !yt_settings.oauth_token.trim().is_empty();
+        let name = if yt_authed && !yt_settings.account_name.trim().is_empty() {
+            yt_settings.account_name.trim().to_owned()
+        } else if yt_authed {
+            "Аккаунт YouTube Music".to_owned()
+        } else {
+            "YouTube Music · Гость".to_owned()
+        };
+        ui.label(cx, ids!(prof_kicker))
+            .set_text(cx, "YOUTUBE MUSIC");
+        ui.label(cx, ids!(prof_name)).set_text(cx, &name);
+        let initial = if yt_authed {
+            avatar_initial(&name)
+        } else {
+            "YT".to_owned()
+        };
+        ui.label(cx, ids!(prof_avatar_initial))
+            .set_text(cx, &initial);
+        let avatar_path = if yt_authed && !yt_settings.account_avatar_url.trim().is_empty() {
+            visible_cover(yt_settings.account_avatar_url.trim())
+        } else {
+            None
+        };
+        ui.label(cx, ids!(prof_avatar_initial))
+            .set_visible(cx, avatar_path.is_none());
+        ui.widget(cx, ids!(prof_avatar_img))
+            .set_visible(cx, avatar_path.is_some());
+        if let Some(ref path) = avatar_path {
+            let _ = ui
+                .image(cx, ids!(prof_avatar_img))
+                .load_image_file_in_background(cx, path);
+        }
+
+        let (pill_txt, pill_col) = if yt_authed && yt_settings.account_is_premium {
+            ("YouTube Music Premium", p.mint)
+        } else if yt_authed {
+            ("Аккаунт YouTube Music", p.accent_primary)
+        } else {
+            ("Гостевой режим", p.text_muted)
+        };
+        ui.label(cx, ids!(prof_plus_pill)).set_text(cx, pill_txt);
+        ui.label(cx, ids!(prof_plus_pill))
+            .set_text_color(cx, pill_col);
+
+        let handle = yt_settings.account_handle.trim();
+        let meta = if yt_authed && !handle.is_empty() {
+            handle.to_owned()
+        } else if yt_authed {
+            "Сессия подключена · без Яндекс Музыки".to_owned()
+        } else {
+            "Режим без аккаунта Яндекс Музыки".to_owned()
+        };
+        ui.label(cx, ids!(prof_meta)).set_text(cx, &meta);
+
+        ui.label(cx, ids!(btn_prof_plus.label)).set_text(
+            cx,
+            if yt_authed {
+                "Аккаунт YT"
+            } else {
+                "Войти в YT"
+            },
+        );
+        ui.label(cx, ids!(btn_prof_copy_link.label))
+            .set_text(cx, "Режим сервисов");
+        ui.view(cx, ids!(btn_prof_logout))
+            .set_visible(cx, yt_authed);
+        ui.label(cx, ids!(btn_prof_logout.label))
+            .set_text(cx, "Выйти из YT");
+
+        ui.view(cx, ids!(prof_plus_card)).set_visible(cx, false);
+        ui.view(cx, ids!(prof_options_wrap)).set_visible(cx, false);
+
+        set_tile(
+            ui,
+            cx,
+            ids!(prof_sess_tile_0),
+            "Режим сервисов",
+            mode.short_label_ru(),
+            p.accent_primary,
+        );
+        set_tile(
+            ui,
+            cx,
+            ids!(prof_sess_tile_1),
+            "Статус аккаунта",
+            if !yt_authed {
+                "Гость"
+            } else if yt_settings.account_is_premium {
+                "Premium"
+            } else {
+                "Авторизован"
+            },
+            if yt_authed { p.mint } else { p.text_secondary },
+        );
+        set_tile(
+            ui,
+            cx,
+            ids!(prof_sess_tile_2),
+            "Транспорт YT",
+            &state.yt_status_text,
+            primary_fg,
+        );
+        set_tile(
+            ui,
+            cx,
+            ids!(prof_sess_tile_3),
+            "Прокси",
+            if yt_settings.proxy_url.trim().is_empty() {
+                "Прямое / LAN"
+            } else {
+                "Настроен"
+            },
+            p.text_secondary,
+        );
+        return;
+    }
+
+    ui.view(cx, ids!(prof_plus_card)).set_visible(cx, true);
+    ui.label(cx, ids!(btn_prof_plus.label))
+        .set_text(cx, "Управление Плюсом ↗");
+    ui.label(cx, ids!(btn_prof_copy_link.label))
+        .set_text(cx, "Скопировать ссылку");
+    ui.view(cx, ids!(btn_prof_logout)).set_visible(cx, true);
+    ui.label(cx, ids!(btn_prof_logout.label))
+        .set_text(cx, "Выйти");
 
     let saved_auth = load_saved_auth();
     let auth_method = match saved_auth.as_ref() {
@@ -1126,9 +1280,11 @@ pub(crate) fn handle_actions(
     ui: &WidgetRef,
     cx: &mut Cx,
     actions: &Actions,
-    _state: &MobileState,
+    state: &MobileState,
     core: Option<&PlayerCore>,
 ) -> Vec<UiAction> {
+    let is_yt_only = state.provider_mode.is_youtube_only()
+        || core.is_some_and(|c| c.is_youtube_only());
     if tapped(ui.widget(cx, ids!(btn_profile_back)), actions, cx) {
         return vec![UiAction::GoBack];
     }
@@ -1136,12 +1292,18 @@ pub(crate) fn handle_actions(
         return vec![UiAction::RefreshAccountProfile];
     }
     if tapped(ui.widget(cx, ids!(btn_prof_plus)), actions, cx) {
+        if is_yt_only {
+            return vec![UiAction::YtOpenAuthSheet];
+        }
         return vec![UiAction::OpenExternalUrl("https://plus.yandex.ru/my".into())];
     }
     if tapped(ui.widget(cx, ids!(btn_prof_stats)), actions, cx) {
         return vec![UiAction::Navigate(NavRoute::Stats)];
     }
     if tapped(ui.widget(cx, ids!(btn_prof_copy_link)), actions, cx) {
+        if is_yt_only {
+            return vec![UiAction::OpenProviderModePicker];
+        }
         let login = core
             .and_then(|c| c.state.read().account.as_ref().map(|a| a.account.login.clone()))
             .unwrap_or_default();
@@ -1154,6 +1316,17 @@ pub(crate) fn handle_actions(
         ];
     }
     if tapped(ui.widget(cx, ids!(btn_prof_logout)), actions, cx) {
+        if is_yt_only {
+            return vec![UiAction::OpenChoices {
+                title: "Выйти из YouTube Music?".into(),
+                hint: "Приложение останется в режиме Только YouTube Music как гость.".into(),
+                options: vec![crate::state::ChoiceEntry::new(
+                    crate::state::ChoiceValue::YtAuthClear,
+                    "Выйти из аккаунта YouTube",
+                    false,
+                )],
+            }];
+        }
         return vec![UiAction::OpenChoices {
             title: "Выйти из аккаунта?".into(),
             hint: "Нужно будет снова войти через Яндекс.".into(),

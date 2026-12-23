@@ -242,6 +242,33 @@ pub struct YtAccountInfo {
     pub is_premium: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum YtHomeItem {
+    Track(YtTrack),
+    Album(YtAlbum),
+    Playlist(YtPlaylist),
+    Artist(YtArtistDetail),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtHomeShelf {
+    pub title: String,
+    pub items: Vec<YtHomeItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct YtLyrics {
+    pub text: String,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YtLikeStatus {
+    Like,
+    Dislike,
+    Indifferent,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct YtResolvedStream {
     pub video_id: String,

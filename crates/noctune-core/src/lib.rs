@@ -31,13 +31,14 @@ pub use connect::{
 pub use diagnostics::SavedDebugReport;
 pub use jam::{JamIncomingEvent, JamRole, JamSnapshot, JamTransport, JamWireMessage};
 pub use library::{DeviceLoginPoll, MagicQrLoginPoll};
-pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob};
+pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob, MusicProviderMode};
 pub use noctune_connect_proto::{ConnectUncensorPolicy, DeviceKind, PubKey32, YtGatewayInfo};
 pub use noctune_ytmusic::{
     BrowserKind, DetectedBrowser, YT_AUTH_QR_PREFIX, YtAccountInfo, YtAlbum, YtArtistDetail,
-    YtCookieAuth, YtLanPeer, YtPeerKind, YtPlaylist, YtSearchFilter, YtSearchResults, YtTrack,
-    YtTrackCategory, YtTransportStatus, decode_yt_auth_qr_uri, detect_installed_browsers,
-    encode_yt_auth_qr_uri, parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
+    YtCookieAuth, YtHomeItem, YtHomeShelf, YtLanPeer, YtLikeStatus, YtLyrics, YtPeerKind,
+    YtPlaylist, YtSearchFilter, YtSearchResults, YtTrack, YtTrackCategory, YtTransportStatus,
+    decode_yt_auth_qr_uri, detect_installed_browsers, encode_yt_auth_qr_uri,
+    parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
 };
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{
@@ -252,6 +253,7 @@ pub struct PlayerCore {
     pub(crate) yt_lan_gateway_override: Option<bool>,
     pub(crate) yt_lan_gateway_port_override: Option<u16>,
     pub(crate) yt_to_ym_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
+    pub(crate) yt_discovered_playlists: Arc<RwLock<HashMap<u64, noctune_api::Playlist>>>,
     pub(crate) wave_consecutive_err_skips: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -539,14 +541,15 @@ impl PlayerCore {
         let restored_session = if isolated_storage {
             None
         } else {
-            noctune_api::load_saved_auth().and_then(|saved| {
-                let path = saved_queue_path(saved.uid, false);
-                if !path.exists() {
-                    let old = noctune_cache::settings::session_path();
-                    if old.is_file() { let _ = std::fs::rename(old, &path); }
+            let uid = noctune_api::load_saved_auth().map(|s| s.uid).unwrap_or(0);
+            let path = saved_queue_path(uid, false);
+            if !path.exists() {
+                let old = noctune_cache::settings::session_path();
+                if old.is_file() {
+                    let _ = std::fs::rename(old, &path);
                 }
-                PlaybackSession::load_path(path)
-            })
+            }
+            PlaybackSession::load_path(path)
         };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let restored_session = if isolated_storage {
@@ -760,6 +763,7 @@ impl PlayerCore {
             yt_lan_gateway_override,
             yt_lan_gateway_port_override,
             yt_to_ym_cache: Arc::new(RwLock::new(HashMap::new())),
+            yt_discovered_playlists: Arc::new(RwLock::new(HashMap::new())),
             wave_consecutive_err_skips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
 
@@ -1190,7 +1194,33 @@ impl PlayerCore {
         }
     }
 
+    pub fn provider_mode(&self) -> MusicProviderMode {
+        self.state.read().settings.effective_provider_mode()
+    }
+
+    pub fn is_youtube_only(&self) -> bool {
+        self.provider_mode().is_youtube_only()
+    }
+
+    pub fn is_youtube_enabled(&self) -> bool {
+        let st = self.state.read();
+        st.settings.effective_provider_mode().uses_youtube() && st.settings.yt_music.enabled
+    }
+
+    pub fn is_yt_authenticated(&self) -> bool {
+        let st = self.state.read();
+        !st.settings.yt_music.cookie_header.trim().is_empty()
+            || !st.settings.yt_music.oauth_token.trim().is_empty()
+    }
+
+    /// Returns the Yandex Music API client ONLY when the active `MusicProviderMode`
+    /// allows Yandex (`Hybrid` or `YandexOnly`). In `YoutubeOnly` mode this always
+    /// returns `None`, strictly guaranteeing zero Yandex API calls without erasing
+    /// saved Yandex credentials on disk.
     pub fn client(&self) -> Option<NoctuneApiClient> {
+        if !self.provider_mode().uses_yandex() {
+            return None;
+        }
         self.client.read().clone()
     }
 

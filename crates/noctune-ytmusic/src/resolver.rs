@@ -16,7 +16,9 @@ use url::Url;
 use crate::error::{Result, YtMusicError};
 use crate::innertube::{YtCookieAuth, YtEndpointConfig};
 use crate::models::{InnerTubeClientKind, YtAudioFormat, YtResolvedStream};
-use crate::transport::{YtGatewayRouter, normalize_yt_proxy_url};
+use crate::transport::YtGatewayRouter;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::transport::normalize_yt_proxy_url;
 
 pub type YtResolverFuture<'a> =
     Pin<Box<dyn Future<Output = Result<YtResolvedStream>> + Send + 'a>>;

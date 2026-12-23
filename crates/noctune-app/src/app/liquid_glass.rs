@@ -728,7 +728,7 @@ impl NoctuneApp {
                                 } else {
                                     fg_secondary
                                 })
-                                .child("Моя волна"),
+                                .child(self.wave_label()),
                         ),
                 )
                 .child(
@@ -872,7 +872,7 @@ impl NoctuneApp {
                         }))
                         .child(icon(Icon::Offline, self.s(18.0), theme::badge_green())),
                 )
-                .when(self.ui.settings.yt_music.enabled, |d| {
+                .when(self.is_yt_ui_enabled(), |d| {
                     d.child(
                         div()
                             .id("lg_sb_col_yt_imp")
@@ -936,7 +936,7 @@ impl NoctuneApp {
         let fg_secondary = glass_text_secondary();
         let row_r = inner_radius(inner_r, 2.0).max(10.0);
         let art_r = inner_radius(row_r, 2.0).max(8.0);
-        let yt_enabled = self.ui.settings.yt_music.enabled;
+        let yt_enabled = self.is_yt_ui_enabled();
 
         let filter_pill = |id: &'static str, label: &'static str, f: SidebarFilter, cx: &mut Context<Self>| {
             let active = self.sidebar_filter == f;
@@ -1995,7 +1995,7 @@ impl NoctuneApp {
         let search_focused = self.active_field == ActiveField::Search;
         let search_empty = self.search_query.is_empty();
         let search_sel_all = search_focused && self.input_select_all && !search_empty;
-        let search_placeholder = "Поиск треков, артистов, YT Music…";
+        let search_placeholder = self.search_placeholder();
         let search_display: SharedString = if search_empty {
             if search_focused {
                 format!("| {search_placeholder}").into()
@@ -2132,17 +2132,11 @@ impl NoctuneApp {
             );
 
         // 3. Right Action & Account Glass Capsule
-        let login = self
-            .ui
-            .account
-            .as_ref()
-            .map(|a| a.account.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Яндекс".into());
+        let login = self.active_profile_display_label();
         let profile_active = self.page == Page::Profile;
         let settings_active = self.page == Page::Settings;
         let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
-        let yt_enabled = self.ui.settings.yt_music.enabled;
+        let yt_enabled = self.is_yt_ui_enabled();
         let (yt_dot_col, yt_badge_lbl) = match &self.ui.yt_transport_status {
             YtTransportStatus::Socks5 { .. } | YtTransportStatus::HttpProxy { .. } => {
                 (theme::badge_green(), "YT Proxy")

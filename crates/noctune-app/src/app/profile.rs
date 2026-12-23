@@ -168,7 +168,579 @@ impl NoctuneApp {
         cx.notify();
     }
 
-    pub(super) fn render_profile(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_youtube_profile(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let accent_hover = theme::accent_gold_hover();
+        let ink = theme::text_on_accent();
+        let card_bg = theme::bg_card();
+        let is_lg = self.is_liquid_glass();
+        let recessed = theme::bg_recessed();
+
+        let yt = &self.ui.settings.yt_music;
+        let yt_authed = self.is_yt_authenticated();
+        let yt_is_premium = yt_authed && yt.account_is_premium;
+        let display_name = if !yt.account_name.trim().is_empty() {
+            yt.account_name.trim().to_string()
+        } else if yt_authed {
+            "Аккаунт YouTube Music".to_string()
+        } else {
+            "Гость YouTube Music".to_string()
+        };
+        let handle = yt.account_handle.trim().to_string();
+        let status_text = if self.yt_status_text.trim().is_empty() {
+            self.ui.yt_transport_status.ui_label()
+        } else {
+            self.yt_status_text.clone()
+        };
+
+        let (badge_text, badge_color) = if yt_is_premium {
+            ("YouTube Premium", accent)
+        } else if yt_authed {
+            ("Авторизован", theme::badge_green())
+        } else {
+            ("Гость", theme::text_secondary())
+        };
+
+        let avatar_ring = div()
+            .p(px(3.))
+            .rounded_full()
+            .bg(if yt_is_premium {
+                linear_gradient(
+                    135.0,
+                    linear_color_stop(accent, 0.0),
+                    linear_color_stop(theme::danger_red(), 1.0),
+                )
+            } else if yt_authed {
+                linear_gradient(
+                    135.0,
+                    linear_color_stop(theme::danger_red(), 0.0),
+                    linear_color_stop(theme::badge_green(), 1.0),
+                )
+            } else {
+                linear_gradient(
+                    135.0,
+                    linear_color_stop(theme::hairline(), 0.0),
+                    linear_color_stop(theme::hairline(), 1.0),
+                )
+            })
+            .shadow(soft_card_shadow())
+            .child(self.user_avatar_el(92.0));
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !handle.is_empty() {
+            meta_parts.push(if handle.starts_with('@') {
+                handle
+            } else {
+                format!("@{handle}")
+            });
+        }
+        meta_parts.push(status_text.clone());
+
+        let hero_card_r = self.lg_card_radius(14.0);
+        let tile_r = self.lg_card_cover_radius(10.0);
+        let stat_card_r = self.lg_card_radius(12.0);
+        let has_browsers = !self.yt_detected_browsers.is_empty();
+
+        let mut action_row = div().flex().flex_wrap().items_center().gap_2();
+        if yt_authed {
+            action_row = action_row
+                .child(
+                    div()
+                        .id("prof_yt_import_lib_btn")
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(accent)
+                        .hover(move |s| s.bg(accent_hover))
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.yt_import_personal_library(cx);
+                        }))
+                        .child(if self.yt_library_sync_busy {
+                            "Загружаю…"
+                        } else {
+                            "Загрузить медиатеку YT"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("prof_yt_verify_btn")
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.yt_verify_account(cx);
+                        }))
+                        .child(if self.yt_auth_busy {
+                            "Проверяю…"
+                        } else {
+                            "Проверить сессию"
+                        }),
+                );
+        } else {
+            action_row = action_row.child(
+                div()
+                    .id("prof_yt_login_btn")
+                    .px_3p5()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(accent)
+                    .hover(move |s| s.bg(accent_hover))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ink)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if has_browsers {
+                            this.yt_login_from_browser(None, cx);
+                        } else {
+                            this.yt_auth_show_manual = true;
+                            this.navigate(Page::Settings, cx);
+                            this.show_toast("Войди в YouTube Music в разделе настроек");
+                        }
+                    }))
+                    .child(if self.yt_auth_busy {
+                        "Подключаю браузер…"
+                    } else {
+                        "Войти в YouTube Music"
+                    }),
+            );
+        }
+
+        action_row = action_row
+            .child(
+                div()
+                    .id("prof_yt_switch_hybrid_btn")
+                    .px_3p5()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_provider_mode(noctune_core::MusicProviderMode::Hybrid, cx);
+                    }))
+                    .child(icon(Icon::Sparkles, self.s(13.0), accent))
+                    .child("Переключить на ЯМ + YT"),
+            )
+            .child(
+                div()
+                    .id("prof_yt_open_settings")
+                    .px_3p5()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate(Page::Settings, cx);
+                    }))
+                    .child(icon(Icon::Settings, self.s(13.0), theme::text_secondary()))
+                    .child("Настройки"),
+            )
+            .when(self.ui.settings.modules.listening_stats, |d| {
+                d.child(
+                    div()
+                        .id("prof_yt_open_stats")
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.navigate(Page::Stats, cx);
+                        }))
+                        .child(icon(Icon::ChartBar, self.s(13.0), theme::text_secondary()))
+                        .child("Статистика"),
+                )
+            })
+            .when(yt_authed, |d| {
+                d.child(
+                    div()
+                        .id("prof_yt_logout_btn")
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(rgba(0xff4d4f18))
+                        .hover(|s| s.bg(rgba(0xff4d4f2c)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::danger_red())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_yt_cookies(cx);
+                            this.show_toast("Выход из аккаунта YouTube Music выполнен");
+                        }))
+                        .child("Выйти из YT"),
+                )
+            });
+
+        let mut hero_card = div()
+            .p_6()
+            .rounded(px(hero_card_r))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_5()
+                    .child(avatar_ring)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(self.spx(220.))
+                            .max_w_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(self.spx(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_muted())
+                                            .child("ПРОФИЛЬ YOUTUBE MUSIC"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(theme::with_alpha(theme::danger_red(), 0.16))
+                                            .text_size(self.spx(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::danger_red())
+                                            .child("Только YouTube Music"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(self.spx(30.0))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(theme::white())
+                                            .child(display_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(theme::with_alpha(badge_color, 0.16))
+                                            .border_1()
+                                            .border_color(theme::with_alpha(badge_color, 0.40))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(badge_color)
+                                            .child(icon(
+                                                if yt_is_premium {
+                                                    Icon::StarFilled
+                                                } else {
+                                                    Icon::Play
+                                                },
+                                                self.s(12.0),
+                                                badge_color,
+                                            ))
+                                            .child(badge_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme::text_secondary())
+                                    .child(meta_parts.join(" • ")),
+                            ),
+                    ),
+            )
+            .child(action_row);
+
+        if let Some(ref msg) = self.yt_auth_status_msg {
+            hero_card = hero_card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::badge_green())
+                    .child(msg.clone()),
+            );
+        }
+        if let Some(ref err) = self.yt_auth_error {
+            hero_card = hero_card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::danger_red())
+                    .child(err.clone()),
+            );
+        }
+
+        let stat_card = |id: &'static str,
+                         ic: Icon,
+                         label: &'static str,
+                         count: usize,
+                         tab: CollectionTab,
+                         cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(self.spx(132.))
+                .p_4()
+                .rounded(px(stat_card_r))
+                .bg(card_bg)
+                .border_1()
+                .border_color(theme::hairline())
+                .hover(|s| s.bg(theme::bg_card_hover()))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate(Page::Collection(tab), cx);
+                }))
+                .child(icon(ic, self.s(18.0), accent))
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_color(theme::white())
+                        .when(is_lg, |d| d.font_features(lg_tabular_nums()))
+                        .child(count.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_secondary())
+                        .child(label),
+                )
+        };
+
+        let library_grid = div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(stat_card(
+                "prof_yt_stat_likes",
+                Icon::HeartFilled,
+                "Любимые треки",
+                self.ui.liked_tracks.len(),
+                CollectionTab::Likes,
+                cx,
+            ))
+            .child(stat_card(
+                "prof_yt_stat_pl",
+                Icon::Playlist,
+                "Плейлисты",
+                self.ui.playlists.len(),
+                CollectionTab::Playlists,
+                cx,
+            ))
+            .child(stat_card(
+                "prof_yt_stat_alb",
+                Icon::Disc,
+                "Альбомы",
+                self.ui.liked_albums.len(),
+                CollectionTab::Albums,
+                cx,
+            ))
+            .child(stat_card(
+                "prof_yt_stat_art",
+                Icon::Artist,
+                "Исполнители",
+                self.ui.liked_artists.len(),
+                CollectionTab::Artists,
+                cx,
+            ))
+            .child(stat_card(
+                "prof_yt_stat_off",
+                Icon::Offline,
+                "Офлайн-треки",
+                self.ui.offline_tracks.len(),
+                CollectionTab::Offline,
+                cx,
+            ));
+
+        let info_tile = |label: &'static str, value: String, value_col: gpui::Hsla| {
+            div()
+                .flex_1()
+                .min_w(self.spx(148.))
+                .overflow_hidden()
+                .p_3p5()
+                .rounded(px(tile_r))
+                .bg(recessed)
+                .border_1()
+                .border_color(theme::hairline())
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(self.spx(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_muted())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(value_col)
+                        .child(value),
+                )
+        };
+
+        let session_tiles = vec![
+            (
+                "Режим сервисов",
+                self.provider_mode().label_ru().to_string(),
+                theme::white(),
+            ),
+            ("Статус аккаунта", badge_text.to_string(), badge_color),
+            ("Транспорт YT", status_text, theme::text_secondary()),
+            (
+                "Качество аудио",
+                if yt_is_premium {
+                    "Opus / AAC (до 256 кбит/с)".into()
+                } else {
+                    "Opus / AAC (YouTube Music)".into()
+                },
+                theme::white(),
+            ),
+        ];
+
+        let session_card = div()
+            .p_5()
+            .rounded(px(hero_card_r))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::white())
+                    .child("Сессия и транспорт YouTube Music"),
+            )
+            .child({
+                let mut row = div().flex().flex_wrap().gap_3();
+                for (lbl, val, col) in session_tiles {
+                    row = row.child(info_tile(lbl, val, col));
+                }
+                row
+            });
+
+        if is_lg {
+            let hero_band = self.lg_hero_band(
+                self.cur_header_tint,
+                div().px_6().pb_1().child(hero_card),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .pb_8()
+                .child(hero_band)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .px_6()
+                        .child(library_grid)
+                        .child(session_card),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .px_6()
+                .pb_8()
+                .child(hero_card)
+                .child(library_grid)
+                .child(session_card)
+        }
+    }
+
+    pub(super) fn render_profile(&self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.is_youtube_only() {
+            return self.render_youtube_profile(cx);
+        }
+
         let accent = theme::accent_gold();
         let accent_hover = theme::accent_gold_hover();
         let ink = theme::text_on_accent();
@@ -587,6 +1159,7 @@ impl NoctuneApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.confirm_logout {
                                     this.confirm_logout = false;
+                                    this.auth_provider_mode = this.provider_mode();
                                     this.core.logout();
                                     this.auth_required = true;
                                     this.auth_tab = super::auth::AuthTab::Qr;

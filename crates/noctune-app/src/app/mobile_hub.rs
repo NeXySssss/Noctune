@@ -1773,14 +1773,16 @@ impl NoctuneApp {
     /// Mobile Hub Tab 1 (`Меню`): replaces the top half of the left sidebar with a tactile mobile launcher.
     pub(super) fn render_mobile_menu_tab(&self, cx: &mut Context<Self>) -> gpui::Div {
         let accent = theme::accent_gold();
-        let login = self
-            .ui
-            .account
-            .as_ref()
-            .map(|a| a.account.login.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Яндекс".into());
-        let plus_lbl = if self.ui.account.as_ref().is_some_and(|a| a.has_active_plus()) {
+        let login = self.active_profile_display_label();
+        let plus_lbl = if self.is_youtube_only() {
+            if self.is_yt_authenticated() && self.ui.settings.yt_music.account_is_premium {
+                format!("YouTube Premium · v{}", noctune_core::updater::CURRENT_VERSION)
+            } else if self.is_yt_authenticated() {
+                format!("YouTube Music · v{}", noctune_core::updater::CURRENT_VERSION)
+            } else {
+                format!("YouTube Гость · v{}", noctune_core::updater::CURRENT_VERSION)
+            }
+        } else if self.ui.account.as_ref().is_some_and(|a| a.has_active_plus()) {
             format!("Яндекс Плюс · v{}", noctune_core::updater::CURRENT_VERSION)
         } else {
             format!("Noctune v{}", noctune_core::updater::CURRENT_VERSION)
@@ -1844,6 +1846,47 @@ impl NoctuneApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .when(self.is_yt_ui_enabled(), |d| {
+                        let (yt_dot_col, yt_lbl) = match &self.ui.yt_transport_status {
+                            noctune_core::YtTransportStatus::Socks5 { .. }
+                            | noctune_core::YtTransportStatus::HttpProxy { .. } => {
+                                (theme::badge_green(), "YT")
+                            }
+                            noctune_core::YtTransportStatus::LanGateway { .. } => (accent, "YT"),
+                            noctune_core::YtTransportStatus::Direct => {
+                                (theme::text_secondary(), "YT")
+                            }
+                            noctune_core::YtTransportStatus::Unavailable { .. } => {
+                                (theme::danger_red(), "YT !")
+                            }
+                        };
+                        d.child(
+                            div()
+                                .id("mh_menu_yt_status")
+                                .h(px(30.))
+                                .px_2()
+                                .rounded(px(8.))
+                                .bg(theme::bg_chip())
+                                .border_1()
+                                .border_color(theme::hairline())
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Settings, cx);
+                                }))
+                                .child(div().size(px(6.5)).rounded_full().bg(yt_dot_col))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(yt_lbl),
+                                ),
+                        )
+                    })
                     .child(
                         sq_btn(HubSqBtn {
                             id: "mh_menu_settings",
@@ -1932,7 +1975,7 @@ impl NoctuneApp {
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::white())
-                                    .child("Моя волна"),
+                                    .child(self.wave_label()),
                             )
                             .child(
                                 div()
@@ -2101,7 +2144,11 @@ impl NoctuneApp {
         let search_tool_label = if self.ui.settings.modules.power_bar {
             "Команды · Ctrl+K"
         } else {
-            "Поиск музыки"
+            match self.provider_mode() {
+                noctune_core::MusicProviderMode::YoutubeOnly => "Поиск в YT Music",
+                noctune_core::MusicProviderMode::YandexOnly => "Поиск в Я.Музыке",
+                noctune_core::MusicProviderMode::Hybrid => "Поиск музыки",
+            }
         };
         let tools_row = div()
             .w_full()

@@ -514,13 +514,15 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         playback_origin,
         cur_is_yt,
         yt_mix_pct,
+        provider_mode,
     ) = if let Some(core) = core {
         let st = core.state.read();
+        let mode = st.settings.effective_provider_mode();
         let preview = state.wave_preview.as_ref().filter(|t| {
             !st.wave_active && st.current_track.as_ref().is_none_or(|cur| cur.id != t.id)
         });
         let preview_liked = preview.is_some_and(|t| st.liked_ids.contains(&t.id));
-        let yt_pct = if st.settings.yt_music.enabled {
+        let yt_pct = if mode.is_hybrid() && st.settings.yt_music.enabled {
             st.settings.yt_music.super_wave_yt_percent
         } else {
             0
@@ -537,6 +539,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             st.current_playback_origin,
             st.current_track.as_ref().is_some_and(|t| t.is_youtube()),
             yt_pct,
+            mode,
         )
     } else {
         (
@@ -551,13 +554,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             noctune_core::PlaybackOrigin::default(),
             false,
             0,
+            state.provider_mode,
         )
     };
 
     let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
     let (header_qual, header_mint) = if playback_origin.is_youtube() {
         (playback_origin.badge(), false)
-    } else if cur_is_yt {
+    } else if cur_is_yt || (provider_mode.is_youtube_only() && q_badge.is_empty()) {
         ("YT", false)
     } else {
         (qual_txt, is_lossless)
@@ -583,16 +587,36 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(wave_pause_ico))
         .set_visible(cx, wave_playing);
 
-    let custom_wave = wave_active && !wave_title.is_empty() && wave_title != "Моя волна";
+    let default_wave_title = if provider_mode.is_youtube_only() {
+        "Волна YouTube Music"
+    } else {
+        "Моя волна"
+    };
+    let custom_wave = wave_active
+        && !wave_title.is_empty()
+        && wave_title != "Моя волна"
+        && wave_title != "Волна YouTube Music";
     ui.label(cx, ids!(wave_title_lbl)).set_text(
         cx,
         if custom_wave {
             wave_title.as_str()
         } else {
-            "Моя волна"
+            default_wave_title
         },
     );
-    let wave_sub = if custom_wave && yt_mix_pct > 0 {
+    let wave_sub = if provider_mode.is_youtube_only() {
+        if custom_wave {
+            "Волна YouTube Music · Бесконечный поток".to_owned()
+        } else {
+            "Бесконечный микс YouTube Music".to_owned()
+        }
+    } else if provider_mode.is_yandex_only() {
+        if custom_wave {
+            "Моя волна · Бесконечный поток".to_owned()
+        } else {
+            "Бесконечный поток под ваш вкус".to_owned()
+        }
+    } else if custom_wave && yt_mix_pct > 0 {
         format!("Моя волна · YT микс {yt_mix_pct}%")
     } else if custom_wave {
         "Моя волна · Бесконечный поток".to_owned()
@@ -784,7 +808,12 @@ pub(crate) fn handle_actions(
                 core.toggle_play_pause();
                 out.push(UiAction::SyncUi);
             } else {
-                out.push(UiAction::ShowToast("Запускаем Мою волну".into()));
+                let toast = if core.is_youtube_only() {
+                    "Запускаем Волну YouTube Music"
+                } else {
+                    "Запускаем Мою волну"
+                };
+                out.push(UiAction::ShowToast(toast.into()));
                 runtime::spawn(async move {
                     core.resume_mobile_wave().await;
                 });

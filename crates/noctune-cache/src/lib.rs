@@ -20,8 +20,8 @@ pub use settings::{
     cache_dir, config_dir, data_dir, default_local_audio_dir, format_jam_pairing_uri,
     is_youtube_media_host, parse_jam_pairing_input, set_local_audio_root, set_storage_root,
     AppSettings, CloudSyncBackend, CloudSyncConfig, GlassMaterialMode, LayoutMode, LibraryFolder,
-    ModulesConfig, NoctuneBackup, PlaybackSession, RepeatMode, TrackBookmark, WavePreset,
-    WavePresetDraft, YouTubeMusicSettings,
+    ModulesConfig, MusicProviderMode, NoctuneBackup, PlaybackSession, RepeatMode, TrackBookmark,
+    WavePreset, WavePresetDraft, YouTubeMusicSettings,
 };
 pub use store::{
     fnv1a_64_nonzero, is_canonical_track_match, normalize_match_text, CacheStore,

@@ -396,9 +396,46 @@ impl PlayerCore {
         None
     }
 
+    /// Unified startup session bootstrap for both Desktop and Mobile:
+    /// - In `YoutubeOnly` mode: NEVER requires Yandex auth, immediately loads YT Home & Library,
+    ///   restores playback session, and verifies YT transport connectivity.
+    /// - In `YandexOnly` / `Hybrid` mode: restores saved Yandex auth or emits `AuthRequired`.
+    pub async fn bootstrap_session(self: &Arc<Self>) {
+        if self.is_youtube_only() {
+            let mode = self.provider_mode();
+            self.emit(CoreNotification::ProviderModeChanged(mode));
+            let me1 = self.clone();
+            self.rt_handle.spawn(async move {
+                me1.load_landing().await;
+            });
+            let me2 = self.clone();
+            self.rt_handle.spawn(async move {
+                me2.sync_library().await;
+            });
+            let me3 = self.clone();
+            self.rt_handle.spawn(async move {
+                me3.restore_playback_after_auth().await;
+            });
+            let me4 = self.clone();
+            self.rt_handle.spawn(async move {
+                me4.sync_yt_lan_gateway().await;
+                me4.check_yt_connectivity().await;
+            });
+            return;
+        }
+        match self.try_restore_saved_auth().await {
+            Ok(Some(_)) => {}
+            Ok(None) => self.emit(CoreNotification::AuthRequired(None)),
+            Err(e) => self.emit(CoreNotification::AuthRequired(Some(e.to_string()))),
+        }
+    }
+
     /// Restore Noctune's own saved session on startup, silently renewing expiring/expired tokens
     /// via `refresh_token` or `x_token`. Never reads external apps automatically (opt-in via button).
     pub async fn try_restore_saved_auth(self: &Arc<Self>) -> Result<Option<AccountStatus>> {
+        if self.is_youtube_only() {
+            return Ok(None);
+        }
         let Some(saved) = load_saved_auth() else {
             return Ok(None);
         };
@@ -541,6 +578,10 @@ impl PlayerCore {
     }
 
     pub async fn sync_library(self: &Arc<Self>) {
+        if self.is_youtube_only() {
+            self.sync_yt_only_library().await;
+            return;
+        }
         let Some(cli) = self.client() else { return };
 
         // 1. Likes (incremental by revision; preserve locally liked yt: tracks!)
@@ -658,7 +699,151 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
+    async fn sync_yt_only_library(self: &Arc<Self>) {
+        // 1. Always preserve local YT likes & local/hybrid playlists from SQLite.
+        let mut likes: Vec<Track> = self
+            .state
+            .read()
+            .liked_tracks
+            .iter()
+            .filter(|t| t.is_youtube())
+            .cloned()
+            .collect();
+        let mut playlists: Vec<Playlist> = self
+            .cache
+            .load_hybrid_playlists()
+            .into_iter()
+            .map(|rec| rec.to_playlist())
+            .collect();
+        let mut albums: Vec<Album> = self
+            .state
+            .read()
+            .liked_albums
+            .iter()
+            .filter(|a| a.is_youtube())
+            .cloned()
+            .collect();
+        let mut artists: Vec<Artist> = self
+            .state
+            .read()
+            .liked_artists
+            .iter()
+            .filter(|a| a.is_youtube())
+            .cloned()
+            .collect();
+
+        // 2. When authenticated in YouTube Music, sync real YT Liked Songs (`LM`),
+        //    personal library playlists, albums, and artists in parallel!
+        if self.is_yt_authenticated() {
+            let (lm_res, pls_res, albs_res, arts_res) = tokio::join!(
+                self.yt.client().get_liked_songs(),
+                self.yt.client().get_library_playlists(),
+                self.yt.client().get_library_albums(),
+                self.yt.client().get_library_artists(),
+            );
+            if let Ok(yt_likes) = lm_res {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut merged = Vec::with_capacity(yt_likes.len() + likes.len());
+                for tr in yt_likes.iter().map(crate::ytmusic::yt_track_to_model) {
+                    if seen.insert(tr.id.clone()) {
+                        merged.push(tr);
+                    }
+                }
+                for tr in likes {
+                    if seen.insert(tr.id.clone()) {
+                        merged.push(tr);
+                    }
+                }
+                likes = merged;
+            }
+            if let Ok(yt_pls) = pls_res {
+                let mut seen_kinds: HashSet<u64> = playlists.iter().map(|p| p.kind).collect();
+                let mut discovered = self.yt_discovered_playlists.write();
+                for yt_pl in yt_pls {
+                    if yt_pl.playlist_id.is_empty() || yt_pl.playlist_id == "LM" {
+                        continue;
+                    }
+                    let pl = crate::ytmusic::yt_playlist_to_model(&yt_pl);
+                    discovered.insert(pl.kind, pl.clone());
+                    if seen_kinds.insert(pl.kind) {
+                        playlists.push(pl);
+                    }
+                }
+            }
+            if let Ok(yt_albs) = albs_res {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut merged = Vec::with_capacity(yt_albs.len() + albums.len());
+                for a in yt_albs.iter().map(crate::ytmusic::yt_album_to_model) {
+                    if seen.insert(a.id.clone()) {
+                        merged.push(a);
+                    }
+                }
+                for a in albums {
+                    if seen.insert(a.id.clone()) {
+                        merged.push(a);
+                    }
+                }
+                albums = merged;
+            }
+            if let Ok(yt_arts) = arts_res {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut merged = Vec::with_capacity(yt_arts.len() + artists.len());
+                for a in yt_arts.iter().map(crate::ytmusic::yt_artist_to_model) {
+                    if seen.insert(a.id.clone()) {
+                        merged.push(a);
+                    }
+                }
+                for a in artists {
+                    if seen.insert(a.id.clone()) {
+                        merged.push(a);
+                    }
+                }
+                artists = merged;
+            }
+        }
+
+        let rev = *self.liked_revision.read();
+        let _ = self.cache.save_liked_tracks(rev, &likes);
+        {
+            let mut st = self.state.write();
+            st.liked_ids = likes.iter().map(|t| t.id.clone()).collect();
+            st.liked_tracks = likes;
+            st.playlists = playlists;
+            st.liked_albums = albums;
+            st.liked_artists = artists;
+        }
+        self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
     pub async fn load_landing(self: &Arc<Self>) {
+        if self.is_youtube_only() {
+            match self.yt.client().get_home_shelves().await {
+                Ok(shelves) => {
+                    let (resp, discovered_pls) = crate::ytmusic::yt_home_shelves_to_landing(&shelves);
+                    if !discovered_pls.is_empty() {
+                        let mut map = self.yt_discovered_playlists.write();
+                        for pl in discovered_pls {
+                            map.insert(pl.kind, pl);
+                        }
+                    }
+                    if resp.blocks.is_empty() {
+                        self.emit(CoreNotification::LandingLoadFailed(
+                            "YouTube Music не вернул подборки — проверь сеть или прокси в Настройках".into(),
+                        ));
+                    } else {
+                        self.emit(CoreNotification::LandingLoaded(resp));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("YouTube Music home load failed: {e:#}");
+                    self.emit(CoreNotification::LandingLoadFailed(format!(
+                        "YouTube Music недоступен: {e}"
+                    )));
+                }
+            }
+            return;
+        }
         let Some(cli) = self.client() else {
             self.emit(CoreNotification::LandingLoadFailed("Нет активной сессии".into()));
             return;
@@ -702,7 +887,7 @@ impl PlayerCore {
         if trimmed.is_empty() {
             return;
         }
-        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        let yt_enabled = self.is_youtube_enabled();
         let cli_opt = self.client();
         if cli_opt.is_none() && !yt_enabled {
             self.emit(CoreNotification::SearchFailed("Нет активной сессии".into()));
@@ -774,13 +959,13 @@ impl PlayerCore {
         let (yt_enabled, unified_enabled) = {
             let st = self.state.read();
             (
-                st.settings.yt_music.enabled,
+                st.settings.effective_provider_mode().uses_youtube() && st.settings.yt_music.enabled,
                 st.settings.yt_music.unified_search,
             )
         };
         let cli_opt = self.client();
 
-        if page == 0 && yt_enabled && unified_enabled && (kind == "all" || kind == "track") {
+        if page == 0 && yt_enabled && unified_enabled && cli_opt.is_some() && (kind == "all" || kind == "track") {
             let ym_fut = async {
                 match cli_opt {
                     Some(ref cli) => Some(cli.search(trimmed, &kind, 0).await),
@@ -803,6 +988,14 @@ impl PlayerCore {
             }
 
             let unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+            if !unified.playlists.is_empty() {
+                let mut map = self.yt_discovered_playlists.write();
+                for pl in &unified.playlists {
+                    if pl.owner_uid() == 0 {
+                        map.insert(pl.kind, pl.clone());
+                    }
+                }
+            }
             self.state.write().unified_search = Some(unified.clone());
             self.emit(CoreNotification::UnifiedSearchLoaded(unified));
 
@@ -828,6 +1021,14 @@ impl PlayerCore {
                 match self.yt.client().search(trimmed, filter).await {
                     Ok(yt) => {
                         let unified = build_unified_search_response(trimmed, None, Some(&yt));
+                        if !unified.playlists.is_empty() {
+                            let mut map = self.yt_discovered_playlists.write();
+                            for pl in &unified.playlists {
+                                if pl.owner_uid() == 0 {
+                                    map.insert(pl.kind, pl.clone());
+                                }
+                            }
+                        }
                         self.state.write().unified_search = Some(unified.clone());
                         self.emit(CoreNotification::UnifiedSearchLoaded(unified));
                         self.emit(CoreNotification::SearchLoaded(yt_search_to_ym_response(
@@ -875,7 +1076,7 @@ impl PlayerCore {
 
     pub async fn load_yt_versions(&self, track: Track) {
         self.state.write().yt_versions_loading = true;
-        if !self.state.read().settings.yt_music.enabled {
+        if !self.is_youtube_enabled() {
             self.state.write().yt_versions_loading = false;
             self.emit(CoreNotification::YtVersionsFailed {
                 track_id: track.id,
@@ -997,7 +1198,7 @@ impl PlayerCore {
     }
 
     pub async fn fetch_merged_artist_discography(&self, artist_id: &str) -> Result<ArtistBriefInfo> {
-        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        let yt_enabled = self.is_youtube_enabled();
         let cli_opt = self.client();
 
         if artist_id.starts_with(noctune_api::YT_ID_PREFIX) {
@@ -1188,7 +1389,7 @@ impl PlayerCore {
 
     pub async fn load_album(self: &Arc<Self>, album_id: String) {
         if album_id.starts_with(noctune_api::YT_ID_PREFIX) {
-            if !self.state.read().settings.yt_music.enabled {
+            if !self.is_youtube_enabled() {
                 self.emit(CoreNotification::AlbumLoadFailed {
                     album_id,
                     error: "YouTube Music отключён в настройках".into(),
@@ -1235,7 +1436,7 @@ impl PlayerCore {
 
     pub async fn play_album_by_id(self: &Arc<Self>, album_id: String) {
         if album_id.starts_with(noctune_api::YT_ID_PREFIX) {
-            if !self.state.read().settings.yt_music.enabled {
+            if !self.is_youtube_enabled() {
                 self.emit(CoreNotification::Toast(
                     "YouTube Music отключён в настройках".into(),
                 ));
@@ -1306,6 +1507,7 @@ impl PlayerCore {
                         .find(|p| p.owner_uid() == 0 && p.kind == kind)
                         .cloned()
                 })
+                .or_else(|| self.yt_discovered_playlists.read().get(&kind).cloned())
         };
         let Some(stub) = candidate else {
             return Err("Гибридный плейлист не найден".to_string());
@@ -1320,7 +1522,7 @@ impl PlayerCore {
             }
             return Err("Гибридный плейлист не найден".to_string());
         };
-        if !self.state.read().settings.yt_music.enabled {
+        if !self.is_youtube_enabled() {
             if !stub.tracks.is_empty() {
                 return Ok(stub);
             }
@@ -1450,7 +1652,7 @@ impl PlayerCore {
     }
 
     pub async fn import_yt_playlist(self: &Arc<Self>, url_or_id: String) {
-        if !self.state.read().settings.yt_music.enabled {
+        if !self.is_youtube_enabled() {
             let msg = "YouTube Music отключён в настройках".to_string();
             self.emit(CoreNotification::HybridPlaylistImportFailed(msg.clone()));
             self.emit(CoreNotification::Toast(msg));
@@ -1504,13 +1706,7 @@ impl PlayerCore {
     pub async fn yt_import_personal_library(
         self: &Arc<Self>,
     ) -> std::result::Result<usize, String> {
-        let is_authed = {
-            let st = self.state.read();
-            st.settings.yt_music.enabled
-                && (!st.settings.yt_music.cookie_header.trim().is_empty()
-                    || !st.settings.yt_music.oauth_token.trim().is_empty())
-        };
-        if !is_authed {
+        if !self.is_yt_authenticated() {
             let msg = "Сначала войди в аккаунт YouTube Music".to_string();
             self.emit(CoreNotification::Toast(msg.clone()));
             return Err(msg);
@@ -1591,13 +1787,51 @@ impl PlayerCore {
     }
 
     pub async fn load_lyrics(self: &Arc<Self>, track_id: String) {
-        let Some(cli) = self.client() else {
+        let yt_vid = track_id
+            .strip_prefix(noctune_api::YT_ID_PREFIX)
+            .map(str::to_string);
+        let yt_enabled = self.is_youtube_enabled();
+        let cli_opt = self.client();
+
+        // Native YouTube Music lyrics path when in YoutubeOnly (or when Yandex session is absent).
+        if cli_opt.is_none() {
+            if let Some(vid) = yt_vid
+                && yt_enabled
+            {
+                match self.yt.client().get_lyrics(&vid).await {
+                    Ok(Some(yt_lyr)) => {
+                        let lyr = crate::ytmusic::yt_lyrics_to_model(&track_id, yt_lyr);
+                        if self
+                            .state
+                            .read()
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| t.id == lyr.track_id)
+                        {
+                            *self.live_lyrics.write() = Some(lyr.clone());
+                            *self.live_lyrics_requested.write() = Some(lyr.track_id.clone());
+                            self.tick_wake.notify_one();
+                        }
+                        self.emit(CoreNotification::LyricsLoaded(lyr));
+                    }
+                    Ok(None) => self.emit(CoreNotification::LyricsFailed {
+                        track_id,
+                        error: "Текст песни недоступен в YouTube Music".into(),
+                    }),
+                    Err(e) => self.emit(CoreNotification::LyricsFailed {
+                        track_id,
+                        error: e.to_string(),
+                    }),
+                }
+                return;
+            }
             self.emit(CoreNotification::LyricsFailed {
                 track_id,
                 error: "Нет активной сессии".into(),
             });
             return;
-        };
+        }
+        let Some(cli) = cli_opt else { return };
 
         let target_ym_id = if let Some(vid) = track_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
             if let Some(link) = self.cache.get_canonical_link_for_yt(vid) {
@@ -1616,7 +1850,7 @@ impl PlayerCore {
                 .or_else(|| self.cache.get_track(&track_id));
                 let yt_track = match meta_track {
                     Some(t) => Some(t),
-                    None if self.state.read().settings.yt_music.enabled => self
+                    None if self.is_youtube_enabled() => self
                         .yt
                         .client()
                         .get_track_meta(vid)
@@ -1667,6 +1901,25 @@ impl PlayerCore {
                     Err(_) => None,
                 };
                 let Some(ym_tr) = matched_ym else {
+                    // Fallback to native YouTube Music lyrics before giving up.
+                    if yt_enabled
+                        && let Ok(Some(yt_lyr)) = self.yt.client().get_lyrics(vid).await
+                    {
+                        let lyr = crate::ytmusic::yt_lyrics_to_model(&track_id, yt_lyr);
+                        if self
+                            .state
+                            .read()
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|t| t.id == lyr.track_id)
+                        {
+                            *self.live_lyrics.write() = Some(lyr.clone());
+                            *self.live_lyrics_requested.write() = Some(lyr.track_id.clone());
+                            self.tick_wake.notify_one();
+                        }
+                        self.emit(CoreNotification::LyricsLoaded(lyr));
+                        return;
+                    }
                     self.emit(CoreNotification::LyricsFailed {
                         track_id,
                         error: "Текст песни недоступен".into(),
@@ -2256,6 +2509,21 @@ impl PlayerCore {
             };
             let rev = *self.liked_revision.read();
             let _ = self.cache.save_liked_tracks(rev, &likes_copy);
+            if self.is_yt_authenticated()
+                && let Some(vid) = track.youtube_video_id().map(str::to_string)
+            {
+                let yt_client = self.yt.client_arc().clone();
+                let target_status = if already {
+                    noctune_ytmusic::YtLikeStatus::Indifferent
+                } else {
+                    noctune_ytmusic::YtLikeStatus::Like
+                };
+                self.rt_handle.spawn(async move {
+                    if let Err(e) = yt_client.set_like_status(&vid, target_status).await {
+                        tracing::debug!("YouTube Music like sync skipped for {vid}: {e}");
+                    }
+                });
+            }
             self.sync_mobile_browse_tree();
             self.emit(CoreNotification::LibraryUpdated);
             if already {
@@ -2507,7 +2775,7 @@ impl PlayerCore {
         {
             resolved.extend(tracks);
         }
-        let yt_enabled = self.state.read().settings.yt_music.enabled;
+        let yt_enabled = self.is_youtube_enabled();
         for ytid in yt_ids {
             if let Some(cached) = self.cache.get_track(&ytid) {
                 resolved.push(cached);
@@ -2563,6 +2831,21 @@ impl PlayerCore {
             )
         };
         let res = if track.is_youtube() {
+            if self.is_yt_authenticated()
+                && let Some(vid) = track.youtube_video_id().map(str::to_string)
+            {
+                let yt_client = self.yt.client_arc().clone();
+                let target_status = if already {
+                    noctune_ytmusic::YtLikeStatus::Indifferent
+                } else {
+                    noctune_ytmusic::YtLikeStatus::Dislike
+                };
+                self.rt_handle.spawn(async move {
+                    if let Err(e) = yt_client.set_like_status(&vid, target_status).await {
+                        tracing::debug!("YouTube Music dislike sync skipped for {vid}: {e}");
+                    }
+                });
+            }
             Ok(())
         } else {
             let Some(cli) = self.client() else { return };
@@ -2678,7 +2961,7 @@ impl PlayerCore {
         let tid = track.id.clone();
 
         if let Some(vid) = track.youtube_video_id().map(str::to_string) {
-            let yt_enabled = self.state.read().settings.yt_music.enabled;
+            let yt_enabled = self.is_youtube_enabled();
             let result: Result<()> = async {
                 if !yt_enabled {
                     anyhow::bail!("YouTube Music отключён в настройках");
@@ -4107,6 +4390,273 @@ mod tests {
         assert!(saw_failed);
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn provider_mode_youtube_only_bootstraps_without_auth_required_and_resolves_discovered_playlists() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_guard, root) = crate::test_core_lock().await;
+        noctune_api::set_auth_root(root.clone());
+        let iso = root.join(format!("provider-mode-yt-only-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).expect("create isolated test dir");
+
+        let (core, mut rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_provider_mode_yt_only_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("start isolated PlayerCore");
+
+        // 1. Switch to YoutubeOnly and verify mode predicates + client() guard.
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            .await;
+        assert_eq!(
+            core.provider_mode(),
+            noctune_cache::MusicProviderMode::YoutubeOnly
+        );
+        assert!(core.is_youtube_only());
+        assert!(core.is_youtube_enabled());
+        assert!(core.client().is_none());
+
+        // Even if an internal YM client exists, YoutubeOnly strictly hides it from client().
+        *core.client.write() =
+            Some(NoctuneApiClient::new("dummy_ym_token", 42).expect("build dummy client"));
+        assert!(
+            core.client().is_none(),
+            "client() must return None in YoutubeOnly even if an internal YM client is held"
+        );
+        *core.client.write() = None;
+
+        // Wait briefly for the spawned unauthenticated sync_library from set_provider_mode, then drain.
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, CoreNotification::LibraryUpdated) {
+                    break;
+                }
+            }
+        })
+        .await;
+        while rx.try_recv().is_ok() {}
+
+        // 2. bootstrap_session() in YoutubeOnly emits ProviderModeChanged(YoutubeOnly) and NEVER AuthRequired(_).
+        core.bootstrap_session().await;
+        let mut saw_provider_mode_yt_only = false;
+        let mut saw_auth_required = false;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    CoreNotification::ProviderModeChanged(
+                        noctune_cache::MusicProviderMode::YoutubeOnly,
+                    ) => {
+                        saw_provider_mode_yt_only = true;
+                    }
+                    CoreNotification::AuthRequired(_) => {
+                        saw_auth_required = true;
+                    }
+                    CoreNotification::LibraryUpdated if saw_provider_mode_yt_only => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, CoreNotification::AuthRequired(_)) {
+                saw_auth_required = true;
+            }
+        }
+        assert!(
+            saw_provider_mode_yt_only,
+            "bootstrap_session in YoutubeOnly must emit ProviderModeChanged(YoutubeOnly)"
+        );
+        assert!(
+            !saw_auth_required,
+            "bootstrap_session in YoutubeOnly must NEVER emit AuthRequired"
+        );
+
+        // 3. Discovered YT Home playlist resolves via yt_discovered_playlists without polluting SQLite.
+        let home_shelf = noctune_ytmusic::YtHomeShelf {
+            title: "Home Mixes".into(),
+            items: vec![noctune_ytmusic::YtHomeItem::Playlist(
+                noctune_ytmusic::YtPlaylist {
+                    playlist_id: "PL_HOME_DISC_1".into(),
+                    browse_id: "VLPL_HOME_DISC_1".into(),
+                    title: "Discovered YT Mix".into(),
+                    author: Some("YouTube Music".into()),
+                    cover_url: None,
+                    tracks: Vec::new(),
+                    continuation: None,
+                },
+            )],
+        };
+        let (_landing, discovered) = crate::ytmusic::yt_home_shelves_to_landing(&[home_shelf]);
+        assert_eq!(discovered.len(), 1);
+        let disc_kind = discovered[0].kind;
+        core.yt_discovered_playlists
+            .write()
+            .insert(disc_kind, discovered[0].clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock yt playlist server");
+        let addr = listener.local_addr().expect("mock server addr");
+        let browse_body = serde_json::json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Discovered YT Mix" }] },
+                    "subtitle": { "runs": [{ "text": "YouTube Music" }] }
+                }
+            },
+            "contents": {
+                "musicPlaylistShelfRenderer": {
+                    "contents": [{
+                        "musicResponsiveListItemRenderer": {
+                            "playlistItemData": { "videoId": "discVid1" },
+                            "flexColumns": [
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Discovered Song" }] } } },
+                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "YT Artist" }, { "text": "3:10" }] } } }
+                            ]
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body_clone = browse_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_clone.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body_clone.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_yt = noctune_ytmusic::YtMusicClient::with_endpoints(
+            Arc::clone(core.yt.router()),
+            noctune_ytmusic::YtEndpointConfig::with_mock_base(format!("http://{addr}")),
+        );
+        mock_yt.set_visitor_data(Some("CgtMOCKVISITOR1".into()));
+
+        while rx.try_recv().is_ok() {}
+        core.load_playlist_with_yt(&mock_yt, 0, disc_kind).await;
+        let mut loaded_disc_pl = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::PlaylistLoaded(pl) = ev {
+                loaded_disc_pl = Some(pl);
+            }
+        }
+        let loaded_disc_pl =
+            loaded_disc_pl.expect("discovered YT playlist must emit PlaylistLoaded");
+        assert_eq!(loaded_disc_pl.owner_uid(), 0);
+        assert_eq!(loaded_disc_pl.kind, disc_kind);
+        assert_eq!(loaded_disc_pl.title, "Discovered YT Mix");
+        assert_eq!(loaded_disc_pl.tracks.len(), 1);
+        assert_eq!(loaded_disc_pl.tracks[0].id, "yt:discVid1");
+        assert!(
+            core.cache.load_hybrid_playlists().is_empty(),
+            "resolving discovered YT playlist must not pollute hybrid_playlists"
+        );
+        srv.abort();
+
+        // 4. load_rotor_catalog() in YoutubeOnly emits a non-empty station catalog.
+        while rx.try_recv().is_ok() {}
+        core.load_rotor_catalog().await;
+        let mut rotor_station_count = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::RotorCatalogLoaded {
+                stations,
+                dashboard,
+                ..
+            } = ev
+            {
+                assert!(!dashboard.is_empty(), "YoutubeOnly dashboard must be non-empty");
+                rotor_station_count = Some(stations.len());
+            }
+        }
+        assert!(
+            rotor_station_count.is_some_and(|n| n > 0),
+            "load_rotor_catalog in YoutubeOnly must emit non-empty RotorCatalogLoaded"
+        );
+
+        // 5. save_queue_to_playlist in YoutubeOnly saves a local hybrid playlist into st.playlists.
+        let yt_queue_track = crate::ytmusic::yt_track_to_model(&YtTrack {
+            video_id: "queueSaveVid1".into(),
+            title: "Queue Track One".into(),
+            artists: vec![noctune_ytmusic::YtArtistRef {
+                browse_id: None,
+                name: "YT Performer".into(),
+            }],
+            duration_secs: Some(190),
+            ..Default::default()
+        });
+        core.state
+            .write()
+            .set_queue_with_fresh_ids(vec![yt_queue_track]);
+        while rx.try_recv().is_ok() {}
+        core.save_queue_to_playlist("My YT Queue Mix".into()).await;
+
+        let mut toasts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::Toast(msg) = ev {
+                toasts.push(msg);
+            }
+        }
+        assert!(
+            !toasts.iter().any(|t| t.contains("Сначала войди в аккаунт")),
+            "save_queue_to_playlist in YoutubeOnly must not fail with login prompt: {toasts:?}"
+        );
+        assert!(
+            toasts.iter().any(|t| t.contains("My YT Queue Mix")),
+            "expected confirmation toast for saved queue playlist, got: {toasts:?}"
+        );
+        {
+            let st = core.state.read();
+            let saved_pl = st
+                .playlists
+                .iter()
+                .find(|p| p.owner_uid() == 0 && p.title == "My YT Queue Mix")
+                .expect("saved queue playlist must be present in st.playlists");
+            assert_eq!(saved_pl.track_count, 1);
+            assert_eq!(saved_pl.tracks.len(), 1);
+            assert_eq!(saved_pl.tracks[0].id, "yt:queueSaveVid1");
+        }
+
+        // 6. Switching to YandexOnly disables YouTube and clears unified_search.
+        core.state.write().unified_search = Some(UnifiedSearchResponse {
+            query: "synthwave".into(),
+            ..Default::default()
+        });
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YandexOnly)
+            .await;
+        assert_eq!(
+            core.provider_mode(),
+            noctune_cache::MusicProviderMode::YandexOnly
+        );
+        assert!(!core.is_youtube_only());
+        assert!(!core.is_youtube_enabled());
+        assert!(
+            core.state.read().unified_search.is_none(),
+            "switching to YandexOnly must clear unified_search"
+        );
+
         let _ = std::fs::remove_dir_all(&iso);
     }
 }

@@ -613,7 +613,7 @@ impl PlayerCore {
             me.emit(CoreNotification::HolidayTreeArtistsLoaded(items.clone()));
 
             let cli_opt = me.client();
-            let yt_enabled = me.state.read().settings.yt_music.enabled;
+            let yt_enabled = me.is_youtube_enabled();
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, item) in items.iter().enumerate() {
                 let need_id = item.artist_id.is_empty();

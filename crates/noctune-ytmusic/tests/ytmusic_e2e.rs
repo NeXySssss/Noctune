@@ -19,10 +19,10 @@ use tokio::net::TcpListener;
 
 use noctune_ytmusic::{
     InnerTubeClientKind, NativeYtStreamResolver, YtCookieAuth, YtEndpointConfig,
-    YtGatewayRouter, YtLanGatewayConfig, YtLanGatewayServer, YtLanPeer, YtMusicClient,
-    YtPeerKind, YtSearchFilter, YtStreamResolver, YtTrackCategory, YtTransportConfig,
-    YtTransportStatus, derive_yt_gateway_token, is_allowed_yt_host, normalize_yt_proxy_url,
-    parse_playlist_id,
+    YtGatewayRouter, YtHomeItem, YtLanGatewayConfig, YtLanGatewayServer, YtLanPeer,
+    YtLikeStatus, YtLyrics, YtMusicClient, YtMusicError, YtPeerKind, YtSearchFilter,
+    YtStreamResolver, YtTrackCategory, YtTransportConfig, YtTransportStatus,
+    derive_yt_gateway_token, is_allowed_yt_host, normalize_yt_proxy_url, parse_playlist_id,
 };
 
 type TestBody = UnsyncBoxBody<Bytes, std::io::Error>;
@@ -1320,5 +1320,541 @@ async fn native_stream_resolver_preserves_login_required_over_web_remix_unplayab
         msg.contains("LOGIN_REQUIRED"),
         "expected LOGIN_REQUIRED to be preserved over WEB_REMIX UNPLAYABLE, got: {msg}"
     );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn innertube_home_shelves_lyrics_like_status_and_library_endpoints() {
+    let recorded: Arc<Mutex<Vec<RecordedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+
+    let (addr, handle) = spawn_test_server(move |req| {
+        let recorded_srv = Arc::clone(&recorded_srv);
+        async move {
+            let (method, uri, headers, body) = read_req(req).await;
+            let hdrs: Vec<(String, String)> = headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                })
+                .collect();
+            recorded_srv.lock().push(RecordedReq {
+                method: method.to_string(),
+                uri: uri.clone(),
+                headers: hdrs,
+                body: body.clone(),
+            });
+
+            if uri == "/" {
+                return Response::new(full_body(
+                    r#"<html><script>ytcfg.set({"VISITOR_DATA":"CgtHOMEVISITOR999"});</script></html>"#,
+                ));
+            }
+
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let resp_json = if uri.starts_with("/youtubei/v1/browse") {
+                let bid = parsed.get("browseId").and_then(Value::as_str).unwrap_or("");
+                match bid {
+                    "FEmusic_home" => json!({
+                        "responseContext": { "visitorData": "CgtHOMEVISITOR999" },
+                        "contents": {
+                            "singleColumnBrowseResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicCarouselShelfRenderer": {
+                                                            "header": {
+                                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                                    "title": { "runs": [{ "text": "Quick picks" }] }
+                                                                }
+                                                            },
+                                                            "contents": [{
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "Blinding Lights" }] },
+                                                                    "subtitle": {
+                                                                        "runs": [
+                                                                            {
+                                                                                "text": "The Weeknd",
+                                                                                "navigationEndpoint": {
+                                                                                    "browseEndpoint": { "browseId": "UC_WEEKND" }
+                                                                                }
+                                                                            },
+                                                                            { "text": " • " },
+                                                                            { "text": "3:20" }
+                                                                        ]
+                                                                    },
+                                                                    "navigationEndpoint": {
+                                                                        "watchEndpoint": { "videoId": "HOME_VID_1" }
+                                                                    },
+                                                                    "thumbnailRenderer": {
+                                                                        "musicThumbnailRenderer": {
+                                                                            "thumbnail": {
+                                                                                "thumbnails": [{
+                                                                                    "url": "https://lh3.googleusercontent.com/home-track",
+                                                                                    "width": 544,
+                                                                                    "height": 544
+                                                                                }]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicCarouselShelfRenderer": {
+                                                            "header": {
+                                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                                    "title": { "runs": [{ "text": "New albums" }] }
+                                                                }
+                                                            },
+                                                            "contents": [{
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "After Hours" }] },
+                                                                    "subtitle": {
+                                                                        "runs": [
+                                                                            { "text": "Album" },
+                                                                            { "text": " • " },
+                                                                            {
+                                                                                "text": "The Weeknd",
+                                                                                "navigationEndpoint": {
+                                                                                    "browseEndpoint": { "browseId": "UC_WEEKND" }
+                                                                                }
+                                                                            },
+                                                                            { "text": " • " },
+                                                                            { "text": "2020" }
+                                                                        ]
+                                                                    },
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": { "browseId": "MPREb_AFTERHOURS" }
+                                                                    },
+                                                                    "thumbnailRenderer": {
+                                                                        "musicThumbnailRenderer": {
+                                                                            "thumbnail": {
+                                                                                "thumbnails": [{
+                                                                                    "url": "https://lh3.googleusercontent.com/home-album",
+                                                                                    "width": 544,
+                                                                                    "height": 544
+                                                                                }]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicCarouselShelfRenderer": {
+                                                            "header": {
+                                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                                    "title": { "runs": [{ "text": "Curated mixes" }] }
+                                                                }
+                                                            },
+                                                            "contents": [{
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "Synthwave Essentials" }] },
+                                                                    "subtitle": { "runs": [{ "text": "YouTube Music" }] },
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": { "browseId": "VLPL_SYNTH_2026" }
+                                                                    },
+                                                                    "thumbnailRenderer": {
+                                                                        "musicThumbnailRenderer": {
+                                                                            "thumbnail": {
+                                                                                "thumbnails": [{
+                                                                                    "url": "https://lh3.googleusercontent.com/home-playlist",
+                                                                                    "width": 544,
+                                                                                    "height": 544
+                                                                                }]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicCarouselShelfRenderer": {
+                                                            "header": {
+                                                                "musicCarouselShelfBasicHeaderRenderer": {
+                                                                    "title": { "runs": [{ "text": "Recommended artists" }] }
+                                                                }
+                                                            },
+                                                            "contents": [{
+                                                                "musicTwoRowItemRenderer": {
+                                                                    "title": { "runs": [{ "text": "Kavinsky" }] },
+                                                                    "subtitle": { "runs": [{ "text": "1.4M subscribers" }] },
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": { "browseId": "UC_ARTIST_99" }
+                                                                    },
+                                                                    "thumbnailRenderer": {
+                                                                        "musicThumbnailRenderer": {
+                                                                            "thumbnail": {
+                                                                                "thumbnails": [{
+                                                                                    "url": "https://lh3.googleusercontent.com/home-artist",
+                                                                                    "width": 544,
+                                                                                    "height": 544
+                                                                                }]
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    }),
+                    "MPLYt_12345" => json!({
+                        "contents": {
+                            "sectionListRenderer": {
+                                "contents": [{
+                                    "musicDescriptionShelfRenderer": {
+                                        "description": {
+                                            "runs": [{ "text": "Verse 1 line 1\nVerse 1 line 2\n\nChorus line" }]
+                                        },
+                                        "footer": {
+                                            "runs": [{ "text": "Source: LyricFind" }]
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    }),
+                    "FEmusic_liked_albums" => json!({
+                        "contents": {
+                            "musicShelfRenderer": {
+                                "contents": [
+                                    {
+                                        "musicTwoRowItemRenderer": {
+                                            "title": { "runs": [{ "text": "Discovery" }] },
+                                            "subtitle": {
+                                                "runs": [
+                                                    { "text": "Album" },
+                                                    { "text": " • " },
+                                                    {
+                                                        "text": "Daft Punk",
+                                                        "navigationEndpoint": {
+                                                            "browseEndpoint": { "browseId": "UC_DAFT" }
+                                                        }
+                                                    },
+                                                    { "text": " • " },
+                                                    { "text": "2001" }
+                                                ]
+                                            },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "MPREb_LIB_1" }
+                                            }
+                                        }
+                                    },
+                                    {
+                                        "musicResponsiveListItemRenderer": {
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "MPREb_LIB_2" }
+                                            },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Random Access Memories" }] } } },
+                                                {
+                                                    "musicResponsiveListItemFlexColumnRenderer": {
+                                                        "text": {
+                                                            "runs": [
+                                                                { "text": "Album" },
+                                                                { "text": " • " },
+                                                                {
+                                                                    "text": "Daft Punk",
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": { "browseId": "UC_DAFT" }
+                                                                    }
+                                                                },
+                                                                { "text": " • " },
+                                                                { "text": "2013" }
+                                                            ]
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }),
+                    "FEmusic_library_corpus_track_artists" => json!({
+                        "contents": {
+                            "musicShelfRenderer": {
+                                "contents": [
+                                    {
+                                        "musicResponsiveListItemRenderer": {
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "UC_LIB_ART_1" }
+                                            },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Daft Punk" }] } } },
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "18 songs" }] } } }
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "musicTwoRowItemRenderer": {
+                                            "title": { "runs": [{ "text": "Justice" }] },
+                                            "subtitle": { "runs": [{ "text": "900K subscribers" }] },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "UC_LIB_ART_2" }
+                                            }
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }),
+                    _ => json!({}),
+                }
+            } else if uri.starts_with("/youtubei/v1/next") {
+                let vid = parsed.get("videoId").and_then(Value::as_str).unwrap_or("");
+                if vid == "vid123" {
+                    json!({
+                        "contents": {
+                            "singleColumnMusicWatchNextResultsRenderer": {
+                                "tabbedRenderer": {
+                                    "watchNextTabbedResultsRenderer": {
+                                        "tabs": [
+                                            { "tabRenderer": { "title": "Up next" } },
+                                            {
+                                                "tabRenderer": {
+                                                    "title": "Lyrics",
+                                                    "endpoint": {
+                                                        "browseEndpoint": { "browseId": "MPLYt_12345" }
+                                                    }
+                                                }
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "contents": {
+                            "singleColumnMusicWatchNextResultsRenderer": {
+                                "tabbedRenderer": {
+                                    "watchNextTabbedResultsRenderer": {
+                                        "tabs": [
+                                            { "tabRenderer": { "title": "Up next" } },
+                                            { "tabRenderer": { "title": "Related" } }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }
+            } else if uri.starts_with("/youtubei/v1/like/") {
+                json!({ "status": "STATUS_SUCCEEDED" })
+            } else {
+                json!({})
+            };
+
+            let mut resp = Response::new(full_body(resp_json.to_string()));
+            resp.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+    })
+    .await;
+
+    let base_url = format!("http://{addr}");
+    let router = Arc::new(
+        YtGatewayRouter::new(YtTransportConfig::default()).expect("create yt gateway router"),
+    );
+    let client = YtMusicClient::with_endpoints(router, YtEndpointConfig::with_mock_base(&base_url));
+
+    // 1. FEmusic_home shelves: Track, Album, Playlist, and Artist carousels
+    let shelves = client.get_home_shelves().await.expect("get_home_shelves");
+    assert_eq!(shelves.len(), 4);
+
+    assert_eq!(shelves[0].title, "Quick picks");
+    assert_eq!(shelves[0].items.len(), 1);
+    match &shelves[0].items[0] {
+        YtHomeItem::Track(tr) => {
+            assert_eq!(tr.video_id, "HOME_VID_1");
+            assert_eq!(tr.title, "Blinding Lights");
+            assert_eq!(tr.duration_secs, Some(200));
+            assert_eq!(tr.artists.len(), 1);
+            assert_eq!(tr.artists[0].name, "The Weeknd");
+            assert_eq!(tr.artists[0].browse_id.as_deref(), Some("UC_WEEKND"));
+            assert_eq!(
+                tr.cover_url.as_deref(),
+                Some("https://lh3.googleusercontent.com/home-track")
+            );
+        }
+        other => panic!("expected YtHomeItem::Track, got {other:?}"),
+    }
+
+    assert_eq!(shelves[1].title, "New albums");
+    assert_eq!(shelves[1].items.len(), 1);
+    match &shelves[1].items[0] {
+        YtHomeItem::Album(alb) => {
+            assert_eq!(alb.browse_id, "MPREb_AFTERHOURS");
+            assert_eq!(alb.title, "After Hours");
+            assert_eq!(alb.year, Some(2020));
+            assert_eq!(alb.album_type.as_deref(), Some("album"));
+            assert_eq!(alb.artists.len(), 1);
+            assert_eq!(alb.artists[0].name, "The Weeknd");
+            assert_eq!(alb.artists[0].browse_id.as_deref(), Some("UC_WEEKND"));
+        }
+        other => panic!("expected YtHomeItem::Album, got {other:?}"),
+    }
+
+    assert_eq!(shelves[2].title, "Curated mixes");
+    assert_eq!(shelves[2].items.len(), 1);
+    match &shelves[2].items[0] {
+        YtHomeItem::Playlist(pl) => {
+            assert_eq!(pl.browse_id, "VLPL_SYNTH_2026");
+            assert_eq!(pl.playlist_id, "PL_SYNTH_2026");
+            assert_eq!(pl.title, "Synthwave Essentials");
+            assert_eq!(pl.author.as_deref(), Some("YouTube Music"));
+        }
+        other => panic!("expected YtHomeItem::Playlist, got {other:?}"),
+    }
+
+    assert_eq!(shelves[3].title, "Recommended artists");
+    assert_eq!(shelves[3].items.len(), 1);
+    match &shelves[3].items[0] {
+        YtHomeItem::Artist(art) => {
+            assert_eq!(art.browse_id, "UC_ARTIST_99");
+            assert_eq!(art.name, "Kavinsky");
+            assert_eq!(art.subscribers.as_deref(), Some("1.4M subscribers"));
+        }
+        other => panic!("expected YtHomeItem::Artist, got {other:?}"),
+    }
+
+    // 2. Lyrics: track with MPLYt_12345 tab vs track without lyrics tab
+    let lyrics = client.get_lyrics("vid123").await.expect("get_lyrics vid123");
+    assert_eq!(
+        lyrics,
+        Some(YtLyrics {
+            text: "Verse 1 line 1\nVerse 1 line 2\n\nChorus line".to_string(),
+            source: Some("Source: LyricFind".to_string()),
+        })
+    );
+
+    let no_lyrics = client
+        .get_lyrics("vid_no_lyrics")
+        .await
+        .expect("get_lyrics without lyrics tab");
+    assert_eq!(no_lyrics, None);
+
+    // 3. set_like_status: unauthenticated rejected with Unauthorized (zero HTTP calls)
+    for status in [
+        YtLikeStatus::Like,
+        YtLikeStatus::Indifferent,
+        YtLikeStatus::Dislike,
+    ] {
+        let err = client
+            .set_like_status("vid123", status)
+            .await
+            .expect_err("unauthenticated set_like_status must fail");
+        assert!(
+            matches!(err, YtMusicError::Unauthorized(_)),
+            "expected YtMusicError::Unauthorized for {status:?}, got {err:?}"
+        );
+    }
+    assert!(
+        !recorded
+            .lock()
+            .iter()
+            .any(|r| r.uri.starts_with("/youtubei/v1/like/")),
+        "unauthenticated like requests must never hit network"
+    );
+
+    // Authenticated set_like_status hits like/like, like/removelike, like/dislike with SAPISIDHASH
+    client.set_auth(Some(YtCookieAuth::from_cookie_str(
+        "SID=abc; SAPISID=like_secret_sapisid",
+    )));
+    client
+        .set_like_status("vid123", YtLikeStatus::Like)
+        .await
+        .expect("like/like");
+    client
+        .set_like_status("vid123", YtLikeStatus::Indifferent)
+        .await
+        .expect("like/removelike");
+    client
+        .set_like_status("vid123", YtLikeStatus::Dislike)
+        .await
+        .expect("like/dislike");
+
+    // 4. Authenticated library albums & library artists
+    let lib_albums = client
+        .get_library_albums()
+        .await
+        .expect("get_library_albums");
+    assert_eq!(lib_albums.len(), 2);
+    assert_eq!(lib_albums[0].browse_id, "MPREb_LIB_1");
+    assert_eq!(lib_albums[0].title, "Discovery");
+    assert_eq!(lib_albums[0].year, Some(2001));
+    assert_eq!(lib_albums[0].artists.len(), 1);
+    assert_eq!(lib_albums[0].artists[0].name, "Daft Punk");
+    assert_eq!(lib_albums[1].browse_id, "MPREb_LIB_2");
+    assert_eq!(lib_albums[1].title, "Random Access Memories");
+    assert_eq!(lib_albums[1].year, Some(2013));
+
+    let lib_artists = client
+        .get_library_artists()
+        .await
+        .expect("get_library_artists");
+    assert_eq!(lib_artists.len(), 2);
+    assert_eq!(lib_artists[0].browse_id, "UC_LIB_ART_1");
+    assert_eq!(lib_artists[0].name, "Daft Punk");
+    assert_eq!(lib_artists[0].subscribers.as_deref(), Some("18 songs"));
+    assert_eq!(lib_artists[1].browse_id, "UC_LIB_ART_2");
+    assert_eq!(lib_artists[1].name, "Justice");
+    assert_eq!(
+        lib_artists[1].subscribers.as_deref(),
+        Some("900K subscribers")
+    );
+
+    // Verify all 3 like endpoints sent POST + SAPISIDHASH + target videoId
+    let reqs = recorded.lock();
+    for endpoint in [
+        "/youtubei/v1/like/like",
+        "/youtubei/v1/like/removelike",
+        "/youtubei/v1/like/dislike",
+    ] {
+        let matched = reqs.iter().find(|r| r.method == "POST" && r.uri.starts_with(endpoint));
+        let req = matched.expect("expected recorded POST to like endpoint");
+        let body_val: Value =
+            serde_json::from_str(&req.body).expect("like request body should be valid json");
+        assert_eq!(
+            body_val.pointer("/target/videoId").and_then(Value::as_str),
+            Some("vid123"),
+            "missing target.videoId for {endpoint}"
+        );
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v.starts_with("SAPISIDHASH ")),
+            "missing SAPISIDHASH authorization header for {endpoint}"
+        );
+        assert!(
+            req.headers
+                .iter()
+                .any(|(k, v)| k == "cookie" && v.contains("SAPISID=like_secret_sapisid")),
+            "missing SAPISID cookie for {endpoint}"
+        );
+    }
+
     handle.abort();
 }

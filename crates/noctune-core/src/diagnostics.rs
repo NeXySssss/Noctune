@@ -723,8 +723,11 @@ impl PlayerCore {
             let _ = writeln!(out, "\n[YouTube Music]");
             let _ = writeln!(
                 out,
-                "enabled: {} status: {} ({:?})",
-                yt.enabled, st.yt_transport_status_text, st.yt_transport_status
+                "provider_mode: {:?} enabled: {} status: {} ({:?})",
+                st.settings.effective_provider_mode(),
+                yt.enabled,
+                st.yt_transport_status_text,
+                st.yt_transport_status
             );
             let _ = writeln!(
                 out,

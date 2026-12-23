@@ -139,6 +139,7 @@ impl NoctuneApp {
             }
         }
 
+        let is_yt_only = self.is_youtube_only();
         let is_lg = self.is_liquid_glass();
         let card_r = self.lg_card_radius(12.0);
         let row_r = if is_lg {
@@ -182,7 +183,11 @@ impl NoctuneApp {
                     } else {
                         theme::text_secondary()
                     })
-                    .child("Сборка по описанию из данных Яндекса: твои лайки, история, 700 станций и реальные BPM / энергия"),
+                    .child(if is_yt_only {
+                        "Сборка по описанию через YouTube Music: твои лайки, история, жанры и настроение"
+                    } else {
+                        "Сборка по описанию из данных Яндекса: твои лайки, история, 700 станций и реальные BPM / энергия"
+                    }),
             );
 
         // ── 02. Prompt & Parameters Studio Card ──
@@ -691,7 +696,11 @@ impl NoctuneApp {
                         .whitespace_nowrap()
                         .text_xs()
                         .text_color(theme::text_muted())
-                        .child("Закрепить точные теги Яндекса:"),
+                        .child(if is_yt_only {
+                            "Закрепить теги:"
+                        } else {
+                            "Закрепить точные теги Яндекса:"
+                        }),
                 );
             for (si, (seed, name, kind_lbl)) in prompt_suggestions.into_iter().enumerate() {
                 let seed_c = seed.clone();
@@ -910,7 +919,11 @@ impl NoctuneApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::white())
-                                    .child("Точные жанры и теги Яндекса"),
+                                    .child(if is_yt_only {
+                                        "Жанры и теги"
+                                    } else {
+                                        "Точные жанры и теги Яндекса"
+                                    }),
                             )
                             .when(!self.ai_pl_pinned_seeds.is_empty(), |d| {
                                 d.child(
@@ -1088,7 +1101,11 @@ impl NoctuneApp {
                 format!("{mins} мин")
             };
             let labels_str = if gen_pl.seed_labels.is_empty() {
-                "Персональный профиль Яндекса".to_string()
+                if is_yt_only {
+                    "Персональный микс YouTube Music".to_string()
+                } else {
+                    "Персональный профиль Яндекса".to_string()
+                }
             } else {
                 gen_pl
                     .seed_labels
@@ -1670,8 +1687,13 @@ impl NoctuneApp {
                                                 this.ai_pl_title_input.trim().to_string()
                                             };
                                             this.ai_pl_saving = true;
+                                            let dest = if this.is_youtube_only() {
+                                                "Медиатеку"
+                                            } else {
+                                                "Яндекс Музыку"
+                                            };
                                             this.show_toast(format!(
-                                                "Сохраняю «{title}» в Яндекс Музыку..."
+                                                "Сохраняю «{title}» в {dest}..."
                                             ));
                                             let c = this.core.clone();
                                             this.rt.spawn(async move {
@@ -1712,6 +1734,8 @@ impl NoctuneApp {
                                                     "Сохранено ✓ · Открыть плейлист"
                                                 } else if self.ai_pl_saving {
                                                     "Сохраняю..."
+                                                } else if is_yt_only {
+                                                    "Сохранить в Медиатеку"
                                                 } else {
                                                     "Сохранить в Яндекс Музыку"
                                                 }),

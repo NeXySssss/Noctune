@@ -887,6 +887,15 @@ script_mod! {
                         content.label.text: "Открыть Яндекс ещё раз"
                     }
 
+                    btn_auth_yt_only := MatteBtn{
+                        width: Fill height: 48
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffffff1c
+                        content.label.text: "Только YouTube Music (без Яндекса)"
+                        content.label.draw_text.text_style: theme.font_bold{font_size: 9.75}
+                        press_pad.a11y_name: "Работать только с YouTube Music"
+                    }
+
                     auth_error := Label{
                         width: Fill padding: 0
                         align: Align{x: 0.5}
@@ -1514,6 +1523,20 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
     );
     ui.view(cx, ids!(btn_open_oauth))
         .set_visible(cx, state.confirm_url.is_some());
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_auth_yt_only)),
+        p.bg_card,
+        if is_mono {
+            p.hairline_hi
+        } else {
+            p.border_subtle
+        },
+    );
+    ui.label(cx, ids!(btn_auth_yt_only.label)).set_text_color(
+        cx,
+        if is_mono { p.ivory } else { p.text_primary },
+    );
     ui.label(cx, ids!(auth_error))
         .set_text(cx, &state.auth_error);
     ui.view(cx, ids!(btn_local))
@@ -1766,6 +1789,9 @@ fn apply_track_actions_view_data(
             },
         );
     }
+
+    ui.widget(cx, ids!(btn_track_yt_versions))
+        .set_visible(cx, state.provider_mode.uses_youtube());
 
     sync_sleep_strip(ui, cx, &palette, data.sleep_after, data.sleep_end_ts);
     apply_track_actions_geometry(ui, cx, state, data.guest, data.removable);
@@ -3297,6 +3323,18 @@ pub(crate) fn apply_auth_overlay_palette(
     );
     ui.label(cx, ids!(btn_open_oauth.label))
         .set_text_color(cx, primary_fg);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(btn_auth_yt_only)),
+        palette.bg_card,
+        if is_classic {
+            palette.border_subtle
+        } else {
+            palette.hairline_hi
+        },
+    );
+    ui.label(cx, ids!(btn_auth_yt_only.label))
+        .set_text_color(cx, primary_fg);
     tint(cx, ui.widget(cx, ids!(auth_local_div)), palette.hairline);
     ui.label(cx, ids!(btn_local.label))
         .set_text_color(cx, palette.mint);
@@ -3499,6 +3537,12 @@ pub(crate) fn handle_actions(
         }
         if tapped(ui.widget(cx, ids!(btn_login)), actions, cx) {
             out.push(UiAction::StartAuth);
+            return out;
+        }
+        if tapped(ui.widget(cx, ids!(btn_auth_yt_only)), actions, cx) {
+            out.push(UiAction::SetProviderMode(
+                noctune_cache::MusicProviderMode::YoutubeOnly,
+            ));
             return out;
         }
     }

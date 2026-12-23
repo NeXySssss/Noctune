@@ -128,9 +128,13 @@ impl NoctuneApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text_on_accent())
                             .child(if default_wave_playing {
-                                "Моя волна • Пауза"
+                                if self.is_youtube_only() {
+                                    "YouTube-волна • Пауза"
+                                } else {
+                                    "Моя волна • Пауза"
+                                }
                             } else {
-                                "Моя волна"
+                                self.wave_label()
                             }),
                     ),
             );
@@ -263,7 +267,7 @@ impl NoctuneApp {
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::white())
-                        .child("Моя волна"),
+                        .child(self.wave_label()),
                 )
                 .child(
                     div()
@@ -455,8 +459,9 @@ impl NoctuneApp {
             quick_grid = quick_grid.child(row);
         }
 
-        let show_no_plus_banner =
-            !self.auth_busy && self.ui.account.as_ref().is_some_and(|a| !a.has_active_plus());
+        let show_no_plus_banner = !self.is_youtube_only()
+            && !self.auth_busy
+            && self.ui.account.as_ref().is_some_and(|a| !a.has_active_plus());
 
         let no_plus_banner = if show_no_plus_banner {
             Some(
@@ -1012,7 +1017,7 @@ impl NoctuneApp {
 
         let (caption_title, caption_sub, caption_accent) = match self.holiday_tree_hover {
             Some(TreeHover::Star) => (
-                "Моя волна".to_string(),
+                self.wave_label().to_string(),
                 if default_wave_playing {
                     "Сейчас играет • клик — пауза".to_string()
                 } else {
@@ -1044,7 +1049,7 @@ impl NoctuneApp {
                     )
                 } else if default_wave_playing {
                     (
-                        "Играет Моя волна".to_string(),
+                        format!("Играет {}", self.wave_label()),
                         "Шарики — твои частые исполнители".to_string(),
                         true,
                     )
@@ -1057,7 +1062,7 @@ impl NoctuneApp {
                 } else {
                     (
                         "Ёлка твоих хитов".to_string(),
-                        "Звезда — Моя волна • Шарики — Волна по артисту".to_string(),
+                        format!("Звезда — {} • Шарики — Волна по артисту", self.wave_label()),
                         false,
                     )
                 }
@@ -2489,7 +2494,11 @@ impl NoctuneApp {
                         .items_center()
                         .gap_2()
                         .child(div().text_lg().font_weight(FontWeight::BOLD).child("Треки"))
-                        .child(self.render_source_pill("YM + YT", false, false)),
+                        .child(if self.is_youtube_only() {
+                            self.render_source_pill("YouTube Music", true, false)
+                        } else {
+                            self.render_source_pill("YM + YT", false, false)
+                        }),
                 );
             if self.search_tab == SearchTab::All && unified.tracks.len() > track_limit {
                 hdr = hdr.child(

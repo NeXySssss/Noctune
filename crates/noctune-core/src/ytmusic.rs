@@ -8,11 +8,13 @@ use anyhow::Result;
 use bytes::Bytes;
 use chrono::Utc;
 use parking_lot::RwLock;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::sync::Mutex as AsyncMutex;
 
 use noctune_api::{
-    Album, AlbumWithTracks, Artist, ArtistBriefInfo, Cover, Playlist, PlaylistOwner,
-    PlaylistTrackEntry, Track, YT_ID_PREFIX,
+    Album, AlbumWithTracks, Artist, ArtistBriefInfo, Cover, LandingBlock, LandingEntity,
+    LandingResponse, LyricLine, Playlist, PlaylistOwner, PlaylistTrackEntry, Track, TrackLyrics,
+    YT_ID_PREFIX,
 };
 use noctune_audio::TrackMediaInput;
 use noctune_cache::{
@@ -22,9 +24,9 @@ use noctune_cache::{
 use noctune_connect_proto::{DeviceKind, YtGatewayInfo};
 use noctune_ytmusic::{
     ChainedYtStreamResolver, NativeYtStreamResolver, YtAlbum, YtArtistDetail, YtAudioFormat,
-    YtCookieAuth, YtEndpointConfig, YtGatewayRouter, YtLanPeer, YtMusicClient, YtPlaylist,
-    YtResolvedStream, YtStreamResolver, YtTrack, YtTransportConfig, YtTransportStatus,
-    normalize_yt_proxy_url,
+    YtCookieAuth, YtEndpointConfig, YtGatewayRouter, YtHomeItem, YtHomeShelf, YtLanPeer, YtLyrics,
+    YtMusicClient, YtPlaylist, YtResolvedStream, YtStreamResolver, YtTrack, YtTransportConfig,
+    YtTransportStatus, normalize_yt_proxy_url,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use noctune_ytmusic::{YtDlpStreamResolver, YtLanGatewayConfig, YtLanGatewayServer};
@@ -791,6 +793,115 @@ pub fn yt_playlist_to_model(yt: &YtPlaylist) -> Playlist {
     }
 }
 
+/// Convert YouTube Music Home / Explore shelves into Noctune's native `LandingResponse`
+/// (`chart` for track shelves, `new-releases` for album shelves, `personal-playlists` for
+/// playlist shelves) plus the list of discovered YT playlists so clicking any shelf card
+/// resolves immediately via `resolve_yt_or_hybrid_playlist_with_client`.
+pub fn yt_home_shelves_to_landing(
+    shelves: &[YtHomeShelf],
+) -> (LandingResponse, Vec<Playlist>) {
+    let mut blocks = Vec::new();
+    let mut discovered_playlists = Vec::new();
+
+    for (idx, shelf) in shelves.iter().enumerate() {
+        let mut tracks = Vec::new();
+        let mut albums = Vec::new();
+        let mut playlists = Vec::new();
+
+        for item in &shelf.items {
+            match item {
+                YtHomeItem::Track(t) => tracks.push(yt_track_to_model(t)),
+                YtHomeItem::Album(a) => albums.push(yt_album_to_model(a)),
+                YtHomeItem::Playlist(p) => {
+                    let pl = yt_playlist_to_model(p);
+                    discovered_playlists.push(pl.clone());
+                    playlists.push(pl);
+                }
+                YtHomeItem::Artist(_) => {}
+            }
+        }
+
+        if tracks.len() >= albums.len() && tracks.len() >= playlists.len() && !tracks.is_empty() {
+            let entities = tracks
+                .into_iter()
+                .take(12)
+                .enumerate()
+                .filter_map(|(i, tr)| {
+                    serde_json::to_value(&tr).ok().map(|v| LandingEntity {
+                        id: format!("yt-track-{idx}-{i}"),
+                        entity_type: "track".to_string(),
+                        data: serde_json::json!({ "track": v }),
+                    })
+                })
+                .collect();
+            blocks.push(LandingBlock {
+                id: format!("yt-home-tracks-{idx}"),
+                block_type: "chart".to_string(),
+                title: shelf.title.clone(),
+                entities,
+            });
+        } else if albums.len() >= playlists.len() && !albums.is_empty() {
+            let entities = albums
+                .into_iter()
+                .take(24)
+                .enumerate()
+                .filter_map(|(i, alb)| {
+                    serde_json::to_value(&alb).ok().map(|v| LandingEntity {
+                        id: format!("yt-album-{idx}-{i}"),
+                        entity_type: "album".to_string(),
+                        data: v,
+                    })
+                })
+                .collect();
+            blocks.push(LandingBlock {
+                id: format!("yt-home-albums-{idx}"),
+                block_type: "new-releases".to_string(),
+                title: shelf.title.clone(),
+                entities,
+            });
+        } else if !playlists.is_empty() {
+            let entities = playlists
+                .into_iter()
+                .take(12)
+                .enumerate()
+                .filter_map(|(i, pl)| {
+                    serde_json::to_value(&pl).ok().map(|v| LandingEntity {
+                        id: format!("yt-pl-{idx}-{i}"),
+                        entity_type: "playlist".to_string(),
+                        data: v,
+                    })
+                })
+                .collect();
+            blocks.push(LandingBlock {
+                id: format!("yt-home-playlists-{idx}"),
+                block_type: "personal-playlists".to_string(),
+                title: shelf.title.clone(),
+                entities,
+            });
+        }
+    }
+
+    (LandingResponse { blocks }, discovered_playlists)
+}
+
+pub fn yt_lyrics_to_model(track_id: &str, lyr: YtLyrics) -> TrackLyrics {
+    let lines = lyr
+        .text
+        .lines()
+        .map(|l| LyricLine {
+            time_secs: 0.0,
+            text: l.trim_end().to_string(),
+        })
+        .collect();
+    let writers = lyr.source.into_iter().collect();
+    TrackLyrics {
+        track_id: track_id.to_string(),
+        synced: false,
+        lines,
+        writers,
+    }
+}
+
 // ─────────────────────────── Unified Search Deduplication ───────────────────────────
 
 fn canonical_group_key(artist: &str, title: &str, fallback_id: &str) -> String {
@@ -1180,5 +1291,156 @@ mod tests {
         assert_eq!(svc.stream_cache_len(), 0);
         let _play3 = svc.resolve_playable_m4a_or_opus("testVid1").await.unwrap();
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn yt_home_shelves_to_landing_and_lyrics_model_conversion() {
+        let shelves = vec![
+            YtHomeShelf {
+                title: "Quick Picks".to_string(),
+                items: vec![
+                    YtHomeItem::Track(mk_yt_track("homeVid1", "Kavinsky", "Nightcall", 258)),
+                    YtHomeItem::Track(mk_yt_track("homeVid2", "M83", "Midnight City", 243)),
+                ],
+            },
+            YtHomeShelf {
+                title: "New Albums".to_string(),
+                items: vec![YtHomeItem::Album(YtAlbum {
+                    browse_id: "MPREb_HOME_ALB".to_string(),
+                    title: "OutRun".to_string(),
+                    artists: vec![YtArtistRef {
+                        browse_id: Some("UC_KAV".to_string()),
+                        name: "Kavinsky".to_string(),
+                    }],
+                    year: Some(2013),
+                    album_type: Some("album".to_string()),
+                    cover_url: Some("https://lh3.googleusercontent.com/outrun".to_string()),
+                    tracks: Vec::new(),
+                })],
+            },
+            YtHomeShelf {
+                title: "Mixed For You".to_string(),
+                items: vec![
+                    YtHomeItem::Playlist(YtPlaylist {
+                        playlist_id: "PL_HOME_1".to_string(),
+                        browse_id: "VLPL_HOME_1".to_string(),
+                        title: "Synthwave Drive".to_string(),
+                        author: Some("YouTube Music".to_string()),
+                        cover_url: Some("https://lh3.googleusercontent.com/mix1".to_string()),
+                        tracks: Vec::new(),
+                        continuation: None,
+                    }),
+                    YtHomeItem::Playlist(YtPlaylist {
+                        playlist_id: "PL_HOME_2".to_string(),
+                        browse_id: "VLPL_HOME_2".to_string(),
+                        title: "Focus Beats".to_string(),
+                        author: Some("YouTube Music".to_string()),
+                        cover_url: None,
+                        tracks: Vec::new(),
+                        continuation: None,
+                    }),
+                ],
+            },
+            YtHomeShelf {
+                title: "Artists Only".to_string(),
+                items: vec![YtHomeItem::Artist(YtArtistDetail {
+                    browse_id: "UC_ONLY".to_string(),
+                    name: "Solo Artist".to_string(),
+                    ..Default::default()
+                })],
+            },
+        ];
+
+        let (landing, discovered) = yt_home_shelves_to_landing(&shelves);
+
+        // Artist-only shelf is omitted; track/album/playlist shelves map to chart/new-releases/personal-playlists.
+        assert_eq!(landing.blocks.len(), 3);
+
+        let chart = &landing.blocks[0];
+        assert_eq!(chart.block_type, "chart");
+        assert_eq!(chart.title, "Quick Picks");
+        assert_eq!(chart.entities.len(), 2);
+        assert_eq!(chart.entities[0].entity_type, "track");
+        let parsed_track: Track = serde_json::from_value(
+            chart.entities[0]
+                .data
+                .get("track")
+                .cloned()
+                .expect("chart track entity must wrap track object"),
+        )
+        .expect("deserialize chart track");
+        assert!(parsed_track.is_youtube());
+        assert_eq!(parsed_track.id, "yt:homeVid1");
+        assert_eq!(parsed_track.title, "Nightcall");
+
+        let releases = &landing.blocks[1];
+        assert_eq!(releases.block_type, "new-releases");
+        assert_eq!(releases.title, "New Albums");
+        assert_eq!(releases.entities.len(), 1);
+        assert_eq!(releases.entities[0].entity_type, "album");
+        let parsed_album: Album =
+            serde_json::from_value(releases.entities[0].data.clone()).expect("deserialize album");
+        assert!(parsed_album.is_youtube());
+        assert_eq!(parsed_album.id, "yt:MPREb_HOME_ALB");
+        assert_eq!(parsed_album.year, Some(2013));
+
+        let pl_block = &landing.blocks[2];
+        assert_eq!(pl_block.block_type, "personal-playlists");
+        assert_eq!(pl_block.title, "Mixed For You");
+        assert_eq!(pl_block.entities.len(), 2);
+        assert_eq!(pl_block.entities[0].entity_type, "playlist");
+        let parsed_pl: Playlist = serde_json::from_value(pl_block.entities[0].data.clone())
+            .expect("deserialize playlist");
+        assert_eq!(parsed_pl.owner_uid(), 0);
+        assert!(parsed_pl.kind > 0);
+        assert_eq!(parsed_pl.title, "Synthwave Drive");
+
+        // Discovered playlists match personal-playlists entries for `yt_discovered_playlists`.
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].kind, parsed_pl.kind);
+        assert_eq!(discovered[0].title, "Synthwave Drive");
+        assert!(
+            discovered[0]
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("list=PL_HOME_1"))
+        );
+        assert_eq!(discovered[1].title, "Focus Beats");
+        assert!(
+            discovered[1]
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("list=PL_HOME_2"))
+        );
+
+        // Lyrics model conversion: multiline + source -> synced == false
+        let lyr = yt_lyrics_to_model(
+            "yt:homeVid1",
+            YtLyrics {
+                text: "First line\r\nSecond line   \n\nThird line".to_string(),
+                source: Some("Source: LyricFind".to_string()),
+            },
+        );
+        assert_eq!(lyr.track_id, "yt:homeVid1");
+        assert!(!lyr.synced);
+        assert_eq!(lyr.lines.len(), 4);
+        assert!(lyr.lines.iter().all(|l| l.time_secs == 0.0));
+        assert_eq!(
+            lyr.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(),
+            vec!["First line", "Second line", "", "Third line"]
+        );
+        assert_eq!(lyr.writers, vec!["Source: LyricFind".to_string()]);
+
+        let lyr_no_src = yt_lyrics_to_model(
+            "yt:homeVid2",
+            YtLyrics {
+                text: "Single line".to_string(),
+                source: None,
+            },
+        );
+        assert!(!lyr_no_src.synced);
+        assert!(lyr_no_src.writers.is_empty());
+        assert_eq!(lyr_no_src.lines.len(), 1);
+        assert_eq!(lyr_no_src.lines[0].text, "Single line");
     }
 }

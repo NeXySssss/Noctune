@@ -1,11 +1,12 @@
 use super::NoctuneApp;
 use super::types::*;
+use crate::icons::{Icon, icon};
 use crate::theme::{self};
 use crate::widgets::{bar_slider, macos_toggle};
 use gpui::{Context, FontWeight, SharedString, canvas, div, prelude::*, px, relative, rgb, rgba};
 use noctune_api::AudioQuality;
 use noctune_cache::CloudSyncBackend;
-use noctune_core::{YtTransportStatus, updater};
+use noctune_core::{MusicProviderMode, YtTransportStatus, updater};
 use std::sync::atomic::Ordering;
 
 impl NoctuneApp {
@@ -45,6 +46,8 @@ impl NoctuneApp {
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.ui.settings;
+        let provider_mode = self.provider_mode();
+        let is_yt_only = provider_mode.is_youtube_only();
         let usage = self.cache_usage.map_or_else(
             || "Подсчёт размера кеша…".to_string(),
             |(covers, offline)| {
@@ -284,6 +287,7 @@ impl NoctuneApp {
                         }),
                 )
             })
+            .child(self.render_provider_mode_card(cx))
             .child(
                 div()
                     .p_5()
@@ -293,7 +297,21 @@ impl NoctuneApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Качество звука"))
-                    .when(plus_inactive, |d| {
+                    .when(is_yt_only, |d| {
+                        d.child(
+                            div()
+                                .px_3p5()
+                                .py_2p5()
+                                .rounded(px(8.))
+                                .bg(theme::with_alpha(theme::accent_gold(), 0.10))
+                                .border_1()
+                                .border_color(theme::with_alpha(theme::accent_gold(), 0.30))
+                                .text_xs()
+                                .text_color(theme::text_primary())
+                                .child("В режиме «Только YouTube Music» аудиопотоки идут напрямую с YouTube Music (Opus / AAC, до 256 кбит/с с YouTube Premium) вместо Яндекс FLAC."),
+                        )
+                    })
+                    .when(!is_yt_only && plus_inactive, |d| {
                         d.child(
                             div()
                                 .px_3()
@@ -307,15 +325,17 @@ impl NoctuneApp {
                                 .child("Яндекс Плюс не активен — Lossless (FLAC) и максимальный битрейт могут быть недоступны."),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(q_btn(AudioQuality::Lossless, s.quality, cx))
-                            .child(q_btn(AudioQuality::High, s.quality, cx))
-                            .child(q_btn(AudioQuality::Standard, s.quality, cx)),
-                    )
+                    .when(!is_yt_only, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(q_btn(AudioQuality::Lossless, s.quality, cx))
+                                .child(q_btn(AudioQuality::High, s.quality, cx))
+                                .child(q_btn(AudioQuality::Standard, s.quality, cx)),
+                        )
+                    })
                     .child(
                         div()
                             .id("set_norm")
@@ -1391,7 +1411,11 @@ impl NoctuneApp {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Система и Ynison"))
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child(if is_yt_only {
+                        "Система"
+                    } else {
+                        "Система и Ynison"
+                    }))
                     .when(cfg!(target_os = "windows"), |d| {
                         d.child(
                             div()
@@ -1619,73 +1643,75 @@ impl NoctuneApp {
                                 )),
                         )
                     })
-                    .child(
-                        div()
-                            .id("set_yn")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.ui.settings.ynison_enabled;
-                                this.core.set_ynison_enabled(next);
-                                this.ui.settings.ynison_enabled = next;
-                                if next {
-                                    let c = this.core.clone();
-                                    this.rt.spawn(async move { c.refresh_ynison(true).await });
-                                }
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Проверка активных устройств Яндекса"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme::text_muted())
-                                            .child("Показывает, на каком устройстве сейчас открыта Яндекс Музыка (только просмотр)"),
-                                    ),
-                            )
-                            .child(macos_toggle("set_yn_tog", s.ynison_enabled)),
-                    )
-                    .when(s.ynison_enabled, |d| {
+                    .when(!is_yt_only, |d| {
                         d.child(
                             div()
+                                .id("set_yn")
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next = !this.ui.settings.ynison_enabled;
+                                    this.core.set_ynison_enabled(next);
+                                    this.ui.settings.ynison_enabled = next;
+                                    if next {
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                    }
+                                    cx.notify();
+                                }))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme::text_secondary())
-                                        .child(ynison_info),
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("Проверка активных устройств Яндекса"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .child("Показывает, на каком устройстве сейчас открыта Яндекс Музыка (только просмотр)"),
+                                        ),
                                 )
-                                .child(self.action_chip(
-                                    "yn_sync_now",
-                                    "Проверить",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.show_toast("Проверяю активные устройства...");
-                                        let c = this.core.clone();
-                                        this.rt.spawn(async move { c.refresh_ynison(true).await });
-                                        cx.notify();
-                                    }),
-                                )),
+                                .child(macos_toggle("set_yn_tog", s.ynison_enabled)),
                         )
+                        .when(s.ynison_enabled, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(ynison_info),
+                                    )
+                                    .child(self.action_chip(
+                                        "yn_sync_now",
+                                        "Проверить",
+                                        cx.listener(|this, _, _, cx| {
+                                            this.show_toast("Проверяю активные устройства...");
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move { c.refresh_ynison(true).await });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        })
                     }),
             )
             .child(self.render_youtube_music_card(cx))
@@ -1875,14 +1901,25 @@ impl NoctuneApp {
                                             .text_color(theme::text_secondary())
                                             .child(format!(
                                                 "{usage} • {}",
-                                                self.ui
-                                                    .account
-                                                    .as_ref()
-                                                    .map(|a| format!(
-                                                        "{} (UID {})",
-                                                        a.account.login, a.account.uid
-                                                    ))
-                                                    .unwrap_or_default()
+                                                if is_yt_only {
+                                                    if self.is_yt_authenticated() {
+                                                        format!(
+                                                            "YouTube Music: {}",
+                                                            self.active_profile_display_label()
+                                                        )
+                                                    } else {
+                                                        "YouTube Music (гость)".to_string()
+                                                    }
+                                                } else {
+                                                    self.ui
+                                                        .account
+                                                        .as_ref()
+                                                        .map(|a| format!(
+                                                            "{} (UID {})",
+                                                            a.account.login, a.account.uid
+                                                        ))
+                                                        .unwrap_or_default()
+                                                }
                                             )),
                                     ),
                             ),
@@ -1895,7 +1932,11 @@ impl NoctuneApp {
                             .gap_2()
                             .child(self.action_chip(
                                 "open_prof_from_set",
-                                "Профиль и Плюс",
+                                if is_yt_only {
+                                    "Профиль YT"
+                                } else {
+                                    "Профиль и Плюс"
+                                },
                                 cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Profile, cx);
                                 }),
@@ -2001,62 +2042,280 @@ impl NoctuneApp {
                                         "Очистить офлайн"
                                     }),
                             )
-                            .child(
-                                div()
-                                    .id("btn_logout")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(if self.confirm_logout {
-                                        theme::danger_red()
-                                    } else {
-                                        rgba(0xff4d4f18).into()
-                                    })
-                                    .hover(|s| {
-                                        s.bg(if self.confirm_logout {
+                            .when(is_yt_only, |d| {
+                                d.child(self.action_chip(
+                                    "set_cache_add_ym",
+                                    "Добавить Яндекс (ЯМ + YT)",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_provider_mode(MusicProviderMode::Hybrid, cx);
+                                    }),
+                                ))
+                            })
+                            .when(!is_yt_only, |d| {
+                                d.child(
+                                    div()
+                                        .id("btn_logout")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(if self.confirm_logout {
                                             theme::danger_red()
                                         } else {
-                                            rgba(0xff4d4f2c).into()
+                                            rgba(0xff4d4f18).into()
                                         })
-                                    })
-                                    .active(|s| s.opacity(0.72))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if self.confirm_logout {
-                                        theme::white()
-                                    } else {
-                                        theme::danger_red()
-                                    })
-                                    .whitespace_nowrap()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.confirm_logout {
-                                            this.confirm_logout = false;
-                                            this.core.logout();
-                                            this.auth_required = true;
-                                            this.auth_tab = super::auth::AuthTab::Qr;
-                                            this.active_field = ActiveField::None;
-                                            this.start_magic_qr_auth(true, cx);
+                                        .hover(|s| {
+                                            s.bg(if self.confirm_logout {
+                                                theme::danger_red()
+                                            } else {
+                                                rgba(0xff4d4f2c).into()
+                                            })
+                                        })
+                                        .active(|s| s.opacity(0.72))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if self.confirm_logout {
+                                            theme::white()
                                         } else {
-                                            this.confirm_logout = true;
-                                            this.show_toast(
-                                                "Нажми «Точно выйти?» ещё раз для выхода",
-                                            );
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(if self.confirm_logout {
-                                        "Точно выйти?"
-                                    } else {
-                                        "Выйти"
-                                    }),
-                            ),
+                                            theme::danger_red()
+                                        })
+                                        .whitespace_nowrap()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.confirm_logout {
+                                                this.confirm_logout = false;
+                                                this.auth_provider_mode = this.provider_mode();
+                                                this.core.logout();
+                                                this.auth_required = true;
+                                                this.auth_tab = super::auth::AuthTab::Qr;
+                                                this.active_field = ActiveField::None;
+                                                this.start_magic_qr_auth(true, cx);
+                                            } else {
+                                                this.confirm_logout = true;
+                                                this.show_toast(
+                                                    "Нажми «Точно выйти?» ещё раз для выхода",
+                                                );
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if self.confirm_logout {
+                                            "Точно выйти?"
+                                        } else {
+                                            "Выйти"
+                                        }),
+                                )
+                            }),
                     ),
             )
             .child(self.render_diagnostics_card(cx))
     }
 
-    fn render_youtube_music_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_provider_mode_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let cur_mode = self.provider_mode();
+        let accent = theme::accent_gold();
+        let mut cards_row = div().flex().flex_wrap().gap_2p5();
+        for mode in MusicProviderMode::ALL {
+            let active = cur_mode == mode;
+            let (id, ic, hi) = match mode {
+                MusicProviderMode::Hybrid => ("set_provider_hybrid", Icon::Sparkles, accent),
+                MusicProviderMode::YandexOnly => ("set_provider_ym_only", Icon::Note, accent),
+                MusicProviderMode::YoutubeOnly => {
+                    ("set_provider_yt_only", Icon::Play, theme::danger_red())
+                }
+            };
+            cards_row = cards_row.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .min_w(self.spx(210.))
+                    .p_3p5()
+                    .rounded(px(10.))
+                    .bg(if active {
+                        theme::bg_chip_hover()
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        hi
+                    } else {
+                        rgba(0xffffff14).into()
+                    })
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .active(|s| s.opacity(0.82))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_provider_mode(mode, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(28.))
+                                            .flex_shrink_0()
+                                            .rounded(px(8.))
+                                            .bg(if active {
+                                                theme::with_alpha(hi, 0.20)
+                                            } else {
+                                                theme::bg_recessed()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                ic,
+                                                14.0,
+                                                if active { hi } else { theme::text_secondary() },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(if active {
+                                                theme::white()
+                                            } else {
+                                                theme::text_primary()
+                                            })
+                                            .child(mode.label_ru()),
+                                    ),
+                            )
+                            .when(active, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme::with_alpha(hi, 0.18))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(hi)
+                                        .child("Активен"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(mode.description_ru()),
+                    ),
+            );
+        }
+
+        div()
+            .p_5()
+            .rounded(px(10.))
+            .bg(theme::bg_card())
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Режим сервисов (источники музыки)"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Переключай между гибридным каталогом, чистой Яндекс Музыкой и чистым YouTube Music без входа в Яндекс"),
+                    ),
+            )
+            .child(cards_row)
+    }
+
+    fn render_youtube_music_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mode = self.provider_mode();
+        if mode.is_yandex_only() {
+            return div()
+                .p_5()
+                .rounded(px(10.))
+                .bg(theme::bg_card())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("YouTube Music"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(theme::bg_chip())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_muted())
+                                        .child("Отключён"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child("YouTube Music отключён режимом «Только Яндекс Музыка»"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("set_yt_enable_hybrid_btn")
+                        .px_4()
+                        .py_2()
+                        .rounded_full()
+                        .bg(theme::accent_gold())
+                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_on_accent())
+                        .whitespace_nowrap()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_provider_mode(MusicProviderMode::Hybrid, cx);
+                        }))
+                        .child("Переключить на ЯМ + YT"),
+                );
+        }
+
         let yt = &self.ui.settings.yt_music;
         let enabled = yt.enabled;
         let status_text = if self.yt_status_text.trim().is_empty() {
@@ -2222,21 +2481,29 @@ impl NoctuneApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child("Изолированный транспорт для YouTube Music (Яндекс Музыка всегда работает напрямую без прокси)"),
+                                    .child(if mode.is_youtube_only() {
+                                        "Основной источник музыки в режиме «Только YouTube Music»"
+                                    } else {
+                                        "Изолированный транспорт для YouTube Music (Яндекс Музыка всегда работает напрямую без прокси)"
+                                    }),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("set_yt_enabled")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.ui.settings.yt_music.enabled;
-                                this.ui.settings.yt_music.enabled = next;
-                                this.core.set_yt_enabled(next);
-                                cx.notify();
-                            }))
-                            .child(macos_toggle("set_yt_enabled_tog", enabled)),
-                    ),
+                    .when(mode.is_hybrid(), |row| {
+                        row.child(
+                            div()
+                                .id("set_yt_enabled")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let next_mode = if this.ui.settings.yt_music.enabled {
+                                        MusicProviderMode::YandexOnly
+                                    } else {
+                                        MusicProviderMode::Hybrid
+                                    };
+                                    this.set_provider_mode(next_mode, cx);
+                                }))
+                                .child(macos_toggle("set_yt_enabled_tog", enabled)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2370,162 +2637,169 @@ impl NoctuneApp {
             );
         }
 
-        card = card
-            .child(yt_toggle_row(
-                "set_yt_lan_client",
-                "set_yt_lan_client_tog",
-                "Использовать LAN-шлюз из Connect",
-                "Если локальный прокси не задан, автоматически маршрутизировать YouTube Music через колонку или ПК из Connect",
-                yt.use_lan_gateway,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.settings.yt_music.use_lan_gateway;
-                    this.ui.settings.yt_music.use_lan_gateway = next;
-                    this.core.set_yt_use_lan_gateway(next);
-                    cx.notify();
-                })),
-            ))
-            .child(yt_toggle_row(
-                "set_yt_auto_fallback",
-                "set_yt_auto_fallback_tog",
-                "Авто-замена недоступных (YT Fallback)",
-                "Заблокированные или снятые с прав треки Яндекс Музыки автоматически воспроизводятся с YouTube Music",
-                yt.auto_fallback,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.settings.yt_music.auto_fallback;
-                    this.ui.settings.yt_music.auto_fallback = next;
-                    this.core.set_yt_auto_fallback(next);
-                    cx.notify();
-                })),
-            ))
-            .child(yt_toggle_row(
-                "set_yt_auto_uncensor",
-                "set_yt_auto_uncensor_tog",
-                "Авто-анцензор через YT (YT Uncut)",
-                "Зацензуренные треки Яндекса автоматически заменяются чистым оригиналом с YouTube (обычные треки остаются в YM FLAC)",
-                yt.auto_uncensor,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.settings.yt_music.auto_uncensor;
-                    this.ui.settings.yt_music.auto_uncensor = next;
-                    this.core.set_yt_auto_uncensor(next);
-                    cx.notify();
-                })),
-            ))
-            .child(yt_toggle_row(
-                "set_yt_unified_search",
-                "set_yt_unified_search_tog",
-                "Объединённый поиск (YM + YT)",
-                "Ищет одновременно по Яндекс Музыке и YouTube Music с дедупликацией и переключением источника в 1 клик",
-                yt.unified_search,
-                Box::new(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.settings.yt_music.unified_search;
-                    this.ui.settings.yt_music.unified_search = next;
-                    this.core.set_yt_unified_search(next);
-                    cx.notify();
-                })),
-            ))
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .child(format!("Super-Wave: доля YouTube Music — {mix_pct}%")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1()
-                                    .children(mix_presets.into_iter().map(|pct| {
-                                        let active = mix_pct == pct;
-                                        div()
-                                            .id(SharedString::from(format!("yt_mix_p_{pct}")))
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::BOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .bg(if active {
-                                                theme::accent_gold()
-                                            } else {
-                                                theme::bg_chip()
-                                            })
-                                            .text_color(if active {
-                                                theme::text_on_accent()
-                                            } else {
-                                                theme::text_secondary()
-                                            })
-                                            .hover(move |s| {
-                                                if active {
-                                                    s.bg(theme::accent_gold_hover())
+        card = card.child(yt_toggle_row(
+            "set_yt_lan_client",
+            "set_yt_lan_client_tog",
+            "Использовать LAN-шлюз из Connect",
+            "Если локальный прокси не задан, автоматически маршрутизировать YouTube Music через колонку или ПК из Connect",
+            yt.use_lan_gateway,
+            Box::new(cx.listener(|this, _, _, cx| {
+                let next = !this.ui.settings.yt_music.use_lan_gateway;
+                this.ui.settings.yt_music.use_lan_gateway = next;
+                this.core.set_yt_use_lan_gateway(next);
+                cx.notify();
+            })),
+        ));
+
+        if mode.is_hybrid() {
+            card = card
+                .child(yt_toggle_row(
+                    "set_yt_auto_fallback",
+                    "set_yt_auto_fallback_tog",
+                    "Авто-замена недоступных (YT Fallback)",
+                    "Заблокированные или снятые с прав треки Яндекс Музыки автоматически воспроизводятся с YouTube Music",
+                    yt.auto_fallback,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        let next = !this.ui.settings.yt_music.auto_fallback;
+                        this.ui.settings.yt_music.auto_fallback = next;
+                        this.core.set_yt_auto_fallback(next);
+                        cx.notify();
+                    })),
+                ))
+                .child(yt_toggle_row(
+                    "set_yt_auto_uncensor",
+                    "set_yt_auto_uncensor_tog",
+                    "Авто-анцензор через YT (YT Uncut)",
+                    "Зацензуренные треки Яндекса автоматически заменяются чистым оригиналом с YouTube (обычные треки остаются в YM FLAC)",
+                    yt.auto_uncensor,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        let next = !this.ui.settings.yt_music.auto_uncensor;
+                        this.ui.settings.yt_music.auto_uncensor = next;
+                        this.core.set_yt_auto_uncensor(next);
+                        cx.notify();
+                    })),
+                ))
+                .child(yt_toggle_row(
+                    "set_yt_unified_search",
+                    "set_yt_unified_search_tog",
+                    "Объединённый поиск (YM + YT)",
+                    "Ищет одновременно по Яндекс Музыке и YouTube Music с дедупликацией и переключением источника в 1 клик",
+                    yt.unified_search,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        let next = !this.ui.settings.yt_music.unified_search;
+                        this.ui.settings.yt_music.unified_search = next;
+                        this.core.set_yt_unified_search(next);
+                        cx.notify();
+                    })),
+                ))
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text_primary())
+                                        .child(format!(
+                                            "Super-Wave: доля YouTube Music — {mix_pct}%"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(mix_presets.into_iter().map(|pct| {
+                                            let active = mix_pct == pct;
+                                            div()
+                                                .id(SharedString::from(format!("yt_mix_p_{pct}")))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(if active {
+                                                    FontWeight::BOLD
                                                 } else {
-                                                    s.bg(theme::bg_chip_hover()).text_color(theme::white())
-                                                }
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.ui.settings.yt_music.super_wave_yt_percent = pct;
-                                                this.core.set_yt_super_wave_percent(pct);
-                                                cx.notify();
-                                            }))
-                                            .child(format!("{pct}%"))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(bar_slider(
-                                "yt_wave_mix_sl",
-                                mix_pct as f32 / 100.0,
-                                18.0,
-                                theme::accent_gold(),
-                                theme::bg_chip(),
-                                Some(240.0),
-                                cx.listener(|this, &ratio: &f32, _, cx| {
-                                    let next = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
-                                    if this.ui.settings.yt_music.super_wave_yt_percent != next {
-                                        this.ui.settings.yt_music.super_wave_yt_percent = next;
-                                        this.core.set_yt_super_wave_percent(next);
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(if mix_pct == 0 {
-                                        "Только Моя волна Яндекса"
-                                    } else if mix_pct == 100 {
-                                        "Только радио YouTube Music"
-                                    } else {
-                                        "Смешанный поток с кросс-дедупликацией"
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .bg(if active {
+                                                    theme::accent_gold()
+                                                } else {
+                                                    theme::bg_chip()
+                                                })
+                                                .text_color(if active {
+                                                    theme::text_on_accent()
+                                                } else {
+                                                    theme::text_secondary()
+                                                })
+                                                .hover(move |s| {
+                                                    if active {
+                                                        s.bg(theme::accent_gold_hover())
+                                                    } else {
+                                                        s.bg(theme::bg_chip_hover())
+                                                            .text_color(theme::white())
+                                                    }
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ui.settings.yt_music.super_wave_yt_percent =
+                                                        pct;
+                                                    this.core.set_yt_super_wave_percent(pct);
+                                                    cx.notify();
+                                                }))
+                                                .child(format!("{pct}%"))
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(bar_slider(
+                                    "yt_wave_mix_sl",
+                                    mix_pct as f32 / 100.0,
+                                    18.0,
+                                    theme::accent_gold(),
+                                    theme::bg_chip(),
+                                    Some(240.0),
+                                    cx.listener(|this, &ratio: &f32, _, cx| {
+                                        let next = (ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+                                        if this.ui.settings.yt_music.super_wave_yt_percent != next {
+                                            this.ui.settings.yt_music.super_wave_yt_percent = next;
+                                            this.core.set_yt_super_wave_percent(next);
+                                            cx.notify();
+                                        }
                                     }),
-                            ),
-                    ),
-            );
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child(if mix_pct == 0 {
+                                            "Только Моя волна Яндекса"
+                                        } else if mix_pct == 100 {
+                                            "Только радио YouTube Music"
+                                        } else {
+                                            "Смешанный поток с кросс-дедупликацией"
+                                        }),
+                                ),
+                        ),
+                );
+        }
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {

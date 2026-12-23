@@ -324,13 +324,15 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         playback_origin,
         cur_is_yt,
         yt_mix_pct,
+        provider_mode,
     ) = if let Some(core) = core {
         let st = core.state.read();
+        let mode = st.settings.effective_provider_mode();
         let preview = state.wave_preview.as_ref().filter(|t| {
             !st.wave_active && st.current_track.as_ref().is_none_or(|cur| cur.id != t.id)
         });
         let preview_liked = preview.is_some_and(|t| st.liked_ids.contains(&t.id));
-        let yt_pct = if st.settings.yt_music.enabled {
+        let yt_pct = if mode.is_hybrid() && st.settings.yt_music.enabled {
             st.settings.yt_music.super_wave_yt_percent
         } else {
             0
@@ -347,6 +349,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             st.current_playback_origin,
             st.current_track.as_ref().is_some_and(|t| t.is_youtube()),
             yt_pct,
+            mode,
         )
     } else {
         (
@@ -361,13 +364,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             noctune_core::PlaybackOrigin::default(),
             false,
             0,
+            state.provider_mode,
         )
     };
 
     let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
     let (header_qual, header_mint) = if playback_origin.is_youtube() {
         (playback_origin.badge(), false)
-    } else if cur_is_yt {
+    } else if cur_is_yt || (provider_mode.is_youtube_only() && q_badge.is_empty()) {
         ("YT", false)
     } else {
         (qual_txt, is_lossless)
@@ -393,19 +397,41 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(wave_pause_ico))
         .set_visible(cx, wave_playing);
 
-    let custom_wave = wave_active && !wave_title.is_empty() && wave_title != "Моя волна";
-    let wave_sub = if custom_wave && yt_mix_pct > 0 {
-        format!("{wave_title} · YT микс {yt_mix_pct}%")
-    } else if custom_wave {
-        wave_title.clone()
-    } else if yt_mix_pct > 0 {
-        format!("Супер-Волна · YT микс {yt_mix_pct}%")
+    let default_wave_title = if provider_mode.is_youtube_only() {
+        "Волна YouTube Music"
     } else {
-        "Бесконечный поток под ваш вкус".to_owned()
+        "Моя волна"
+    };
+    ui.label(cx, ids!(wave_title_lbl))
+        .set_text(cx, default_wave_title);
+    let custom_wave = wave_active
+        && !wave_title.is_empty()
+        && wave_title != "Моя волна"
+        && wave_title != "Волна YouTube Music";
+    let (wave_sub, show_wave_sub) = if provider_mode.is_youtube_only() {
+        if custom_wave {
+            (wave_title.clone(), true)
+        } else {
+            ("Бесконечный микс YouTube Music".to_owned(), true)
+        }
+    } else if provider_mode.is_yandex_only() {
+        if custom_wave {
+            (wave_title.clone(), true)
+        } else {
+            ("Бесконечный поток под ваш вкус".to_owned(), false)
+        }
+    } else if custom_wave && yt_mix_pct > 0 {
+        (format!("{wave_title} · YT микс {yt_mix_pct}%"), true)
+    } else if custom_wave {
+        (wave_title.clone(), true)
+    } else if yt_mix_pct > 0 {
+        (format!("Супер-Волна · YT микс {yt_mix_pct}%"), true)
+    } else {
+        ("Бесконечный поток под ваш вкус".to_owned(), false)
     };
     ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, &wave_sub);
     ui.label(cx, ids!(wave_sub_lbl))
-        .set_visible(cx, custom_wave || yt_mix_pct > 0);
+        .set_visible(cx, show_wave_sub);
 
     let likes_sub = if core.is_some() {
         plural_ru(liked_count, "трек", "трека", "треков")

@@ -11,7 +11,8 @@ use url::Url;
 use crate::error::{Result, YtMusicError};
 use crate::models::{
     InnerTubeClientKind, YtAccountInfo, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef,
-    YtPlaylist, YtSearchResults, YtTrack, YtTrackCategory,
+    YtHomeItem, YtHomeShelf, YtLikeStatus, YtLyrics, YtPlaylist, YtSearchResults, YtTrack,
+    YtTrackCategory,
 };
 use crate::transport::YtGatewayRouter;
 
@@ -692,6 +693,115 @@ impl YtMusicClient {
             .post_innertube("browse", json!({ "browseId": "FEmusic_liked_playlists" }), None)
             .await?;
         Ok(parse_library_playlists(&val))
+    }
+
+    pub async fn get_library_albums(&self) -> Result<Vec<YtAlbum>> {
+        let val = self
+            .post_innertube("browse", json!({ "browseId": "FEmusic_liked_albums" }), None)
+            .await?;
+        Ok(parse_library_albums(&val))
+    }
+
+    pub async fn get_library_artists(&self) -> Result<Vec<YtArtistDetail>> {
+        let val = self
+            .post_innertube(
+                "browse",
+                json!({ "browseId": "FEmusic_library_corpus_track_artists" }),
+                None,
+            )
+            .await?;
+        Ok(parse_library_artists(&val))
+    }
+
+    /// Fetch YouTube Music Home shelves (`FEmusic_home`), supplementing with Explore/Charts
+    /// when guest/cold-start Home returns fewer than 2 shelves.
+    pub async fn get_home_shelves(&self) -> Result<Vec<YtHomeShelf>> {
+        let mut shelves = match self
+            .post_innertube("browse", json!({ "browseId": "FEmusic_home" }), None)
+            .await
+        {
+            Ok(val) => parse_home_shelves(&val),
+            Err(first_err) => {
+                let fallback = self
+                    .post_innertube("browse", json!({ "browseId": "FEmusic_explore" }), None)
+                    .await
+                    .map_err(|_| first_err)?;
+                parse_home_shelves(&fallback)
+            }
+        };
+
+        if shelves.len() < 3
+            && let Ok(explore) = self
+                .post_innertube("browse", json!({ "browseId": "FEmusic_explore" }), None)
+                .await
+        {
+            let mut seen_titles: HashSet<String> = shelves
+                .iter()
+                .map(|s| s.title.to_lowercase())
+                .collect();
+            for shelf in parse_home_shelves(&explore) {
+                if seen_titles.insert(shelf.title.to_lowercase()) {
+                    shelves.push(shelf);
+                }
+            }
+        }
+        Ok(shelves)
+    }
+
+    /// Fetch native YouTube Music lyrics via `next` (lyrics tab `MPLYt_...`) -> `browse`.
+    pub async fn get_lyrics(&self, video_id: &str) -> Result<Option<YtLyrics>> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return Ok(None);
+        }
+        let next_val = self
+            .post_innertube(
+                "next",
+                json!({
+                    "videoId": vid,
+                    "isAudioOnly": true,
+                    "enablePersistentPlaylistPanel": true,
+                }),
+                None,
+            )
+            .await?;
+        let Some(lyrics_browse_id) = extract_lyrics_browse_id(&next_val) else {
+            return Ok(None);
+        };
+        let browse_val = self
+            .post_innertube("browse", json!({ "browseId": lyrics_browse_id }), None)
+            .await?;
+        Ok(parse_lyrics_response(&browse_val))
+    }
+
+    /// Sync track like/unlike/dislike status back to the authenticated YouTube Music account.
+    pub async fn set_like_status(&self, video_id: &str, status: YtLikeStatus) -> Result<()> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return Ok(());
+        }
+        let auth = self
+            .auth
+            .read()
+            .clone()
+            .filter(YtCookieAuth::is_authenticated)
+            .ok_or_else(|| {
+                YtMusicError::Unauthorized("YouTube Music session is not configured".into())
+            })?;
+        let endpoint = match status {
+            YtLikeStatus::Like => "like/like",
+            YtLikeStatus::Dislike => "like/dislike",
+            YtLikeStatus::Indifferent => "like/removelike",
+        };
+        let _ = self
+            .post_innertube_with_auth(
+                endpoint,
+                json!({ "target": { "videoId": vid } }),
+                None,
+                Some(&auth),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Verify the currently configured session and fetch the Google / YouTube Music profile.
@@ -1704,4 +1814,353 @@ pub fn parse_account_menu(val: &Value) -> Option<YtAccountInfo> {
         avatar_url,
         is_premium,
     })
+}
+
+fn parse_two_row_track(item: &Value) -> Option<YtTrack> {
+    let vid = item
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+        .or_else(|| {
+            item.pointer(
+                "/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId",
+            )
+        })
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if vid.is_empty() {
+        return None;
+    }
+    let title = item.get("title").map(join_runs_text).unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+    let runs = item
+        .pointer("/subtitle/runs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (mut artists, album, duration_secs, views_text) = extract_artists_and_album_from_runs(&runs);
+    if artists.is_empty() {
+        let sub = item.get("subtitle").map(join_runs_text).unwrap_or_default();
+        if let Some(first) = sub.split(['•', '·']).next().map(str::trim)
+            && !first.is_empty()
+            && !first.eq_ignore_ascii_case("song")
+            && !first.eq_ignore_ascii_case("трек")
+            && !first.eq_ignore_ascii_case("video")
+        {
+            artists.push(YtArtistRef {
+                browse_id: None,
+                name: first.to_string(),
+            });
+        }
+    }
+    let cover_url = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(|t| best_thumbnail_url(&json!({ "thumbnails": t })));
+    Some(YtTrack {
+        video_id: vid,
+        category: YtTrackCategory::classify(&title, false),
+        title,
+        artists,
+        album,
+        duration_secs,
+        cover_url,
+        is_explicit: has_explicit_badge(item),
+        views_text,
+    })
+}
+
+fn parse_two_row_artist(item: &Value) -> Option<YtArtistDetail> {
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if browse_id.is_empty() {
+        return None;
+    }
+    let name = item.get("title").map(join_runs_text).unwrap_or_default();
+    if name.is_empty() {
+        return None;
+    }
+    let subscribers = item
+        .get("subtitle")
+        .map(join_runs_text)
+        .filter(|s| !s.is_empty());
+    let cover_url = item
+        .pointer("/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails")
+        .and_then(|t| best_thumbnail_url(&json!({ "thumbnails": t })));
+    Some(YtArtistDetail {
+        browse_id,
+        name,
+        cover_url,
+        subscribers,
+        top_tracks: Vec::new(),
+        albums: Vec::new(),
+        singles: Vec::new(),
+    })
+}
+
+fn parse_two_row_home_item(item: &Value) -> Option<YtHomeItem> {
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let has_watch = item
+        .pointer("/navigationEndpoint/watchEndpoint/videoId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+
+    if has_watch {
+        return parse_two_row_track(item).map(YtHomeItem::Track);
+    }
+    if page_type.contains("ALBUM") || browse_id.starts_with("MPREb") {
+        let mut alb = parse_two_row_album(item, None)?;
+        if alb.artists.is_empty()
+            && let Some(runs) = item.pointer("/subtitle/runs").and_then(Value::as_array)
+        {
+            let (artists, _, _, _) = extract_artists_and_album_from_runs(runs);
+            alb.artists = artists;
+        }
+        return Some(YtHomeItem::Album(alb));
+    }
+    if page_type.contains("ARTIST") || browse_id.starts_with("UC") {
+        return parse_two_row_artist(item).map(YtHomeItem::Artist);
+    }
+    if page_type.contains("PLAYLIST")
+        || browse_id.starts_with("VL")
+        || browse_id.starts_with("PL")
+        || browse_id.starts_with("RDCLAK")
+    {
+        return parse_two_row_playlist(item).map(YtHomeItem::Playlist);
+    }
+    parse_two_row_track(item).map(YtHomeItem::Track)
+}
+
+fn parse_responsive_home_item(item: &Value) -> Option<YtHomeItem> {
+    let page_type = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let browse_id = item
+        .pointer("/navigationEndpoint/browseEndpoint/browseId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if page_type.contains("ALBUM") || browse_id.starts_with("MPREb") {
+        return parse_responsive_album(item).map(YtHomeItem::Album);
+    }
+    if page_type.contains("ARTIST") || browse_id.starts_with("UC") {
+        return parse_responsive_artist(item).map(YtHomeItem::Artist);
+    }
+    if page_type.contains("PLAYLIST")
+        || browse_id.starts_with("VL")
+        || browse_id.starts_with("PL")
+        || browse_id.starts_with("RDCLAK")
+    {
+        return parse_responsive_playlist(item).map(YtHomeItem::Playlist);
+    }
+    parse_responsive_track(item, false).map(YtHomeItem::Track)
+}
+
+fn shelf_header_title(shelf: &Value) -> String {
+    shelf
+        .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+        .or_else(|| shelf.pointer("/header/musicShelfBasicHeaderRenderer/title"))
+        .or_else(|| shelf.get("title"))
+        .map(join_runs_text)
+        .unwrap_or_default()
+}
+
+pub fn parse_home_shelves(val: &Value) -> Vec<YtHomeShelf> {
+    let mut raw_shelves = Vec::new();
+    collect_shelves(val, &mut raw_shelves);
+    let mut out = Vec::new();
+
+    for shelf in raw_shelves {
+        let title = shelf_header_title(&shelf);
+        let Some(contents) = shelf.get("contents").and_then(Value::as_array) else {
+            continue;
+        };
+        let mut items = Vec::new();
+        for entry in contents {
+            if let Some(two_row) = entry.get("musicTwoRowItemRenderer")
+                && let Some(item) = parse_two_row_home_item(two_row)
+            {
+                items.push(item);
+            } else if let Some(resp) = entry.get("musicResponsiveListItemRenderer")
+                && let Some(item) = parse_responsive_home_item(resp)
+            {
+                items.push(item);
+            }
+        }
+        if !items.is_empty() {
+            let final_title = if title.trim().is_empty() {
+                "YouTube Music".to_string()
+            } else {
+                title
+            };
+            out.push(YtHomeShelf {
+                title: final_title,
+                items,
+            });
+        }
+    }
+    out
+}
+
+fn parse_library_albums(val: &Value) -> Vec<YtAlbum> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    fn walk(node: &Value, out: &mut Vec<YtAlbum>, seen: &mut HashSet<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicTwoRowItemRenderer")
+                    && let Some(mut alb) = parse_two_row_album(item, Some("album"))
+                    && alb.browse_id.starts_with("MPREb")
+                    && seen.insert(alb.browse_id.clone())
+                {
+                    if alb.artists.is_empty()
+                        && let Some(runs) = item.pointer("/subtitle/runs").and_then(Value::as_array)
+                    {
+                        let (artists, _, _, _) = extract_artists_and_album_from_runs(runs);
+                        alb.artists = artists;
+                    }
+                    out.push(alb);
+                }
+                if let Some(item) = map.get("musicResponsiveListItemRenderer")
+                    && let Some(alb) = parse_responsive_album(item)
+                    && seen.insert(alb.browse_id.clone())
+                {
+                    out.push(alb);
+                }
+                for child in map.values() {
+                    walk(child, out, seen);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(val, &mut out, &mut seen);
+    out
+}
+
+fn parse_library_artists(val: &Value) -> Vec<YtArtistDetail> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    fn walk(node: &Value, out: &mut Vec<YtArtistDetail>, seen: &mut HashSet<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(item) = map.get("musicTwoRowItemRenderer")
+                    && let Some(art) = parse_two_row_artist(item)
+                    && seen.insert(art.browse_id.clone())
+                {
+                    out.push(art);
+                }
+                if let Some(item) = map.get("musicResponsiveListItemRenderer")
+                    && let Some(art) = parse_responsive_artist(item)
+                    && seen.insert(art.browse_id.clone())
+                {
+                    out.push(art);
+                }
+                for child in map.values() {
+                    walk(child, out, seen);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(val, &mut out, &mut seen);
+    out
+}
+
+pub fn extract_lyrics_browse_id(next_val: &Value) -> Option<String> {
+    fn walk(node: &Value) -> Option<String> {
+        match node {
+            Value::Object(map) => {
+                if let Some(tab) = map.get("tabRenderer") {
+                    let bid = tab
+                        .pointer("/endpoint/browseEndpoint/browseId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if bid.starts_with("MPLYt") {
+                        return Some(bid.to_string());
+                    }
+                    let title = tab
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_lowercase();
+                    if (title.contains("lyric") || title.contains("текст")) && !bid.is_empty() {
+                        return Some(bid.to_string());
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = walk(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    if let Some(found) = walk(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    walk(next_val)
+}
+
+pub fn parse_lyrics_response(val: &Value) -> Option<YtLyrics> {
+    fn walk(node: &Value) -> Option<YtLyrics> {
+        match node {
+            Value::Object(map) => {
+                if let Some(shelf) = map.get("musicDescriptionShelfRenderer") {
+                    let text = shelf
+                        .get("description")
+                        .map(join_runs_text)
+                        .unwrap_or_default();
+                    if !text.trim().is_empty() {
+                        let source = shelf
+                            .get("footer")
+                            .map(join_runs_text)
+                            .filter(|s| !s.is_empty());
+                        return Some(YtLyrics { text, source });
+                    }
+                }
+                for child in map.values() {
+                    if let Some(found) = walk(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    if let Some(found) = walk(child) {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+    walk(val)
 }

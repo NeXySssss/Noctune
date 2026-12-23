@@ -195,6 +195,66 @@ pub struct TrackBookmark {
     pub created_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicProviderMode {
+    /// Только Яндекс Музыка (YouTube Music полностью выключен).
+    YandexOnly,
+    /// Только YouTube Music (работает без аккаунта Яндекс Музыки и без запросов к ЯМ).
+    YoutubeOnly,
+    /// Яндекс Музыка + YouTube Music вместе.
+    #[default]
+    Hybrid,
+}
+
+impl MusicProviderMode {
+    pub const ALL: [Self; 3] = [Self::Hybrid, Self::YandexOnly, Self::YoutubeOnly];
+
+    pub const fn uses_yandex(self) -> bool {
+        matches!(self, Self::YandexOnly | Self::Hybrid)
+    }
+
+    pub const fn uses_youtube(self) -> bool {
+        matches!(self, Self::YoutubeOnly | Self::Hybrid)
+    }
+
+    pub const fn is_youtube_only(self) -> bool {
+        matches!(self, Self::YoutubeOnly)
+    }
+
+    pub const fn is_yandex_only(self) -> bool {
+        matches!(self, Self::YandexOnly)
+    }
+
+    pub const fn is_hybrid(self) -> bool {
+        matches!(self, Self::Hybrid)
+    }
+
+    pub const fn label_ru(self) -> &'static str {
+        match self {
+            Self::Hybrid => "ЯМ + YouTube Music",
+            Self::YandexOnly => "Только Яндекс Музыка",
+            Self::YoutubeOnly => "Только YouTube Music",
+        }
+    }
+
+    pub const fn short_label_ru(self) -> &'static str {
+        match self {
+            Self::Hybrid => "ЯМ + YT",
+            Self::YandexOnly => "Только ЯМ",
+            Self::YoutubeOnly => "Только YT",
+        }
+    }
+
+    pub const fn description_ru(self) -> &'static str {
+        match self {
+            Self::Hybrid => "Оба сервиса вместе: единый поиск, Супер-Волна, авто-подмена и оригиналы",
+            Self::YandexOnly => "Чистый клиент Яндекс Музыки — YouTube Music полностью отключён",
+            Self::YoutubeOnly => "Чистый клиент YouTube Music — без входа в Яндекс и запросов к ЯМ",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct YouTubeMusicSettings {
@@ -598,11 +658,32 @@ pub struct AppSettings {
     pub wave_mood_level: u8,
     pub wave_energy_level: u8,
     pub modules: ModulesConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_mode: Option<MusicProviderMode>,
     #[serde(default)]
     pub yt_music: YouTubeMusicSettings,
 }
 
 impl AppSettings {
+    /// Active music service mode (`YandexOnly`, `YoutubeOnly`, or `Hybrid`),
+    /// seamlessly migrating legacy `settings.json` files that only stored `yt_music.enabled`.
+    pub fn effective_provider_mode(&self) -> MusicProviderMode {
+        match self.provider_mode {
+            Some(mode) => mode,
+            None => {
+                if self.yt_music.enabled {
+                    MusicProviderMode::Hybrid
+                } else {
+                    MusicProviderMode::YandexOnly
+                }
+            }
+        }
+    }
+
+    pub fn set_provider_mode(&mut self, mode: MusicProviderMode) {
+        self.provider_mode = Some(mode);
+        self.yt_music.enabled = mode.uses_youtube();
+    }
     pub fn switch_mobile_interface(&mut self, next: MobileInterface) {
         if self.mobile_interface == next {
             return;
@@ -711,6 +792,7 @@ impl Default for AppSettings {
             wave_mood_level: 2,
             wave_energy_level: 2,
             modules: ModulesConfig::default(),
+            provider_mode: Some(MusicProviderMode::Hybrid),
             yt_music: YouTubeMusicSettings::default(),
         }
     }
@@ -1968,12 +2050,33 @@ mod tests {
 
     #[test]
     fn youtube_music_settings_defaults_partial_compat_and_redacted_debug() {
-        use super::YouTubeMusicSettings;
+        use super::{MusicProviderMode, YouTubeMusicSettings};
 
         // Legacy settings JSON without `yt_music` populates full defaults
         let legacy: AppSettings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
         assert_eq!(legacy.yt_music, YouTubeMusicSettings::default());
         assert!(legacy.yt_music.enabled);
+        assert_eq!(legacy.effective_provider_mode(), MusicProviderMode::Hybrid);
+
+        // Legacy JSON with `yt_music.enabled = false` and no `provider_mode` maps to YandexOnly
+        let legacy_ym_only: AppSettings =
+            serde_json::from_str(r#"{"yt_music": {"enabled": false}}"#).unwrap();
+        assert_eq!(
+            legacy_ym_only.effective_provider_mode(),
+            MusicProviderMode::YandexOnly
+        );
+
+        // Explicit provider_mode roundtrips cleanly across all 3 modes
+        for mode in MusicProviderMode::ALL {
+            let mut s = AppSettings::default();
+            s.set_provider_mode(mode);
+            assert_eq!(s.effective_provider_mode(), mode);
+            assert_eq!(s.yt_music.enabled, mode.uses_youtube());
+            let json = serde_json::to_string(&s).unwrap();
+            let back: AppSettings = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.effective_provider_mode(), mode);
+            assert_eq!(back.yt_music.enabled, mode.uses_youtube());
+        }
         assert!(legacy.yt_music.proxy_url.is_empty());
         assert!(!legacy.yt_music.lan_gateway_host_enabled);
         assert_eq!(legacy.yt_music.lan_gateway_port, 47480);

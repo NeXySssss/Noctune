@@ -12,6 +12,46 @@ use noctune_cache::{WavePreset, is_canonical_track_match};
 use noctune_connect_proto::RemotePlaybackCmd;
 use noctune_ytmusic::YtSearchFilter;
 
+fn build_yt_wave_stations() -> Vec<noctune_api::RotorStationItem> {
+    let presets: &[(&str, &str, &str, &str)] = &[
+        ("mood", "energy", "Заряд энергии", "#FF6B2C"),
+        ("mood", "calm", "Спокойствие", "#3B82F6"),
+        ("activity", "work", "Фокус и работа", "#6366F1"),
+        ("activity", "workout", "Тренировка", "#EF4444"),
+        ("mood", "night", "Ночной вайб", "#7C3AED"),
+        ("mood", "party", "Вечеринка", "#EC4899"),
+        ("genre", "rock", "Рок", "#DC2626"),
+        ("genre", "electronic", "Электроника", "#06B6D4"),
+        ("genre", "hip-hop", "Хип-хоп", "#F59E0B"),
+        ("genre", "pop", "Поп-хиты", "#E11D48"),
+        ("genre", "indie", "Инди", "#10B981"),
+        ("genre", "lofi", "Lo-Fi", "#8B5CF6"),
+        ("genre", "metal", "Метал", "#64748B"),
+        ("genre", "jazz", "Джаз", "#D97706"),
+    ];
+    presets
+        .iter()
+        .map(|(kind, tag, name, color)| noctune_api::RotorStationItem {
+            station: noctune_api::RotorStation {
+                id: noctune_api::WaveSettingId {
+                    item_type: (*kind).to_string(),
+                    tag: (*tag).to_string(),
+                },
+                name: (*name).to_string(),
+                icon: Some(noctune_api::RotorStationIcon {
+                    background_color: Some((*color).to_string()),
+                    image_url: None,
+                }),
+                id_for_from: Some(format!("yt-{kind}-{tag}")),
+            },
+            settings: None,
+            settings2: None,
+            rup_title: Some((*name).to_string()),
+            rup_description: Some("YouTube Music Радио".to_string()),
+        })
+        .collect()
+}
+
 /// Maps a 4×4 Mood (`1..=4`, sad→fun) × Energy (`1..=4`, calm→active) XY cell to:
 /// 1. Yandex `POST /rotor/station/{id}/settings2` `moodEnergy` enum (`"active" | "fun" | "calm" | "sad" | "all"`).
 /// 2. Live `POST /rotor/session/new` `settingMoodEnergy:*` seeds (0, 1, or 2 seeds — Yandex accepts
@@ -462,7 +502,19 @@ impl PlayerCore {
             let seed_terms: Vec<String> = seeds
                 .iter()
                 .filter_map(|s| {
-                    if s == "user:onyourwave" || s.starts_with("setting") {
+                    if s == "user:onyourwave" {
+                        None
+                    } else if s == "settingMoodEnergy:active" {
+                        Some("energetic upbeat workout hits".to_string())
+                    } else if s == "settingMoodEnergy:calm" {
+                        Some("calm chill ambient relax music".to_string())
+                    } else if s == "settingMoodEnergy:fun" {
+                        Some("happy upbeat feel good pop".to_string())
+                    } else if s == "settingMoodEnergy:sad" {
+                        Some("sad acoustic indie melancholic".to_string())
+                    } else if s == "settingLanguage:without-words" {
+                        Some("instrumental lo-fi study beats".to_string())
+                    } else if s.starts_with("setting") {
                         None
                     } else if let Some((_, val)) = s.split_once(':') {
                         let v = val.trim();
@@ -502,7 +554,7 @@ impl PlayerCore {
         None
     }
 
-    async fn fetch_yt_wave_tracks(
+    pub(super) async fn fetch_yt_wave_tracks(
         &self,
         seed_track: Option<&Track>,
         seeds: &[String],
@@ -779,11 +831,21 @@ impl PlayerCore {
     }
 
     pub(crate) async fn start_wave_local(self: &Arc<Self>, seeds: Vec<String>, title: String) {
-        let (yt_enabled, yt_percent, recent_ids, incog, ai_red, allow_exp, child_safe, cur_track) = {
+        let (yt_only, yt_enabled, yt_percent, recent_ids, incog, ai_red, allow_exp, child_safe, cur_track) = {
             let st = self.state.read();
+            let mode = st.settings.effective_provider_mode();
+            let yt_on = mode.uses_youtube() && st.settings.yt_music.enabled;
+            let pct = if mode.is_youtube_only() {
+                100
+            } else if !yt_on {
+                0
+            } else {
+                st.settings.yt_music.super_wave_yt_percent.min(100)
+            };
             (
-                st.settings.yt_music.enabled,
-                st.settings.yt_music.super_wave_yt_percent.min(100),
+                mode.is_youtube_only(),
+                yt_on,
+                pct,
                 collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 20),
                 st.settings.wave_incognito,
                 st.settings.wave_ai_reduced,
@@ -793,7 +855,7 @@ impl PlayerCore {
             )
         };
         let Some(cli) = self.client() else {
-            if yt_enabled && yt_percent > 0 {
+            if yt_only || (yt_enabled && yt_percent > 0) {
                 let yt_tracks = self.fetch_yt_wave_tracks(cur_track.as_ref(), &seeds).await;
                 let filtered = blend_hybrid_wave_tracks(
                     Vec::new(),
@@ -892,6 +954,10 @@ impl PlayerCore {
 
     pub(crate) async fn start_wave_preset_local(self: &Arc<Self>, preset: WavePreset) {
         let Some(cli) = self.client() else {
+            if self.is_youtube_enabled() {
+                self.start_wave_local(preset.seeds, preset.name).await;
+                return;
+            }
             self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
             return;
         };
@@ -986,11 +1052,20 @@ impl PlayerCore {
             let st = self.state.read();
             let cur = st.current_track.clone();
             let ids = collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 15);
+            let mode = st.settings.effective_provider_mode();
+            let yt_on = mode.uses_youtube() && st.settings.yt_music.enabled;
+            let yt_pct = if mode.is_youtube_only() {
+                100
+            } else if !yt_on {
+                0
+            } else {
+                st.settings.yt_music.super_wave_yt_percent.min(100)
+            };
             (
                 cur,
                 ids,
-                st.settings.yt_music.enabled,
-                st.settings.yt_music.super_wave_yt_percent.min(100),
+                yt_on,
+                yt_pct,
                 st.settings.wave_incognito,
                 st.settings.wave_ai_reduced,
                 st.settings.wave_allow_explicit,
@@ -1392,6 +1467,15 @@ impl PlayerCore {
                 .map(|a| a.trim().to_lowercase())
                 .collect();
             let unavail = st.unavailable_track_ids.clone();
+            let mode = st.settings.effective_provider_mode();
+            let yt_on = mode.uses_youtube() && st.settings.yt_music.enabled;
+            let yt_pct = if mode.is_youtube_only() {
+                100
+            } else if !yt_on {
+                0
+            } else {
+                st.settings.yt_music.super_wave_yt_percent.min(100)
+            };
             (
                 seeds,
                 cur_id,
@@ -1405,8 +1489,8 @@ impl PlayerCore {
                 history_ids,
                 dedup_ctx,
                 (trashbin_enabled, blocked_tracks, blocked_artists, unavail),
-                st.settings.yt_music.enabled,
-                st.settings.yt_music.super_wave_yt_percent.min(100),
+                yt_on,
+                yt_pct,
             )
         };
 
@@ -1874,7 +1958,24 @@ impl PlayerCore {
     /// Load all 700 official Rotor stations, personal dashboard, cross-device last wave,
     /// current 2D Mood/Energy (1..4) levels for `user:onyourwave`, and "My Wave for Two" rooms.
     pub async fn load_rotor_catalog(self: &Arc<Self>) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            if self.is_youtube_enabled() {
+                let (mood_lvl, energy_lvl) = {
+                    let st = self.state.read();
+                    (st.settings.wave_mood_level, st.settings.wave_energy_level)
+                };
+                let stations = build_yt_wave_stations();
+                let dashboard = stations.iter().take(6).cloned().collect();
+                self.emit(CoreNotification::RotorCatalogLoaded {
+                    stations,
+                    dashboard,
+                    last_wave: None,
+                    mood_level: mood_lvl,
+                    energy_level: energy_lvl,
+                });
+            }
+            return;
+        };
         let (stations_res, dash_res, last_res, info_res, mv_res) = tokio::join!(
             cli.rotor_stations_list(),
             cli.rotor_stations_dashboard(),
@@ -1989,7 +2090,46 @@ impl PlayerCore {
             (div, lang, ctx)
         };
 
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            if self.is_youtube_enabled() {
+                if let Some((next_seeds, cur_id, _)) = active_wave_ctx {
+                    let next_tracks: Vec<Track> = self
+                        .fetch_yt_wave_tracks(None, &next_seeds)
+                        .await
+                        .into_iter()
+                        .filter(|t| cur_id.as_deref() != Some(t.id.as_str()))
+                        .collect();
+                    if !next_tracks.is_empty() {
+                        {
+                            let mut st = self.state.write();
+                            let keep_len = (st.queue_index + 1).min(st.queue.len());
+                            st.truncate_queue(keep_len);
+                            for tr in next_tracks {
+                                st.push_queue_track(tr);
+                            }
+                            st.queue_revision = st.queue_revision.wrapping_add(1);
+                            st.wave_title = format!("YouTube Волна · {label}");
+                            st.wave_seeds = next_seeds;
+                            st.wave_session_id = None;
+                            st.wave_allow_explicit = st.settings.wave_allow_explicit;
+                            st.wave_child_safe = st.settings.wave_child_safe;
+                        }
+                        self.publish_connect_queue_manifest();
+                        self.clear_preload_sync();
+                        self.broadcast_jam_state_if_host();
+                        self.maybe_preload_next().await;
+                        self.emit(CoreNotification::Toast(format!(
+                            "Волна обновлена: {label}"
+                        )));
+                        return;
+                    }
+                }
+                self.emit(CoreNotification::Toast(format!(
+                    "Настроение и энергия: {label}"
+                )));
+            }
+            return;
+        };
         if let Err(err) = cli
             .rotor_station_settings2("user:onyourwave", primary, &diversity, &language)
             .await
@@ -2201,10 +2341,6 @@ impl PlayerCore {
     /// Export all tracks in the current queue (including Wave tracks!) into a brand-new real
     /// Yandex Music playlist in 1 click.
     pub async fn save_queue_to_playlist(self: &Arc<Self>, title: String) {
-        let Some(cli) = self.client() else {
-            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
-            return;
-        };
         let clean_title = title.trim().to_string();
         if clean_title.is_empty() {
             return;
@@ -2221,6 +2357,39 @@ impl PlayerCore {
             self.emit(CoreNotification::Toast("В очереди нет треков для сохранения".into()));
             return;
         }
+        let Some(cli) = self.client() else {
+            let rec = noctune_cache::HybridPlaylistRecord {
+                id: format!("hybrid:{}", uuid::Uuid::new_v4()),
+                kind: 0,
+                title: clean_title.clone(),
+                description: None,
+                cover_url: tracks.first().and_then(|t| t.cover_url(300)),
+                source_yt_playlist_id: None,
+                tracks: tracks.clone(),
+                updated_at: Utc::now().timestamp(),
+            };
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    let count = tracks.len();
+                    {
+                        let mut st = self.state.write();
+                        st.playlists.retain(|p| !(p.owner_uid() == 0 && p.kind == pl.kind));
+                        st.playlists.insert(0, pl);
+                    }
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::LibraryUpdated);
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист «{clean_title}» сохранён ({count} треков)"
+                    )));
+                }
+                Err(e) => self.emit(CoreNotification::Toast(format!(
+                    "Ошибка создания плейлиста: {e}"
+                ))),
+            }
+            return;
+        };
         match cli.create_playlist(&clean_title, "private").await {
             Ok(mut pl) => {
                 let mut inserted = 0usize;

@@ -145,7 +145,7 @@ impl NoctuneApp {
                                     } else {
                                         theme::text_secondary()
                                     })
-                                    .child("Моя волна"),
+                                    .child(self.wave_label()),
                             ),
                     )
                     .child(
@@ -1081,6 +1081,28 @@ impl NoctuneApp {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .when(self.is_yt_ui_enabled(), |d| {
+                                d.child(
+                                    div()
+                                        .id("btn_yt_import_classic_sb")
+                                        .px_2()
+                                        .h(px(22.))
+                                        .rounded_full()
+                                        .bg(theme::with_alpha(theme::danger_red(), 0.20))
+                                        .hover(|s| s.bg(theme::with_alpha(theme::danger_red(), 0.34)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_yt_playlist_import(cx);
+                                        }))
+                                        .child("+ YT"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("btn_albums_sb")
@@ -1312,7 +1334,7 @@ impl NoctuneApp {
                                 "top_search",
                                 ActiveField::Search,
                                 &self.search_query,
-                                "Поиск треков, артистов...",
+                                self.search_placeholder(),
                                 cx,
                             )),
                     ),
@@ -1358,14 +1380,54 @@ impl NoctuneApp {
                                 .child(label),
                         )
                     })
+                    .when(!is_mobile_hub && self.is_yt_ui_enabled(), |d| {
+                        let (yt_dot_col, yt_badge_lbl) = match &self.ui.yt_transport_status {
+                            noctune_core::YtTransportStatus::Socks5 { .. }
+                            | noctune_core::YtTransportStatus::HttpProxy { .. } => {
+                                (theme::badge_green(), "YT Proxy")
+                            }
+                            noctune_core::YtTransportStatus::LanGateway { .. } => {
+                                (theme::accent_gold(), "YT LAN")
+                            }
+                            noctune_core::YtTransportStatus::Direct => {
+                                (theme::text_secondary(), "YT")
+                            }
+                            noctune_core::YtTransportStatus::Unavailable { .. } => {
+                                (theme::danger_red(), "YT !")
+                            }
+                        };
+                        d.child(
+                            div()
+                                .id("top_yt_status")
+                                .h(self.spx(34.))
+                                .px_2p5()
+                                .rounded_full()
+                                .bg(rgba(0x00000075))
+                                .border_1()
+                                .border_color(rgba(0xffffff10))
+                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.navigate(Page::Settings, cx);
+                                }))
+                                .child(div().size(px(7.0)).rounded_full().bg(yt_dot_col))
+                                .when(!narrow_top, |r| {
+                                    r.child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .whitespace_nowrap()
+                                            .child(yt_badge_lbl),
+                                    )
+                                }),
+                        )
+                    })
                     .when(!is_mobile_hub, |d| {
-                        let login = self
-                            .ui
-                            .account
-                            .as_ref()
-                            .map(|a| a.account.login.clone())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Яндекс".into());
+                        let login = self.active_profile_display_label();
                         let profile_active = self.page == Page::Profile;
                         let settings_active = self.page == Page::Settings;
                         d.child(

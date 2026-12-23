@@ -502,15 +502,17 @@ impl NoctuneApp {
                     cx.notify();
                 })),
             ))
-            .child(item_row(
-                "ctx_yt_versions",
-                Icon::Disc,
-                "Версии с YouTube",
-                false,
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.open_yt_versions(tr_yt_ver.clone(), cx);
-                })),
-            ))
+            .when(self.is_yt_ui_enabled(), |d| {
+                d.child(item_row(
+                    "ctx_yt_versions",
+                    Icon::Disc,
+                    "Версии с YouTube",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.open_yt_versions(tr_yt_ver.clone(), cx);
+                    })),
+                ))
+            })
             .child(item_row(
                 "ctx_link",
                 Icon::Link,

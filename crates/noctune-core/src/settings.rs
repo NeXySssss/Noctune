@@ -360,14 +360,108 @@ impl PlayerCore {
         status
     }
 
-    pub fn set_yt_enabled(self: &Arc<Self>, enabled: bool) {
+    pub async fn set_provider_mode(
+        self: &Arc<Self>,
+        mode: noctune_cache::MusicProviderMode,
+    ) {
+        let prev = self.provider_mode();
         {
             let mut st = self.state.write();
-            st.settings.yt_music.enabled = enabled;
+            st.settings.set_provider_mode(mode);
+            if mode.is_yandex_only() {
+                st.unified_search = None;
+            }
+            if mode.is_youtube_only() {
+                st.ynison = None;
+                st.multivibe_rooms.clear();
+            }
             self.save_settings_if_persistent(&st.settings);
         }
         self.sync_yt_service_from_settings();
+        self.clear_preload_sync();
         self.mark_sync_dirty();
+        self.emit(CoreNotification::ProviderModeChanged(mode));
+
+        if mode.uses_youtube() {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.sync_yt_lan_gateway().await;
+                me.check_yt_connectivity().await;
+            });
+        } else {
+            self.yt.stop_lan_gateway().await;
+            self.sync_local_yt_gateway_presence();
+        }
+
+        if mode.is_youtube_only() {
+            *self.rotor.write() = None;
+            self.emit(CoreNotification::LibraryUpdated);
+            let me_l = self.clone();
+            self.rt_handle.spawn(async move {
+                me_l.load_landing().await;
+            });
+            let me_s = self.clone();
+            self.rt_handle.spawn(async move {
+                me_s.sync_library().await;
+            });
+            return;
+        }
+
+        // Switching to YandexOnly or Hybrid
+        if self.client.read().is_some() {
+            if let Some(acc) = self.state.read().account.clone() {
+                self.emit(CoreNotification::AuthReady(acc));
+            }
+            if prev.is_youtube_only() {
+                let me_l = self.clone();
+                self.rt_handle.spawn(async move {
+                    me_l.load_landing().await;
+                });
+                let me_s = self.clone();
+                self.rt_handle.spawn(async move {
+                    me_s.sync_library().await;
+                });
+            } else {
+                self.emit(CoreNotification::LibraryUpdated);
+            }
+        } else {
+            // Try seamlessly restoring saved Yandex session; if none exists, open Yandex login.
+            match self.try_restore_saved_auth().await {
+                Ok(Some(_)) => {}
+                Ok(None) => self.emit(CoreNotification::AuthRequired(None)),
+                Err(e) => self.emit(CoreNotification::AuthRequired(Some(e.to_string()))),
+            }
+        }
+    }
+
+    pub async fn enter_youtube_only_mode(self: &Arc<Self>) {
+        self.set_provider_mode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            .await;
+    }
+
+    pub fn set_yt_enabled(self: &Arc<Self>, enabled: bool) {
+        let next_mode = {
+            let mut st = self.state.write();
+            let cur = st.settings.effective_provider_mode();
+            let next = if enabled {
+                if cur.is_yandex_only() {
+                    noctune_cache::MusicProviderMode::Hybrid
+                } else {
+                    cur
+                }
+            } else {
+                noctune_cache::MusicProviderMode::YandexOnly
+            };
+            st.settings.set_provider_mode(next);
+            if next.is_yandex_only() {
+                st.unified_search = None;
+            }
+            self.save_settings_if_persistent(&st.settings);
+            next
+        };
+        self.sync_yt_service_from_settings();
+        self.mark_sync_dirty();
+        self.emit(CoreNotification::ProviderModeChanged(next_mode));
         self.emit(CoreNotification::LibraryUpdated);
         let me = self.clone();
         self.rt_handle.spawn(async move {
@@ -534,9 +628,15 @@ impl PlayerCore {
         let clean_oauth = oauth_token
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
+        let mut switched_to_hybrid = false;
         {
             let mut st = self.state.write();
-            st.settings.yt_music.enabled = true;
+            if st.settings.effective_provider_mode().is_yandex_only() {
+                st.settings.set_provider_mode(noctune_cache::MusicProviderMode::Hybrid);
+                switched_to_hybrid = true;
+            } else {
+                st.settings.yt_music.enabled = true;
+            }
             st.settings.yt_music.cookie_header = clean_cookie;
             st.settings.yt_music.oauth_token = clean_oauth;
             st.settings.yt_music.account_name = info.name.clone();
@@ -550,6 +650,11 @@ impl PlayerCore {
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
+        if switched_to_hybrid {
+            self.emit(CoreNotification::ProviderModeChanged(
+                noctune_cache::MusicProviderMode::Hybrid,
+            ));
+        }
         self.emit(CoreNotification::LibraryUpdated);
     }
 
@@ -592,6 +697,13 @@ impl PlayerCore {
                 Ok(info) => {
                     self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
                     self.maybe_spawn_yt_auth_sync();
+                    if self.is_youtube_only() {
+                        let me = Arc::clone(self);
+                        tokio::spawn(async move {
+                            me.load_landing().await;
+                            me.sync_library().await;
+                        });
+                    }
                     let badge = if info.is_premium { " (Premium)" } else { "" };
                     self.emit(CoreNotification::Toast(format!(
                         "YouTube Music: вход через {} — {}{badge}",
@@ -648,6 +760,13 @@ impl PlayerCore {
                     &info,
                 );
                 self.maybe_spawn_yt_auth_sync();
+                if self.is_youtube_only() {
+                    let me = Arc::clone(self);
+                    tokio::spawn(async move {
+                        me.load_landing().await;
+                        me.sync_library().await;
+                    });
+                }
                 let badge = if info.is_premium { " (Premium)" } else { "" };
                 self.emit(CoreNotification::Toast(format!(
                     "YouTube Music: вошли как {}{badge}",

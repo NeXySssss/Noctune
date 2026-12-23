@@ -424,6 +424,7 @@ struct SyncedProfile {
     blocked_artists: Vec<String>,
     prefer_original_tracks: bool,
     uncensor_manifest_urls: Vec<String>,
+    provider_mode: Option<noctune_cache::MusicProviderMode>,
     yt_enabled: bool,
     yt_auto_fallback: bool,
     yt_auto_uncensor: bool,
@@ -469,6 +470,7 @@ impl Default for SyncedProfile {
             blocked_artists: Vec::new(),
             prefer_original_tracks: false,
             uncensor_manifest_urls: Vec::new(),
+            provider_mode: None,
             yt_enabled: s.yt_music.enabled,
             yt_auto_fallback: s.yt_music.auto_fallback,
             yt_auto_uncensor: s.yt_music.auto_uncensor,
@@ -522,6 +524,7 @@ impl SyncedProfile {
             blocked_artists: s.modules.blocked_artists.clone(),
             prefer_original_tracks: s.modules.prefer_original_tracks,
             uncensor_manifest_urls: s.modules.uncensor_manifest_urls.clone(),
+            provider_mode: Some(s.effective_provider_mode()),
             yt_enabled: s.yt_music.enabled,
             yt_auto_fallback: s.yt_music.auto_fallback,
             yt_auto_uncensor: s.yt_music.auto_uncensor,
@@ -672,7 +675,15 @@ impl SyncedProfile {
         // Sync non-local YouTube Music preferences; keep `proxy_url`,
         // `lan_gateway_host_enabled`, `lan_gateway_port`, `yt_dlp_fallback`,
         // `cookie_header`, and `oauth_token` strictly device-local.
-        s.yt_music.enabled = self.yt_enabled;
+        if let Some(mode) = self.provider_mode {
+            s.set_provider_mode(mode);
+        } else {
+            s.set_provider_mode(if self.yt_enabled {
+                noctune_cache::MusicProviderMode::Hybrid
+            } else {
+                noctune_cache::MusicProviderMode::YandexOnly
+            });
+        }
         s.yt_music.auto_fallback = self.yt_auto_fallback;
         s.yt_music.auto_uncensor = self.yt_auto_uncensor;
         s.yt_music.unified_search = self.yt_unified_search;
@@ -2788,5 +2799,81 @@ mod tests {
         assert!(tomb.revoked && !tomb.has_auth());
 
         let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[test]
+    fn synced_profile_roundtrips_provider_mode_and_migrates_legacy_yt_enabled() {
+        use noctune_cache::MusicProviderMode;
+
+        // 1. Roundtrip YoutubeOnly through SyncedProfile serialization & apply_to_settings
+        let mut yt_only_settings = AppSettings::default();
+        yt_only_settings.set_provider_mode(MusicProviderMode::YoutubeOnly);
+        let profile = SyncedProfile::from_local(
+            &yt_only_settings,
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            500,
+        );
+        assert_eq!(profile.provider_mode, Some(MusicProviderMode::YoutubeOnly));
+        assert!(profile.yt_enabled);
+
+        let serialized = serde_json::to_string(&profile).expect("serialize SyncedProfile");
+        assert!(serialized.contains("\"provider_mode\":\"youtube_only\""));
+        let restored: SyncedProfile =
+            serde_json::from_str(&serialized).expect("deserialize SyncedProfile");
+        assert_eq!(restored.provider_mode, Some(MusicProviderMode::YoutubeOnly));
+
+        let mut target = AppSettings::default();
+        target.set_provider_mode(MusicProviderMode::YandexOnly);
+        restored.apply_to_settings_with_policy(&mut target, false, false);
+        assert_eq!(target.provider_mode, Some(MusicProviderMode::YoutubeOnly));
+        assert_eq!(target.effective_provider_mode(), MusicProviderMode::YoutubeOnly);
+        assert!(target.yt_music.enabled);
+
+        // Newer remote YoutubeOnly profile wins during merge over older local Hybrid profile
+        let local_hybrid = SyncedProfile::from_local(
+            &AppSettings::default(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            100,
+        );
+        let (merged, changed_local, _) =
+            SyncedProfile::merge_for_policy(&local_hybrid, &restored, false, false);
+        assert!(changed_local);
+        assert_eq!(merged.provider_mode, Some(MusicProviderMode::YoutubeOnly));
+
+        // 2. Legacy JSON without `provider_mode`: `yt_enabled: false` -> YandexOnly
+        let legacy_off_json = r#"{"version":1,"updated_at":200,"yt_enabled":false}"#;
+        let legacy_off: SyncedProfile =
+            serde_json::from_str(legacy_off_json).expect("deserialize legacy yt_enabled=false");
+        assert_eq!(legacy_off.provider_mode, None);
+        assert!(!legacy_off.yt_enabled);
+        let mut migrated_off = AppSettings::default();
+        migrated_off.set_provider_mode(MusicProviderMode::YoutubeOnly);
+        legacy_off.apply_to_settings_with_policy(&mut migrated_off, false, false);
+        assert_eq!(
+            migrated_off.effective_provider_mode(),
+            MusicProviderMode::YandexOnly
+        );
+        assert_eq!(migrated_off.provider_mode, Some(MusicProviderMode::YandexOnly));
+        assert!(!migrated_off.yt_music.enabled);
+
+        // 3. Legacy JSON without `provider_mode`: `yt_enabled: true` -> Hybrid
+        let legacy_on_json = r#"{"version":1,"updated_at":200,"yt_enabled":true}"#;
+        let legacy_on: SyncedProfile =
+            serde_json::from_str(legacy_on_json).expect("deserialize legacy yt_enabled=true");
+        assert_eq!(legacy_on.provider_mode, None);
+        assert!(legacy_on.yt_enabled);
+        let mut migrated_on = AppSettings::default();
+        migrated_on.set_provider_mode(MusicProviderMode::YandexOnly);
+        legacy_on.apply_to_settings_with_policy(&mut migrated_on, false, false);
+        assert_eq!(
+            migrated_on.effective_provider_mode(),
+            MusicProviderMode::Hybrid
+        );
+        assert_eq!(migrated_on.provider_mode, Some(MusicProviderMode::Hybrid));
+        assert!(migrated_on.yt_music.enabled);
     }
 }

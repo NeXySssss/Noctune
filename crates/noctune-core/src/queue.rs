@@ -1008,16 +1008,21 @@ impl PlayerCore {
         (title, artist)
     }
 
-    /// Fetch AI recommendations from Yandex Rotor seeded across the ENTIRE queue/playlist and
-    /// interleave them evenly throughout the whole upcoming queue (zero duplicates, zero clumping!).
+    /// Fetch AI recommendations from Yandex Rotor (or YouTube Music Radio in YT-only mode)
+    /// seeded across the ENTIRE queue/playlist and interleave them evenly throughout the
+    /// upcoming queue (zero duplicates, zero clumping!).
     pub async fn inject_smart_shuffle_tracks(self: &Arc<Self>, seed_hint: Option<String>) {
-        let Some(cli) = self.client() else { return };
+        let cli_opt = self.client();
+        if cli_opt.is_none() && !self.is_youtube_enabled() {
+            return;
+        }
 
         let (
             mut existing_ids,
             mut existing_keys,
             disliked,
             seed_groups,
+            yt_seed_tracks,
             target_total_ai,
             existing_ai_upcoming,
             user_upcoming_count,
@@ -1050,20 +1055,26 @@ impl PlayerCore {
 
             // Build diverse seed groups sampled across the ENTIRE queue so recommendations cover the whole playlist
             let mut seed_groups: Vec<Vec<String>> = Vec::new();
+            let mut yt_seed_tracks: Vec<Track> = Vec::new();
             if let Some(hint) = seed_hint.filter(|h| !h.starts_with("track:yt:")) {
                 seed_groups.push(vec![hint]);
             }
-            if let Some(ref cur) = st.current_track
-                && !cur.is_youtube()
-                && !cur.id.starts_with("generative:")
-            {
-                seed_groups.push(vec![format!("track:{}", cur.id)]);
+            if let Some(ref cur) = st.current_track {
+                if !cur.id.starts_with("generative:") {
+                    yt_seed_tracks.push(cur.clone());
+                }
+                if !cur.is_youtube() && !cur.id.starts_with("generative:") {
+                    seed_groups.push(vec![format!("track:{}", cur.id)]);
+                }
             }
             if !user_upcoming.is_empty() {
                 let sample_count = (target_total_ai / 14).clamp(4, 10);
                 let step = (user_upcoming.len() / sample_count).max(1);
                 let mut used_seed_ids = HashSet::new();
                 for tr in user_upcoming.iter().step_by(step).take(sample_count) {
+                    if !tr.id.starts_with("generative:") && yt_seed_tracks.len() < 4 {
+                        yt_seed_tracks.push((*tr).clone());
+                    }
                     if !tr.is_youtube()
                         && !tr.id.starts_with("generative:")
                         && used_seed_ids.insert(tr.id.clone())
@@ -1081,6 +1092,7 @@ impl PlayerCore {
                 existing_keys,
                 disliked,
                 seed_groups,
+                yt_seed_tracks,
                 target_total_ai,
                 existing_ai_upcoming,
                 user_upcoming_count,
@@ -1101,47 +1113,71 @@ impl PlayerCore {
             )));
         }
 
-        // Run Rotor seed sessions in parallel batches so even 200+ tracks load in ~1–2 seconds!
-        let pages_per_seed: usize = if needed_new > 80 { 4 } else if needed_new > 30 { 3 } else { 2 };
-        let mut handles = Vec::with_capacity(seed_groups.len());
-        for seeds in seed_groups {
-            let cli_c = cli.clone();
-            handles.push(self.rt_handle.spawn(async move {
-                let mut batch = Vec::new();
-                let resp = match cli_c.rotor_session_new(seeds.clone()).await {
-                    Ok(r) => r,
-                    Err(_) => return batch,
-                };
-                let sid = resp.radio_session_id;
-                let mut seen_local: Vec<String> = Vec::new();
-                for item in resp.sequence {
-                    seen_local.push(item.track.id.clone());
-                    batch.push(item.track);
-                }
-                for _ in 0..pages_per_seed {
-                    let qids: Vec<String> =
-                        seen_local.iter().rev().take(12).cloned().collect();
-                    match cli_c.rotor_session_tracks(&sid, &qids).await {
-                        Ok(more) => {
-                            if more.sequence.is_empty() {
-                                break;
-                            }
-                            for item in more.sequence {
-                                seen_local.push(item.track.id.clone());
-                                batch.push(item.track);
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                batch
-            }));
-        }
-
         let mut raw_tracks = Vec::new();
-        for h in handles {
-            if let Ok(tracks) = h.await {
-                raw_tracks.extend(tracks);
+        if let Some(cli) = cli_opt {
+            // Run Rotor seed sessions in parallel batches so even 200+ tracks load in ~1–2 seconds!
+            let pages_per_seed: usize = if needed_new > 80 { 4 } else if needed_new > 30 { 3 } else { 2 };
+            let mut handles = Vec::with_capacity(seed_groups.len());
+            for seeds in seed_groups {
+                let cli_c = cli.clone();
+                handles.push(self.rt_handle.spawn(async move {
+                    let mut batch = Vec::new();
+                    let resp = match cli_c.rotor_session_new(seeds.clone()).await {
+                        Ok(r) => r,
+                        Err(_) => return batch,
+                    };
+                    let sid = resp.radio_session_id;
+                    let mut seen_local: Vec<String> = Vec::new();
+                    for item in resp.sequence {
+                        seen_local.push(item.track.id.clone());
+                        batch.push(item.track);
+                    }
+                    for _ in 0..pages_per_seed {
+                        let qids: Vec<String> =
+                            seen_local.iter().rev().take(12).cloned().collect();
+                        match cli_c.rotor_session_tracks(&sid, &qids).await {
+                            Ok(more) => {
+                                if more.sequence.is_empty() {
+                                    break;
+                                }
+                                for item in more.sequence {
+                                    seen_local.push(item.track.id.clone());
+                                    batch.push(item.track);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    batch
+                }));
+            }
+
+            for h in handles {
+                if let Ok(tracks) = h.await {
+                    raw_tracks.extend(tracks);
+                }
+            }
+        } else {
+            // YouTube Music-only Smart Shuffle: pull radio batches from sampled queue tracks in parallel.
+            let mut handles = Vec::new();
+            if yt_seed_tracks.is_empty() {
+                let me = self.clone();
+                handles.push(self.rt_handle.spawn(async move {
+                    me.fetch_yt_wave_tracks(None, &["user:onyourwave".into()])
+                        .await
+                }));
+            } else {
+                for seed_tr in yt_seed_tracks {
+                    let me = self.clone();
+                    handles.push(self.rt_handle.spawn(async move {
+                        me.fetch_yt_wave_tracks(Some(&seed_tr), &[]).await
+                    }));
+                }
+            }
+            for h in handles {
+                if let Ok(tracks) = h.await {
+                    raw_tracks.extend(tracks);
+                }
             }
         }
         let mut candidates: Vec<Track> = Vec::with_capacity(needed_new);

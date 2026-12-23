@@ -16,7 +16,7 @@ use noctune_api::{
     TrackCreditItem, TrackLyrics, WaveSettingsResponse, YnisonSnapshot,
 };
 use noctune_audio::{DjSetMode, DjTransitionStyle, TrackDjAnalysis};
-pub use noctune_cache::{ConnectConfig, ConnectRelayMode};
+pub use noctune_cache::{ConnectConfig, ConnectRelayMode, MusicProviderMode};
 use noctune_cache::{AppSettings, RepeatMode};
 use noctune_connect_proto::{PlaybackOriginWire, TrackSourceWire};
 use noctune_os_media::MediaPlaybackOrigin;
@@ -228,6 +228,7 @@ pub enum CoreNotification {
     AccountUpdated(AccountStatus),
     AccountUpdateFailed(String),
     AuthRequired(Option<String>),
+    ProviderModeChanged(MusicProviderMode),
     LibraryUpdated,
     LandingLoaded(LandingResponse),
     LandingLoadFailed(String),

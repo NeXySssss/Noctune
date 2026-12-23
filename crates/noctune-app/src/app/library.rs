@@ -1455,29 +1455,31 @@ impl NoctuneApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_2()
-                                    .child(
-                                        div()
-                                            .id("coll_import_yt_pl_btn")
-                                            .px_3p5()
-                                            .h(self.spx(34.))
-                                            .rounded_full()
-                                            .bg(theme::bg_chip())
-                                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                                            .active(|s| s.opacity(0.8))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::white())
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.focus_handle.focus(window, cx);
-                                                this.open_yt_playlist_import(cx);
-                                            }))
-                                            .child(icon(Icon::Link, self.s(13.0), theme::danger_red()))
-                                            .child("Импорт из YT Music"),
-                                    )
+                                    .when(self.is_yt_ui_enabled(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("coll_import_yt_pl_btn")
+                                                .px_3p5()
+                                                .h(self.spx(34.))
+                                                .rounded_full()
+                                                .bg(theme::bg_chip())
+                                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                                .active(|s| s.opacity(0.8))
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.focus_handle.focus(window, cx);
+                                                    this.open_yt_playlist_import(cx);
+                                                }))
+                                                .child(icon(Icon::Link, self.s(13.0), theme::danger_red()))
+                                                .child("Импорт из YT Music"),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id("coll_new_pl_btn")

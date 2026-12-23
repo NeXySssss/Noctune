@@ -467,7 +467,9 @@ impl NoctuneApp {
                         }),
                     )),
             )
-            .when(self.ui.settings.yt_music.enabled, |bar| {
+            .when(
+                self.provider_mode().is_hybrid() && self.ui.settings.yt_music.enabled,
+                |bar| {
                 let yt_pct = self.ui.settings.yt_music.super_wave_yt_percent.min(100);
                 let mut mix_row = div()
                     .flex()
@@ -672,10 +674,18 @@ impl NoctuneApp {
                                                     .text_3xl()
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(theme::white())
-                                                    .child("Моя волна"),
+                                                    .child(self.wave_label()),
                                             )
+                                            .when(self.is_youtube_only(), |d| {
+                                                d.child(self.render_source_pill(
+                                                    "YouTube Music",
+                                                    true,
+                                                    false,
+                                                ))
+                                            })
                                             .when(
-                                                self.ui.settings.yt_music.enabled
+                                                self.provider_mode().is_hybrid()
+                                                    && self.ui.settings.yt_music.enabled
                                                     && self.ui.settings.yt_music.super_wave_yt_percent > 0,
                                                 |d| {
                                                     d.child(self.render_source_pill(
@@ -732,9 +742,10 @@ impl NoctuneApp {
                 .child(xy_card)
         };
 
-        // ── 02b. Official "My Wave for Two" (Multivibe /wave/rooms) ──
-        let multivibe_block =
-            self.render_wave_multivibe_block(center_w, accent, surface, surface_2, cx);
+        // ── 02b. Official "My Wave for Two" (Multivibe /wave/rooms) — Yandex-only ──
+        let is_yt_only = self.is_youtube_only();
+        let multivibe_block = (!is_yt_only)
+            .then(|| self.render_wave_multivibe_block(center_w, accent, surface, surface_2, cx));
 
         // ── 03. Unified Presets & Recents Strip (2px Underline Tabs) ──
         let presets_block = self.render_wave_presets_block(accent, surface, surface_2, cx);
@@ -756,7 +767,7 @@ impl NoctuneApp {
                     .px_7()
                     .pt_1()
                     .child(bento_row)
-                    .child(multivibe_block)
+                    .when_some(multivibe_block, |d, mv| d.child(mv))
                     .child(presets_block)
                     .child(catalog_block),
             )
@@ -1178,7 +1189,7 @@ impl NoctuneApp {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(if mix_count == 0 {
-                        "Без фильтров запустится Моя волна".to_string()
+                        format!("Без фильтров запустится {}", self.wave_label())
                     } else {
                         format!("Выбрано в миксе: {mix_count}")
                     }),
@@ -1530,7 +1541,7 @@ impl NoctuneApp {
                             .child(if live_steering {
                                 "В эфире"
                             } else {
-                                "Моя волна"
+                                self.wave_label()
                             }),
                     )
             })
@@ -1679,7 +1690,7 @@ impl NoctuneApp {
                                 .filter(|s| s.as_str() != "user:onyourwave")
                                 .count();
                             if n == 0 {
-                                "Моя волна".to_string()
+                                self.wave_label().to_string()
                             } else {
                                 format!(
                                     "{n} {}",
@@ -2223,26 +2234,49 @@ impl NoctuneApp {
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
         let recessed = theme::bg_recessed();
+        let is_yt_only = self.is_youtube_only();
         let total = self.rotor_stations.len();
         let search_focused = self.active_field == ActiveField::WaveStationSearch;
         let query = self.wave_station_search.trim().to_lowercase();
 
-        let tabs: &[(&str, WaveCatalogTab)] = &[
-            ("Для тебя", WaveCatalogTab::Dashboard),
-            ("Нейромузыка", WaveCatalogTab::Generative),
-            ("Микрожанры", WaveCatalogTab::MicroGenres),
-            ("Жанры", WaveCatalogTab::Genres),
-            ("Настроение", WaveCatalogTab::Moods),
-            ("Занятия", WaveCatalogTab::Activities),
-            ("Эпохи", WaveCatalogTab::Epochs),
-            ("Языки", WaveCatalogTab::Languages),
-            ("Личное", WaveCatalogTab::Personal),
-            ("Миксы", WaveCatalogTab::Mixes),
-        ];
+        let tabs: &[(&str, WaveCatalogTab)] = if is_yt_only {
+            &[
+                ("Для тебя", WaveCatalogTab::Dashboard),
+                ("Жанры", WaveCatalogTab::Genres),
+                ("Настроение", WaveCatalogTab::Moods),
+                ("Занятия", WaveCatalogTab::Activities),
+            ]
+        } else {
+            &[
+                ("Для тебя", WaveCatalogTab::Dashboard),
+                ("Нейромузыка", WaveCatalogTab::Generative),
+                ("Микрожанры", WaveCatalogTab::MicroGenres),
+                ("Жанры", WaveCatalogTab::Genres),
+                ("Настроение", WaveCatalogTab::Moods),
+                ("Занятия", WaveCatalogTab::Activities),
+                ("Эпохи", WaveCatalogTab::Epochs),
+                ("Языки", WaveCatalogTab::Languages),
+                ("Личное", WaveCatalogTab::Personal),
+                ("Миксы", WaveCatalogTab::Mixes),
+            ]
+        };
+
+        let active_tab = if is_yt_only
+            && !matches!(
+                self.wave_catalog_tab,
+                WaveCatalogTab::Dashboard
+                    | WaveCatalogTab::Genres
+                    | WaveCatalogTab::Moods
+                    | WaveCatalogTab::Activities
+            ) {
+            WaveCatalogTab::Dashboard
+        } else {
+            self.wave_catalog_tab
+        };
 
         let mut tab_row = div().flex().flex_wrap().items_center().gap_4();
         for (ti, (label, tab)) in tabs.iter().enumerate() {
-            let active = query.is_empty() && self.wave_catalog_tab == *tab;
+            let active = query.is_empty() && active_tab == *tab;
             let t = *tab;
             tab_row = tab_row.child(self.render_underline_tab(
                 SharedString::from(format!("wcat_tab_{ti}")),
@@ -2301,6 +2335,8 @@ impl NoctuneApp {
                     .child(if self.wave_station_search.is_empty() {
                         if search_focused {
                             "Шугейз, 90-е, постпанк...|".to_string()
+                        } else if is_yt_only {
+                            format!("Поиск по {} станциям...", total.max(14))
                         } else {
                             format!("Поиск по {} станциям...", total.max(700))
                         }
@@ -2547,8 +2583,9 @@ impl NoctuneApp {
                 rows_col
             };
 
-        let body: gpui::Div = if query.is_empty()
-            && self.wave_catalog_tab == WaveCatalogTab::Generative
+        let body: gpui::Div = if !is_yt_only
+            && query.is_empty()
+            && active_tab == WaveCatalogTab::Generative
         {
             let micro_preview: Vec<&RotorStationItem> = self
                 .rotor_stations
@@ -2585,7 +2622,7 @@ impl NoctuneApp {
                     .take(64)
                     .collect()
             } else {
-                match self.wave_catalog_tab {
+                match active_tab {
                     WaveCatalogTab::Dashboard => {
                         let mut list: Vec<&RotorStationItem> = self
                             .rotor_dashboard
@@ -2677,8 +2714,8 @@ impl NoctuneApp {
                 section = section.child(render_station_grid(&filtered, "wst", cx));
             }
 
-            // Show Neuromusic live strip cleanly below Dashboard ("Для тебя") when not searching
-            if query.is_empty() && self.wave_catalog_tab == WaveCatalogTab::Dashboard {
+            // Show Neuromusic live strip cleanly below Dashboard ("Для тебя") when not searching (Yandex-only)
+            if !is_yt_only && query.is_empty() && active_tab == WaveCatalogTab::Dashboard {
                 section = section
                     .child(
                         div()
@@ -2736,10 +2773,17 @@ impl NoctuneApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child(format!(
-                                        "{} · клик запускает, + добавляет в микс",
-                                        total.max(700)
-                                    )),
+                                    .child(if is_yt_only {
+                                        format!(
+                                            "{} · YouTube Music Радио · клик запускает, + добавляет в микс",
+                                            total.max(14)
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · клик запускает, + добавляет в микс",
+                                            total.max(700)
+                                        )
+                                    }),
                             ),
                     )
                     .child(search_bar),

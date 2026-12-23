@@ -222,22 +222,8 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
                     }
                 });
 
-                // Use the application's own saved session and preserve its renewal data.
-                for attempt in 0..4 {
-                    match core.try_restore_saved_auth().await {
-                        Ok(Some(_)) => break,
-                        Ok(None) => {
-                            core.emit(CoreNotification::AuthRequired(None));
-                            break;
-                        }
-                        Err(_) if attempt < 3 => {
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await
-                        }
-                        Err(_) => core.emit(CoreNotification::AuthRequired(Some(
-                            "Не удалось восстановить вход. Проверьте сеть и повторите.".into(),
-                        ))),
-                    }
-                }
+                // Bootstrap session according to active MusicProviderMode (YandexOnly / Hybrid / YoutubeOnly).
+                core.bootstrap_session().await;
 
                 // Background Cloud Sync loop (matches desktop: initial sync 12s after start,
                 // then incremental sync every 60s when dirty or every 10 minutes; 0 network when off).

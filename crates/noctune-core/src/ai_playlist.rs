@@ -505,6 +505,10 @@ impl PlayerCore {
         stations_cache: Vec<RotorStationItem>,
     ) {
         let Some(cli) = self.client() else {
+            if self.is_youtube_enabled() {
+                self.generate_ai_playlist_youtube_only(req).await;
+                return;
+            }
             self.emit(CoreNotification::AiPlaylistFailed(
                 "Сначала войди в аккаунт".into(),
             ));
@@ -909,13 +913,6 @@ impl PlayerCore {
         title: String,
         tracks: Vec<Track>,
     ) {
-        let Some(cli) = self.client() else {
-            self.emit(CoreNotification::AiPlaylistSaveFailed(
-                "Сначала войди в аккаунт".into(),
-            ));
-            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
-            return;
-        };
         let clean = title.trim().to_string();
         if clean.is_empty() || tracks.is_empty() {
             self.emit(CoreNotification::AiPlaylistSaveFailed(
@@ -923,6 +920,48 @@ impl PlayerCore {
             ));
             return;
         }
+        let Some(cli) = self.client() else {
+            let rec = noctune_cache::HybridPlaylistRecord {
+                id: format!("hybrid:{}", uuid::Uuid::new_v4()),
+                kind: 0,
+                title: clean.clone(),
+                description: None,
+                cover_url: tracks.first().and_then(|t| t.cover_url(300)),
+                source_yt_playlist_id: None,
+                tracks: tracks.clone(),
+                updated_at: chrono::Utc::now().timestamp(),
+            };
+            match self.cache.save_hybrid_playlist(&rec) {
+                Ok(saved) => {
+                    let pl = saved.to_playlist();
+                    let kind = pl.kind;
+                    let count = tracks.len();
+                    {
+                        let mut st = self.state.write();
+                        st.playlists.retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
+                        st.playlists.insert(0, pl);
+                    }
+                    self.mark_sync_dirty();
+                    self.sync_mobile_browse_tree();
+                    self.emit(CoreNotification::LibraryUpdated);
+                    self.emit(CoreNotification::AiPlaylistSaved {
+                        owner_uid: 0,
+                        kind,
+                        title: clean.clone(),
+                        track_count: count,
+                    });
+                    self.emit(CoreNotification::Toast(format!(
+                        "Плейлист «{clean}» сохранён ({count} треков)"
+                    )));
+                }
+                Err(e) => {
+                    let msg = format!("Ошибка создания плейлиста: {e}");
+                    self.emit(CoreNotification::AiPlaylistSaveFailed(msg.clone()));
+                    self.emit(CoreNotification::Toast(msg));
+                }
+            }
+            return;
+        };
         match cli.create_playlist(&clean, "private").await {
             Ok(mut pl) => {
                 let mut inserted = 0usize;
@@ -968,6 +1007,162 @@ impl PlayerCore {
                 self.emit(CoreNotification::Toast(msg));
             }
         }
+    }
+
+    async fn generate_ai_playlist_youtube_only(self: &Arc<Self>, req: AiPlaylistRequest) {
+        let (liked_tracks, disliked_ids) = {
+            let st = self.state.read();
+            (st.liked_tracks.clone(), st.disliked_ids.clone())
+        };
+        let target_count = req.track_count.clamp(10, 80);
+        let prompt = req.prompt.trim().to_string();
+
+        let mut queries: Vec<String> = Vec::new();
+        if !prompt.is_empty() {
+            queries.push(prompt.clone());
+        }
+        for s in &req.extra_seeds {
+            if let Some((_, val)) = s.split_once(':') {
+                let cleaned = val.replace('_', " ").trim().to_string();
+                if !cleaned.is_empty() && !cleaned.chars().all(|c| c.is_ascii_digit()) {
+                    queries.push(cleaned);
+                }
+            }
+        }
+        if queries.is_empty() {
+            if let Some(first) = liked_tracks.first() {
+                queries.push(format!("{} {}", first.artist_names(), first.title));
+            } else {
+                queries.push("popular music mix".to_string());
+            }
+        }
+
+        let mut pool: Vec<AiPlaylistTrack> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seed_vids: Vec<String> = Vec::new();
+
+        // 1. Pull matching liked tracks when familiarity > 0
+        let want_lib = if req.familiarity_pct == 0 {
+            0
+        } else {
+            ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize
+        };
+        let lower_prompt = prompt.to_lowercase();
+        for tr in &liked_tracks {
+            if pool.len() >= want_lib {
+                break;
+            }
+            if disliked_ids.contains(&tr.id) || (!req.allow_explicit && is_explicit_track(tr)) {
+                continue;
+            }
+            let matches_prompt = lower_prompt.is_empty()
+                || tr.title.to_lowercase().contains(&lower_prompt)
+                || tr.artist_names().to_lowercase().contains(&lower_prompt);
+            if matches_prompt && seen_ids.insert(tr.id.clone()) {
+                if let Some(vid) = tr.youtube_video_id()
+                    && seed_vids.len() < 3
+                {
+                    seed_vids.push(vid.to_string());
+                }
+                pool.push(AiPlaylistTrack {
+                    track: tr.clone(),
+                    bpm: None,
+                    energy: None,
+                    hue: None,
+                    from_library: true,
+                });
+            }
+        }
+
+        // 2. Search YouTube Music for prompt & seeds
+        for q in queries.iter().take(4) {
+            if let Ok(sr) = self
+                .yt
+                .client()
+                .search(q, noctune_ytmusic::YtSearchFilter::Songs)
+                .await
+            {
+                for yt_tr in sr.tracks.into_iter().take(15) {
+                    let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
+                    if disliked_ids.contains(&tr.id)
+                        || (!req.allow_explicit && is_explicit_track(&tr))
+                    {
+                        continue;
+                    }
+                    if seed_vids.len() < 3 {
+                        seed_vids.push(yt_tr.video_id.clone());
+                    }
+                    if seen_ids.insert(tr.id.clone()) {
+                        pool.push(AiPlaylistTrack {
+                            track: tr,
+                            bpm: None,
+                            energy: None,
+                            hue: None,
+                            from_library: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Expand with YouTube Music Radio from top seed videos
+        for vid in seed_vids {
+            if pool.len() >= target_count {
+                break;
+            }
+            if let Ok(radio) = self.yt.client().get_next_radio(Some(&vid), None, None).await {
+                for yt_tr in radio {
+                    if pool.len() >= target_count {
+                        break;
+                    }
+                    let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
+                    if disliked_ids.contains(&tr.id)
+                        || (!req.allow_explicit && is_explicit_track(&tr))
+                    {
+                        continue;
+                    }
+                    if seen_ids.insert(tr.id.clone()) {
+                        pool.push(AiPlaylistTrack {
+                            track: tr,
+                            bpm: None,
+                            energy: None,
+                            hue: None,
+                            from_library: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        pool.truncate(target_count);
+        if pool.is_empty() {
+            self.emit(CoreNotification::AiPlaylistFailed(
+                "YouTube Music не вернул треки по запросу — проверь сеть или прокси".into(),
+            ));
+            return;
+        }
+        let lib_count = pool.iter().filter(|t| t.from_library).count();
+        let library_pct = ((lib_count * 100) / pool.len().max(1)) as u8;
+        let title = if prompt.is_empty() {
+            "AI Микс · YouTube Music".to_string()
+        } else {
+            format!("YT Микс: {}", prompt.chars().take(40).collect::<String>())
+        };
+        let summary = format!(
+            "Собрано {} треков из YouTube Music ({}% из медиатеки)",
+            pool.len(),
+            library_pct
+        );
+        self.emit(CoreNotification::AiPlaylistGenerated(GeneratedAiPlaylist {
+            title,
+            summary,
+            seeds_used: req.extra_seeds,
+            seed_labels: queries,
+            tracks: pool,
+            avg_bpm: None,
+            library_pct,
+            energy_arc: req.energy_arc,
+        }));
     }
 }
 

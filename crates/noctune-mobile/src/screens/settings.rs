@@ -57,7 +57,8 @@ const SWITCH_IDS: [&[LiveId]; 21] = [
     ids!(pref_cat),
 ];
 
-const HEADING_IDS: [&[LiveId]; 8] = [
+const HEADING_IDS: [&[LiveId]; 9] = [
+    ids!(settings_heading_services),
     ids!(settings_heading_connect),
     ids!(settings_heading_sync),
     ids!(settings_heading_audio),
@@ -68,7 +69,8 @@ const HEADING_IDS: [&[LiveId]; 8] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 49] = [
+const PREF_IDS: [&[LiveId]; 50] = [
+    ids!(pref_provider_mode),
     ids!(pref_connect_enabled),
     ids!(pref_connect_name),
     ids!(pref_connect_mode),
@@ -250,6 +252,16 @@ script_mod! {
                     }
                     press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Выйти или войти в Яндекс ID" }
                 }
+            }
+
+            settings_heading_services := SettingsHeading{ text: "СЕРВИСЫ" }
+            pref_provider_mode := Preference{
+                pref_col.row.title_col.name.text: "Режим сервисов"
+                pref_col.row.title_col.sub.visible: true
+                pref_col.row.title_col.sub.text: "ЯМ + YT, Только ЯМ или Только YT"
+                pref_col.row.value.text: "ЯМ + YT"
+                pref_col.pref_div.visible: false
+                press_pad.a11y_name: "Режим музыкальных сервисов"
             }
 
             settings_heading_connect := SettingsHeading{ text: "NOCTUNE CONNECT" }
@@ -680,6 +692,22 @@ pub(crate) fn sync_preferences(
         .map(|q| q.1)
         .unwrap_or(QUALITIES[0].1);
 
+    let provider_mode = s.effective_provider_mode();
+    let palette = render_snapshot().read().palette;
+    let mode_lbl = ui.label(cx, ids!(pref_provider_mode.value));
+    mode_lbl.set_text(cx, provider_mode.short_label_ru());
+    mode_lbl.set_text_color(
+        cx,
+        if provider_mode.is_youtube_only() {
+            palette.accent_primary
+        } else {
+            palette.mint
+        },
+    );
+    ui.widget(cx, ids!(pref_provider_mode))
+        .label(cx, ids!(pref_col.row.title_col.sub))
+        .set_text(cx, provider_mode.description_ru());
+
     for (id, enabled) in [
         (ids!(pref_snow), s.snow_effect),
         (ids!(pref_lights), s.holiday_lights),
@@ -692,7 +720,10 @@ pub(crate) fn sync_preferences(
         (ids!(btn_norm_toggle), s.normalization),
         (ids!(pref_adaptive_quality), s.adaptive_quality),
         (ids!(pref_uncensor), s.modules.prefer_original_tracks),
-        (ids!(pref_yt_enabled), s.yt_music.enabled),
+        (
+            ids!(pref_yt_enabled),
+            provider_mode.uses_youtube() && s.yt_music.enabled,
+        ),
         (ids!(pref_yt_lan_client), s.yt_music.use_lan_gateway),
         (ids!(pref_yt_fallback), s.yt_music.auto_fallback),
         (ids!(pref_yt_uncensor), s.yt_music.auto_uncensor),
@@ -728,6 +759,25 @@ pub(crate) fn sync_preferences(
     };
     ui.label(cx, ids!(pref_yt_auth.value))
         .set_text(cx, &yt_auth_val);
+    let yt_used = provider_mode.uses_youtube();
+    let yt_hybrid = provider_mode.is_hybrid();
+    ui.view(cx, ids!(pref_ynison))
+        .set_visible(cx, provider_mode.uses_yandex());
+    ui.view(cx, ids!(pref_yt_enabled))
+        .set_visible(cx, !provider_mode.is_youtube_only());
+    ui.view(cx, ids!(pref_yt_proxy)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_yt_lan_client))
+        .set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_yt_auth)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(btn_yt_check)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_yt_fallback))
+        .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(pref_yt_uncensor))
+        .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(pref_yt_unified_search))
+        .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(pref_yt_wave_mix))
+        .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -801,55 +851,113 @@ pub(crate) fn sync(
     if let Some(core) = core {
         let st = core.state.read();
         if state.route == NavRoute::Settings {
-            let acc_txt = if let Some(acc) = &st.account {
-                acc.best_display_name()
-            } else if state.local_access {
-                "Без сети".into()
-            } else {
-                "Вы не вошли".into()
-            };
-            ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
-            ui.label(cx, ids!(account_avatar_initial))
-                .set_text(cx, &account_initial(&acc_txt));
-            let acc_sub: &str = if let Some(acc) = &st.account {
-                if acc.has_active_plus() {
-                    if acc.account.non_owner_family_member
-                        || !acc.subscription.family_auto_renewable.is_empty()
-                    {
-                        "Яндекс Плюс · Семейный ›"
+            let mode = st.settings.effective_provider_mode();
+            if mode.is_youtube_only() {
+                let yt = &st.settings.yt_music;
+                let yt_authed = !yt.cookie_header.trim().is_empty()
+                    || !yt.oauth_token.trim().is_empty();
+                let acc_txt = if yt_authed && !yt.account_name.trim().is_empty() {
+                    yt.account_name.trim().to_owned()
+                } else if yt_authed {
+                    "Аккаунт YouTube Music".to_owned()
+                } else {
+                    "YouTube Music · Гость".to_owned()
+                };
+                let acc_sub: &str = if yt_authed {
+                    if yt.account_is_premium {
+                        "YouTube Music Premium"
                     } else {
-                        "Яндекс Плюс · Профиль ›"
+                        "Аккаунт YouTube Music"
                     }
                 } else {
-                    "Открыть профиль ›"
-                }
-            } else {
-                "Нажмите, чтобы войти"
-            };
-            ui.label(cx, ids!(account_sub_label)).set_text(cx, acc_sub);
-            let avatar_path = st
-                .account
-                .as_ref()
-                .and_then(|acc| acc.avatar_url())
-                .as_deref()
-                .and_then(visible_cover);
-            ui.label(cx, ids!(account_avatar_initial))
-                .set_visible(cx, avatar_path.is_none());
-            ui.widget(cx, ids!(account_avatar_img))
-                .set_visible(cx, avatar_path.is_some());
-            if let Some(ref p) = avatar_path {
-                let _ = ui
-                    .image(cx, ids!(account_avatar_img))
-                    .load_image_file_in_background(cx, p);
-            }
-            ui.label(cx, ids!(btn_account_action.label)).set_text(
-                cx,
-                if st.account.is_some() {
-                    "Выйти"
+                    "Режим без Яндекс Музыки"
+                };
+                ui.label(cx, ids!(account_kicker))
+                    .set_text(cx, "YOUTUBE MUSIC");
+                ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
+                let initial = if yt_authed {
+                    account_initial(&acc_txt)
                 } else {
-                    "Войти"
-                },
-            );
+                    "YT".to_owned()
+                };
+                ui.label(cx, ids!(account_avatar_initial))
+                    .set_text(cx, &initial);
+                ui.label(cx, ids!(account_sub_label)).set_text(cx, acc_sub);
+                let avatar_path = if yt_authed && !yt.account_avatar_url.trim().is_empty() {
+                    visible_cover(yt.account_avatar_url.trim())
+                } else {
+                    None
+                };
+                ui.label(cx, ids!(account_avatar_initial))
+                    .set_visible(cx, avatar_path.is_none());
+                ui.widget(cx, ids!(account_avatar_img))
+                    .set_visible(cx, avatar_path.is_some());
+                if let Some(ref p) = avatar_path {
+                    let _ = ui
+                        .image(cx, ids!(account_avatar_img))
+                        .load_image_file_in_background(cx, p);
+                }
+                ui.label(cx, ids!(btn_account_action.label)).set_text(
+                    cx,
+                    if yt_authed {
+                        "Аккаунт YT"
+                    } else {
+                        "Войти в YT"
+                    },
+                );
+            } else {
+                ui.label(cx, ids!(account_kicker))
+                    .set_text(cx, "ЯНДЕКС ID");
+                let acc_txt = if let Some(acc) = &st.account {
+                    acc.best_display_name()
+                } else if state.local_access {
+                    "Без сети".into()
+                } else {
+                    "Вы не вошли".into()
+                };
+                ui.label(cx, ids!(account_label)).set_text(cx, &acc_txt);
+                ui.label(cx, ids!(account_avatar_initial))
+                    .set_text(cx, &account_initial(&acc_txt));
+                let acc_sub: &str = if let Some(acc) = &st.account {
+                    if acc.has_active_plus() {
+                        if acc.account.non_owner_family_member
+                            || !acc.subscription.family_auto_renewable.is_empty()
+                        {
+                            "Яндекс Плюс · Семейный ›"
+                        } else {
+                            "Яндекс Плюс · Профиль ›"
+                        }
+                    } else {
+                        "Открыть профиль ›"
+                    }
+                } else {
+                    "Нажмите, чтобы войти"
+                };
+                ui.label(cx, ids!(account_sub_label)).set_text(cx, acc_sub);
+                let avatar_path = st
+                    .account
+                    .as_ref()
+                    .and_then(|acc| acc.avatar_url())
+                    .as_deref()
+                    .and_then(visible_cover);
+                ui.label(cx, ids!(account_avatar_initial))
+                    .set_visible(cx, avatar_path.is_none());
+                ui.widget(cx, ids!(account_avatar_img))
+                    .set_visible(cx, avatar_path.is_some());
+                if let Some(ref p) = avatar_path {
+                    let _ = ui
+                        .image(cx, ids!(account_avatar_img))
+                        .load_image_file_in_background(cx, p);
+                }
+                ui.label(cx, ids!(btn_account_action.label)).set_text(
+                    cx,
+                    if st.account.is_some() {
+                        "Выйти"
+                    } else {
+                        "Войти"
+                    },
+                );
+            }
 
             // Noctune Connect status
             let conn = &state.connect;
@@ -982,7 +1090,8 @@ pub(crate) fn sync(
             ui.label(cx, ids!(uncensor_status_note))
                 .set_text(cx, &unc_summary.status_note);
 
-            let yt_note = if !st.settings.yt_music.enabled {
+            let yt_enabled = mode.uses_youtube() && st.settings.yt_music.enabled;
+            let yt_note = if !yt_enabled {
                 "YouTube Music выключен".to_owned()
             } else {
                 state.yt_status_text.clone()
@@ -991,7 +1100,7 @@ pub(crate) fn sync(
             yt_note_label.set_text(cx, &yt_note);
             yt_note_label.set_text_color(
                 cx,
-                if !st.settings.yt_music.enabled {
+                if !yt_enabled {
                     state.palette.text_secondary
                 } else if yt_note.contains("недоступен") {
                     state.palette.danger_fg
@@ -1122,7 +1231,24 @@ pub(crate) fn sync(
             state.perf_summary.as_deref(),
         );
     } else {
-        let defaults = AppSettings::default();
+        if state.route == NavRoute::Settings && state.provider_mode.is_youtube_only() {
+            ui.label(cx, ids!(account_kicker))
+                .set_text(cx, "YOUTUBE MUSIC");
+            ui.label(cx, ids!(account_label))
+                .set_text(cx, "YouTube Music · Гость");
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_text(cx, "YT");
+            ui.label(cx, ids!(account_avatar_initial))
+                .set_visible(cx, true);
+            ui.widget(cx, ids!(account_avatar_img))
+                .set_visible(cx, false);
+            ui.label(cx, ids!(account_sub_label))
+                .set_text(cx, "Режим без Яндекс Музыки");
+            ui.label(cx, ids!(btn_account_action.label))
+                .set_text(cx, "Войти в YT");
+        }
+        let mut defaults = AppSettings::default();
+        defaults.set_provider_mode(state.provider_mode);
         sync_preferences(
             ui,
             cx,
@@ -1225,6 +1351,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         pref.label(cx, ids!(value))
             .set_text_color(cx, palette.text_secondary);
     }
+    ui.label(cx, ids!(pref_provider_mode.value))
+        .set_text_color(cx, palette.mint);
     ui.label(cx, ids!(pref_quality.value))
         .set_text_color(cx, palette.mint);
     ui.label(cx, ids!(pref_offline.value))
@@ -1296,6 +1424,10 @@ pub(crate) fn handle_actions(
     }
 
     if tap!(btn_open_profile) {
+        if state.provider_mode.is_youtube_only() {
+            state.return_route = Some(NavRoute::Settings);
+            return vec![UiAction::Navigate(NavRoute::Profile)];
+        }
         if let Some(core) = runtime::get_core() {
             if core.state.read().account.is_some() {
                 state.return_route = Some(NavRoute::Settings);
@@ -1310,6 +1442,9 @@ pub(crate) fn handle_actions(
     }
 
     if tap!(btn_account_action) {
+        if state.provider_mode.is_youtube_only() {
+            return vec![UiAction::YtOpenAuthSheet];
+        }
         if let Some(core) = runtime::get_core() {
             if core.state.read().account.is_some() {
                 return vec![UiAction::OpenChoices {
@@ -1392,6 +1527,9 @@ pub(crate) fn handle_actions(
         }];
     }
 
+    if tap!(pref_provider_mode) {
+        return vec![UiAction::OpenProviderModePicker];
+    }
     if tap!(pref_yt_proxy) {
         return vec![UiAction::YtOpenProxySheet];
     }
