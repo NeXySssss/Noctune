@@ -101,12 +101,12 @@ impl ConnectVolumeBar {
 impl Widget for ConnectVolumeBar {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
-            if self.active_digit == Some(ce.digit_id)
-                || (self.dragging && cx.fingers.press_taken_away(ce.digit_id))
+            if (self.active_digit == Some(ce.digit_id) || self.dragging)
+                && cx.fingers.press_taken_away(ce.digit_id)
             {
                 self.cancel_drag(cx);
+                return;
             }
-            return;
         }
 
         match event.hits(cx, self.area) {

@@ -6588,13 +6588,15 @@ impl AppMain for App {
         // never strand `pull_height` or freeze the UI.
         if self.state.pull_height.is_some() {
             let pointer_released = match event {
-                Event::MouseUp(_) | Event::FingerCancel(_) => true,
+                Event::MouseUp(_) => true,
+                Event::FingerCancel(ce) => cx.fingers.press_taken_away(ce.digit_id),
                 Event::TouchUpdate(te) => {
                     !te.touches.is_empty()
                         && te.touches.iter().all(|t| {
                             matches!(
                                 t.state,
                                 makepad_widgets::makepad_platform::event::TouchState::Stop
+                                    | makepad_widgets::makepad_platform::event::TouchState::Cancel
                             )
                         })
                 }
@@ -12713,6 +12715,286 @@ mod tests {
                 app.state.pull_height.is_none(),
                 "{interface:?}: safety net must immediately recover stranded pull_height on TouchUpdate(Stop)"
             );
+        }
+
+        let mut snap = render_snapshot().write();
+        snap.current_track_id = None;
+        snap.current_track = None;
+        snap.reduce_motion = false;
+    }
+
+    #[test]
+    fn ios_touch_update_and_loser_finger_cancel_keep_pull_up_drag_alive_across_all_themes() {
+        use makepad_widgets::event::{DigitId, TouchPoint, TouchState, TouchUpdateEvent};
+
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = false;
+        let sample_track = Track {
+            id: "ios-touch-pull-1".into(),
+            title: "iOS Touch Pull Regression".into(),
+            artists: vec![noctune_api::Artist {
+                id: "art-ios-1".into(),
+                name: "Touch Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        {
+            let mut snap = render_snapshot().write();
+            snap.current_track_id = Some(sample_track.id.clone());
+            snap.current_track = Some(sample_track);
+        }
+
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        cx.display_context.safe_area_insets = SafeAreaInsets::default();
+
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+        let pass = DrawPass::new(&mut cx);
+        let mut draw_list = DrawList2d::new(&mut cx);
+
+        let make_touch = |uid: u64, state: TouchState, pos: Vec2d, ts: f64| TouchPoint {
+            state,
+            uid,
+            time: ts,
+            rotation_angle: 0.0,
+            force: 0.0,
+            radius: dvec2(4.0, 4.0),
+            handled: std::cell::Cell::new(Area::Empty),
+            sweep_lock: std::cell::Cell::new(Area::Empty),
+            abs: pos,
+        };
+
+        let mut t = 10.0_f64;
+        let mut uid_seq = 200_u64;
+        for interface in [
+            crate::state::MobileInterface::LiquidGlass,
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            assert!(app.show_interface(&mut cx, interface));
+            app.state.now_playing_open = false;
+            app.state.pull_height = None;
+            app.state.player_slide = None;
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            let mini_r = app.ui.widget(&cx, ids!(mini_open_hit)).area().rect(&cx);
+            assert!(
+                mini_r.size.x > 40.0 && mini_r.size.y > 24.0,
+                "{interface:?}: mini_open_hit rect invalid: {mini_r:?}"
+            );
+            let start = rect_center(mini_r);
+
+            // 1. Real iOS TouchUpdate drag-up with loser FingerCancel (press_taken_away == false).
+            uid_seq += 1;
+            let touch_uid = uid_seq;
+            let digit_id: DigitId = live_id_num!(touch, touch_uid).into();
+
+            t += 1.0;
+            let tp_start = vec![make_touch(touch_uid, TouchState::Start, start, t)];
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::TouchUpdate(TouchUpdateEvent {
+                    time: t,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    touches: tp_start.clone(),
+                }),
+            );
+            cx.fingers.process_touch_update_end(&tp_start);
+            for cancel in cx.fingers.take_pending_cancels(t) {
+                test_dispatch_event(&mut app, &mut cx, &Event::FingerCancel(cancel));
+            }
+
+            // Move -24dp to engage pull_player and claim_finger_gesture.
+            t += 0.016;
+            let pos_24 = dvec2(start.x, start.y - 24.0);
+            let tp_24 = vec![make_touch(touch_uid, TouchState::Move, pos_24, t)];
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::TouchUpdate(TouchUpdateEvent {
+                    time: t,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    touches: tp_24.clone(),
+                }),
+            );
+            cx.fingers.process_touch_update_end(&tp_24);
+            // Dispatch any real pending cancels AND explicitly simulate Makepad's loser-only
+            // Event::FingerCancel (where press_taken_away(digit_id) == false).
+            for cancel in cx.fingers.take_pending_cancels(t) {
+                test_dispatch_event(&mut app, &mut cx, &Event::FingerCancel(cancel));
+            }
+            assert!(
+                !cx.fingers.press_taken_away(digit_id),
+                "{interface:?}: winning gesture claim must not mark digit as press_taken_away"
+            );
+            let loser_cancel = FingerCancelEvent {
+                window_id: CxWindowPool::id_zero(),
+                digit_id,
+                device: DigitDevice::Touch { uid: touch_uid },
+                abs: pos_24,
+                time: t,
+                modifiers: KeyModifiers::default(),
+            };
+            test_dispatch_event(&mut app, &mut cx, &Event::FingerCancel(loser_cancel));
+            assert!(
+                app.state.pull_height.is_some(),
+                "{interface:?}: loser FingerCancel must NOT abort winning pull-up drag"
+            );
+            let height = app.state.pull_height.unwrap_or(844.0);
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            // Continue dragging -120dp and -220dp: player overlay must smoothly follow finger.
+            for dy in [-120.0_f64, -220.0_f64] {
+                t += 0.016;
+                let tp_move = vec![make_touch(
+                    touch_uid,
+                    TouchState::Move,
+                    dvec2(start.x, start.y + dy),
+                    t,
+                )];
+                test_dispatch_event(
+                    &mut app,
+                    &mut cx,
+                    &Event::TouchUpdate(TouchUpdateEvent {
+                        time: t,
+                        window_id: CxWindowPool::id_zero(),
+                        modifiers: KeyModifiers::default(),
+                        touches: tp_move.clone(),
+                    }),
+                );
+                cx.fingers.process_touch_update_end(&tp_move);
+                for cancel in cx.fingers.take_pending_cancels(t) {
+                    test_dispatch_event(&mut app, &mut cx, &Event::FingerCancel(cancel));
+                }
+                assert!(
+                    app.state.pull_height.is_some(),
+                    "{interface:?}: pull_height must remain active at dy={dy}"
+                );
+                test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+            }
+            let top_margin = app
+                .ui
+                .widget(&cx, ids!(now_playing_overlay))
+                .walk(&mut cx)
+                .margin
+                .top;
+            assert!(
+                top_margin <= height - 200.0,
+                "{interface:?}: player overlay must follow finger to -220dp (top_margin={top_margin}, height={height})"
+            );
+
+            // Lift finger at -220dp -> commits player open cleanly.
+            t += 0.016;
+            let tp_stop = vec![make_touch(
+                touch_uid,
+                TouchState::Stop,
+                dvec2(start.x, start.y - 220.0),
+                t,
+            )];
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::TouchUpdate(TouchUpdateEvent {
+                    time: t,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    touches: tp_stop.clone(),
+                }),
+            );
+            cx.fingers.process_touch_update_end(&tp_stop);
+            assert!(
+                app.state.pull_height.is_none(),
+                "{interface:?}: pull_height must clear on TouchState::Stop"
+            );
+            assert!(
+                app.state.now_playing_open,
+                "{interface:?}: -220dp iOS touch drag must commit player open"
+            );
+
+            // Reset player closed to verify genuine host cancel (press_taken_away == true).
+            test_advance_player_slide(&mut app, &mut cx);
+            app.state.now_playing_open = false;
+            screens::player::finish_slide(
+                &app.ui,
+                &mut cx,
+                &mut app.state,
+                &mut app.player_driver,
+            );
+            test_draw_frame(&mut cx, &app, &pass, &mut draw_list);
+
+            // 2. Genuine host cancel (cancel_digit -> press_taken_away == true + FingerCancel)
+            // MUST still cancel pull_height cleanly.
+            uid_seq += 1;
+            let cancel_uid = uid_seq;
+            let cancel_digit: DigitId = live_id_num!(touch, cancel_uid).into();
+            let mini_r2 = app.ui.widget(&cx, ids!(mini_open_hit)).area().rect(&cx);
+            let start2 = rect_center(mini_r2);
+
+            t += 1.0;
+            let tp_s2 = vec![make_touch(cancel_uid, TouchState::Start, start2, t)];
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::TouchUpdate(TouchUpdateEvent {
+                    time: t,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    touches: tp_s2.clone(),
+                }),
+            );
+            cx.fingers.process_touch_update_end(&tp_s2);
+
+            t += 0.016;
+            let pos_c2 = dvec2(start2.x, start2.y - 40.0);
+            let tp_m2 = vec![make_touch(cancel_uid, TouchState::Move, pos_c2, t)];
+            test_dispatch_event(
+                &mut app,
+                &mut cx,
+                &Event::TouchUpdate(TouchUpdateEvent {
+                    time: t,
+                    window_id: CxWindowPool::id_zero(),
+                    modifiers: KeyModifiers::default(),
+                    touches: tp_m2.clone(),
+                }),
+            );
+            cx.fingers.process_touch_update_end(&tp_m2);
+            assert!(
+                app.state.pull_height.is_some(),
+                "{interface:?}: pull_height must engage before host cancel"
+            );
+
+            t += 0.016;
+            cx.fingers.cancel_digit(cancel_digit);
+            assert!(cx.fingers.press_taken_away(cancel_digit));
+            let host_cancel = FingerCancelEvent {
+                window_id: CxWindowPool::id_zero(),
+                digit_id: cancel_digit,
+                device: DigitDevice::Touch { uid: cancel_uid },
+                abs: pos_c2,
+                time: t,
+                modifiers: KeyModifiers::default(),
+            };
+            test_dispatch_event(&mut app, &mut cx, &Event::FingerCancel(host_cancel));
+            cx.fingers = Default::default();
+            assert!(
+                app.state.pull_height.is_none(),
+                "{interface:?}: genuine host FingerCancel (press_taken_away == true) must clear pull_height"
+            );
+            assert!(
+                !app.state.now_playing_open,
+                "{interface:?}: cancelled drag must snap back closed"
+            );
+            test_advance_player_slide(&mut app, &mut cx);
         }
 
         let mut snap = render_snapshot().write();

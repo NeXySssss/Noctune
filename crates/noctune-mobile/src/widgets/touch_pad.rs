@@ -270,18 +270,21 @@ impl Widget for TouchPad {
         }
 
         if let Event::FingerCancel(ce) = event {
-            if self.active_digit == Some(ce.digit_id)
-                || (self.origin.is_some() && cx.fingers.press_taken_away(ce.digit_id))
+            if (self.active_digit == Some(ce.digit_id) || self.origin.is_some())
+                && cx.fingers.press_taken_away(ce.digit_id)
             {
                 self.cancel_active_gesture(cx);
+                return;
             }
-            return;
         }
 
         let reduce_motion = render_snapshot().read().reduce_motion;
 
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
+                if self.pull_player {
+                    cx.claim_finger_drag(fe.digit_id);
+                }
                 self.fade = None;
                 let size = self.area.rect(cx).size;
                 if self.press_feedback

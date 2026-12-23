@@ -179,12 +179,12 @@ impl SeekBar {
 impl Widget for SeekBar {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
-            if self.active_digit == Some(ce.digit_id)
-                || (self.dragging && cx.fingers.press_taken_away(ce.digit_id))
+            if (self.active_digit == Some(ce.digit_id) || self.dragging)
+                && cx.fingers.press_taken_away(ce.digit_id)
             {
                 self.cancel_drag(cx);
+                return;
             }
-            return;
         }
 
         match event.hits(cx, self.area) {
@@ -379,12 +379,10 @@ impl EqSlider {
 impl Widget for EqSlider {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
-            if self.drag.is_some_and(|(_, _, _, d)| d == ce.digit_id)
-                || (self.drag.is_some() && cx.fingers.press_taken_away(ce.digit_id))
-            {
+            if self.drag.is_some() && cx.fingers.press_taken_away(ce.digit_id) {
                 self.cancel_drag(cx);
+                return;
             }
-            return;
         }
 
         match event.hits(cx, self.area) {
