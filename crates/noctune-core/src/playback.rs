@@ -3553,6 +3553,7 @@ mod tests {
         {
             let mut st = core.state.write();
             st.settings.yt_music.enabled = false;
+            core.sync_provider_atomics_from(&st.settings);
             st.wave_active = true;
             st.queue = vec![yt_dead.clone(), next_track];
             st.queue_index = 0;

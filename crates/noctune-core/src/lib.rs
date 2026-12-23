@@ -264,6 +264,8 @@ pub struct PlayerCore {
     pub(crate) yt_discovered_playlists: Arc<RwLock<HashMap<u64, noctune_api::Playlist>>>,
     pub(crate) wave_consecutive_err_skips: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) provider_mode_gen: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) provider_mode_atomic: Arc<std::sync::atomic::AtomicU8>,
+    pub(crate) yt_enabled_atomic: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) yt_wave_state: Arc<RwLock<YtWaveSessionState>>,
     pub(crate) yt_search_continuations: Arc<RwLock<HashMap<(String, String), String>>>,
 }
@@ -792,6 +794,10 @@ impl PlayerCore {
             yt_discovered_playlists: Arc::new(RwLock::new(HashMap::new())),
             wave_consecutive_err_skips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             provider_mode_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            provider_mode_atomic: Arc::new(std::sync::atomic::AtomicU8::new(
+                Self::encode_provider_mode(init_provider_mode),
+            )),
+            yt_enabled_atomic: Arc::new(std::sync::atomic::AtomicBool::new(init_yt_enabled)),
             yt_wave_state: Arc::new(RwLock::new(YtWaveSessionState::default())),
             yt_search_continuations: Arc::new(RwLock::new(HashMap::new())),
         });
@@ -1274,8 +1280,41 @@ impl PlayerCore {
         }
     }
 
+    fn encode_provider_mode(mode: MusicProviderMode) -> u8 {
+        match mode {
+            MusicProviderMode::Hybrid => 0,
+            MusicProviderMode::YandexOnly => 1,
+            MusicProviderMode::YoutubeOnly => 2,
+        }
+    }
+
+    fn decode_provider_mode(raw: u8) -> MusicProviderMode {
+        match raw {
+            1 => MusicProviderMode::YandexOnly,
+            2 => MusicProviderMode::YoutubeOnly,
+            _ => MusicProviderMode::Hybrid,
+        }
+    }
+
+    /// Mirror `provider_mode` and `yt_enabled` into lock-free atomics so `provider_mode()`,
+    /// `is_youtube_enabled()`, and `client()` NEVER acquire `self.state` (preventing any
+    /// re-entrant `RwLock` deadlock when called while `self.state` is locked).
+    pub(crate) fn sync_provider_atomics_from(&self, settings: &AppSettings) {
+        let mode = settings.effective_provider_mode();
+        let yt_on = mode.uses_youtube() && settings.yt_music.enabled;
+        self.provider_mode_atomic.store(
+            Self::encode_provider_mode(mode),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.yt_enabled_atomic
+            .store(yt_on, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn provider_mode(&self) -> MusicProviderMode {
-        self.state.read().settings.effective_provider_mode()
+        Self::decode_provider_mode(
+            self.provider_mode_atomic
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
     }
 
     pub fn is_youtube_only(&self) -> bool {
@@ -1283,8 +1322,8 @@ impl PlayerCore {
     }
 
     pub fn is_youtube_enabled(&self) -> bool {
-        let st = self.state.read();
-        st.settings.effective_provider_mode().uses_youtube() && st.settings.yt_music.enabled
+        self.yt_enabled_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn is_yt_authenticated(&self) -> bool {

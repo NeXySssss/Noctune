@@ -4230,8 +4230,15 @@ impl PlayerCore {
                 let devices = snap.device_count;
                 {
                     let mut st = self.state.write();
-                    if (cfg!(any(target_os = "android", target_os = "ios")) && !st.settings.ynison_enabled)
-                        || self.client().is_none_or(|current| current.token() != cli.token())
+                    let still_valid = st.settings.effective_provider_mode().uses_yandex()
+                        && self
+                            .client
+                            .read()
+                            .as_ref()
+                            .is_some_and(|current| current.token() == cli.token());
+                    if (cfg!(any(target_os = "android", target_os = "ios"))
+                        && !st.settings.ynison_enabled)
+                        || !still_valid
                     {
                         return;
                     }
@@ -6190,5 +6197,62 @@ mod tests {
         assert_eq!(parsed[1].text, "Chorus");
         assert!((parsed[2].time_secs - 120.0).abs() < 1e-4);
         assert_eq!(parsed[2].text, "Chorus");
+    }
+
+    #[tokio::test]
+    async fn provider_mode_and_client_never_deadlock_while_state_write_lock_held() {
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-lockfree-mode-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&iso);
+        let opts = crate::PlayerCoreOptions {
+            isolated_dir: Some(iso.clone()),
+            headless_audio: true,
+            enable_tray: false,
+            ..Default::default()
+        };
+        let (core, _rx) = PlayerCore::start_with_options(opts)
+            .await
+            .expect("start isolated PlayerCore");
+
+        // Regression test for startup Ynison self-deadlock: calling provider_mode(),
+        // is_youtube_only(), is_youtube_enabled(), and client() while holding `state.write()`
+        // MUST be lock-free and never block.
+        {
+            let _guard = core.state.write();
+            assert_eq!(core.provider_mode(), noctune_cache::MusicProviderMode::Hybrid);
+            assert!(!core.is_youtube_only());
+            assert!(core.is_youtube_enabled());
+            assert!(core.client().is_none());
+        }
+
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            .await;
+        {
+            let _guard = core.state.write();
+            assert_eq!(
+                core.provider_mode(),
+                noctune_cache::MusicProviderMode::YoutubeOnly
+            );
+            assert!(core.is_youtube_only());
+            assert!(core.is_youtube_enabled());
+            assert!(core.client().is_none());
+        }
+
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YandexOnly)
+            .await;
+        {
+            let _guard = core.state.write();
+            assert_eq!(
+                core.provider_mode(),
+                noctune_cache::MusicProviderMode::YandexOnly
+            );
+            assert!(!core.is_youtube_only());
+            assert!(!core.is_youtube_enabled());
+        }
+
+        core.shutdown_gracefully().await;
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

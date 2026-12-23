@@ -158,6 +158,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             f(&mut st.settings);
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.sync_audio_spectrum_needed();
@@ -288,7 +289,11 @@ impl PlayerCore {
     // ─────────────────────────── YouTube Music Settings ───────────────────────────
 
     pub(crate) fn sync_yt_service_from_settings(&self) {
-        let yt_cfg = self.state.read().settings.yt_music.clone();
+        let yt_cfg = {
+            let st = self.state.read();
+            self.sync_provider_atomics_from(&st.settings);
+            st.settings.yt_music.clone()
+        };
         if let Err(err) = self
             .yt
             .apply_settings(&yt_cfg, self.yt_proxy_override.as_deref(), None)
@@ -433,6 +438,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             st.settings.set_provider_mode(mode);
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.filter_state_for_provider_mode(mode);
@@ -456,6 +462,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             st.settings.set_provider_mode(mode);
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.filter_state_for_provider_mode(mode);
@@ -579,6 +586,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             st.settings.set_provider_mode(next);
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.filter_state_for_provider_mode(next);
@@ -729,6 +737,7 @@ impl PlayerCore {
             st.settings.yt_music.cookie_header = clean_cookie;
             st.settings.yt_music.oauth_token = clean_oauth;
             st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.mark_sync_dirty();
@@ -774,6 +783,7 @@ impl PlayerCore {
             st.settings.yt_music.account_avatar_url = info.avatar_url.clone().unwrap_or_default();
             st.settings.yt_music.account_is_premium = info.is_premium;
             st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.mark_sync_dirty();
@@ -973,6 +983,7 @@ impl PlayerCore {
             st.settings.yt_music.account_avatar_url.clear();
             st.settings.yt_music.account_is_premium = false;
             st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
+            self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
         self.mark_sync_dirty();

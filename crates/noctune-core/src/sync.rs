@@ -1957,6 +1957,7 @@ impl PlayerCore {
                     st.track_ratings.clear();
                     st.track_ratings.shrink_to_fit();
                 }
+                self.sync_provider_atomics_from(&st.settings);
                 self.save_settings_if_persistent(&st.settings);
                 (
                     st.settings.eq.clone(),
@@ -2043,6 +2044,7 @@ impl PlayerCore {
                     st.settings.yt_music.account_is_premium = false;
                 }
                 st.settings.yt_music.auth_updated_at = adopted.updated_at;
+                self.sync_provider_atomics_from(&st.settings);
                 self.save_settings_if_persistent(&st.settings);
             }
             self.sync_yt_service_from_settings();
