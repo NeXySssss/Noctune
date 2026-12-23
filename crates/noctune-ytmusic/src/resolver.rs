@@ -433,13 +433,117 @@ pub fn select_preferred_m4a(formats: &[YtAudioFormat]) -> Option<YtAudioFormat> 
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-#[derive(Debug, Clone)]
+pub type CookieRotatedCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Merge updated auth cookies written back by `yt-dlp` (or `Set-Cookie`) into an existing
+/// `Cookie` header string. Returns `Some(merged)` only when at least one tracked YouTube auth
+/// cookie changed value or was newly added.
+pub fn merge_rotated_cookies(original: &str, updated_header: &str) -> Option<String> {
+    const ROTATABLE_KEYS: &[&str] = &[
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "SIDCC",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SAPISID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "SID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "LOGIN_INFO",
+    ];
+    let mut updates: Vec<(String, String)> = Vec::new();
+    for part in updated_header.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if val.is_empty() || !ROTATABLE_KEYS.contains(&key) {
+            continue;
+        }
+        if let Some(existing) = updates.iter_mut().find(|(ek, _)| ek == key) {
+            existing.1 = val.to_string();
+        } else {
+            updates.push((key.to_string(), val.to_string()));
+        }
+    }
+    if updates.is_empty() {
+        return None;
+    }
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for part in original.split(';') {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == key) {
+            existing.1 = val.to_string();
+        } else {
+            pairs.push((key.to_string(), val.to_string()));
+        }
+    }
+
+    let mut changed = false;
+    for (uk, uv) in updates {
+        if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == &uk) {
+            if existing.1 != uv {
+                existing.1 = uv;
+                changed = true;
+            }
+        } else {
+            pairs.push((uk, uv));
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone)]
 pub struct YtDlpStreamResolver {
     pub binary_path: String,
     pub proxy_url: Option<String>,
     pub cookies_file: Option<PathBuf>,
-    pub cookie_header: Option<String>,
+    cookie_header: Arc<RwLock<Option<String>>>,
     pub timeout: Duration,
+    cookie_rotated_cb: Arc<RwLock<Option<CookieRotatedCallback>>>,
+    /// Serializes `yt-dlp` invocations that share the user's rotating YouTube cookie jar so
+    /// concurrent track load + lookahead prefetch cannot replay a stale `__Secure-1PSIDTS`
+    /// and trigger Google session revocation.
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl std::fmt::Debug for YtDlpStreamResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YtDlpStreamResolver")
+            .field("binary_path", &self.binary_path)
+            .field("has_proxy", &self.proxy_url.is_some())
+            .field("has_cookies_file", &self.cookies_file.is_some())
+            .field("has_cookie_header", &self.cookie_header.read().is_some())
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -449,8 +553,10 @@ impl Default for YtDlpStreamResolver {
             binary_path: "yt-dlp".to_string(),
             proxy_url: None,
             cookies_file: None,
-            cookie_header: None,
+            cookie_header: Arc::new(RwLock::new(None)),
             timeout: Duration::from_secs(20),
+            cookie_rotated_cb: Arc::new(RwLock::new(None)),
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -466,16 +572,31 @@ impl YtDlpStreamResolver {
             binary_path: "yt-dlp".to_string(),
             proxy_url: normalized_proxy,
             cookies_file,
-            cookie_header: None,
+            cookie_header: Arc::new(RwLock::new(None)),
             timeout: Duration::from_secs(20),
+            cookie_rotated_cb: Arc::new(RwLock::new(None)),
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    pub fn with_cookie_header(mut self, raw_cookie: Option<String>) -> Self {
-        self.cookie_header = raw_cookie
+    pub fn with_cookie_header(self, raw_cookie: Option<String>) -> Self {
+        self.set_cookie_header(raw_cookie);
+        self
+    }
+
+    pub fn set_cookie_header(&self, raw_cookie: Option<String>) {
+        *self.cookie_header.write() = raw_cookie
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+    }
+
+    pub fn with_cookie_rotated_cb(self, cb: Option<CookieRotatedCallback>) -> Self {
+        self.set_cookie_rotated_cb(cb);
         self
+    }
+
+    pub fn set_cookie_rotated_cb(&self, cb: Option<CookieRotatedCallback>) {
+        *self.cookie_rotated_cb.write() = cb;
     }
 }
 
@@ -581,38 +702,45 @@ impl YtStreamResolver for YtDlpStreamResolver {
             // avoids PO-Token-gated `web_music` formats that return permanent HTTP 403.
             let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
-            let temp_cookies = if self.cookies_file.is_none() {
-                self.cookie_header
-                    .as_deref()
-                    .and_then(write_temp_netscape_cookies)
+            // Serialize cookie-bearing yt-dlp runs so two overlapping resolutions cannot replay
+            // the same `__Secure-1PSIDTS` before the first call persists the rotated cookie.
+            let _exec_guard = self.exec_lock.lock().await;
+            let current_cookie = if self.cookies_file.is_none() {
+                self.cookie_header.read().clone()
             } else {
                 None
             };
+            let temp_cookies = current_cookie
+                .as_deref()
+                .and_then(write_temp_netscape_cookies);
 
             let binary = resolve_yt_dlp_binary(&self.binary_path);
-            let mut cmd = tokio::process::Command::new(&binary);
-            cmd.args(["-j", "--no-playlist", "--no-warnings"]);
-            if let Some(ref proxy) = self.proxy_url {
-                cmd.args(["--proxy", proxy]);
-            }
-            let has_cookies = self.cookies_file.is_some() || temp_cookies.is_some();
-            if let Some(ref cookies) = self.cookies_file {
-                cmd.arg("--cookies").arg(cookies);
-            } else if let Some(ref temp) = temp_cookies {
-                cmd.arg("--cookies").arg(&temp.0);
-            }
-            if has_cookies {
-                // `tv_downgraded` & `tv_samsung` do not require GVS PO Tokens and return
-                // direct Symphonia-playable M4A (`itag 140`) audio even over VPN/datacenter IPs.
-                cmd.args([
-                    "--extractor-args",
-                    "youtube:player_client=tv_downgraded,tv_samsung,android_vr,ios",
-                ]);
-            }
-            cmd.arg(&watch_url);
-            cmd.kill_on_drop(true);
+            let run_yt_dlp = |extractor_args: Option<&str>| {
+                let mut cmd = tokio::process::Command::new(&binary);
+                cmd.args(["-j", "--no-playlist", "--no-warnings"]);
+                if let Some(ref proxy) = self.proxy_url {
+                    cmd.args(["--proxy", proxy]);
+                }
+                if let Some(ref cookies) = self.cookies_file {
+                    cmd.arg("--cookies").arg(cookies);
+                } else if let Some(ref temp) = temp_cookies {
+                    cmd.arg("--cookies").arg(&temp.0);
+                }
+                if let Some(ea) = extractor_args {
+                    cmd.args(["--extractor-args", ea]);
+                }
+                cmd.arg(&watch_url);
+                cmd.kill_on_drop(true);
+                cmd
+            };
 
-            let output = tokio::time::timeout(self.timeout, cmd.output())
+            let has_cookies = self.cookies_file.is_some() || temp_cookies.is_some();
+            // `tv_downgraded` + `player_skip=webpage,initial_data` skips `www.youtube.com/watch`
+            // HTML (avoiding `__Secure-1PSIDTS` browser-session rotation and cutting latency in
+            // half) while still returning direct Symphonia-playable M4A (`itag 140`) over VPN IPs.
+            let primary_args = has_cookies
+                .then_some("youtube:player_client=tv_downgraded;player_skip=webpage,initial_data");
+            let mut output = tokio::time::timeout(self.timeout, run_yt_dlp(primary_args).output())
                 .await
                 .map_err(|_| {
                     YtMusicError::StreamExtractionFailed("yt-dlp timed out".to_string())
@@ -621,9 +749,60 @@ impl YtStreamResolver for YtDlpStreamResolver {
                     YtMusicError::StreamExtractionFailed(format!("yt-dlp spawn failed: {e}"))
                 })?;
 
+            if !output.status.success() && has_cookies {
+                let stderr_primary = String::from_utf8_lossy(&output.stderr);
+                let is_auth_fail = stderr_primary.contains("cookies are no longer valid")
+                    || stderr_primary.contains("Sign in to confirm you")
+                    || stderr_primary.contains("LOGIN_REQUIRED");
+                if !is_auth_fail
+                    && let Ok(Ok(fallback_out)) = tokio::time::timeout(
+                        self.timeout,
+                        run_yt_dlp(Some(
+                            "youtube:player_client=tv_samsung;player_skip=webpage,initial_data",
+                        ))
+                        .output(),
+                    )
+                    .await
+                {
+                    output = fallback_out;
+                }
+            }
+
+            // CRITICAL: Google rotates `__Secure-1PSIDTS` / `__Secure-3PSIDTS` / `SIDCC` on
+            // `www.youtube.com/watch`, and yt-dlp writes the fresh cookies back into `&temp.0`!
+            // Read and merge them BEFORE `TempCookieFileGuard::drop()` deletes the temp file and
+            // BEFORE releasing `_exec_guard`, otherwise replaying the stale SIDTS revokes the session!
+            let rotated_merged = if let (Some(temp), Some(orig_cookie)) =
+                (temp_cookies.as_ref(), current_cookie.as_deref())
+                && let Ok(jar_text) = std::fs::read_to_string(&temp.0)
+            {
+                let updated_header = crate::auth::parse_netscape_cookies_str(&jar_text);
+                merge_rotated_cookies(orig_cookie, &updated_header)
+            } else {
+                None
+            };
+            if let Some(ref merged) = rotated_merged {
+                *self.cookie_header.write() = Some(merged.clone());
+            }
+            let cb_opt = self.cookie_rotated_cb.read().clone();
+            drop(temp_cookies);
+            drop(_exec_guard);
+            if let (Some(merged), Some(cb)) = (rotated_merged, cb_opt) {
+                tracing::info!("Persisting rotated YouTube cookies updated by yt-dlp");
+                cb(merged);
+            }
+
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let preview: String = stderr.chars().take(240).collect();
+                if stderr.contains("cookies are no longer valid")
+                    || stderr.contains("Sign in to confirm you")
+                    || stderr.contains("LOGIN_REQUIRED")
+                {
+                    return Err(YtMusicError::Unauthorized(format!(
+                        "yt-dlp LOGIN_REQUIRED (cookies rotated or bot-check): {preview}"
+                    )));
+                }
                 return Err(YtMusicError::StreamExtractionFailed(format!(
                     "yt-dlp exited with {}: {preview}",
                     output.status
@@ -785,6 +964,20 @@ impl ChainedYtStreamResolver {
         *self.yt_dlp.write() = resolver;
         self.reset_native_cooldown();
     }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn update_yt_dlp_cookie_header(&self, raw_cookie: Option<String>) {
+        if let Some(ref dlp) = *self.yt_dlp.read() {
+            dlp.set_cookie_header(raw_cookie);
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_yt_dlp_cookie_rotated_cb(&self, cb: Option<CookieRotatedCallback>) {
+        if let Some(ref dlp) = *self.yt_dlp.read() {
+            dlp.set_cookie_rotated_cb(cb);
+        }
+    }
 }
 
 impl YtStreamResolver for ChainedYtStreamResolver {
@@ -812,6 +1005,10 @@ impl YtStreamResolver for ChainedYtStreamResolver {
             {
                 match yt_dlp.resolve_streams(video_id).await {
                     Ok(stream) => return Ok(stream),
+                    Err(err @ YtMusicError::Unauthorized(_)) => {
+                        self.reset_native_cooldown();
+                        return Err(err);
+                    }
                     Err(e) => {
                         tracing::debug!(
                             "yt-dlp fast-path failed for {video_id} ({e}); retrying native InnerTube"
@@ -833,28 +1030,78 @@ impl YtStreamResolver for ChainedYtStreamResolver {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                if let Some(yt_dlp) = yt_dlp_opt
-                    && let Ok(mut fallback_stream) = yt_dlp.resolve_streams(video_id).await
-                {
-                    if let Err(ref native_err) = native_res
-                        && native_err.to_string().contains("LOGIN_REQUIRED")
-                    {
-                        *self.native_bot_blocked_until.write() =
-                            Some(Instant::now() + NATIVE_BOT_COOLDOWN);
-                    }
-                    if let Ok(ref native_stream) = native_res {
-                        if fallback_stream.preferred_opus.is_none() {
-                            fallback_stream.preferred_opus = native_stream.preferred_opus.clone();
+                if let Some(yt_dlp) = yt_dlp_opt {
+                    match yt_dlp.resolve_streams(video_id).await {
+                        Ok(mut fallback_stream) => {
+                            if let Err(ref native_err) = native_res
+                                && native_err.to_string().contains("LOGIN_REQUIRED")
+                            {
+                                *self.native_bot_blocked_until.write() =
+                                    Some(Instant::now() + NATIVE_BOT_COOLDOWN);
+                            }
+                            if let Ok(ref native_stream) = native_res {
+                                if fallback_stream.preferred_opus.is_none() {
+                                    fallback_stream.preferred_opus =
+                                        native_stream.preferred_opus.clone();
+                                }
+                                if fallback_stream.loudness_db.is_none() {
+                                    fallback_stream.loudness_db = native_stream.loudness_db;
+                                }
+                            }
+                            return Ok(fallback_stream);
                         }
-                        if fallback_stream.loudness_db.is_none() {
-                            fallback_stream.loudness_db = native_stream.loudness_db;
+                        Err(err @ YtMusicError::Unauthorized(_)) => {
+                            // Surface rotated/invalid YouTube cookie failure directly so Core
+                            // triggers silent browser session refresh instead of hiding it!
+                            return Err(err);
                         }
+                        Err(_) => {}
                     }
-                    return Ok(fallback_stream);
                 }
             }
 
             native_res
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_rotated_cookies_updates_sidts_and_ignores_non_auth_junk() {
+        let orig = "SID=sid1; SAPISID=sapi1; __Secure-1PSIDTS=old_ts1; __Secure-3PSIDTS=old_ts3; SIDCC=old_cc";
+        let updated = "__Secure-1PSIDTS=new_ts1; __Secure-3PSIDTS=new_ts3; SIDCC=new_cc; VISITOR_INFO1_LIVE=junk_visitor; YSC=junk_ysc";
+        let merged = merge_rotated_cookies(orig, updated).expect("rotated cookies should merge");
+        assert!(merged.contains("SID=sid1"));
+        assert!(merged.contains("SAPISID=sapi1"));
+        assert!(merged.contains("__Secure-1PSIDTS=new_ts1"));
+        assert!(merged.contains("__Secure-3PSIDTS=new_ts3"));
+        assert!(merged.contains("SIDCC=new_cc"));
+        assert!(!merged.contains("old_ts1"));
+        assert!(!merged.contains("old_ts3"));
+        assert!(!merged.contains("old_cc"));
+        assert!(!merged.contains("VISITOR_INFO1_LIVE"));
+        assert!(!merged.contains("YSC="));
+    }
+
+    #[test]
+    fn merge_rotated_cookies_returns_none_when_unchanged_or_only_junk_changes() {
+        let orig = "SID=sid1; SAPISID=sapi1; __Secure-1PSIDTS=same_ts";
+        let same = "SID=sid1; __Secure-1PSIDTS=same_ts; YSC=random123";
+        assert_eq!(merge_rotated_cookies(orig, same), None);
+        assert_eq!(merge_rotated_cookies(orig, ""), None);
+    }
+
+    #[test]
+    fn merge_rotated_cookies_appends_newly_issued_sidcc() {
+        let orig = "SID=sid1; SAPISID=sapi1";
+        let updated = "__Secure-1PSIDCC=fresh_1pcc; __Secure-3PSIDCC=fresh_3pcc";
+        let merged = merge_rotated_cookies(orig, updated).expect("new SIDCC should be appended");
+        assert!(merged.contains("SID=sid1"));
+        assert!(merged.contains("SAPISID=sapi1"));
+        assert!(merged.contains("__Secure-1PSIDCC=fresh_1pcc"));
+        assert!(merged.contains("__Secure-3PSIDCC=fresh_3pcc"));
     }
 }

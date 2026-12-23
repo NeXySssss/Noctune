@@ -29,7 +29,9 @@ use noctune_ytmusic::{
     YtTransportStatus, normalize_yt_proxy_url,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use noctune_ytmusic::{YtDlpStreamResolver, YtLanGatewayConfig, YtLanGatewayServer};
+use noctune_ytmusic::{
+    CookieRotatedCallback, YtDlpStreamResolver, YtLanGatewayConfig, YtLanGatewayServer,
+};
 
 use crate::types::{TrackSource, UnifiedTrackGroup};
 
@@ -69,6 +71,8 @@ pub struct YtService {
     stream_cache: RwLock<HashMap<String, CachedYtStream>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     lan_gateway: AsyncMutex<Option<ActiveLanGateway>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    cookie_rotated_cb: RwLock<Option<CookieRotatedCallback>>,
     cached_gateway_addrs: RwLock<Option<(Vec<String>, String)>>,
     last_lan_peers: RwLock<Vec<YtLanPeer>>,
     last_group_key: RwLock<Option<[u8; 32]>>,
@@ -169,6 +173,8 @@ impl YtService {
             stream_cache: RwLock::new(HashMap::new()),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lan_gateway: AsyncMutex::new(None),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            cookie_rotated_cb: RwLock::new(None),
             cached_gateway_addrs: RwLock::new(None),
             last_lan_peers: RwLock::new(Vec::new()),
             last_group_key: RwLock::new(None),
@@ -253,11 +259,44 @@ impl YtService {
             if let Ok(dlp) = YtDlpStreamResolver::new(effective_proxy, None) {
                 let cookie = (!settings.cookie_header.trim().is_empty())
                     .then(|| settings.cookie_header.trim().to_string());
-                self.chained_resolver
-                    .set_yt_dlp_resolver(Some(dlp.with_cookie_header(cookie)));
+                let cb = self.cookie_rotated_cb.read().clone();
+                self.chained_resolver.set_yt_dlp_resolver(Some(
+                    dlp.with_cookie_header(cookie).with_cookie_rotated_cb(cb),
+                ));
             }
         }
         Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn set_cookie_rotated_callback(&self, cb: Option<CookieRotatedCallback>) {
+        *self.cookie_rotated_cb.write() = cb.clone();
+        self.chained_resolver.set_yt_dlp_cookie_rotated_cb(cb);
+    }
+
+    /// Update the active YouTube Music cookie header in-place after Google rotates
+    /// `__Secure-1PSIDTS` / `SIDCC`, preserving HTTP keep-alive pools, the `yt-dlp`
+    /// serialization lock, and the native InnerTube cooldown state.
+    pub fn update_cookie_header_in_place(&self, cookie_header: &str, oauth_token: &str) {
+        let cookie = cookie_header.trim();
+        let oauth = oauth_token.trim();
+        let auth = if cookie.is_empty() && oauth.is_empty() {
+            None
+        } else {
+            let mut a = YtCookieAuth::from_cookie_str(cookie);
+            if !oauth.is_empty() {
+                a = a.with_oauth_bearer(oauth);
+            }
+            Some(a)
+        };
+        self.client.set_auth(auth.clone());
+        self.native_resolver.set_auth(auth.clone());
+        self.chained_resolver.native().set_auth(auth);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let opt = (!cookie.is_empty()).then(|| cookie.to_string());
+            self.chained_resolver.update_yt_dlp_cookie_header(opt);
+        }
     }
 
     fn apply_auth_from_settings(&self, settings: &YouTubeMusicSettings) {

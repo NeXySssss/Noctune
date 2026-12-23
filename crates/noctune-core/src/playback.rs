@@ -71,10 +71,34 @@ pub(crate) fn select_effective_quality(
     (configured, false)
 }
 
+pub(crate) fn is_yt_auth_or_bot_error(raw: &str) -> bool {
+    raw.contains("LOGIN_REQUIRED")
+        || raw.contains("Unauthorized")
+        || raw.contains("cookies are no longer valid")
+        || raw.contains("Sign in to confirm you")
+        || raw.contains("confirm you're not a bot")
+        || raw.contains("confirm you’re not a bot")
+}
+
+pub(crate) fn should_auto_skip_wave_error(
+    auto_skip_on_wave_err: bool,
+    effective_start_playing: bool,
+    transient_err: bool,
+    is_wave_active: bool,
+    is_yt_login_err: bool,
+) -> bool {
+    auto_skip_on_wave_err
+        && effective_start_playing
+        && !transient_err
+        && is_wave_active
+        && !is_yt_login_err
+}
+
 pub(crate) fn is_transient_load_error(raw: &str) -> bool {
     !(raw.contains("no-rights")
         || raw.contains("track-download-info-error")
         || raw.contains("Не авторизован")
+        || is_yt_auth_or_bot_error(raw)
         || raw.contains("HTTP 401")
         || raw.contains("HTTP 403")
         || raw.contains("HTTP 404")
@@ -329,7 +353,16 @@ impl PlayerCore {
             ));
         }
 
-        match self.yt.resolve_playable_m4a_or_opus(clean_vid).await {
+        let mut resolve_res = self.yt.resolve_playable_m4a_or_opus(clean_vid).await;
+        if let Err(ref err) = resolve_res
+            && is_yt_auth_or_bot_error(&err.to_string())
+            && self.try_auto_refresh_yt_cookies_from_browser().await
+        {
+            self.yt.invalidate_stream(clean_vid);
+            resolve_res = self.yt.resolve_playable_m4a_or_opus(clean_vid).await;
+        }
+
+        match resolve_res {
             Ok(resolved) => {
                 let duration_ms = if track.duration_ms > 0 {
                     track.duration_ms
@@ -1852,7 +1885,7 @@ impl PlayerCore {
                     )
                 };
                 let is_yt_login_err = track.is_youtube()
-                    && (raw.contains("LOGIN_REQUIRED")
+                    && (is_yt_auth_or_bot_error(&raw)
                         || (!yt_logged_in && raw.contains("playability=UNPLAYABLE")));
                 let msg = if is_no_rights && !has_plus {
                     "Для прослушивания нужна подписка Яндекс Плюс".to_string()
@@ -1865,12 +1898,12 @@ impl PlayerCore {
                     if yt_logged_in {
                         if cfg!(any(target_os = "android", target_os = "ios")) {
                             format!(
-                                "«{}»: YouTube ограничил поток с этого IP — проверь аккаунт или VPN в Настройках → YouTube Music",
+                                "«{}»: YouTube отклонил сессию или IP — проверь аккаунт или VPN в Настройках → YouTube Music",
                                 track.title
                             )
                         } else {
                             format!(
-                                "«{}»: YouTube ограничил поток с этого IP — включи резервный yt-dlp в Настройках → YouTube Music или смени VPN/прокси",
+                                "«{}»: сессия YouTube устарела — нажми «Войти из браузера» в Настройках → YouTube Music",
                                 track.title
                             )
                         }
@@ -1910,8 +1943,13 @@ impl PlayerCore {
                 };
                 self.tick_wake.notify_one();
                 self.publish_connect_state();
-                if auto_skip_on_wave_err && effective_start_playing && !transient_err && is_wave_active
-                {
+                if should_auto_skip_wave_error(
+                    auto_skip_on_wave_err,
+                    effective_start_playing,
+                    transient_err,
+                    is_wave_active,
+                    is_yt_login_err,
+                ) {
                     let skips = self
                         .wave_consecutive_err_skips
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -3590,5 +3628,34 @@ mod tests {
         assert!(saw_toast, "manual click failure must emit a Toast to the user");
 
         let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[test]
+    fn yt_auth_or_bot_errors_detected_and_never_auto_skipped_in_wave() {
+        for sample in [
+            "yt-dlp LOGIN_REQUIRED (cookies rotated or bot-check)",
+            "Unauthorized: session expired",
+            "WARNING: The provided YouTube account cookies are no longer valid",
+            "ERROR: [youtube] Sign in to confirm you’re not a bot.",
+            "ERROR: [youtube] Sign in to confirm you're not a bot.",
+        ] {
+            assert!(
+                is_yt_auth_or_bot_error(sample),
+                "expected auth/bot classification for: {sample}"
+            );
+        }
+        assert!(!is_yt_auth_or_bot_error("Video unavailable in your country"));
+        assert!(!is_yt_auth_or_bot_error("connection reset by peer"));
+
+        // Global YT auth/bot errors must stop immediately instead of burning 5 wave skips.
+        assert!(!should_auto_skip_wave_error(true, true, false, true, true));
+        // Genuine single-track dead videos in Wave still auto-skip cleanly.
+        assert!(should_auto_skip_wave_error(true, true, false, true, false));
+        // Transient network errors reconnect instead of skipping.
+        assert!(!should_auto_skip_wave_error(true, true, true, true, false));
+        // Non-wave / paused / manual-click loads never auto-skip.
+        assert!(!should_auto_skip_wave_error(false, true, false, true, false));
+        assert!(!should_auto_skip_wave_error(true, false, false, true, false));
+        assert!(!should_auto_skip_wave_error(true, true, false, false, false));
     }
 }

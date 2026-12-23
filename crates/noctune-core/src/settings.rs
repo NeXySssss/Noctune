@@ -799,6 +799,136 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
+    /// Persist rotated YouTube session cookies (e.g. `__Secure-1PSIDTS`, `SIDCC`) returned by
+    /// `yt-dlp` without disrupting active HTTP pools or stream caches.
+    pub(crate) fn apply_rotated_yt_cookie(&self, merged_cookie: String) {
+        let clean = merged_cookie.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let oauth = {
+            let mut st = self.state.write();
+            if st.settings.yt_music.cookie_header == clean {
+                return;
+            }
+            st.settings.yt_music.cookie_header = clean.clone();
+            st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
+            self.save_settings_if_persistent(&st.settings);
+            st.settings.yt_music.oauth_token.clone()
+        };
+        self.yt.update_cookie_header_in_place(&clean, &oauth);
+        self.mark_sync_dirty();
+    }
+
+    /// Silently attempt to re-extract a valid YouTube Music session from installed desktop
+    /// browsers when Google rejects or revokes the stored cookie jar. Rate-limited to once
+    /// per 60 seconds and disabled under `isolated_storage` test runs.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub(crate) async fn try_auto_refresh_yt_cookies_from_browser(&self) -> bool {
+        if self.isolated_storage {
+            return false;
+        }
+        let mut last_attempt = self.yt_browser_refresh_lock.lock().await;
+        if last_attempt
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60))
+        {
+            return false;
+        }
+
+        let (current_cookie, expected_handle, proxy_url) = {
+            let st = self.state.read();
+            let raw_proxy = st.settings.yt_music.proxy_url.trim().to_string();
+            let normalized_proxy = if raw_proxy.is_empty() {
+                None
+            } else {
+                noctune_ytmusic::normalize_yt_proxy_url(&raw_proxy).ok()
+            };
+            (
+                st.settings.yt_music.cookie_header.trim().to_string(),
+                st.settings.yt_music.account_handle.trim().to_string(),
+                normalized_proxy,
+            )
+        };
+
+        let installed = noctune_ytmusic::detect_installed_browsers();
+        let gecko: Vec<noctune_ytmusic::BrowserKind> = installed
+            .iter()
+            .filter(|b| b.kind.is_gecko())
+            .map(|b| b.kind)
+            .collect();
+        let chromium: Vec<noctune_ytmusic::BrowserKind> = installed
+            .iter()
+            .filter(|b| !b.kind.is_gecko())
+            .map(|b| b.kind)
+            .collect();
+
+        // Check fast native Gecko SQLite profiles first (~5 ms); only probe Chromium via yt-dlp
+        // if no valid fresh Gecko session was found.
+        for phase in [gecko, chromium] {
+            if phase.is_empty() {
+                continue;
+            }
+            let mut fallback_valid: Option<(
+                noctune_ytmusic::BrowserCookieCandidate,
+                noctune_ytmusic::YtAccountInfo,
+            )> = None;
+            let mut exact_match: Option<(
+                noctune_ytmusic::BrowserCookieCandidate,
+                noctune_ytmusic::YtAccountInfo,
+            )> = None;
+
+            for browser_kind in phase {
+                let candidates = noctune_ytmusic::extract_browser_candidates(
+                    Some(browser_kind),
+                    proxy_url.as_deref(),
+                )
+                .await;
+                for cand in candidates {
+                    let cand_cookie = cand.cookie_header.trim();
+                    if cand_cookie.is_empty() || cand_cookie == current_cookie {
+                        continue;
+                    }
+                    let auth = noctune_ytmusic::YtCookieAuth::from_cookie_str(cand_cookie);
+                    if let Ok(info) = self.yt.client().get_account_info_with_auth(&auth).await {
+                        let matches_handle = !expected_handle.is_empty()
+                            && info
+                                .handle
+                                .as_deref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&expected_handle));
+                        if matches_handle {
+                            exact_match = Some((cand, info));
+                            break;
+                        }
+                        if fallback_valid.is_none() {
+                            fallback_valid = Some((cand, info));
+                        }
+                    }
+                }
+                if exact_match.is_some() {
+                    break;
+                }
+            }
+
+            if let Some((cand, info)) = exact_match.or(fallback_valid) {
+                let label = cand.browser.label();
+                self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                *last_attempt = Some(std::time::Instant::now());
+                self.emit(CoreNotification::Toast(format!(
+                    "Сессия YouTube Music обновлена автоматически ({label})"
+                )));
+                return true;
+            }
+        }
+
+        *last_attempt = Some(std::time::Instant::now());
+        false
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(crate) async fn try_auto_refresh_yt_cookies_from_browser(&self) -> bool {
+        false
+    }
+
     pub async fn yt_login_from_browser(
         self: &Arc<Self>,
         browser: Option<noctune_ytmusic::BrowserKind>,

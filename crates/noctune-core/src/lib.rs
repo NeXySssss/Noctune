@@ -268,6 +268,7 @@ pub struct PlayerCore {
     pub(crate) yt_enabled_atomic: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) yt_wave_state: Arc<RwLock<YtWaveSessionState>>,
     pub(crate) yt_search_continuations: Arc<RwLock<HashMap<(String, String), String>>>,
+    pub(crate) yt_browser_refresh_lock: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 
@@ -800,7 +801,18 @@ impl PlayerCore {
             yt_enabled_atomic: Arc::new(std::sync::atomic::AtomicBool::new(init_yt_enabled)),
             yt_wave_state: Arc::new(RwLock::new(YtWaveSessionState::default())),
             yt_search_continuations: Arc::new(RwLock::new(HashMap::new())),
+            yt_browser_refresh_lock: Arc::new(tokio::sync::Mutex::new(None)),
         });
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let weak_core = Arc::downgrade(&core);
+            core.yt.set_cookie_rotated_callback(Some(Arc::new(move |merged_cookie| {
+                if let Some(c) = weak_core.upgrade() {
+                    c.apply_rotated_yt_cookie(merged_cookie);
+                }
+            })));
+        }
 
         // Project initial cached library strictly for the active provider mode.
         core.filter_state_for_provider_mode(core.provider_mode());

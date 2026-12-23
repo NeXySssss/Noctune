@@ -18,6 +18,58 @@ fn parse_hex_color(hex: &str) -> Option<Hsla> {
     u32::from_str_radix(clean, 16).ok().map(|v| gpui::rgb(v).into())
 }
 
+/// Compute `(cols, card_outer_w_scaled, cover_unscaled_for_cover_img)` so `cover_img` (which
+/// scales its size by `ui_scale`) fits INSIDE `card_outer_w` with zero overflow at every scale.
+/// Note: GPUI scales rem-based Tailwind utilities (`px_7`, `p_2p5`, `gap_3p5`) by `ui_scale`,
+/// while `border_1()` stays fixed at `1px` per side.
+fn yt_wave_card_layout(center_w: f32, ui_scale: f32) -> (usize, f32, f32) {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.75, 1.50)
+    } else {
+        1.0
+    };
+    let cw = if center_w.is_finite() {
+        center_w.max(360.0)
+    } else {
+        960.0
+    };
+    let avail_w = (cw - 56.0 * scale).max(240.0); // px_7 = 28 * scale per side
+    let gap = 14.0 * scale; // gap_3p5 = 14 * scale
+    let card_chrome = 20.0 * scale + 2.0; // p_2p5 (10 * scale × 2) + border_1 (1px × 2)
+    let min_card_w = 148.0 * scale + card_chrome;
+    let cols = (((avail_w + gap) / (min_card_w + gap)).floor() as usize).clamp(1, 6);
+    let slot_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let max_card_w = (212.0 * scale + card_chrome).floor();
+    let card_outer_w = slot_w.min(max_card_w).max(card_chrome + 80.0 * scale);
+    // Keep 1px subpixel safety margin so rem-rounded padding never clips the square cover.
+    let cover_scaled = (card_outer_w - card_chrome - 1.0).max(72.0 * scale);
+    let cover_unscaled = (cover_scaled / scale).floor().max(72.0);
+    (cols, card_outer_w, cover_unscaled)
+}
+
+/// Compute `(cols, tile_outer_w_scaled)` for YouTube Music Moods & Genres tiles so rows fit
+/// cleanly without overflow at any `ui_scale`.
+fn yt_wave_tile_layout(center_w: f32, ui_scale: f32) -> (usize, f32) {
+    let scale = if ui_scale.is_finite() {
+        ui_scale.clamp(0.75, 1.50)
+    } else {
+        1.0
+    };
+    let cw = if center_w.is_finite() {
+        center_w.max(360.0)
+    } else {
+        960.0
+    };
+    let avail_w = (cw - 56.0 * scale).max(240.0);
+    let gap = 10.0 * scale; // gap_2p5 = 10 * scale
+    let min_tile_w = 185.0 * scale;
+    let cols = (((avail_w + gap) / (min_tile_w + gap)).floor() as usize).clamp(1, 5);
+    let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(140.0);
+    (cols, tile_w)
+}
+
 fn station_category_label(item_type: &str) -> &'static str {
     match item_type {
         "micro-genre" => "Микрожанр",
@@ -824,7 +876,7 @@ impl NoctuneApp {
             .items_center()
             .gap_2()
             .px_5()
-            .h(px(38.))
+            .h(self.spx(38.))
             .rounded(px(8.))
             .bg(accent)
             .hover(move |s| s.bg(accent_hover))
@@ -875,7 +927,7 @@ impl NoctuneApp {
                     .items_center()
                     .gap_1p5()
                     .px_3p5()
-                    .h(px(38.))
+                    .h(self.spx(38.))
                     .rounded(px(8.))
                     .bg(surface_2)
                     .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -910,7 +962,7 @@ impl NoctuneApp {
                     .items_center()
                     .gap_1p5()
                     .px_3p5()
-                    .h(px(38.))
+                    .h(self.spx(38.))
                     .rounded(px(8.))
                     .bg(surface_2)
                     .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -997,32 +1049,34 @@ impl NoctuneApp {
                     }),
             );
 
-        let hero_zone = div()
+        let hero_zone_inner = div()
             .w_full()
             .px_7()
-            .pt_6()
             .pb_4()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(theme::with_alpha(yt_red, 0.14), 0.0),
-                linear_color_stop(rgba(0x00000000), 1.0),
-            ))
+            .when(!self.is_liquid_glass(), |d| {
+                d.pt_6().bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(theme::with_alpha(yt_red, 0.14), 0.0),
+                    linear_color_stop(rgba(0x00000000), 1.0),
+                ))
+            })
             .flex()
             .flex_col()
             .gap_3()
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_5()
+                    .gap_4()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_4()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(self.spx(260.))
                             .child(hero_disc)
                             .child(
                                 div()
@@ -1033,6 +1087,7 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
                                             .gap_2()
                                             .child(
@@ -1085,6 +1140,12 @@ impl NoctuneApp {
                     .child(refresh_hub_btn),
             );
 
+        let hero_zone = if self.is_liquid_glass() {
+            self.lg_hero_band(yt_red, hero_zone_inner)
+        } else {
+            hero_zone_inner
+        };
+
         // ── Inline Category Drill-Down View (curated playlists & tracks for chosen Mood/Genre) ──
         if let Some((ref cat_title, ref cat_bid, ref cat_params)) = self.yt_wave_active_category {
             let cat_title_play = cat_title.clone();
@@ -1119,7 +1180,7 @@ impl NoctuneApp {
                                         .items_center()
                                         .gap_1p5()
                                         .px_3()
-                                        .h(px(34.))
+                                        .h(self.spx(34.))
                                         .rounded(px(8.))
                                         .bg(surface_2)
                                         .hover(|s| s.bg(theme::bg_chip_hover()))
@@ -1155,7 +1216,7 @@ impl NoctuneApp {
                                 .items_center()
                                 .gap_2()
                                 .px_4()
-                                .h(px(34.))
+                                .h(self.spx(34.))
                                 .rounded(px(8.))
                                 .bg(accent)
                                 .hover(move |s| s.bg(accent_hover))
@@ -1247,16 +1308,10 @@ impl NoctuneApp {
                         .child("YouTube Music не вернул подборки для этой категории."),
                 );
             } else {
-                let cols = if center_w >= 1120.0 {
-                    5usize
-                } else if center_w >= 860.0 {
-                    4
-                } else if center_w >= 620.0 {
-                    3
-                } else {
-                    2
-                };
-                let card_cover = ((center_w - 96.0) / cols as f32 - 28.0).clamp(112.0, 176.0);
+                let (_cols, card_w, card_cover_base) =
+                    yt_wave_card_layout(center_w, self.ui_scale);
+                let card_rad = self.lg_card_radius(12.0);
+                let cov_rad = self.lg_card_cover_radius(10.0) / self.ui_scale.max(0.75);
 
                 for (s_idx, shelf) in self.yt_wave_category_shelves.iter().enumerate() {
                     let mut playlists: Vec<&noctune_core::YtPlaylist> = Vec::new();
@@ -1288,9 +1343,10 @@ impl NoctuneApp {
                             grid = grid.child(
                                 div()
                                     .id(SharedString::from(format!("yt_cat_pl_{s_idx}_{i_idx}")))
-                                    .w(px(card_cover + 20.0))
+                                    .w(px(card_w))
                                     .p_2p5()
-                                    .rounded(px(12.))
+                                    .rounded(px(card_rad))
+                                    .overflow_hidden()
                                     .bg(surface)
                                     .border_1()
                                     .border_color(theme::hairline())
@@ -1308,7 +1364,7 @@ impl NoctuneApp {
                                             cx,
                                         );
                                     }))
-                                    .child(self.cover_img(cover_url, card_cover, 8.0))
+                                    .child(self.cover_img(cover_url, card_cover_base, cov_rad))
                                     .child(
                                         div()
                                             .flex()
@@ -1340,7 +1396,7 @@ impl NoctuneApp {
                                             .items_center()
                                             .justify_center()
                                             .gap_1p5()
-                                            .h(px(28.))
+                                            .h(self.spx(28.))
                                             .rounded(px(7.))
                                             .bg(surface_2)
                                             .hover(move |s| s.bg(accent))
@@ -1471,9 +1527,10 @@ impl NoctuneApp {
                             grid = grid.child(
                                 div()
                                     .id(SharedString::from(format!("yt_cat_alb_{s_idx}_{a_idx}")))
-                                    .w(px(card_cover + 20.0))
+                                    .w(px(card_w))
                                     .p_2p5()
-                                    .rounded(px(12.))
+                                    .rounded(px(card_rad))
+                                    .overflow_hidden()
                                     .bg(surface)
                                     .border_1()
                                     .border_color(theme::hairline())
@@ -1485,7 +1542,11 @@ impl NoctuneApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.navigate(Page::Album(alb_id.clone()), cx);
                                     }))
-                                    .child(self.cover_img(alb.cover_url.clone(), card_cover, 8.0))
+                                    .child(self.cover_img(
+                                        alb.cover_url.clone(),
+                                        card_cover_base,
+                                        cov_rad,
+                                    ))
                                     .child(
                                         div()
                                             .text_sm()
@@ -1537,16 +1598,10 @@ impl NoctuneApp {
 
         // 1. Personal Mixes & Curated Playlists from `FEmusic_home`
         if !self.yt_wave_mixes.is_empty() {
-            let mix_cols = if center_w >= 1120.0 {
-                5usize
-            } else if center_w >= 860.0 {
-                4
-            } else if center_w >= 620.0 {
-                3
-            } else {
-                2
-            };
-            let card_cover = ((center_w - 96.0) / mix_cols as f32 - 28.0).clamp(112.0, 176.0);
+            let (_mix_cols, card_w, card_cover_base) =
+                yt_wave_card_layout(center_w, self.ui_scale);
+            let card_rad = self.lg_card_radius(12.0);
+            let cov_rad = self.lg_card_cover_radius(10.0) / self.ui_scale.max(0.75);
             let mut mix_grid = div().flex().flex_wrap().gap_3p5();
 
             for (idx, pl) in self.yt_wave_mixes.iter().take(10).enumerate() {
@@ -1566,9 +1621,10 @@ impl NoctuneApp {
                 mix_grid = mix_grid.child(
                     div()
                         .id(SharedString::from(format!("yt_mix_card_{idx}")))
-                        .w(px(card_cover + 20.0))
+                        .w(px(card_w))
                         .p_2p5()
-                        .rounded(px(12.))
+                        .rounded(px(card_rad))
+                        .overflow_hidden()
                         .bg(surface)
                         .border_1()
                         .border_color(theme::hairline())
@@ -1586,7 +1642,7 @@ impl NoctuneApp {
                                 cx,
                             );
                         }))
-                        .child(self.cover_img(cover, card_cover, 8.0))
+                        .child(self.cover_img(cover, card_cover_base, cov_rad))
                         .child(
                             div()
                                 .flex()
@@ -1618,7 +1674,7 @@ impl NoctuneApp {
                                     .items_center()
                                     .justify_center()
                                     .gap_1p5()
-                                    .h(px(28.))
+                                    .h(self.spx(28.))
                                     .rounded(px(7.))
                                     .bg(surface_2)
                                     .hover(move |s| s.bg(accent))
@@ -1727,15 +1783,7 @@ impl NoctuneApp {
                     ),
             );
         } else {
-            let chip_cols = if center_w >= 1060.0 {
-                4usize
-            } else if center_w >= 780.0 {
-                3
-            } else {
-                2
-            };
-            let tile_w = ((center_w - 80.0 - (chip_cols as f32 - 1.0) * 10.0) / chip_cols as f32)
-                .clamp(165.0, 290.0);
+            let (_chip_cols, tile_w) = yt_wave_tile_layout(center_w, self.ui_scale);
 
             for (sec_idx, section) in self.yt_wave_sections.iter().enumerate() {
                 let mut grid = div().flex().flex_wrap().gap_2p5();
@@ -1759,7 +1807,7 @@ impl NoctuneApp {
                         div()
                             .id(SharedString::from(format!("yt_mg_{sec_idx}_{item_idx}")))
                             .w(px(tile_w))
-                            .h(px(50.))
+                            .h(self.spx(48.))
                             .rounded(px(10.))
                             .overflow_hidden()
                             .bg(if is_active_cat {
@@ -1824,8 +1872,8 @@ impl NoctuneApp {
                                     .id(SharedString::from(format!(
                                         "yt_mg_play_{sec_idx}_{item_idx}"
                                     )))
-                                    .w(px(28.))
-                                    .h(px(28.))
+                                    .w(self.spx(28.))
+                                    .h(self.spx(28.))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(surface_2)
@@ -5040,5 +5088,45 @@ mod tests {
             jam_banner_status_detail(&nostr_host),
             Some("Комната готова".to_string())
         );
+    }
+
+    #[test]
+    fn yt_wave_card_and_tile_layouts_never_overflow_at_any_ui_scale() {
+        for scale_pct in (75..=150).step_by(5) {
+            let scale = scale_pct as f32 / 100.0;
+            let card_chrome = 20.0 * scale + 2.0;
+            let card_gap = 14.0 * scale;
+            let tile_gap = 10.0 * scale;
+
+            for cw in (420..=2400).step_by(30) {
+                let center_w = cw as f32;
+                let avail_w = (center_w - 56.0 * scale).max(240.0);
+
+                let (cols, card_w, cover_unscaled) = yt_wave_card_layout(center_w, scale);
+                assert!((1..=6).contains(&cols));
+                let rendered_cover = cover_unscaled * scale;
+                assert!(
+                    rendered_cover + card_chrome <= card_w + 0.01,
+                    "cover overflows card: rendered_cover={rendered_cover:.2} + chrome={card_chrome:.2} > card_w={card_w:.2} (cw={center_w}, scale={scale})"
+                );
+                if cols > 1 {
+                    let row_w = cols as f32 * card_w + (cols as f32 - 1.0) * card_gap;
+                    assert!(
+                        row_w <= avail_w + 0.01,
+                        "card row overflows viewport: row_w={row_w:.2} > avail_w={avail_w:.2} (cw={center_w}, scale={scale}, cols={cols})"
+                    );
+                }
+
+                let (t_cols, tile_w) = yt_wave_tile_layout(center_w, scale);
+                assert!((1..=5).contains(&t_cols));
+                if t_cols > 1 {
+                    let t_row_w = t_cols as f32 * tile_w + (t_cols as f32 - 1.0) * tile_gap;
+                    assert!(
+                        t_row_w <= avail_w + 0.01,
+                        "tile row overflows viewport: t_row_w={t_row_w:.2} > avail_w={avail_w:.2} (cw={center_w}, scale={scale}, cols={t_cols})"
+                    );
+                }
+            }
+        }
     }
 }

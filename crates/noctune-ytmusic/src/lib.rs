@@ -33,10 +33,10 @@ pub use models::{
 };
 pub use resolver::{
     ChainedYtStreamResolver, NativeYtStreamResolver, YtResolverFuture, YtStreamResolver,
-    select_preferred_m4a, select_preferred_opus,
+    merge_rotated_cookies, select_preferred_m4a, select_preferred_opus,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub use resolver::YtDlpStreamResolver;
+pub use resolver::{CookieRotatedCallback, YtDlpStreamResolver};
 pub use transport::{
     DEFAULT_PROBE_TIMEOUT_MS, MAX_PROBE_TIMEOUT_MS, MIN_PROBE_TIMEOUT_MS, RoutedHttpRequest,
     UNREACHABLE_PEER_TTL, YtGatewayRouter, YtLanPeer, YtPeerKind, YtTransportConfig,
