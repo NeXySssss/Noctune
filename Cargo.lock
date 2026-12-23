@@ -6200,6 +6200,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "libc",
  "noctune-api",
  "noctune-audio",
  "noctune-cache",

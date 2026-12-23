@@ -188,8 +188,8 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
                     Action::Open => {
                         if cx
                             .update(|window, _| {
+                                window.set_tray_hidden(false);
                                 if set_visible(window, true) {
-                                    window.set_tray_hidden(false);
                                     window.activate_window();
                                     window.refresh();
                                 }

@@ -3406,8 +3406,7 @@ impl Window {
         self.invalidator.wake_platform();
     }
 
-    /// Pause a hidden Win32 tray window without dropping pending callbacks.
-    #[cfg(target_os = "windows")]
+    /// Pause a hidden window without dropping pending callbacks.
     pub fn set_tray_hidden(&mut self, hidden: bool) {
         if self.drawing_suspended.replace(hidden) && !hidden {
             self.refresh();

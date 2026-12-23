@@ -64,8 +64,27 @@ pub struct PlayerWindow {
 
 impl PlayerWindow {
     pub fn new(player: gpui::Entity<NoctuneApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe_window_visibility(window, |_, _, _, cx| cx.notify())
-            .detach();
+        let player_vis = player.clone();
+        cx.observe_window_visibility(window, move |_, visibility, _, cx| {
+            if !visibility.is_visible() {
+                player_vis.update(cx, |app, cx| {
+                    app.core.set_spectrum_ui_active(false);
+                    app.frame_pending = false;
+                    app.ambient_frame_task = None;
+                    if let Some(hud) = app.debug_hud.as_ref() {
+                        hud.update(cx, |hud, cx| {
+                            hud.on_hidden();
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                });
+            } else {
+                player_vis.update(cx, |_, cx| cx.notify());
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             player,
             snow_start: Instant::now(),
@@ -295,6 +314,7 @@ pub struct NoctuneApp {
     display_clock: crate::desktop::DisplayClock,
     anim_clock: f32,
     frame_pending: bool,
+    ambient_frame_task: Option<gpui::Task<()>>,
     cache_usage: Option<(u64, u64)>,
     cache_scan: Option<gpui::Task<()>>,
     garland: crate::garland::Garland,
@@ -662,6 +682,7 @@ impl NoctuneApp {
             display_clock: Default::default(),
             anim_clock: 0.0,
             frame_pending: false,
+            ambient_frame_task: None,
             cache_usage: None,
             cache_scan: None,
             garland: Default::default(),
@@ -2342,7 +2363,7 @@ impl NoctuneApp {
         }
     }
     /// Advance motion by elapsed time at the window's selected frame rate.
-    fn step_vsync_frame(&mut self, window: &mut Window) {
+    fn step_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         let monitor_hz = {
             let sync = self.ui.settings.desktop_vsync;
@@ -2356,7 +2377,10 @@ impl NoctuneApp {
         };
         #[cfg(not(windows))]
         let monitor_hz = None;
-        window.set_user_frame_interval(frame_interval_for_display(self.ui.settings.desktop_fps, monitor_hz));
+        window.set_user_frame_interval(frame_interval_for_display(
+            self.ui.settings.desktop_fps,
+            monitor_hz,
+        ));
         let now = Instant::now();
         // Advance on native VSync frames and passive playback ticks.
         let dt = if self.frame_pending
@@ -2674,9 +2698,27 @@ impl NoctuneApp {
             ambient_animating = false;
         }
         let visible = window.is_visible();
-        self.frame_pending = (animating || ambient_animating) && visible;
+        self.frame_pending = animating && visible;
         if self.frame_pending {
+            self.ambient_frame_task = None;
             window.request_animation_frame();
+        } else if ambient_animating && visible {
+            if self.ambient_frame_task.is_none() {
+                let interval = ambient_frame_interval(
+                    self.is_liquid_glass(),
+                    self.ui.settings.desktop_fps,
+                    monitor_hz,
+                );
+                self.ambient_frame_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(interval).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.ambient_frame_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.ambient_frame_task = None;
         }
     }
 }
@@ -2696,11 +2738,50 @@ fn display_sync_respects_lower_manual_caps_and_monitor_changes() {
     assert_eq!(frame_interval_for_display(0, Some(1)), None);
 }
 
+fn ambient_frame_interval(liquid_glass: bool, fps: u16, hz: Option<u32>) -> Duration {
+    let base = if liquid_glass {
+        Duration::from_millis(33)
+    } else {
+        Duration::from_millis(16)
+    };
+    frame_interval_for_display(fps, hz).map_or(base, |cap| base.max(cap))
+}
+
 fn desktop_frame_interval(fps: u16) -> Option<Duration> {
     match fps {
         30 | 60 | 120 | 240 => Some(Duration::from_secs_f64(1.0 / f64::from(fps))),
         _ => None,
     }
+}
+
+#[test]
+fn ambient_frame_pacing_respects_theme_and_cap() {
+    assert_eq!(ambient_frame_interval(true, 0, None), Duration::from_millis(33));
+    assert_eq!(ambient_frame_interval(true, 240, None), Duration::from_millis(33));
+    assert_eq!(ambient_frame_interval(true, 120, None), Duration::from_millis(33));
+    assert_eq!(ambient_frame_interval(true, 60, None), Duration::from_millis(33));
+    assert_eq!(
+        ambient_frame_interval(true, 30, None),
+        Duration::from_secs_f64(1.0 / 30.0)
+    );
+    assert_eq!(ambient_frame_interval(true, 0, Some(60)), Duration::from_millis(33));
+    assert_eq!(ambient_frame_interval(true, 0, Some(144)), Duration::from_millis(33));
+    assert_eq!(ambient_frame_interval(false, 0, None), Duration::from_millis(16));
+    assert_eq!(ambient_frame_interval(false, 240, None), Duration::from_millis(16));
+    assert_eq!(ambient_frame_interval(false, 120, None), Duration::from_millis(16));
+    assert_eq!(
+        ambient_frame_interval(false, 60, None),
+        Duration::from_secs_f64(1.0 / 60.0)
+    );
+    assert_eq!(
+        ambient_frame_interval(false, 30, None),
+        Duration::from_secs_f64(1.0 / 30.0)
+    );
+    assert_eq!(
+        ambient_frame_interval(false, 0, Some(60)),
+        Duration::from_secs_f64(1.0 / 60.0)
+    );
+    assert_eq!(ambient_frame_interval(false, 0, Some(144)), Duration::from_millis(16));
 }
 
 #[test]
@@ -2723,7 +2804,7 @@ impl Render for NoctuneApp {
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
-        self.step_vsync_frame(window);
+        self.step_vsync_frame(window, cx);
         if (self.ui_scale - self.applied_rem_scale).abs() > 0.001 {
             window.set_rem_size(px(16.0 * self.ui_scale));
             self.applied_rem_scale = self.ui_scale;

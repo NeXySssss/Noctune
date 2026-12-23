@@ -147,8 +147,6 @@ fn main() -> anyhow::Result<()> {
 
         let open_task = cx.open_window(
             WindowOptions {
-                // Keep the selected cadence when the visible player loses focus.
-                inactive_frame_interval: None,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(960.), px(640.))),
                 app_id: Some("noctune".to_string()),

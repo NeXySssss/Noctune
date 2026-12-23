@@ -508,7 +508,7 @@ impl NoctuneApp {
                             })
                         ))
                         .child(div().text_xs().text_color(theme::text_secondary())
-                            .child("Для прокрутки и всех анимаций. Чем выше частота, тем больше нагрузка.")))
+                            .child("Лимит для прокрутки и активных анимаций. Фоновые эффекты и неактивное окно экономят GPU.")))
                                 .child(self.action_chip(
                                     "show_scrollbar",
                                     if self.ui.settings.show_scrollbar { "Боковая полоса прокрутки · Вкл" } else { "Боковая полоса прокрутки · Выкл" },

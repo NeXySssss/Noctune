@@ -12,7 +12,6 @@ impl NoctuneApp {
                 last_update: None,
                 lines: Vec::new(),
                 wake: None,
-                #[cfg(windows)]
                 previous_cpu: None,
             })
         });
@@ -27,130 +26,240 @@ pub(super) struct DebugHud {
     last_update: Option<Instant>,
     lines: Vec<String>,
     wake: Option<gpui::Task<()>>,
-    #[cfg(windows)]
     previous_cpu: Option<(Instant, u64)>,
+}
+
+impl DebugHud {
+    pub(super) fn on_hidden(&mut self) {
+        self.wake = None;
+        self.previous_cpu = None;
+    }
+
+    fn process_line(&mut self, now: Instant) -> Option<String> {
+        let (cpu_us, rss_bytes) = process_sample()?;
+        let cpu = match self.previous_cpu.replace((now, cpu_us)) {
+            Some((prev_at, prev_us)) => {
+                let cores = std::thread::available_parallelism().ok()?.get();
+                match compute_cpu_percent(
+                    prev_us,
+                    cpu_us,
+                    now.saturating_duration_since(prev_at),
+                    cores,
+                ) {
+                    Some(percent) => format!("{percent:.2}%"),
+                    None => "…".into(),
+                }
+            }
+            None => "…".into(),
+        };
+        Some(format!("CPU {cpu}   ·   RAM {} МБ", rss_bytes / 1_048_576))
+    }
 }
 
 fn frame_line(samples: impl Iterator<Item = Instant>, now: Instant) -> String {
     let times: Vec<_> = samples
         .filter(|t| now.saturating_duration_since(*t) < Duration::from_secs(1))
         .collect();
-    let mut gaps: Vec<_> = times.windows(2).map(|p| p[1] - p[0]).collect();
+    let mut gaps: Vec<_> = times
+        .windows(2)
+        .filter_map(|p| match p {
+            [a, b] => Some(b.saturating_duration_since(*a)),
+            _ => None,
+        })
+        .collect();
     if gaps.is_empty() {
         return format!("{} FPS   ·   мало кадров", times.len());
     }
     gaps.sort_unstable();
-    let p95 = gaps[(gaps.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.;
-    format!("{} FPS   ·   P95 {:.1} мс", times.len(), p95)
+    let idx = (gaps.len() * 95).div_ceil(100).saturating_sub(1);
+    let Some(p95) = gaps.get(idx).copied() else {
+        return format!("{} FPS   ·   …", times.len());
+    };
+    format!(
+        "{} FPS   ·   P95 {:.1} мс",
+        times.len(),
+        p95.as_secs_f64() * 1000.
+    )
+}
+
+fn compute_cpu_percent(prev_us: u64, cur_us: u64, elapsed: Duration, cores: usize) -> Option<f64> {
+    if elapsed.is_zero() || cores == 0 {
+        return None;
+    }
+    Some(cur_us.saturating_sub(prev_us) as f64 / 10_000.0 / elapsed.as_secs_f64() / cores as f64)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_status_rss_bytes(status: &str) -> Option<u64> {
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib = line
+        .strip_prefix("VmRSS:")?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    Some(kib.saturating_mul(1024))
+}
+
+#[cfg(unix)]
+fn timeval_to_micros(tv: libc::timeval) -> Option<u64> {
+    let secs = u64::try_from(tv.tv_sec).ok()?;
+    let usec = u64::try_from(tv.tv_usec).ok()?;
+    Some(secs.saturating_mul(1_000_000).saturating_add(usec))
 }
 
 #[cfg(windows)]
-impl DebugHud {
-    fn process_line(&mut self, now: Instant) -> Option<String> {
-        use windows_sys::Win32::{
-            Foundation::FILETIME,
-            System::{
-                ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-                Threading::{GetCurrentProcess, GetProcessTimes},
-            },
-        };
-        let mut memory = PROCESS_MEMORY_COUNTERS::default();
-        let size = std::mem::size_of_val(&memory) as u32;
-        memory.cb = size;
-        let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
-        // SAFETY: the pseudo-handle refers to this process and the output buffers
-        // are separate, correctly sized and live for both synchronous calls.
-        unsafe {
-            let process = GetCurrentProcess();
-            if GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user) == 0
-                || K32GetProcessMemoryInfo(process, &mut memory, size) == 0
-            {
-                return None;
-            }
+fn process_sample() -> Option<(u64, u64)> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let mut memory = PROCESS_MEMORY_COUNTERS::default();
+    let size = std::mem::size_of_val(&memory) as u32;
+    memory.cb = size;
+    let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the pseudo-handle refers to this process and the output buffers
+    // are separate, correctly sized and live for both synchronous calls.
+    unsafe {
+        let process = GetCurrentProcess();
+        if GetProcessTimes(process, &mut start, &mut end, &mut kernel, &mut user) == 0
+            || K32GetProcessMemoryInfo(process, &mut memory, size) == 0
+        {
+            return None;
         }
-        let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
-        let total = ticks(kernel) + ticks(user);
-        let cpu = match self.previous_cpu.replace((now, total)) {
-            Some((time, last)) if now > time => {
-                let cores = std::thread::available_parallelism().ok()?.get() as f64;
-                let percent = total.saturating_sub(last) as f64
-                    / 100_000.
-                    / now.duration_since(time).as_secs_f64()
-                    / cores;
-                format!("{percent:.2}%")
-            }
-            _ => "…".into(),
-        };
-        Some(format!(
-            "CPU {cpu}   ·   RAM {} МБ",
-            memory.WorkingSetSize / 1_048_576
-        ))
     }
+    let ticks = |v: FILETIME| (u64::from(v.dwHighDateTime) << 32) | u64::from(v.dwLowDateTime);
+    let cpu_us = ticks(kernel).saturating_add(ticks(user)) / 10;
+    Some((cpu_us, memory.WorkingSetSize as u64))
+}
+
+#[cfg(target_os = "linux")]
+fn process_sample() -> Option<(u64, u64)> {
+    // SAFETY: `usage` is a valid zeroed stack buffer for `getrusage(RUSAGE_SELF, ...)`.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return None;
+        }
+        usage
+    };
+    let cpu_us =
+        timeval_to_micros(usage.ru_utime)?.saturating_add(timeval_to_micros(usage.ru_stime)?);
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss_bytes = parse_proc_status_rss_bytes(&status)?;
+    Some((cpu_us, rss_bytes))
+}
+
+#[cfg(target_os = "macos")]
+fn process_sample() -> Option<(u64, u64)> {
+    // SAFETY: `usage` is a valid zeroed stack buffer for `getrusage(RUSAGE_SELF, ...)`.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return None;
+        }
+        usage
+    };
+    let cpu_us =
+        timeval_to_micros(usage.ru_utime)?.saturating_add(timeval_to_micros(usage.ru_stime)?);
+    // SAFETY: `info` is zero-initialized and sized by `MACH_TASK_BASIC_INFO_COUNT`;
+    // `mach_task_self()` returns the current task's send right. We copy `resident_size`
+    // by value without creating a reference because `mach_task_basic_info` is packed(4).
+    let rss_bytes = unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        let kr = libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            std::ptr::addr_of_mut!(info).cast::<libc::integer_t>(),
+            &mut count,
+        );
+        if kr == libc::KERN_SUCCESS {
+            info.resident_size
+        } else {
+            u64::try_from(usage.ru_maxrss).ok()?
+        }
+    };
+    Some((cpu_us, rss_bytes))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_sample() -> Option<(u64, u64)> {
+    None
 }
 
 impl Render for DebugHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let now = Instant::now();
-        if self
-            .last_update
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
-        {
-            self.last_update = Some(now);
-            self.lines.clear();
-            self.lines
-                .push(if self.started.elapsed() < Duration::from_secs(1) {
-                    "Сбор кадров…".into()
-                } else {
-                    frame_line(window.frame_samples(), now)
-                });
-            #[cfg(windows)]
-            if let Some(line) = self.process_line(now) {
-                self.lines.push(line);
-            }
-            if let Some(player) = self.player.upgrade() {
-                let app = player.read(cx);
-                let cap = match app.ui.settings.desktop_fps {
-                    0 => "Без лимита".into(),
-                    n => format!("Лимит {n}"),
-                };
-                let size = window.viewport_size();
-                #[cfg(windows)]
-                self.lines.push(if app.ui.settings.desktop_vsync {
-                    app.display_clock.hz.map_or_else(
-                        || "VSync · Авто".to_owned(),
-                        |hz| format!("VSync · {hz} Гц"),
-                    )
-                } else {
-                    "VSync · Выкл".to_owned()
-                });
-                self.lines.push(format!(
-                    "{cap}   ·   {:.0} × {:.0} dp",
-                    f32::from(size.width),
-                    f32::from(size.height)
-                ));
-                let state = if app.ui.is_buffering {
-                    "Загрузка"
-                } else if app.ui.is_playing {
-                    "Играет"
-                } else {
-                    "Пауза"
-                };
+        let visible = window.is_visible();
+        if !visible {
+            self.on_hidden();
+        } else {
+            let now = Instant::now();
+            if self
+                .last_update
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
+            {
+                self.last_update = Some(now);
+                self.lines.clear();
                 self.lines
-                    .push(format!("{:?}   ·   {state}", app.layout_mode()));
+                    .push(if self.started.elapsed() < Duration::from_secs(1) {
+                        "Сбор кадров…".into()
+                    } else {
+                        frame_line(window.frame_samples(), now)
+                    });
+                if let Some(line) = self.process_line(now) {
+                    self.lines.push(line);
+                }
+                if let Some(player) = self.player.upgrade() {
+                    let app = player.read(cx);
+                    let cap = match app.ui.settings.desktop_fps {
+                        0 => "Без лимита".into(),
+                        n => format!("Лимит {n}"),
+                    };
+                    let size = window.viewport_size();
+                    #[cfg(windows)]
+                    let vsync = if app.ui.settings.desktop_vsync {
+                        app.display_clock.hz.map_or_else(
+                            || "VSync · Авто".to_owned(),
+                            |hz| format!("VSync · {hz} Гц"),
+                        )
+                    } else {
+                        "VSync · Выкл".to_owned()
+                    };
+                    #[cfg(not(windows))]
+                    let vsync = "VSync · Системный".to_owned();
+                    self.lines.push(vsync);
+                    self.lines.push(format!(
+                        "{cap}   ·   {:.0} × {:.0} dp",
+                        f32::from(size.width),
+                        f32::from(size.height)
+                    ));
+                    let state = if app.ui.is_buffering {
+                        "Загрузка"
+                    } else if app.ui.is_playing {
+                        "Играет"
+                    } else {
+                        "Пауза"
+                    };
+                    self.lines
+                        .push(format!("{:?}   ·   {state}", app.layout_mode()));
+                }
             }
-        }
-        // Wake only the HUD on idle screens. The next render arms another tick,
-        // so hiding the window also stops this timer loop.
-        if self.wake.is_none() {
-            self.wake = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(510))
-                    .await;
-                let _ = this.update(cx, |hud, cx| {
-                    hud.wake = None;
-                    cx.notify();
-                });
-            }));
+            // Wake only the HUD on visible idle screens; hiding the window cancels the loop.
+            if self.wake.is_none() {
+                self.wake = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(510))
+                        .await;
+                    let _ = this.update(cx, |hud, cx| {
+                        hud.wake = None;
+                        cx.notify();
+                    });
+                }));
+            }
         }
         div()
             .absolute()
@@ -203,4 +312,51 @@ fn frame_window_excludes_old_submissions() {
     let samples = (0..=100).rev().map(|n| now - Duration::from_millis(n * 10));
     assert_eq!(frame_line(samples, now), "100 FPS   ·   P95 10.0 мс");
     assert!(frame_line(std::iter::empty(), now).starts_with("0 FPS"));
+}
+
+#[test]
+fn frame_line_handles_single_and_non_monotonic_samples() {
+    let now = Instant::now();
+    assert_eq!(
+        frame_line(std::iter::once(now), now),
+        "1 FPS   ·   мало кадров"
+    );
+    let reversed = [
+        now - Duration::from_millis(10),
+        now - Duration::from_millis(20),
+    ];
+    assert_eq!(
+        frame_line(reversed.into_iter(), now),
+        "2 FPS   ·   P95 0.0 мс"
+    );
+}
+
+#[test]
+fn compute_cpu_percent_handles_normal_and_edge_cases() {
+    let pct = compute_cpu_percent(0, 1_000_000, Duration::from_secs(1), 8);
+    assert_eq!(pct, Some(12.5));
+    assert_eq!(compute_cpu_percent(100, 200, Duration::ZERO, 8), None);
+    assert_eq!(
+        compute_cpu_percent(100, 200, Duration::from_secs(1), 0),
+        None
+    );
+    assert_eq!(
+        compute_cpu_percent(500, 100, Duration::from_secs(1), 4),
+        Some(0.0)
+    );
+}
+
+#[test]
+fn parse_proc_status_rss_bytes_parses_kib() {
+    let sample = "Name:\tnoctune\nVmPeak:\t200000 kB\nVmRSS:\t  123456 kB\nThreads:\t8\n";
+    assert_eq!(parse_proc_status_rss_bytes(sample), Some(123_456 * 1024));
+    assert_eq!(parse_proc_status_rss_bytes("Name:\tnoctune\n"), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_process_sample_returns_nonzero_rss() {
+    let sample = process_sample();
+    assert!(sample.is_some());
+    assert!(sample.is_some_and(|(_, rss)| rss > 0));
 }

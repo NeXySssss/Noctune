@@ -186,7 +186,8 @@ pub fn eq_bars(playing: bool, color: Hsla, height_px: f32) -> gpui::Div {
                     .from(pose(from))
                     .to(pose(to))
                     .alternate()
-                    .with_easing(Easing::EaseInOut),
+                    .with_easing(Easing::EaseInOut)
+                    .with_max_fps(60.0),
             )
         } else {
             sprite.with_transformation(pose(rest))
