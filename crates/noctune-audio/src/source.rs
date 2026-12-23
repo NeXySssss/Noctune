@@ -238,9 +238,33 @@ static STREAM_HTTP: LazyLock<(tokio::runtime::Runtime, Client)> = LazyLock::new(
     (rt, client)
 });
 
+/// Cooperative cancellation token for opening network media streams so rapid user track
+/// switches abort an in-flight initial Range open / YT 403 warmup within ~25 ms instead of
+/// wedging the audio decoder thread for several seconds.
+#[derive(Clone, Debug)]
+pub struct OpenCancelToken {
+    latest_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+}
+
+impl OpenCancelToken {
+    pub fn new(latest_gen: Arc<AtomicU64>, expected_gen: u64) -> Self {
+        Self {
+            latest_gen,
+            expected_gen,
+        }
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.latest_gen.load(Ordering::Acquire) != self.expected_gen
+    }
+}
+
 enum ChunkFetchError {
     FatalStatus(u16),
     Transient(String),
+    Cancelled,
 }
 
 #[inline]
@@ -265,14 +289,29 @@ fn http_get_range_bytes(
     headers: &[(String, String)],
     known_total_len: Option<u64>,
 ) -> std::result::Result<(Vec<u8>, Option<u64>, bool), ChunkFetchError> {
+    http_get_range_bytes_cancellable(client, url, range, headers, known_total_len, None)
+}
+
+fn http_get_range_bytes_cancellable(
+    client: &Client,
+    url: &str,
+    range: &str,
+    headers: &[(String, String)],
+    known_total_len: Option<u64>,
+    cancel: Option<&OpenCancelToken>,
+) -> std::result::Result<(Vec<u8>, Option<u64>, bool), ChunkFetchError> {
+    if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+        return Err(ChunkFetchError::Cancelled);
+    }
     let client = client.clone();
     let url = url.to_string();
     let range = range.to_string();
     let headers = headers.to_vec();
+    let cancel_async = cancel.cloned();
     let started = Instant::now();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     STREAM_HTTP.0.spawn(async move {
-        let res = async {
+        let fetch_fut = async {
             let mut req = client.get(&url).header("Range", range);
             for (name, value) in &headers {
                 if !name.eq_ignore_ascii_case("range") && !name.eq_ignore_ascii_case("host") {
@@ -306,8 +345,23 @@ fn http_get_range_bytes(
                 .map_err(|e| ChunkFetchError::Transient(format!("HTTP Range body read failed: {e}")))?
                 .to_vec();
             Ok((data, total, is_partial))
-        }
-        .await;
+        };
+        let res = if let Some(tok) = cancel_async {
+            let cancel_fut = async move {
+                loop {
+                    if tok.is_cancelled() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                r = fetch_fut => r,
+                () = cancel_fut => Err(ChunkFetchError::Cancelled),
+            }
+        } else {
+            fetch_fut.await
+        };
         let _ = tx.send(res);
     });
     let res = rx
@@ -316,7 +370,7 @@ fn http_get_range_bytes(
     match &res {
         Ok((data, _, _)) => record_network_sample(data.len(), started.elapsed()),
         Err(ChunkFetchError::Transient(_)) => record_network_issue(),
-        Err(ChunkFetchError::FatalStatus(_)) => {}
+        Err(ChunkFetchError::FatalStatus(_) | ChunkFetchError::Cancelled) => {}
     }
     res
 }
@@ -618,6 +672,12 @@ impl SharedStream {
                         HttpFatalStatusError { status: code },
                     ));
                 }
+                Err(ChunkFetchError::Cancelled) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Stream open cancelled",
+                    ));
+                }
                 Err(ChunkFetchError::Transient(msg)) => {
                     last_err = Some(io::Error::other(msg));
                 }
@@ -779,6 +839,25 @@ impl StreamingHttpSource {
             None,
             stalled,
             false,
+            None,
+        )
+    }
+
+    pub fn open_with_stall_and_cancel(
+        url: String,
+        key_hex: Option<String>,
+        stalled: Option<Arc<AtomicBool>>,
+        cancel: Option<&OpenCancelToken>,
+    ) -> Result<Self> {
+        Self::open_with_client(
+            STREAM_HTTP.1.clone(),
+            url,
+            key_hex,
+            Vec::new(),
+            None,
+            stalled,
+            false,
+            cancel,
         )
     }
 
@@ -790,13 +869,35 @@ impl StreamingHttpSource {
         proxy_url: Option<String>,
         stalled: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
-        let client = yt_http_client(proxy_url.as_deref())?;
-        // YouTube `googlevideo.com` URLs from authenticated `TVHTML5` sessions frequently return
-        // 2-3 transient HTTP 403 responses in the first ~1s during GVS session warmup before
-        // serving HTTP 206 cleanly for the entire track.
-        Self::open_with_client(client, url, key_hex, headers, known_total_len, stalled, true)
+        Self::open_http_with_cancel(url, key_hex, headers, known_total_len, proxy_url, stalled, None)
     }
 
+    pub fn open_http_with_cancel(
+        url: String,
+        key_hex: Option<String>,
+        headers: Vec<(String, String)>,
+        known_total_len: Option<u64>,
+        proxy_url: Option<String>,
+        stalled: Option<Arc<AtomicBool>>,
+        cancel: Option<&OpenCancelToken>,
+    ) -> Result<Self> {
+        let client = yt_http_client(proxy_url.as_deref())?;
+        // YouTube `googlevideo.com` URLs from authenticated `TVHTML5` sessions frequently return
+        // transient HTTP 403 responses in the first ~2.0-2.5s during GVS session warmup before
+        // serving HTTP 206 cleanly for the entire track.
+        Self::open_with_client(
+            client,
+            url,
+            key_hex,
+            headers,
+            known_total_len,
+            stalled,
+            true,
+            cancel,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn open_with_client(
         client: Client,
         url: String,
@@ -805,27 +906,51 @@ impl StreamingHttpSource {
         known_total_len: Option<u64>,
         stalled: Option<Arc<AtomicBool>>,
         retry_initial_403: bool,
+        cancel: Option<&OpenCancelToken>,
     ) -> Result<Self> {
         let key = match key_hex {
             Some(ref h) if !h.trim().is_empty() => Some(decode_hex_key(h)?),
             _ => None,
         };
 
+        let sleep_until_or_cancel = |total_ms: u64| -> bool {
+            let mut rem = total_ms;
+            while rem > 0 {
+                if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+                    return true;
+                }
+                let step = rem.min(25);
+                std::thread::sleep(Duration::from_millis(step));
+                rem -= step;
+            }
+            cancel.is_some_and(OpenCancelToken::is_cancelled)
+        };
+
         // Fetch first chunk (0..CHUNK_SIZE-1) with retry on transient cellular errors
-        // (and short warmup retry on initial HTTP 403 for YouTube `googlevideo.com` URLs).
+        // (and short cancellable warmup retry on initial HTTP 403 for YouTube `googlevideo.com` URLs).
         let end = CHUNK_SIZE - 1;
         let range = format!("bytes=0-{end}");
         const OPEN_BACKOFF_MS: [u64; 3] = [300, 800, 1500];
-        const YT_403_WARMUP_MS: [u64; 5] = [250, 350, 450, 600, 800];
+        const YT_403_WARMUP_MS: [u64; 6] = [250, 350, 450, 550, 650, 800];
         let mut initial = None;
         let mut last_err = None;
         let mut transient_idx = 0usize;
         let mut yt_403_idx = 0usize;
         loop {
-            match http_get_range_bytes(&client, &url, &range, &headers, known_total_len) {
+            match http_get_range_bytes_cancellable(
+                &client,
+                &url,
+                &range,
+                &headers,
+                known_total_len,
+                cancel,
+            ) {
                 Ok(triple) => {
                     initial = Some(triple);
                     break;
+                }
+                Err(ChunkFetchError::Cancelled) => {
+                    anyhow::bail!("Stream open cancelled by newer track switch");
                 }
                 Err(ChunkFetchError::FatalStatus(403))
                     if retry_initial_403 && yt_403_idx < YT_403_WARMUP_MS.len() =>
@@ -836,7 +961,9 @@ impl StreamingHttpSource {
                         "YT initial chunk HTTP 403 warmup retry {yt_403_idx}/{} in {ms}ms",
                         YT_403_WARMUP_MS.len()
                     );
-                    std::thread::sleep(Duration::from_millis(ms));
+                    if sleep_until_or_cancel(ms) {
+                        anyhow::bail!("Stream open cancelled during YT 403 warmup");
+                    }
                 }
                 Err(ChunkFetchError::FatalStatus(code)) => {
                     return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
@@ -847,7 +974,9 @@ impl StreamingHttpSource {
                     if transient_idx < OPEN_BACKOFF_MS.len() {
                         let ms = OPEN_BACKOFF_MS[transient_idx];
                         transient_idx += 1;
-                        std::thread::sleep(Duration::from_millis(ms));
+                        if sleep_until_or_cancel(ms) {
+                            anyhow::bail!("Stream open cancelled during retry backoff");
+                        }
                     } else {
                         break;
                     }
@@ -1210,6 +1339,17 @@ pub fn open_media_source_with_stall(
     input: &TrackMediaInput,
     stalled: Option<Arc<AtomicBool>>,
 ) -> Result<Box<dyn MediaSource>> {
+    open_media_source_with_cancel(input, stalled, None)
+}
+
+pub fn open_media_source_with_cancel(
+    input: &TrackMediaInput,
+    stalled: Option<Arc<AtomicBool>>,
+    cancel: Option<&OpenCancelToken>,
+) -> Result<Box<dyn MediaSource>> {
+    if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+        anyhow::bail!("Stream open cancelled by newer track switch");
+    }
     match input {
         TrackMediaInput::LocalFile { path, .. } => {
             let f = File::open(path)
@@ -1217,7 +1357,12 @@ pub fn open_media_source_with_stall(
             Ok(Box::new(f))
         }
         TrackMediaInput::EncrawUrl { url, key_hex, .. } => {
-            let src = StreamingHttpSource::open_with_stall(url.clone(), key_hex.clone(), stalled)?;
+            let src = StreamingHttpSource::open_with_stall_and_cancel(
+                url.clone(),
+                key_hex.clone(),
+                stalled,
+                cancel,
+            )?;
             Ok(Box::new(src))
         }
         TrackMediaInput::HlsStream { master_url, .. } => {
@@ -1231,13 +1376,14 @@ pub fn open_media_source_with_stall(
             content_length,
             ..
         } => {
-            let src = StreamingHttpSource::open_http(
+            let src = StreamingHttpSource::open_http_with_cancel(
                 url.clone(),
                 None,
                 headers.clone(),
                 *content_length,
                 proxy_url.clone(),
                 stalled,
+                cancel,
             )?;
             Ok(Box::new(src))
         }
@@ -1705,6 +1851,65 @@ mod tests {
         assert_eq!(out, payload);
         assert_eq!(hits.load(Ordering::Acquire), 4);
         drop(src);
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn open_cancel_token_aborts_yt_403_warmup_promptly() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = [0u8; 512];
+                        let _ = stream.read(&mut req_buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let latest_gen = Arc::new(AtomicU64::new(7));
+        let cancel = OpenCancelToken::new(latest_gen.clone(), 7);
+        let gen_bump = latest_gen.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            gen_bump.store(8, Ordering::Release);
+        });
+
+        let input = TrackMediaInput::YtStreamUrl {
+            url: format!("http://{addr}/videoplayback"),
+            codec_hint: Some("m4a".into()),
+            proxy_url: None,
+            headers: Vec::new(),
+            content_length: None,
+        };
+        let t0 = Instant::now();
+        let res = open_media_source_with_cancel(&input, None, Some(&cancel));
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "cancelled open must fail cleanly");
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "cancelled 403 warmup must abort promptly, took {elapsed:?}"
+        );
 
         stop.store(true, Ordering::Release);
         let _ = server.join();

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bytes::Bytes;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -62,6 +62,9 @@ struct ActiveLanGateway {
     server: YtLanGatewayServer,
 }
 
+type InflightResolveRx =
+    tokio::sync::watch::Receiver<Option<std::result::Result<YtResolvedStream, String>>>;
+
 pub struct YtService {
     router: Arc<YtGatewayRouter>,
     client: Arc<YtMusicClient>,
@@ -69,6 +72,9 @@ pub struct YtService {
     chained_resolver: Arc<ChainedYtStreamResolver>,
     custom_resolver: Option<Arc<dyn YtStreamResolver>>,
     stream_cache: RwLock<HashMap<String, CachedYtStream>>,
+    /// Single-flight deduplication map: concurrent preload/prefetch + foreground play requests
+    /// for the same `video_id` share one single `yt-dlp` / InnerTube resolution.
+    inflight_resolves: Arc<SyncMutex<HashMap<String, InflightResolveRx>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     lan_gateway: AsyncMutex<Option<ActiveLanGateway>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -171,6 +177,7 @@ impl YtService {
             chained_resolver,
             custom_resolver,
             stream_cache: RwLock::new(HashMap::new()),
+            inflight_resolves: Arc::new(SyncMutex::new(HashMap::new())),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             lan_gateway: AsyncMutex::new(None),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -439,6 +446,14 @@ impl YtService {
     }
 
     pub async fn resolve_streams(&self, video_id: &str) -> Result<YtResolvedStream> {
+        self.resolve_streams_priority(video_id, true).await
+    }
+
+    pub async fn resolve_streams_priority(
+        &self,
+        video_id: &str,
+        foreground: bool,
+    ) -> Result<YtResolvedStream> {
         let clean_id = clean_video_id(video_id);
         let now = Utc::now().timestamp();
         {
@@ -451,38 +466,107 @@ impl YtService {
             }
         }
 
-        let resolved = if let Some(ref custom) = self.custom_resolver {
-            custom.resolve_streams(clean_id).await?
-        } else {
-            self.chained_resolver.resolve_streams(clean_id).await?
-        };
+        // Single-flight deduplication: if preload/prefetch is already resolving `clean_id`,
+        // await its result instead of spawning a second `yt-dlp` call!
+        enum FlightRole {
+            Leader(tokio::sync::watch::Sender<Option<std::result::Result<YtResolvedStream, String>>>),
+            Follower(InflightResolveRx),
+        }
+        loop {
+            let role = {
+                let mut map = self.inflight_resolves.lock();
+                if let Some(existing_rx) = map.get(clean_id) {
+                    FlightRole::Follower(existing_rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    map.insert(clean_id.to_string(), rx);
+                    FlightRole::Leader(tx)
+                }
+            };
+            match role {
+                FlightRole::Follower(mut rx) => {
+                    loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res.map_err(|msg| anyhow::anyhow!("{msg}"));
+                        }
+                        if rx.changed().await.is_err() {
+                            // Leader was cancelled/dropped before producing a result: retry loop!
+                            break;
+                        }
+                    }
+                    let cache = self.stream_cache.read();
+                    if let Some(entry) = cache.get(clean_id)
+                        && entry.cached_at.elapsed() < STREAM_CACHE_MAX_AGE
+                        && is_stream_unexpired(&entry.resolved, Utc::now().timestamp())
+                    {
+                        return Ok(entry.resolved.clone());
+                    }
+                    continue;
+                }
+                FlightRole::Leader(tx) => {
+                    struct InflightGuard {
+                        map: Arc<SyncMutex<HashMap<String, InflightResolveRx>>>,
+                        key: String,
+                    }
+                    impl Drop for InflightGuard {
+                        fn drop(&mut self) {
+                            self.map.lock().remove(&self.key);
+                        }
+                    }
+                    let _guard = InflightGuard {
+                        map: self.inflight_resolves.clone(),
+                        key: clean_id.to_string(),
+                    };
 
-        {
-            let mut cache = self.stream_cache.write();
-            if cache.len() >= STREAM_CACHE_MAX_ENTRIES && !cache.contains_key(clean_id) {
-                cache.retain(|_, v| {
-                    v.cached_at.elapsed() < STREAM_CACHE_MAX_AGE
-                        && is_stream_unexpired(&v.resolved, now)
-                });
-                if cache.len() >= STREAM_CACHE_MAX_ENTRIES
-                    && let Some(oldest_key) = cache
-                        .iter()
-                        .min_by_key(|(_, v)| v.cached_at)
-                        .map(|(k, _)| k.clone())
-                {
-                    cache.remove(&oldest_key);
+                    let resolved_res = if let Some(ref custom) = self.custom_resolver {
+                        custom.resolve_streams(clean_id).await
+                    } else {
+                        self.chained_resolver
+                            .resolve_streams_with_priority(clean_id, foreground)
+                            .await
+                    };
+
+                    match resolved_res {
+                        Ok(resolved) => {
+                            let now_after = Utc::now().timestamp();
+                            {
+                                let mut cache = self.stream_cache.write();
+                                if cache.len() >= STREAM_CACHE_MAX_ENTRIES
+                                    && !cache.contains_key(clean_id)
+                                {
+                                    cache.retain(|_, v| {
+                                        v.cached_at.elapsed() < STREAM_CACHE_MAX_AGE
+                                            && is_stream_unexpired(&v.resolved, now_after)
+                                    });
+                                    if cache.len() >= STREAM_CACHE_MAX_ENTRIES
+                                        && let Some(oldest_key) = cache
+                                            .iter()
+                                            .min_by_key(|(_, v)| v.cached_at)
+                                            .map(|(k, _)| k.clone())
+                                    {
+                                        cache.remove(&oldest_key);
+                                    }
+                                }
+                                cache.insert(
+                                    clean_id.to_string(),
+                                    CachedYtStream {
+                                        resolved: resolved.clone(),
+                                        cached_at: Instant::now(),
+                                    },
+                                );
+                            }
+                            let _ = tx.send(Some(Ok(resolved.clone())));
+                            return Ok(resolved);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = tx.send(Some(Err(msg)));
+                            return Err(err.into());
+                        }
+                    }
                 }
             }
-            cache.insert(
-                clean_id.to_string(),
-                CachedYtStream {
-                    resolved: resolved.clone(),
-                    cached_at: Instant::now(),
-                },
-            );
         }
-
-        Ok(resolved)
     }
 
     /// Resolve a Symphonia-playable M4A/AAC (`141 > 140 > 139`) or Opus fallback stream
@@ -491,8 +575,17 @@ impl YtService {
         &self,
         video_id: &str,
     ) -> Result<ResolvedYtPlayback> {
+        self.resolve_playable_m4a_or_opus_priority(video_id, true)
+            .await
+    }
+
+    pub async fn resolve_playable_m4a_or_opus_priority(
+        &self,
+        video_id: &str,
+        foreground: bool,
+    ) -> Result<ResolvedYtPlayback> {
         let clean_id = clean_video_id(video_id);
-        let mut resolved = self.resolve_streams(clean_id).await?;
+        let mut resolved = self.resolve_streams_priority(clean_id, foreground).await?;
         let now = Utc::now().timestamp();
 
         let selected = pick_playable_format(&resolved);
@@ -500,7 +593,7 @@ impl YtService {
             Some(f) if f.expires_at_unix > now + STREAM_EXPIRY_LEEWAY_SECS => f,
             _ => {
                 self.invalidate_stream(clean_id);
-                resolved = self.resolve_streams(clean_id).await?;
+                resolved = self.resolve_streams_priority(clean_id, foreground).await?;
                 pick_playable_format(&resolved).ok_or_else(|| {
                     anyhow::anyhow!("no playable YT audio format for {clean_id}")
                 })?
@@ -1627,6 +1720,15 @@ mod tests {
         let mut yt_cfg = noctune_cache::AppSettings::load().yt_music;
         yt_cfg.enabled = true;
         let svc = YtService::new(&yt_cfg, None);
+        if svc.client().get_account_info().await.is_err() {
+            for cand in noctune_ytmusic::extract_browser_candidates(None, None).await {
+                let auth = noctune_ytmusic::YtCookieAuth::from_cookie_str(&cand.cookie_header);
+                if svc.client().get_account_info_with_auth(&auth).await.is_ok() {
+                    svc.update_cookie_header_in_place(&cand.cookie_header, "");
+                    break;
+                }
+            }
+        }
 
         // 1. Real YT Radio page (exact Wave seed path)
         let (tracks, cont) = svc
@@ -1698,5 +1800,79 @@ mod tests {
             );
             assert!(resolved1.format.is_aac_m4a());
         }
+    }
+
+    #[tokio::test]
+    async fn single_flight_dedup_invokes_resolver_once_for_concurrent_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlowCountingResolver {
+            calls: Arc<AtomicUsize>,
+        }
+        impl YtStreamResolver for SlowCountingResolver {
+            fn resolve_streams<'a>(
+                &'a self,
+                video_id: &'a str,
+            ) -> noctune_ytmusic::YtResolverFuture<'a> {
+                let calls = self.calls.clone();
+                let vid = video_id.to_string();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let fmt = YtAudioFormat {
+                        itag: 140,
+                        url: format!("https://example.invalid/audio/{vid}"),
+                        mime_type: "audio/mp4".into(),
+                        codec: "aac".into(),
+                        container: "m4a".into(),
+                        bitrate_bps: 128_000,
+                        sample_rate_hz: Some(44_100),
+                        content_length: Some(1_000_000),
+                        expires_at_unix: Utc::now().timestamp() + 3600,
+                        loudness_db: Some(-14.0),
+                        client_used: noctune_ytmusic::InnerTubeClientKind::Tv,
+                        user_agent: "TestUA".into(),
+                    };
+                    Ok(YtResolvedStream {
+                        video_id: vid,
+                        formats: vec![fmt.clone()],
+                        preferred_opus: None,
+                        preferred_m4a: Some(fmt),
+                        loudness_db: Some(-14.0),
+                        duration_secs: Some(180),
+                    })
+                })
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Arc::new(
+            YtGatewayRouter::new(YtTransportConfig::default()).expect("router"),
+        );
+        let svc = Arc::new(YtService::with_endpoints_and_resolver(
+            router,
+            YtEndpointConfig::default(),
+            false,
+            Some(Arc::new(SlowCountingResolver {
+                calls: calls.clone(),
+            })),
+        ));
+
+        let mut handles = Vec::new();
+        for i in 0..5 {
+            let s = svc.clone();
+            handles.push(tokio::spawn(async move {
+                s.resolve_streams_priority("dQw4w9WgXcQ", i == 0).await
+            }));
+        }
+        for h in handles {
+            let resolved = h.await.expect("join").expect("resolve");
+            assert_eq!(resolved.video_id, "dQw4w9WgXcQ");
+        }
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "5 concurrent requests for the same video_id must collapse into 1 resolver call"
+        );
     }
 }

@@ -911,11 +911,22 @@ impl PlayerCore {
 
             if let Some((cand, info)) = exact_match.or(fallback_valid) {
                 let label = cand.browser.label();
-                self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                let same_account = !expected_handle.is_empty()
+                    && info
+                        .handle
+                        .as_deref()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&expected_handle));
+                if same_account {
+                    // Rotating SIDTS/SIDCC refresh for the same account: update in-place without
+                    // wiping pre-warmed stream URLs or resetting the native InnerTube cooldown!
+                    self.apply_rotated_yt_cookie(cand.cookie_header);
+                } else {
+                    self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                    self.emit(CoreNotification::Toast(format!(
+                        "Сессия YouTube Music обновлена автоматически ({label})"
+                    )));
+                }
                 *last_attempt = Some(std::time::Instant::now());
-                self.emit(CoreNotification::Toast(format!(
-                    "Сессия YouTube Music обновлена автоматически ({label})"
-                )));
                 return true;
             }
         }

@@ -7,7 +7,9 @@ use crate::neural_dj::find_sample_accurate_splice_lag;
 use crate::sink::{
     try_start_audio_sink_with_options, AudioSinkHandle, OutputShared,
 };
-use crate::source::{extract_http_fatal_status, open_media_source_with_stall, TrackMediaInput};
+use crate::source::{
+    extract_http_fatal_status, open_media_source_with_cancel, OpenCancelToken, TrackMediaInput,
+};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
@@ -978,11 +980,15 @@ struct ActiveDecoder {
 
 impl ActiveDecoder {
     fn open(req: PlayTrackRequest) -> Result<Self> {
-        Self::open_with_stall(req, None)
+        Self::open_with_stall_and_cancel(req, None, None)
     }
 
-    fn open_with_stall(req: PlayTrackRequest, stalled: Option<Arc<AtomicBool>>) -> Result<Self> {
-        let media_src = open_media_source_with_stall(&req.media, stalled)?;
+    fn open_with_stall_and_cancel(
+        req: PlayTrackRequest,
+        stalled: Option<Arc<AtomicBool>>,
+        cancel: Option<&OpenCancelToken>,
+    ) -> Result<Self> {
+        let media_src = open_media_source_with_cancel(&req.media, stalled, cancel)?;
         let byte_len = media_src.byte_len();
         let mss = MediaSourceStream::new(media_src, Default::default());
         let mut hint = Hint::new();
@@ -1682,21 +1688,72 @@ fn decoder_loop(
                     manual_mix_now = false;
                     speed_pitch.reset();
                     // If this exact track was already preloaded for gapless, grab it instantly!
-                    preload_gen = preload_gen.wrapping_add(1);
-                    preload_inflight_id = None;
+                    // If `noctune-preload` is currently halfway through opening this exact track,
+                    // adopt it cleanly instead of discarding GVS warmup + probing already done!
                     let opened = if let Some(mut d) = preloaded.take_if(|p| {
                         p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
                     }) {
+                        preload_gen = preload_gen.wrapping_add(1);
+                        preload_inflight_id = None;
                         if d.req.dj_analysis.is_none() {
                             d.req.dj_analysis = req.dj_analysis.clone();
                         }
                         Ok(d)
+                    } else if preload_inflight_id.as_deref() == Some(req.track_id.as_str()) {
+                        let mut adopted = None;
+                        loop {
+                            if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                                break;
+                            }
+                            match preload_rx.recv_timeout(Duration::from_millis(25)) {
+                                Ok((req_gen, dec_opt)) => {
+                                    if req_gen == preload_gen {
+                                        preload_inflight_id = None;
+                                        if let Some(mut d) = dec_opt
+                                            && d.req.track_id == req.track_id
+                                            && d.req.media.same_source(&req.media)
+                                        {
+                                            if d.req.dj_analysis.is_none() {
+                                                d.req.dj_analysis = req.dj_analysis.clone();
+                                            }
+                                            adopted = Some(d);
+                                        }
+                                        break;
+                                    }
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    preload_inflight_id = None;
+                                    break;
+                                }
+                            }
+                        }
+                        preload_gen = preload_gen.wrapping_add(1);
+                        if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                            continue;
+                        }
+                        if let Some(d) = adopted {
+                            Ok(d)
+                        } else {
+                            preloaded = None;
+                            active_stream_stalled.store(false, Ordering::Release);
+                            let cancel = OpenCancelToken::new(latest_load_gen.clone(), load_gen);
+                            ActiveDecoder::open_with_stall_and_cancel(
+                                req.clone(),
+                                Some(active_stream_stalled.clone()),
+                                Some(&cancel),
+                            )
+                        }
                     } else {
+                        preload_gen = preload_gen.wrapping_add(1);
+                        preload_inflight_id = None;
                         preloaded = None;
                         active_stream_stalled.store(false, Ordering::Release);
-                        ActiveDecoder::open_with_stall(
+                        let cancel = OpenCancelToken::new(latest_load_gen.clone(), load_gen);
+                        ActiveDecoder::open_with_stall_and_cancel(
                             req.clone(),
                             Some(active_stream_stalled.clone()),
+                            Some(&cancel),
                         )
                     };
 

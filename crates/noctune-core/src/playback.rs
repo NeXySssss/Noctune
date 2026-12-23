@@ -1719,7 +1719,33 @@ impl PlayerCore {
                 *rec = (None, 0);
             }
         }
-        self.clear_preload_sync();
+        // Preserve AudioEngine's already-opened (or in-flight) `preloaded` decoder whenever the
+        // user manually skips onto the preloaded next track — turning Next into an instant ~10ms
+        // handoff instead of throwing away GVS warmup + Symphonia probing and re-resolving!
+        let matching_preload =
+            if self.preloaded_track_id.read().as_deref() == Some(track.id.as_str()) {
+                let req_opt = self.next_track_req.write().take();
+                let badges_opt = self.preloaded_track_badges.write().take();
+                if let (Some(mut req), Some((bid, badge, unc_badge, _origin))) =
+                    (req_opt, badges_opt)
+                    && bid == track.id
+                {
+                    *self.preloaded_track_id.write() = None;
+                    *self.preloaded_track_meta.write() = None;
+                    req.start_playing = effective_start_playing;
+                    Some((req, badge, unc_badge))
+                } else {
+                    // `maybe_preload_next` is still resolving this exact track in-flight: clear
+                    // core preload markers WITHOUT sending ClearPreload so AudioEngine stays intact
+                    // while single-flight dedup joins the active resolution cleanly.
+                    *self.preloaded_track_id.write() = None;
+                    *self.preloaded_track_meta.write() = None;
+                    None
+                }
+            } else {
+                self.clear_preload_sync();
+                None
+            };
         // Immediately invalidate the outgoing track's live audio clock BEFORE async URL resolution
         // so seekbars & lyrics never render the previous track's position against the new duration.
         let audio_load_gen = self.audio.prepare_track_switch();
@@ -1771,7 +1797,13 @@ impl PlayerCore {
         let _ = self.cache.record_history(&track);
         self.state.write().history_tracks = self.cache.load_history(100);
 
-        match self.resolve_track_request(&track, effective_start_playing).await {
+        let resolved_res = if let Some(pre) = matching_preload {
+            Ok(pre)
+        } else {
+            self.resolve_track_request(&track, effective_start_playing).await
+        };
+
+        match resolved_res {
             Ok((mut req, badge, uncensor_badge)) => {
                 // Drop stale async load if a newer skip, stop, or logout superseded us.
                 if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
@@ -1852,12 +1884,18 @@ impl PlayerCore {
                 self.publish_connect_queue_window();
                 self.send_rotor_feedback("trackStarted", &track.id, None);
                 self.maybe_refill_rotor_bg();
-                let me_bg = self.clone();
+                let me_mpris = self.clone();
                 self.rt_handle.spawn(async move {
-                    me_bg.push_mpris_now().await;
-                    if me_bg.load_generation.load(std::sync::atomic::Ordering::Acquire) == my_load_gen
+                    me_mpris.push_mpris_now().await;
+                });
+                let me_preload = self.clone();
+                self.rt_handle.spawn(async move {
+                    if me_preload
+                        .load_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == my_load_gen
                     {
-                        me_bg.maybe_preload_next().await;
+                        me_preload.maybe_preload_next().await;
                     }
                 });
                 self.spawn_lookahead_prefetch(is_network_media);
@@ -2006,10 +2044,14 @@ impl PlayerCore {
             + 1;
         let (targets, cur_track_id, configured_q, adaptive_q) = {
             let st = self.state.read();
-            let mut list: Vec<Track> = Vec::with_capacity(3);
+            let mut list: Vec<Track> = Vec::with_capacity(4);
             if !st.queue.is_empty() {
                 let start = st.queue_index.min(st.queue.len() - 1);
-                for tr in &st.queue[start..] {
+                // Prioritize UPCOMING tracks (+1, +2, +3) FIRST so skipping feels instant (URLs
+                // pre-warm past Google's ~2.5s GVS activation window and disk-cache before Next!),
+                // then cache the currently playing track last (it already has RAM readahead).
+                let cur_opt = st.queue.get(start).cloned();
+                for tr in st.queue.iter().skip(start + 1) {
                     if tr.id.starts_with("generative:")
                         || Self::is_track_blocked_in_state(&st, tr)
                         || st.settings.modules.local_audio_overrides.contains_key(&tr.id)
@@ -2022,6 +2064,18 @@ impl PlayerCore {
                             break;
                         }
                     }
+                }
+                if let Some(cur_tr) = cur_opt
+                    && !cur_tr.id.starts_with("generative:")
+                    && !Self::is_track_blocked_in_state(&st, &cur_tr)
+                    && !st
+                        .settings
+                        .modules
+                        .local_audio_overrides
+                        .contains_key(&cur_tr.id)
+                    && !list.iter().any(|x| x.id == cur_tr.id)
+                {
+                    list.push(cur_tr);
                 }
             }
             (
@@ -2040,7 +2094,8 @@ impl PlayerCore {
             if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                 return;
             }
-            if current_is_network {
+            let has_yt_targets = targets.iter().any(|t| t.is_youtube());
+            if current_is_network && !has_yt_targets {
                 // Give the active stream a brief head start so it opens instantaneously.
                 for _ in 0..15 {
                     if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
@@ -2048,10 +2103,45 @@ impl PlayerCore {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
+            } else if current_is_network {
+                // Short 250ms head start for YT queues so URL pre-warming starts right away and
+                // upcoming tracks pass GVS's ~2.5s activation window before the user clicks Next.
+                for _ in 0..5 {
+                    if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
             }
             let cli_opt = me.client();
             let yt_enabled = me.is_youtube_enabled();
             let cancel = || me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen;
+
+            // Phase 1 for YT queues: quickly pre-resolve stream URLs for upcoming tracks (+1, +2, +3)
+            // BEFORE downloading multi-megabyte files to disk, so every upcoming track's URL ages
+            // past Google's ~2.5s GVS warmup window in the background!
+            if yt_enabled && has_yt_targets && cli_opt.is_none() {
+                for target in targets.iter().take(3) {
+                    if cancel() {
+                        return;
+                    }
+                    let Some(vid) = target.youtube_video_id() else {
+                        continue;
+                    };
+                    if me.cache.get_offline_track(&target.id).is_some() {
+                        continue;
+                    }
+                    let yt_key = crate::stream_cache::yt_stream_cache_key(vid);
+                    if me.stream_cache.get_exact(&yt_key, AudioQuality::High).is_some() {
+                        continue;
+                    }
+                    let _ = me
+                        .yt
+                        .resolve_playable_m4a_or_opus_priority(vid, false)
+                        .await;
+                }
+            }
+
             for target in targets {
                 if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
                     return;
@@ -2105,7 +2195,11 @@ impl PlayerCore {
                     if me.stream_cache.get_exact(&yt_key, AudioQuality::High).is_some() {
                         continue;
                     }
-                    let Ok(resolved) = me.yt.resolve_playable_m4a_or_opus(vid).await else {
+                    let Ok(resolved) = me
+                        .yt
+                        .resolve_playable_m4a_or_opus_priority(vid, false)
+                        .await
+                    else {
                         continue;
                     };
                     if me.prefetch_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
