@@ -180,6 +180,7 @@ echo "==> Cross-compiling $BIN_NAME ($TARGET_TRIPLE, $PROFILE) on Linux with Cla
     export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$BIN_DIR/ios-ld"
     export CFLAGS_aarch64_apple_ios="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_DIR}"
     export CXXFLAGS_aarch64_apple_ios="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_DIR} -stdlib=libc++"
+    export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_DIR}"
     export AWS_LC_SYS_CMAKE_BUILDER=1
     cargo "${CARGO_FLAGS[@]}"
 )

@@ -229,10 +229,17 @@ fi
 echo "==> Building $BIN_NAME ($TARGET_TRIPLE, $PROFILE)..."
 (
     cd "$ROOT"
+    SDK_PATH="$(xcrun --sdk "$XCODE_SDK" --show-sdk-path)"
+    BINDGEN_ARGS="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_PATH}"
+    if [[ "$SIM_MODE" -eq 1 ]]; then
+        BINDGEN_ARGS="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET}-simulator -isysroot ${SDK_PATH}"
+    fi
     AWS_LC_SYS_CMAKE_BUILDER=1 \
     IPHONEOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
     IPHONESIMULATOR_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
-    SDKROOT="$(xcrun --sdk "$XCODE_SDK" --show-sdk-path)" \
+    SDKROOT="$SDK_PATH" \
+    BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="$BINDGEN_ARGS" \
+    BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="$BINDGEN_ARGS" \
     cargo "${CARGO_FLAGS[@]}"
 )
 
