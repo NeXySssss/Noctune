@@ -131,6 +131,8 @@ pub struct MetalRenderer {
     opaque: bool,
     /// Whether the last scene drawn to the layer let native views show through it.
     shows_native_views: bool,
+    #[cfg(target_os = "macos")]
+    display_sync_enabled: bool,
     command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -207,6 +209,8 @@ impl MetalRenderer {
         // Allow texture reading for Liquid Glass backdrop blitting and visual tests.
         layer.setFramebufferOnly(false);
         layer.setNeedsDisplayOnBoundsChange(true);
+        #[cfg(target_os = "macos")]
+        layer.setDisplaySyncEnabled(true);
         // UIKit sizes a view's backing layer itself; only AppKit-hosted
         // layers need to track their superlayer's bounds.
         #[cfg(target_os = "macos")]
@@ -405,6 +409,8 @@ impl MetalRenderer {
             is_unified_memory,
             opaque,
             shows_native_views: false,
+            #[cfg(target_os = "macos")]
+            display_sync_enabled: true,
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -488,6 +494,11 @@ impl MetalRenderer {
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
+        }
+        #[cfg(target_os = "macos")]
+        if self.display_sync_enabled != scene.sync_to_display {
+            self.display_sync_enabled = scene.sync_to_display;
+            layer.setDisplaySyncEnabled(scene.sync_to_display);
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(

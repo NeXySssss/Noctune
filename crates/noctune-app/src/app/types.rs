@@ -32,6 +32,32 @@ pub(super) enum ModulesTab {
     Sync,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    #[default]
+    General,
+    YouTube,
+    ConnectSync,
+    Integrations,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsOverlay {
+    ConnectPair,
+    YouTubeTransport,
+    ObsWidget,
+    Seasonal,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConnectPairTab {
+    #[default]
+    Qr,
+    Code,
+    Link,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum TrackSortMode {
     #[default]
@@ -415,6 +441,7 @@ pub(super) enum ActiveField {
     YtGatewayPort,
     YtCookieImport,
     YtPlaylistImport,
+    SettingsSearch,
 }
 
 #[derive(Debug, Clone)]

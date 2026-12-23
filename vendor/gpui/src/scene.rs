@@ -59,7 +59,6 @@ bitflags::bitflags! {
     }
 }
 
-#[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
     pub sync_to_display: bool,
@@ -79,6 +78,30 @@ pub struct Scene {
     pub prepare_glass: Option<(GlassPreparation, std::sync::Weak<()>)>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self {
+            sync_to_display: true,
+            paint_operations: Vec::new(),
+            primitive_bounds: BoundsTree::default(),
+            layer_stack: Vec::new(),
+            layers: VecDeque::new(),
+            shadows: Vec::new(),
+            quads: Vec::new(),
+            paths: Vec::new(),
+            underlines: Vec::new(),
+            monochrome_sprites: Vec::new(),
+            subpixel_sprites: Vec::new(),
+            polychrome_sprites: Vec::new(),
+            surfaces: Vec::new(),
+            backdrops: Vec::new(),
+            prepare_glass: None,
+            native_views: Vec::new(),
+            animations: Vec::new(),
+        }
+    }
 }
 
 #[expect(missing_docs)]

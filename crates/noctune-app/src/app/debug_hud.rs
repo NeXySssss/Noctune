@@ -220,17 +220,14 @@ impl Render for DebugHud {
                         n => format!("Лимит {n}"),
                     };
                     let size = window.viewport_size();
-                    #[cfg(windows)]
                     let vsync = if app.ui.settings.desktop_vsync {
-                        app.display_clock.hz.map_or_else(
+                        app.cached_display_hz.map_or_else(
                             || "VSync · Авто".to_owned(),
                             |hz| format!("VSync · {hz} Гц"),
                         )
                     } else {
                         "VSync · Выкл".to_owned()
                     };
-                    #[cfg(not(windows))]
-                    let vsync = "VSync · Системный".to_owned();
                     self.lines.push(vsync);
                     self.lines.push(format!(
                         "{cap}   ·   {:.0} × {:.0} dp",

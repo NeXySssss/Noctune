@@ -85,6 +85,12 @@ impl PlayerWindow {
             cx.notify();
         })
         .detach();
+        let player_disp = player.clone();
+        cx.observe_window_display(window, move |_, _, cx| {
+            player_disp.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
         Self {
             player,
             snow_start: Instant::now(),
@@ -312,6 +318,7 @@ pub struct NoctuneApp {
     last_frame_at: Instant,
     #[cfg(windows)]
     display_clock: crate::desktop::DisplayClock,
+    cached_display_hz: Option<u32>,
     anim_clock: f32,
     frame_pending: bool,
     ambient_frame_task: Option<gpui::Task<()>>,
@@ -435,7 +442,10 @@ pub struct NoctuneApp {
     confirm_import_backup: bool,
     confirm_logout: bool,
     confirm_yt_logout: bool,
-    holiday_section_open: bool,
+    settings_tab: SettingsTab,
+    settings_overlay: Option<SettingsOverlay>,
+    settings_search: String,
+    settings_connect_pair_tab: ConnectPairTab,
     input_select_all: bool,
     profile_refreshing: bool,
     track_credits_loading: bool,
@@ -449,6 +459,8 @@ pub struct NoctuneApp {
     pub(crate) yt_cookie_buf: String,
     pub(crate) yt_gateway_port_buf: String,
     pub(crate) yt_check_busy: bool,
+    pub(crate) yt_check_started_at: Option<Instant>,
+    pub(crate) yt_last_rtt_ms: Option<u32>,
     pub(crate) yt_status_text: String,
     pub(crate) yt_detected_browsers: Vec<noctune_core::DetectedBrowser>,
     pub(crate) yt_auth_busy: bool,
@@ -680,6 +692,7 @@ impl NoctuneApp {
             last_frame_at: Instant::now(),
             #[cfg(windows)]
             display_clock: Default::default(),
+            cached_display_hz: None,
             anim_clock: 0.0,
             frame_pending: false,
             ambient_frame_task: None,
@@ -800,7 +813,10 @@ impl NoctuneApp {
             confirm_import_backup: false,
             confirm_logout: false,
             confirm_yt_logout: false,
-            holiday_section_open: false,
+            settings_tab: SettingsTab::General,
+            settings_overlay: None,
+            settings_search: String::new(),
+            settings_connect_pair_tab: ConnectPairTab::Qr,
             input_select_all: false,
             profile_refreshing: false,
             track_credits_loading: false,
@@ -814,6 +830,8 @@ impl NoctuneApp {
             yt_cookie_buf: init_yt_cookie,
             yt_gateway_port_buf: init_yt_port,
             yt_check_busy: false,
+            yt_check_started_at: None,
+            yt_last_rtt_ms: None,
             yt_status_text: init_yt_status,
             yt_detected_browsers: noctune_core::detect_installed_browsers(),
             yt_auth_busy: false,
@@ -1794,9 +1812,10 @@ impl NoctuneApp {
             shown_text.into()
         };
         let lead_icon = match field {
-            ActiveField::Search | ActiveField::LikesFilter | ActiveField::WaveStationSearch => {
-                Some(Icon::Search)
-            }
+            ActiveField::Search
+            | ActiveField::LikesFilter
+            | ActiveField::WaveStationSearch
+            | ActiveField::SettingsSearch => Some(Icon::Search),
             ActiveField::AuthToken
             | ActiveField::YtProxyUrl
             | ActiveField::YtPlaylistImport => Some(Icon::Link),
@@ -1880,7 +1899,7 @@ impl NoctuneApp {
                             this.active_field = field;
                             this.input_select_all = false;
                             this.active_text_mut().clear();
-                            if field == ActiveField::LikesFilter {
+                            if matches!(field, ActiveField::LikesFilter | ActiveField::SettingsSearch) {
                                 this.center_scroll.reset();
                             }
                             cx.notify();
@@ -2364,19 +2383,19 @@ impl NoctuneApp {
     }
     /// Advance motion by elapsed time at the window's selected frame rate.
     fn step_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sync = self.ui.settings.desktop_vsync;
+        window.set_display_sync(sync);
         #[cfg(windows)]
-        let monitor_hz = {
-            let sync = self.ui.settings.desktop_vsync;
-            window.set_display_sync(sync);
-            if sync {
-                self.display_clock.update(window);
-                self.display_clock.hz
-            } else {
-                None
-            }
+        let display_hz = {
+            self.display_clock.update(window);
+            self.display_clock
+                .hz
+                .or_else(|| window.refresh_interval(cx).and_then(hz_from_refresh_interval))
         };
         #[cfg(not(windows))]
-        let monitor_hz = None;
+        let display_hz = window.refresh_interval(cx).and_then(hz_from_refresh_interval);
+        self.cached_display_hz = display_hz;
+        let monitor_hz = sync.then_some(display_hz).flatten();
         window.set_user_frame_interval(frame_interval_for_display(
             self.ui.settings.desktop_fps,
             monitor_hz,
@@ -2502,7 +2521,8 @@ impl NoctuneApp {
             || self.playlist_picker_track.is_some()
             || self.input_modal.is_some()
             || self.yt_versions_modal.is_some()
-            || self.yt_import_modal_open;
+            || self.yt_import_modal_open
+            || (self.page == Page::Settings && self.settings_overlay.is_some());
         if has_overlay && !self.had_overlay {
             self.overlay_anim = 0.0;
         }
@@ -2723,6 +2743,15 @@ impl NoctuneApp {
     }
 }
 
+fn hz_from_refresh_interval(interval: Duration) -> Option<u32> {
+    let secs = interval.as_secs_f64();
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    let hz = (1.0 / secs).round() as u32;
+    (hz > 1).then_some(hz)
+}
+
 fn frame_interval_for_display(fps: u16, hz: Option<u32>) -> Option<Duration> {
     let display = hz.filter(|&h| h > 1).map(|h| Duration::from_secs_f64(1.0 / f64::from(h)));
     desktop_frame_interval(fps).max(display)
@@ -2912,6 +2941,7 @@ impl Render for NoctuneApp {
                     || this.folder_context_menu.is_some()
                     || this.folder_popover.is_some()
                     || this.connect_popover.is_some()
+                    || (this.page == Page::Settings && this.settings_overlay.is_some())
                 {
                     this.trackpad_nav.reset();
                     return;
@@ -3462,6 +3492,20 @@ impl Render for NoctuneApp {
                         .child(self.render_yt_import_modal(cx)),
                 )
             })
+            .when_some(
+                (self.page == Page::Settings)
+                    .then_some(self.settings_overlay)
+                    .flatten(),
+                |d, ov| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(overlay_fade)
+                            .child(self.render_settings_overlay(ov, cx)),
+                    )
+                },
+            )
             .when(self.power_bar_open, |d| {
                 d.child(self.render_power_bar(cx))
             })
@@ -3556,10 +3600,21 @@ fn compute_scroll_target_for_anchor(
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_scroll_target_for_anchor, is_track_ambient_cover_url, resolve_garland_bpm,
-        update_release_url,
+        compute_scroll_target_for_anchor, hz_from_refresh_interval, is_track_ambient_cover_url,
+        resolve_garland_bpm, update_release_url,
     };
     use noctune_api::Track;
+    use std::time::Duration;
+
+    #[test]
+    fn hz_from_refresh_interval_parses_standard_rates() {
+        for hz in [60u32, 120, 144, 240] {
+            let interval = Duration::from_secs_f64(1.0 / f64::from(hz));
+            assert_eq!(hz_from_refresh_interval(interval), Some(hz));
+        }
+        assert_eq!(hz_from_refresh_interval(Duration::ZERO), None);
+        assert_eq!(hz_from_refresh_interval(Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn ambient_cover_url_matches_all_supported_sizes_including_100() {

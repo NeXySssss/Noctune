@@ -2809,7 +2809,7 @@ impl Window {
             needs_present,
             scene_animation_interval,
             user_frame_interval,
-            sync_to_display: false,
+            sync_to_display: true,
             drawing_suspended,
             frame_samples: None,
             input_rate_tracker,

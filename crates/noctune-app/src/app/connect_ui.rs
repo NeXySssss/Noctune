@@ -267,6 +267,8 @@ impl NoctuneApp {
     pub(super) fn open_connect_settings(&mut self, cx: &mut Context<Self>) {
         self.close_all_popovers();
         self.fullscreen = false;
+        self.settings_tab = SettingsTab::ConnectSync;
+        self.settings_overlay = None;
         self.settings_connect_y
             .store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.navigate(Page::Settings, cx);
@@ -1246,12 +1248,23 @@ impl NoctuneApp {
             theme::text_secondary()
         };
 
+        let is_lg = self.is_liquid_glass();
         let card = div()
             .id("settings_connect_section")
             .relative()
             .p_5()
-            .rounded(px(10.))
-            .bg(theme::bg_card())
+            .rounded(px(14.))
+            .bg(if is_lg {
+                theme::with_alpha(theme::bg_card(), 0.72)
+            } else {
+                theme::bg_card()
+            })
+            .border_1()
+            .border_color(if is_lg {
+                rgba(0xffffff1a).into()
+            } else {
+                theme::hairline()
+            })
             .flex()
             .flex_col()
             .gap_3p5()
@@ -1484,6 +1497,29 @@ impl NoctuneApp {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
+                            .child(
+                                div()
+                                    .id("connect_open_pair_overlay_btn")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .active(|s| s.opacity(0.78))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_on_accent())
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_connect_pair_overlay(cx);
+                                    }))
+                                    .child(icon(Icon::Devices, 13.0, theme::text_on_accent()))
+                                    .child("Подключить устройство"),
+                            )
                             .child(self.action_chip(
                                 "connect_toggle_qr",
                                 if self.connect_show_qr {

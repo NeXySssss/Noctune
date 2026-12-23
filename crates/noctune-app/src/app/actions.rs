@@ -1418,6 +1418,15 @@ impl NoctuneApp {
                 self.show_toast(format!("Обновление не удалось: {err}"));
             }
             CoreNotification::YtStatusUpdated { status, text } => {
+                if let Some(started) = self.yt_check_started_at.take() {
+                    if matches!(status, noctune_core::YtTransportStatus::Unavailable { .. }) {
+                        self.yt_last_rtt_ms = None;
+                    } else {
+                        self.yt_last_rtt_ms = Some(started.elapsed().as_millis().min(99_999) as u32);
+                    }
+                } else if matches!(status, noctune_core::YtTransportStatus::Unavailable { .. }) {
+                    self.yt_last_rtt_ms = None;
+                }
                 self.ui.yt_transport_status = status;
                 self.ui.yt_transport_status_text = text.clone();
                 if !text.is_empty() {
@@ -1610,6 +1619,7 @@ impl NoctuneApp {
         }
         if self.page != Page::Settings {
             self.cache_scan = None;
+            self.settings_overlay = None;
         }
         let c = self.core.clone();
         match self.page.clone() {
@@ -1994,6 +2004,7 @@ impl NoctuneApp {
             return;
         }
         self.yt_check_busy = true;
+        self.yt_check_started_at = Some(Instant::now());
         self.yt_status_text = "YT: проверка соединения...".to_string();
         let c = self.core.clone();
         self.rt.spawn(async move {
@@ -3185,16 +3196,21 @@ impl NoctuneApp {
             cx.notify();
             return;
         }
-        // Ctrl+F -> focus search bar (only outside Auth screen)
+        // Ctrl+F -> focus search bar (in Settings without open overlay, focuses SettingsSearch!)
         if cmd && !ks.modifiers.alt && (key == "f" || key == "а") && !self.auth_required {
             self.power_bar_open = false;
             self.power_bar_query.clear();
             self.input_modal = None;
             self.playlist_picker_track = None;
             self.close_all_popovers();
-            self.active_field = ActiveField::Search;
-            self.input_select_all = !self.search_query.is_empty();
             self.fullscreen = false;
+            if self.page == Page::Settings && self.settings_overlay.is_none() {
+                self.active_field = ActiveField::SettingsSearch;
+                self.input_select_all = !self.settings_search.is_empty();
+            } else {
+                self.active_field = ActiveField::Search;
+                self.input_select_all = !self.search_query.is_empty();
+            }
             cx.notify();
             return;
         }
@@ -3238,6 +3254,19 @@ impl NoctuneApp {
         // Layered Escape: dismiss topmost surface only, never nuke Fullscreen from behind a modal.
         if key == "escape" {
             self.input_select_all = false;
+            if self.page == Page::Settings && self.settings_overlay.take().is_some() {
+                if matches!(
+                    self.active_field,
+                    ActiveField::YtProxyUrl
+                        | ActiveField::YtGatewayPort
+                        | ActiveField::ConnectSpakeCode
+                        | ActiveField::ConnectPairUri
+                ) {
+                    self.active_field = ActiveField::None;
+                }
+                cx.notify();
+                return;
+            }
             if self.news.open {
                 self.close_news();
             } else if self.power_bar_open {
@@ -3290,6 +3319,7 @@ impl NoctuneApp {
             && self.input_modal.is_none()
             && self.yt_versions_modal.is_none()
             && !self.yt_import_modal_open
+            && !(self.page == Page::Settings && self.settings_overlay.is_some())
         {
             self.fullscreen = !self.fullscreen;
             if self.fullscreen {
@@ -3527,6 +3557,10 @@ impl NoctuneApp {
                             let val = self.yt_import_url_buf.clone();
                             self.submit_yt_playlist_import(val, cx);
                         }
+                        ActiveField::SettingsSearch => {
+                            self.active_field = ActiveField::None;
+                            cx.notify();
+                        }
                         _ => {
                             self.active_field = ActiveField::None;
                             cx.notify();
@@ -3556,6 +3590,7 @@ impl NoctuneApp {
                             ActiveField::LikesFilter
                                 | ActiveField::PlaylistFilter
                                 | ActiveField::OfflineFilter
+                                | ActiveField::SettingsSearch
                         ) {
                             self.center_scroll.reset();
                         }
@@ -3576,7 +3611,8 @@ impl NoctuneApp {
             || self.artist_context_menu.is_some()
             || self.folder_context_menu.is_some()
             || self.folder_popover.is_some()
-            || self.connect_popover.is_some();
+            || self.connect_popover.is_some()
+            || (self.page == Page::Settings && self.settings_overlay.is_some());
         if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
                 "space" => {
@@ -3678,20 +3714,43 @@ impl NoctuneApp {
                 }
             }
             Page::Settings => {
-                if self.is_yt_ui_enabled() {
-                    fields.extend_from_slice(&[
-                        ActiveField::YtProxyUrl,
-                        ActiveField::YtGatewayPort,
-                        ActiveField::YtCookieImport,
-                    ]);
+                if let Some(ov) = self.settings_overlay {
+                    return match ov {
+                        SettingsOverlay::YouTubeTransport => vec![
+                            ActiveField::YtProxyUrl,
+                            ActiveField::YtGatewayPort,
+                            ActiveField::None,
+                        ],
+                        SettingsOverlay::ConnectPair => vec![
+                            ActiveField::ConnectSpakeCode,
+                            ActiveField::ConnectPairUri,
+                            ActiveField::None,
+                        ],
+                        SettingsOverlay::ObsWidget | SettingsOverlay::Seasonal => {
+                            vec![ActiveField::None]
+                        }
+                    };
                 }
-                fields.extend_from_slice(&[
-                    ActiveField::SyncWebDavUrl,
-                    ActiveField::SyncWebDavDir,
-                    ActiveField::SyncWebDavUser,
-                    ActiveField::SyncWebDavPass,
-                    ActiveField::SyncNostrKey,
-                ]);
+                fields.push(ActiveField::SettingsSearch);
+                match self.settings_tab {
+                    SettingsTab::YouTube if self.is_yt_ui_enabled() => {
+                        fields.push(ActiveField::YtCookieImport);
+                    }
+                    SettingsTab::ConnectSync => {
+                        fields.extend_from_slice(&[
+                            ActiveField::ConnectDeviceName,
+                            ActiveField::ConnectRelayUrl,
+                            ActiveField::ConnectSpakeCode,
+                            ActiveField::ConnectPairUri,
+                            ActiveField::SyncWebDavUrl,
+                            ActiveField::SyncWebDavDir,
+                            ActiveField::SyncWebDavUser,
+                            ActiveField::SyncWebDavPass,
+                            ActiveField::SyncNostrKey,
+                        ]);
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -3741,7 +3800,10 @@ impl NoctuneApp {
                 self.power_bar_selected = 0;
                 self.power_bar_scroll.scroll_to_item(0);
             }
-            ActiveField::LikesFilter | ActiveField::PlaylistFilter | ActiveField::OfflineFilter => {
+            ActiveField::LikesFilter
+            | ActiveField::PlaylistFilter
+            | ActiveField::OfflineFilter
+            | ActiveField::SettingsSearch => {
                 self.center_scroll.reset();
             }
             ActiveField::AiPlaylistTitle => {
@@ -3793,6 +3855,7 @@ impl NoctuneApp {
             ActiveField::YtGatewayPort => &mut self.yt_gateway_port_buf,
             ActiveField::YtCookieImport => &mut self.yt_cookie_buf,
             ActiveField::YtPlaylistImport => &mut self.yt_import_url_buf,
+            ActiveField::SettingsSearch => &mut self.settings_search,
             ActiveField::None => &mut self.search_query,
         }
     }

@@ -261,6 +261,7 @@ pub struct WgpuRenderer {
     compositor_gpu: Option<CompositorGpuHint>,
     state: RendererState,
     surface_config: wgpu::SurfaceConfiguration,
+    supported_present_modes: Vec<wgpu::PresentMode>,
     atlas: Arc<WgpuAtlas>,
     transparent_alpha_mode: wgpu::CompositeAlphaMode,
     opaque_alpha_mode: wgpu::CompositeAlphaMode,
@@ -501,6 +502,7 @@ impl WgpuRenderer {
     ) -> anyhow::Result<Self> {
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+        let supported_present_modes = surface.get_capabilities(&context.adapter).present_modes;
         // Adapter selection configures the surface with this same configuration when it
         // creates the context, so only configure it here when that did not happen.
         if !surface_configured {
@@ -537,6 +539,7 @@ impl WgpuRenderer {
             compositor_gpu,
             state: RendererState::Ready { surface, core },
             surface_config,
+            supported_present_modes,
             atlas,
             transparent_alpha_mode,
             opaque_alpha_mode,
@@ -548,6 +551,23 @@ impl WgpuRenderer {
             last_surface_error: None,
             needs_redraw: false,
         })
+    }
+}
+
+fn present_mode_for_display_sync(
+    sync_to_display: bool,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    if sync_to_display {
+        wgpu::PresentMode::Fifo
+    } else if supported.contains(&wgpu::PresentMode::Immediate) {
+        wgpu::PresentMode::Immediate
+    } else if supported.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else if supported.contains(&wgpu::PresentMode::FifoRelaxed) {
+        wgpu::PresentMode::FifoRelaxed
+    } else {
+        wgpu::PresentMode::Fifo
     }
 }
 
@@ -1131,6 +1151,13 @@ impl WgpuRenderer {
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
+
+        let desired_present_mode =
+            present_mode_for_display_sync(scene.sync_to_display, &self.supported_present_modes);
+        if self.surface_config.present_mode != desired_present_mode {
+            self.surface_config.present_mode = desired_present_mode;
+            surface.configure(&core.resources.device, &self.surface_config);
+        }
 
         if let Some(error) = self.last_surface_error.take().or_else(|| {
             self.device_errors
@@ -2280,6 +2307,13 @@ impl WgpuRenderer {
 
         let surface = create_surface(instance, window_handle.as_raw())?;
 
+        if let Some(gpu_context) = &self.context {
+            if let Some(ctx) = gpu_context.borrow().as_ref() {
+                self.supported_present_modes =
+                    surface.get_capabilities(&ctx.adapter).present_modes;
+            }
+        }
+
         let width = (config.size.width.0 as u32).max(1);
         let height = (config.size.height.0 as u32).max(1);
 
@@ -2293,8 +2327,17 @@ impl WgpuRenderer {
         self.surface_config.width = width;
         self.surface_config.height = height;
         self.surface_config.alpha_mode = alpha_mode;
-        if let Some(mode) = config.preferred_present_mode {
+        if let Some(mode) = config
+            .preferred_present_mode
+            .filter(|m| self.supported_present_modes.contains(m))
+        {
             self.surface_config.present_mode = mode;
+        } else if !self.supported_present_modes.is_empty()
+            && !self
+                .supported_present_modes
+                .contains(&self.surface_config.present_mode)
+        {
+            self.surface_config.present_mode = wgpu::PresentMode::Fifo;
         }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
@@ -3408,6 +3451,50 @@ mod tests {
                 32.0_f32.to_bits(),
                 33.0_f32.to_bits(),
             ]
+        );
+    }
+
+    #[test]
+    fn present_mode_prioritizes_fifo_when_vsync_enabled() {
+        let all_modes = [
+            wgpu::PresentMode::Immediate,
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::FifoRelaxed,
+            wgpu::PresentMode::Fifo,
+        ];
+        assert_eq!(
+            present_mode_for_display_sync(true, &all_modes),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            present_mode_for_display_sync(true, &[wgpu::PresentMode::Immediate]),
+            wgpu::PresentMode::Fifo
+        );
+        assert_eq!(
+            present_mode_for_display_sync(false, &all_modes),
+            wgpu::PresentMode::Immediate
+        );
+        assert_eq!(
+            present_mode_for_display_sync(
+                false,
+                &[
+                    wgpu::PresentMode::Mailbox,
+                    wgpu::PresentMode::FifoRelaxed,
+                    wgpu::PresentMode::Fifo,
+                ],
+            ),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            present_mode_for_display_sync(
+                false,
+                &[wgpu::PresentMode::FifoRelaxed, wgpu::PresentMode::Fifo],
+            ),
+            wgpu::PresentMode::FifoRelaxed
+        );
+        assert_eq!(
+            present_mode_for_display_sync(false, &[wgpu::PresentMode::Fifo]),
+            wgpu::PresentMode::Fifo
         );
     }
 }

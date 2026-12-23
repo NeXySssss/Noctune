@@ -979,19 +979,34 @@ impl NoctuneApp {
             .child(nav_col)
             .child(lib_section);
 
-        glass_surface()
-            .id("lg_sidebar_glass")
-            .profile(profile)
-            .corner_radius(px(LG_ISLAND_RADIUS))
-            .dark_mode(dark)
-            .elevated(true)
-            .overflow_hidden()
+        div()
             .absolute()
             .top(px(top_inset + LG_MARGIN))
             .left(px(LG_MARGIN))
             .bottom(px(LG_MARGIN))
             .w(px(geom.sidebar_w))
-            .child(inner)
+            .child(
+                glass_surface()
+                    .id("lg_sidebar_glass")
+                    .profile(profile)
+                    .corner_radius(px(LG_ISLAND_RADIUS))
+                    .dark_mode(dark)
+                    .elevated(true)
+                    .overflow_hidden()
+                    .size_full()
+                    .child(inner),
+            )
+            .when(self.snow_visible, |d| {
+                d.child(crate::snow::render_snow_cap(
+                    37,
+                    8.5,
+                    if collapsed {
+                        10.0
+                    } else {
+                        LG_ISLAND_RADIUS * 0.65
+                    },
+                ))
+            })
             .into_any_element()
     }
 
@@ -2082,21 +2097,26 @@ impl NoctuneApp {
             self.search_query.clone().into()
         };
 
-        let search_capsule = glass_surface()
-            .id("lg_top_search_glass")
-            .profile(profile)
-            .corner_radius(cap_r)
-            .dark_mode(dark)
-            .elevated(true)
-            .when(search_focused, |d| d.border_1().border_color(accent))
+        let search_capsule = div()
+            .relative()
             .flex_1()
             .min_w(px(160.0))
             .max_w(self.spx(440.0))
             .h(cap_h)
-            .px(self.spx(8.0))
             .child(
-                div()
-                    .id("top_search")
+                glass_surface()
+                    .id("lg_top_search_glass")
+                    .profile(profile)
+                    .corner_radius(cap_r)
+                    .dark_mode(dark)
+                    .elevated(true)
+                    .overflow_hidden()
+                    .when(search_focused, |d| d.border_1().border_color(accent))
+                    .size_full()
+                    .px(self.spx(8.0))
+                    .child(
+                        div()
+                            .id("top_search")
                     .size_full()
                     .occlude()
                     .flex()
@@ -2197,7 +2217,11 @@ impl NoctuneApp {
                                 }),
                         )
                     }),
-            );
+            ),
+            )
+            .when(self.snow_visible, |d| {
+                d.child(crate::snow::render_snow_cap(11, 6.5, 14.0))
+            });
 
         // 3. Right Action & Account Glass Capsule
         let login = self.active_profile_display_label();
@@ -3395,19 +3419,30 @@ impl NoctuneApp {
             .child(center_zone)
             .child(right_zone);
 
-        let dock_surface = glass_surface()
-            .id("lg_bottom_dock_glass")
-            .profile(profile)
-            .corner_radius(px(LG_DOCK_RADIUS))
-            .dark_mode(dark)
-            .elevated(true)
-            .overflow_hidden()
+        let dock_surface = div()
             .absolute()
             .bottom(px(LG_DOCK_BOTTOM))
             .left(px(geom.dock_left))
             .w(px(geom.dock_w))
             .h(dock_h)
-            .child(dock_inner);
+            .child(
+                glass_surface()
+                    .id("lg_bottom_dock_glass")
+                    .profile(profile)
+                    .corner_radius(px(LG_DOCK_RADIUS))
+                    .dark_mode(dark)
+                    .elevated(true)
+                    .overflow_hidden()
+                    .size_full()
+                    .child(dock_inner),
+            )
+            .when(self.snow_visible, |d| {
+                d.child(crate::snow::render_snow_cap(
+                    23,
+                    10.0,
+                    LG_DOCK_RADIUS * 0.65,
+                ))
+            });
 
         let viz_open =
             self.ui.settings.modules.visualizer && self.visualizer_dock_open && !self.fullscreen;
@@ -3568,32 +3603,43 @@ impl NoctuneApp {
         let header = self.render_right_panel_header(effective_tab, LayoutMode::LiquidGlass, cx);
         let body = self.render_right_panel_body(effective_tab, LayoutMode::LiquidGlass, cx);
 
-        let surface = glass_surface()
-            .id("lg_right_inspector_glass")
-            .profile(profile)
-            .corner_radius(px(LG_ISLAND_RADIUS))
-            .dark_mode(dark)
-            .elevated(true)
-            .overflow_hidden()
+        div()
             .absolute()
             .top(px(top_inset + LG_MARGIN + self.s(LG_CAPSULE_H) + 12.0))
             .right(px(LG_MARGIN))
             .bottom(px(geom.right_bottom))
-            .w(px(geom.right_w));
-        surface.child(
-            div()
-                .id("lg_right_inspector_inner")
-                .size_full()
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .when_some(header, |d, h| d.child(h))
-                .child(body),
-        )
-        .into_any_element()
+            .w(px(geom.right_w))
+            .child(
+                glass_surface()
+                    .id("lg_right_inspector_glass")
+                    .profile(profile)
+                    .corner_radius(px(LG_ISLAND_RADIUS))
+                    .dark_mode(dark)
+                    .elevated(true)
+                    .overflow_hidden()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("lg_right_inspector_inner")
+                            .size_full()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .when_some(header, |d, h| d.child(h))
+                            .child(body),
+                    ),
+            )
+            .when(self.snow_visible, |d| {
+                d.child(crate::snow::render_snow_cap(
+                    71,
+                    8.5,
+                    LG_ISLAND_RADIUS * 0.65,
+                ))
+            })
+            .into_any_element()
     }
 }
 
