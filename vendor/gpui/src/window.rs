@@ -1586,6 +1586,7 @@ pub struct Window {
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
     user_frame_interval: Rc<Cell<Option<Duration>>>,
     drawing_suspended: Rc<Cell<bool>>,
+    frame_samples: Option<std::collections::VecDeque<std::time::Instant>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2808,6 +2809,7 @@ impl Window {
             scene_animation_interval,
             user_frame_interval,
             drawing_suspended,
+            frame_samples: None,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -3409,6 +3411,16 @@ impl Window {
             self.refresh();
             self.invalidator.wake_platform();
         }
+    }
+
+    /// Collect submission times only while the desktop diagnostics panel is open.
+    pub fn set_frame_sampling(&mut self, enabled: bool) {
+        self.frame_samples = enabled.then(Default::default);
+    }
+
+    /// Recent renderer submissions, including frames that reuse a cached scene.
+    pub fn frame_samples(&self) -> impl Iterator<Item = std::time::Instant> + '_ {
+        self.frame_samples.iter().flatten().copied()
     }
 
     /// Pace all ordinary draws, including input and retained animations.
@@ -4457,6 +4469,15 @@ impl Window {
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
         self.platform_window.draw(&self.rendered_frame.scene);
+        if let Some(samples) = &mut self.frame_samples {
+            let now = std::time::Instant::now();
+            while samples.len() >= 2048
+                || samples.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
+            {
+                samples.pop_front();
+            }
+            samples.push_back(now);
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

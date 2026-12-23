@@ -1439,15 +1439,23 @@ impl NoctuneApp {
                 .text_color(theme::text_muted())
                 .child("Плейлист не найден");
         };
-        let track_refs: Vec<&Track> = pl.tracks.iter().filter_map(|e| e.track.as_ref()).collect();
-        let filtered_refs: Vec<&Track> = track_refs
-            .iter()
-            .copied()
-            .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true))
-            .collect();
+        let mut filtered_refs = Vec::with_capacity(pl.tracks.len());
+        let mut has_ym_tracks = false;
+        let mut has_yt_tracks = false;
+        for track in pl.tracks.iter().filter_map(|entry| entry.track.as_ref()) {
+            if track.is_youtube() {
+                has_yt_tracks = true;
+            } else {
+                has_ym_tracks = true;
+            }
+            filtered_refs.push(track);
+        }
+        let total_n = filtered_refs.len();
+        if !self.playlist_filter.trim().is_empty() {
+            filtered_refs.retain(|t| self.matches_track_filter(t, &self.playlist_filter, true));
+        }
         let display_items = self.apply_track_sort_and_tag_filter_refs(&filtered_refs);
         let use_transformed = self.has_active_track_view_transform();
-        let total_n = track_refs.len();
         let count_label = if display_items.len() != total_n {
             format!(
                 "{} из {} {}",
@@ -1473,14 +1481,11 @@ impl NoctuneApp {
         let is_local_editable = self.is_editable_local_playlist(owner_uid, kind);
         let can_edit = (is_mine && kind != 3) || is_local_editable;
         let is_hybrid_or_yt = owner_uid == 0 || pl.is_hybrid_or_youtube();
-        let has_ym_tracks = track_refs.iter().any(|t| !t.is_youtube());
-        let has_yt_tracks = track_refs.iter().any(|t| t.is_youtube());
         let pl_liked = self
             .ui
             .playlists
             .iter()
             .any(|p| p.owner_uid() == owner_uid && p.kind == kind);
-        let pl_for_like = pl.clone();
         let pl_key = playlist_key(owner_uid, kind);
         let pl_display = self.item_display_name(&pl_key, &pl.title);
         let pl_pinned = self.ui.settings.is_pinned(&pl_key);
@@ -1711,7 +1716,9 @@ impl NoctuneApp {
                         .text_color(theme::white())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let c = this.core.clone();
-                            let p = pl_for_like.clone();
+                            let Some(p) = this.playlist_detail.as_ref()
+                                .filter(|p| p.owner_uid() == owner_uid && p.kind == kind)
+                                .cloned() else { return };
                             this.rt.spawn(async move {
                                 c.toggle_like_playlist(p).await;
                             });

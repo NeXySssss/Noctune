@@ -423,6 +423,7 @@ pub fn is_youtube_media_host(url: &str) -> bool {
 pub struct ModulesConfig {
     pub power_bar: bool,
     pub visualizer: bool,
+    pub debug_hud: bool,
     pub visualizer_style: String,
     pub listening_stats: bool,
     pub speed_pitch: bool,
@@ -524,6 +525,7 @@ impl Default for ModulesConfig {
         Self {
             power_bar: false,
             visualizer: false,
+            debug_hud: false,
             visualizer_style: "bars".to_string(),
             listening_stats: false,
             speed_pitch: false,

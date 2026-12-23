@@ -2,6 +2,7 @@ mod actions;
 mod ai_playlist;
 mod auth;
 mod connect_ui;
+mod debug_hud;
 mod detail;
 mod eq;
 mod fullscreen;
@@ -128,11 +129,15 @@ impl Render for PlayerWindow {
         );
         #[cfg(windows)]
         let root = root.child(crate::desktop::window_buttons(window.is_maximized()));
-        root
+        let player = self.player.read(cx);
+        root.when(player.ui.settings.modules.debug_hud, |d| {
+            d.when_some(player.debug_hud.clone(), |d, hud| d.child(hud))
+        })
     }
 }
 
 pub struct NoctuneApp {
+    debug_hud: Option<gpui::Entity<debug_hud::DebugHud>>,
     core: Arc<PlayerCore>,
     rt: Arc<tokio::runtime::Runtime>,
     ui: PlayerUiState,
@@ -509,6 +514,7 @@ impl NoctuneApp {
         let cover_cache = image_cache::LruImageCache::new(cx);
         core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
+            debug_hud: None,
             core: core.clone(),
             rt: rt.clone(),
             ui,
@@ -2679,6 +2685,9 @@ fn desktop_frame_presets() {
 impl Render for NoctuneApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Track live viewport size for responsive breakpoints & apply global UI scale
+        if !self.ui.settings.modules.debug_hud && self.debug_hud.take().is_some() {
+            window.set_frame_sampling(false);
+        }
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);

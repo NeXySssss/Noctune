@@ -3369,6 +3369,13 @@ impl NoctuneApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .when(self.ui.settings.modules.debug_hud, |d| {
+                        d.child(self.action_chip(
+                            "debug_hud",
+                            if self.debug_hud.is_some() { "Скрыть показатели · F8" } else { "Показать FPS и нагрузку · F8" },
+                            cx.listener(|this, _, window, cx| this.toggle_debug_hud(window, cx)),
+                        ))
+                    })
                     .child(self.action_chip(
                         "diag_github",
                         "Сообщить об ошибке на GitHub",

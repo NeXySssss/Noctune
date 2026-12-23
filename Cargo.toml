@@ -67,6 +67,14 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 http = "1"
 http-body-util = "0.1"
 
+# Keep scrolling representative in desktop development builds without
+# optimizing every dependency or disabling debug assertions.
+[profile.dev.package.gpui]
+opt-level = 2
+
+[profile.dev.package.noctune-app]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = "thin"

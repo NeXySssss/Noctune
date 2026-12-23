@@ -150,27 +150,20 @@ impl NoctuneApp {
         match effective_sort {
             TrackSortMode::Default => {}
             TrackSortMode::Title => {
-                items.sort_by(|(ia, a), (ib, b)| {
-                    a.display_title()
-                        .to_lowercase()
-                        .cmp(&b.display_title().to_lowercase())
-                        .then_with(|| ia.cmp(ib))
+                items.sort_by_cached_key(|(index, track)| {
+                    (track.display_title().to_lowercase(), *index)
                 });
                 if !self.track_sort_asc {
                     items.reverse();
                 }
             }
             TrackSortMode::Artist => {
-                items.sort_by(|(ia, a), (ib, b)| {
-                    a.artist_names()
-                        .to_lowercase()
-                        .cmp(&b.artist_names().to_lowercase())
-                        .then_with(|| {
-                            a.display_title()
-                                .to_lowercase()
-                                .cmp(&b.display_title().to_lowercase())
-                        })
-                        .then_with(|| ia.cmp(ib))
+                items.sort_by_cached_key(|(index, track)| {
+                    (
+                        track.artist_names().to_lowercase(),
+                        track.display_title().to_lowercase(),
+                        *index,
+                    )
                 });
                 if !self.track_sort_asc {
                     items.reverse();
@@ -814,6 +807,7 @@ impl NoctuneApp {
             .w_full()
             .min_w_0()
             .h(self.spx(56.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .gap_3()
@@ -1100,14 +1094,15 @@ impl NoctuneApp {
         let total = tracks.len();
         let row_h = self.s(56.0).max(24.0);
         let scroll_y = (-f32::from(self.center_scroll.offset().y)).max(0.0);
-        let vp_h = f32::from(self.center_scroll.bounds().size.height).max(900.0);
+        let measured = f32::from(self.center_scroll.bounds().size.height);
+        let vp_h = if measured > 0.0 { measured } else { self.viewport_h.max(900.0) };
         let list_scroll = (scroll_y - self.s(header_offset_px)).max(0.0);
-        let overscan = 8usize;
+        let overscan = 4usize;
 
         let start = ((list_scroll / row_h).floor() as usize)
             .saturating_sub(overscan)
             .min(total);
-        let visible_count = ((vp_h / row_h).ceil() as usize) + overscan * 2 + 4;
+        let visible_count = ((vp_h / row_h).ceil() as usize) + overscan * 2 + 1;
         let end = (start + visible_count).min(total);
 
         let top_pad = start as f32 * row_h;

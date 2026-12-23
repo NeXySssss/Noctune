@@ -26,6 +26,8 @@ const MODULES: &[ModRow] = &[
      "Оригинальные и Explicit версии", "Поиск оригинальных версий без цензуры в каталоге Яндекса и локальные аудиофайлы", true),
     (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
      "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
+    (ModulesTab::Visual, "debug_hud", "mod_sw_debug_hud", Icon::ChartBar,
+     "Панель отладки (F8)", "Нажми F8, чтобы показать или скрыть FPS, время кадра и нагрузку", false),
     (ModulesTab::Visual, "visualizer", "mod_sw_visualizer", Icon::Visualizer,
      "Аудио-визуализатор", "32-полосный спектр в реальном времени", true),
     (ModulesTab::Visual, "pip_lyrics", "mod_sw_pip_lyrics", Icon::Lyrics,
@@ -58,6 +60,7 @@ const MODULES: &[ModRow] = &[
 
 fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
     Some(match k {
+        "debug_hud" => &mut m.debug_hud,
         "speed_pitch" => &mut m.speed_pitch, "ab_loop" => &mut m.ab_loop, "sleep_timer" => &mut m.sleep_timer,
         "uncensor" => &mut m.prefer_original_tracks, "power_bar" => &mut m.power_bar, "visualizer" => &mut m.visualizer,
         "pip_lyrics" => &mut m.pip_lyrics, "lyrics_plus" => &mut m.lyrics_plus, "cat_jam" => &mut m.cat_jam,
@@ -82,6 +85,7 @@ pub(super) fn active_modules_count(m: &ModulesConfig) -> (usize, usize) {
 
 fn is_mod_on(m: &ModulesConfig, k: &str) -> bool {
     match k {
+        "debug_hud" => m.debug_hud,
         "speed_pitch" => m.speed_pitch, "ab_loop" => m.ab_loop, "sleep_timer" => m.sleep_timer,
         "uncensor" => m.prefer_original_tracks, "power_bar" => m.power_bar, "visualizer" => m.visualizer,
         "pip_lyrics" => m.pip_lyrics, "lyrics_plus" => m.lyrics_plus, "cat_jam" => m.cat_jam,
@@ -348,6 +352,7 @@ impl NoctuneApp {
                 self.expanded_module = Some(k);
             } else {
                 match k {
+                    "debug_hud" => self.show_toast("F8 — показать или скрыть панель отладки"),
                     "tagify" => {
                         self.show_toast("Теги и ★ появились в меню ⋯ треков и в Лайках");
                     }
@@ -1922,6 +1927,14 @@ impl NoctuneApp {
 mod tests {
     use super::{is_mod_on, mod_flag, should_reload_uncensor_on_backup};
     use noctune_cache::ModulesConfig;
+
+    #[test]
+    fn debug_overlay_is_opt_in() {
+        let mut cfg = ModulesConfig::default();
+        assert!(!is_mod_on(&cfg, "debug_hud"));
+        *mod_flag(&mut cfg, "debug_hud").unwrap() = true;
+        assert!(is_mod_on(&cfg, "debug_hud"));
+    }
 
     #[test]
     fn uncensor_key_maps_to_prefer_original_tracks() {
