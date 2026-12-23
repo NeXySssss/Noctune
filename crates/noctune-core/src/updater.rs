@@ -345,6 +345,35 @@ async fn check_via_web_fallback(
     })
 }
 
+#[derive(Deserialize)]
+pub struct ReleaseNotes {
+    pub tag_name: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// History is read-only. Installation uses the platform-aware update check below.
+pub async fn release_history() -> Result<Vec<ReleaseNotes>> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100");
+    let mut releases: Vec<ReleaseNotes> = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .user_agent(format!("noctune/{CURRENT_VERSION}"))
+        .build()?
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    releases.retain(|r| !r.draft && !r.tag_name.is_empty());
+    releases.sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    Ok(releases)
+}
+
 /// Check GitHub Releases for the newest installable version matching the current OS.
 /// Scans recent releases (so a partial/in-progress latest release without this OS's asset
 /// never hides an older installable update or lies "up to date") and automatically falls

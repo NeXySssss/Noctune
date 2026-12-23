@@ -2229,35 +2229,7 @@ impl NoctuneApp {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .when_some(self.available_update.clone(), |d, upd| {
-                        let label = if let Some(p) = self.update_progress {
-                            format!("{:.0}%", p * 100.0)
-                        } else {
-                            format!("v{} ↑", upd.version)
-                        };
-                        d.child(
-                            div()
-                                .id("top_update_pill")
-                                .h(btn_sz)
-                                .px_2p5()
-                                .rounded_full()
-                                .bg(accent)
-                                .hover(|s| s.bg(theme::accent_gold_hover()))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::text_on_accent())
-                                .whitespace_nowrap()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.navigate(Page::Settings, cx);
-                                    this.scroll_settings_to_updates_frames = 12;
-                                    cx.notify();
-                                }))
-                                .child(label),
-                        )
-                    })
+                    .child(self.release_bell(cx))
                     .when(jam_active, |d| {
                         let role = self.ui.jam.role;
                         let peers = self.ui.jam.peer_count;

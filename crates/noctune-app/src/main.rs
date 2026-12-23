@@ -125,7 +125,18 @@ fn main() -> anyhow::Result<()> {
         })
         .detach();
 
-        let bounds = Bounds::centered(None, size(px(1380.), px(860.)), cx);
+        let initial_size = size(px(1380.), px(860.));
+        #[cfg(windows)]
+        let initial_size = if core.state.read().settings.layout_mode
+            == noctune_cache::LayoutMode::LiquidGlass
+        {
+            // Multiples of 32 keep D3D11 lens copies mip-aligned at 100%, 150% and 200%.
+            // This changes only the initial window, never a manual resize.
+            size(px(1376.), px(864.))
+        } else {
+            initial_size
+        };
+        let bounds = Bounds::centered(None, initial_size, cx);
         let core_clone = core.clone();
         let rt_clone = rt.clone();
         let rx = notify_cell

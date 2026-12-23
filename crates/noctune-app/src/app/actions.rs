@@ -1386,8 +1386,9 @@ impl NoctuneApp {
                     self.update_banner_dismissed_ver.as_deref(),
                 ) {
                     self.last_notified_update_ver = Some(info.version.clone());
-                    self.show_toast(format!("Вышла новая версия Noctune v{}", info.version));
-                    self.toast_ttl_secs = 6.5;
+                    if self.news.open && self.news.releases.is_empty() {
+                        self.load_news(info.tag.clone(), cx);
+                    }
                 }
                 self.available_update = Some(info);
             }
@@ -3224,7 +3225,9 @@ impl NoctuneApp {
         // Layered Escape: dismiss topmost surface only, never nuke Fullscreen from behind a modal.
         if key == "escape" {
             self.input_select_all = false;
-            if self.power_bar_open {
+            if self.news.open {
+                self.close_news();
+            } else if self.power_bar_open {
                 self.close_power_bar();
             } else if self.yt_versions_modal.is_some() {
                 self.yt_versions_modal = None;

@@ -647,6 +647,10 @@ pub struct AppSettings {
     pub discord_show_paused: bool,
     pub discord_show_cover: bool,
     pub discord_show_time: bool,
+    #[serde(default)]
+    pub show_scrollbar: bool,
+    #[serde(default)]
+    pub last_seen_release: String,
     pub ui_scale: f32,
     pub theme_accent: String,
     pub theme_bg: String,
@@ -805,6 +809,8 @@ impl Default for AppSettings {
             discord_show_paused: true,
             discord_show_cover: true,
             discord_show_time: true,
+            show_scrollbar: false,
+            last_seen_release: String::new(),
             ui_scale: 1.0,
             theme_accent: "gold".to_owned(),
             theme_bg: "obsidian".to_owned(),

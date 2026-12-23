@@ -142,16 +142,19 @@ impl GlassPass {
     }
 
     // Cache by dimensions, never by content. Resize and device replacement
-    // already discard the entire pass. Bound retained base pixels to one target.
+    // already discard the entire pass. Keep room for the dock, both sidebars,
+    // three toolbar capsules and a popover without evicting them every frame.
     fn acquire<'a>(&self, cache: &'a mut Vec<Snapshot>, size: [u32; 2]) -> Result<&'a Snapshot> {
         if let Some(i) = cache.iter().position(|s| s.size == size) {
             let hit = cache.remove(i);
             cache.push(hit);
         } else {
             let area = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-            let budget = area([self.desc.Width, self.desc.Height]);
+            let target = area([self.desc.Width, self.desc.Height]);
+            // At most one extra target, capped at 2 MP even on 4K displays.
+            let budget = target + target.min(2_000_000);
             let mut pixels = area(size) + cache.iter().map(|s| area(s.size)).sum::<u64>();
-            while !cache.is_empty() && (cache.len() >= 4 || pixels > budget) {
+            while !cache.is_empty() && (cache.len() >= 8 || pixels > budget) {
                 pixels -= area(cache.remove(0).size);
             }
             cache.push(self.snapshot(size)?);

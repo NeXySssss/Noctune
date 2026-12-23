@@ -13,6 +13,7 @@ mod liquid_glass_views;
 mod lyrics;
 mod mobile_hub;
 mod modules;
+mod news;
 mod overlays;
 mod player_bar;
 mod power_bar;
@@ -107,6 +108,19 @@ impl Render for PlayerWindow {
         } else {
             root.child(self.player.clone())
         };
+        // Animate above the cached player without waiting for network or blocking input.
+        let launch = (self.snow_start.elapsed().as_secs_f32() / 0.72).min(1.0);
+        let root = root.when(launch < 1.0, |d| {
+            window.request_animation_frame();
+            let fade = 1.0 - theme::smoothstep(launch);
+            d.child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
+                .bg(theme::with_alpha(theme::bg_outer(), fade))
+                .child(div().flex().items_center().gap_3().pb(px(14. * fade))
+                    .opacity(fade)
+                    .child(icon(Icon::Wave, 38., theme::accent_gold()))
+                    .child(div().text_3xl().font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_primary()).child("Noctune"))))
+        });
         // Render cat rage overlay ABOVE snowfall (and below Windows caption controls).
         let root = root.when_some(
             NoctuneApp::render_cat_rage_overlay_for(rage, scares, self.player.clone()),
@@ -259,6 +273,9 @@ pub struct NoctuneApp {
     pending_covers: RefCell<Vec<String>>,
 
     // UI Scaling & Resizable Panel Layout
+    scale_preview: Option<f32>,
+    eq_expanded: bool,
+    scroll_drag: Option<(f32, f32)>,
     ui_scale: f32,
     applied_rem_scale: f32,
     sidebar_width: f32,
@@ -316,6 +333,7 @@ pub struct NoctuneApp {
     toast_anim: f32,
 
     // Auto-Updater
+    news: news::News,
     available_update: Option<updater::UpdateInfo>,
     update_banner_dismissed_ver: Option<String>,
     last_notified_update_ver: Option<String>,
@@ -617,6 +635,9 @@ impl NoctuneApp {
             sampling_ambients: HashSet::new(),
             requested_covers: RefCell::new(HashSet::new()),
             pending_covers: RefCell::new(Vec::new()),
+            scale_preview: None,
+            eq_expanded: false,
+            scroll_drag: None,
             ui_scale: core.state.read().settings.ui_scale.clamp(0.75, 1.50),
             applied_rem_scale: -1.0,
             sidebar_width: core.state.read().settings.sidebar_width.clamp(190.0, 440.0),
@@ -675,6 +696,7 @@ impl NoctuneApp {
             toast_undo: None,
             toast_ttl_secs: 0.0,
             toast_anim: 0.0,
+            news: news::News::default(),
             available_update: None,
             update_banner_dismissed_ver: None,
             last_notified_update_ver: None,
@@ -1165,7 +1187,7 @@ impl NoctuneApp {
                     if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
                         if (this.ui.is_playing
-                            && (this.lights_visible || passive_tick_count.is_multiple_of(3)))
+                            && ((this.lights_visible && !this.news.open) || passive_tick_count.is_multiple_of(3)))
                             || (this.tree_visible
                                 && this.page == Page::Home
                                 && passive_tick_count.is_multiple_of(4))
@@ -1255,6 +1277,13 @@ impl NoctuneApp {
         })
         .detach();
 
+        if !app.auth_required && (app.ui.settings.last_seen_release != updater::CURRENT_VERSION
+            || std::env::args().any(|arg| arg == "--whats-new"))
+        {
+            app.core.acknowledge_release(updater::CURRENT_VERSION);
+            app.ui.settings.last_seen_release = updater::CURRENT_VERSION.into();
+            app.load_news(format!("v{}", updater::CURRENT_VERSION), cx);
+        }
         app
     }
 
@@ -1328,6 +1357,39 @@ impl NoctuneApp {
 
     fn center_w(&self) -> f32 {
         self.effective_pane_widths().1
+    }
+
+    fn side_scrollbar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.ui.settings.show_scrollbar || self.fullscreen || self.auth_required {
+            return None;
+        }
+        let bounds = self.center_scroll.bounds();
+        let max = f32::from(self.center_scroll.max_offset().y);
+        let height = f32::from(bounds.size.height);
+        let (top, bottom, right) = if self.is_liquid_glass() {
+            let g = self.liquid_glass_geometry();
+            (g.content_top_pad.max(80.), g.content_bottom_pad, g.content_right_pad)
+        } else {
+            (0., 0., 0.)
+        };
+        let track = height - top - bottom - 16.;
+        if max < 1. || track < 48. { return None; }
+        let thumb = (track * height / (height + max)).max(32.);
+        let travel = track - thumb;
+        let offset = (-f32::from(self.center_scroll.offset().y) / max).clamp(0., 1.);
+        let alpha = if self.is_liquid_glass() { 0.09 } else { 0.15 };
+        Some(div().absolute().left(bounds.right() - px(right + 10.))
+            .top(bounds.top() + px(top + 8.)).h(px(track)).w(px(6.)).rounded_full()
+            .bg(theme::with_alpha(theme::text_primary(), alpha))
+            .child(div().id("scroll_grip").absolute().top(px(travel * offset))
+                .w_full().h(px(thumb)).cursor_pointer().rounded_full()
+                .bg(theme::with_alpha(theme::accent_gold(), 0.68))
+                .hover(|s| s.bg(theme::accent_gold()))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    this.center_scroll.active_y = false;
+                    this.scroll_drag = Some((f32::from(ev.position.y) - travel * offset, travel));
+                    cx.stop_propagation();
+                }))).into_any_element())
     }
 
     fn set_ui_scale(&mut self, next: f32, cx: &mut Context<Self>) {
@@ -1904,197 +1966,6 @@ impl NoctuneApp {
         self.active_profile_avatar_url().as_deref() == Some(url)
     }
 
-    fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        if self.fullscreen {
-            return None;
-        }
-        let info = self.available_update.as_ref()?;
-        if self.update_banner_dismissed_ver.as_deref() == Some(info.version.as_str()) {
-            return None;
-        }
-        let info_install = info.clone();
-        let ver_dismiss = info.version.clone();
-        let ver_details_dismiss = info.version.clone();
-        let details_release_url = update_release_url(&info.tag);
-        let ver_label = format!("Вышла новая версия v{}", info.version);
-        let prog = self.update_progress;
-        let top_offset = self.top_inset() + 12.0;
-        let is_lg = self.is_liquid_glass();
-
-        let card = div()
-            .id("floating_update_banner")
-            .when(!is_lg, |d| {
-                d.absolute()
-                    .top(px(top_offset))
-                    .right(px(20.))
-                    .w(px(348.))
-                    .rounded(px(12.))
-                    .bg(theme::with_alpha(theme::bg_popover(), 0.96))
-                    .border_1()
-                    .border_color(theme::with_alpha(theme::accent_gold(), 0.45))
-                    .shadow(soft_card_shadow())
-            })
-            .when(is_lg, |d| d.w_full())
-            .occlude()
-            .p_3()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .mt_0p5()
-                                .size(px(26.))
-                                .rounded_full()
-                                .flex_shrink_0()
-                                .bg(theme::with_alpha(theme::accent_gold(), 0.16))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon(Icon::Sparkles, 14.0, theme::accent_gold())),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .child(ver_label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme::text_secondary())
-                                        .child(if let Some(p) = prog {
-                                            format!("Загрузка обновления: {:.0}%", (p * 100.0).clamp(0.0, 100.0))
-                                        } else {
-                                            "Доступно обновление Noctune на GitHub".to_owned()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("update_banner_close")
-                                .p_1()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme::bg_chip()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_banner_dismissed_ver = Some(ver_dismiss.clone());
-                                    cx.notify();
-                                }))
-                                .child(icon(Icon::Close, 12.0, theme::text_muted())),
-                        ),
-                )
-                .when_some(prog, |d, p| {
-                    d.child(
-                        div()
-                            .w_full()
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(rgba(0xffffff1a))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(relative(p.clamp(0.0, 1.0)))
-                                    .rounded_full()
-                                    .bg(theme::accent_gold()),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("update_banner_details")
-                                .px_2p5()
-                                .py_1()
-                                .rounded(px(7.))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_secondary())
-                                .bg(theme::bg_chip())
-                                .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.auth_required {
-                                        cx.open_url(&details_release_url);
-                                    } else {
-                                        this.update_banner_dismissed_ver =
-                                            Some(ver_details_dismiss.clone());
-                                        this.settings_updates_y
-                                            .store(f32::NAN.to_bits(), Ordering::Relaxed);
-                                        this.navigate(Page::Settings, cx);
-                                        this.scroll_settings_to_updates_frames = 12;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child("Подробнее"),
-                        )
-                        .when(prog.is_none(), |d| {
-                            d.child(
-                                div()
-                                    .id("update_banner_install")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(7.))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .bg(theme::accent_gold())
-                                    .text_color(theme::text_on_accent())
-                                    .hover(|s| s.bg(theme::accent_gold_hover()))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.update_progress.is_some() {
-                                            return;
-                                        }
-                                        this.update_progress = Some(0.0);
-                                        this.update_status_msg = Some(format!(
-                                            "Скачиваю {}...",
-                                            info_install.asset_name
-                                        ));
-                                        let c = this.core.clone();
-                                        let info = info_install.clone();
-                                        this.rt.spawn(async move {
-                                            c.install_update(info).await;
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .child("Обновить"),
-                            )
-                        }),
-                );
-
-        if is_lg {
-            Some(
-                div()
-                    .absolute()
-                    .top(px(top_offset))
-                    .right(px(20.))
-                    .w(px(348.))
-                    .child(self.wrap_glass_overlay("lg_update_banner_glass", 16.0, card))
-                    .into_any_element(),
-            )
-        } else {
-            Some(card.into_any_element())
-        }
-    }
-
     fn render_toast_banner(
         &self,
         bottom_px: f32,
@@ -2484,6 +2355,8 @@ impl NoctuneApp {
         let high_fps_playback = self.ui.is_playing
             && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
         let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
+        let news_moving = self.news.animate(now);
+        animating |= news_moving;
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -2777,6 +2650,12 @@ impl NoctuneApp {
                 ) && self.right_open
                     && self.right_tab == RightTab::NowPlaying));
         ambient_animating |= cat_jam_visible;
+        // The modal owns the foreground. Keep audio and passive progress updates running,
+        // but do not spend a full GPU pass on the background spectrum or lyrics every vsync.
+        if self.news.open && !self.fullscreen && self.toast_text.is_none() {
+            animating = news_moving;
+            ambient_animating = false;
+        }
         let visible = window.is_visible();
         self.frame_pending = animating && visible;
         if self.frame_pending {
@@ -2949,6 +2828,16 @@ impl Render for NoctuneApp {
             }))
             // Global mouse move & mouse up for smooth panel resizing
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if let Some((start, travel)) = this.scroll_drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let ratio = ((f32::from(ev.position.y) - start) / travel).clamp(0., 1.);
+                        let max = f32::from(this.center_scroll.max_offset().y);
+                        this.center_scroll.set_y(-ratio * max);
+                        cx.notify();
+                    } else {
+                        this.scroll_drag = None;
+                    }
+                }
                 if let Some(drag) = this.dragging_resize {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         let dx = (f32::from(ev.position.x) - drag.start_x) / this.ui_scale;
@@ -2983,6 +2872,11 @@ impl Render for NoctuneApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    this.scroll_drag = None;
+                    if let Some(scale) = this.scale_preview.take() {
+                        this.set_ui_scale(scale, cx);
+                        cx.notify();
+                    }
                     if this.dragging_resize.take().is_some() {
                         this.core.set_ui_layout(
                             this.ui_scale,
@@ -3362,6 +3256,7 @@ impl Render for NoctuneApp {
             }),
             cx,
         )
+            .when_some(self.side_scrollbar(cx), |d, bar| d.child(bar))
             .when_some(self.folder_popover.clone(), |d, pop| {
                 d.child(
                     div()

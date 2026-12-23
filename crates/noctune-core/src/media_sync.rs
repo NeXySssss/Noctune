@@ -261,7 +261,7 @@ impl PlayerCore {
         }
 
         let load_busy = self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0;
-        let (needs_write, transition_sync, err_changed, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
+        let (needs_write, transition_sync, ab_enabled, ab_a, ab_b, sleep_mod_on, sleep_end, user_vol) = {
             let st = self.state.read();
             let snap_matches_current = snap.track_id.as_deref().is_some_and(|sid| {
                 st.current_track.as_ref().is_some_and(|t| t.id == sid)
@@ -338,7 +338,6 @@ impl PlayerCore {
             (
                 any_write,
                 transition,
-                err_changed,
                 st.settings.modules.ab_loop,
                 st.ab_loop_a,
                 st.ab_loop_b,
@@ -744,8 +743,8 @@ impl PlayerCore {
             if !load_busy
                 && !snap.is_buffering
                 && snap.track_id.is_none()
-                && err_changed
-                && matches!(snap.last_error_http_status, Some(403 | 410))
+                && snap.expired_yt_open.is_some()
+                && let Some(failed_id) = self.audio.take_expired_yt_open()
             {
                 let (cur_id, origin, pos) = {
                     let st = self.state.read();
@@ -756,7 +755,7 @@ impl PlayerCore {
                     )
                 };
                 if let Some(tid) = cur_id
-                    && (origin.is_youtube() || tid.starts_with(noctune_api::YT_ID_PREFIX))
+                    && tid == failed_id
                 {
                     let attempt_opt = {
                         let mut rec = self.mid_track_recovery.write();
@@ -789,6 +788,11 @@ impl PlayerCore {
                         self.play_current_index_at(true, pos).await;
                         return true;
                     }
+                    self.emit(CoreNotification::Toast(
+                        "Не удалось обновить ссылку YouTube. Перехожу к следующему треку".into(),
+                    ));
+                    self.next_track().await;
+                    return true;
                 }
             }
             // Safety-net sync: ONLY heal divergence when NO track load is in flight and AudioEngine
