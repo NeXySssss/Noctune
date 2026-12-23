@@ -153,6 +153,7 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.unified_search = None;
     state.search_pages = [0; 4];
     state.search_exhausted = [false; 4];
+    state.yt_search_tabs_fetched = [false; 4];
     state.search_loading_more = false;
     ui.text_input(cx, ids!(search_field.input)).set_text(cx, "");
     ui.view(cx, ids!(btn_search_clear)).set_visible(cx, false);
@@ -171,11 +172,63 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     ui.redraw(cx);
 }
 
-pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Option<&PlayerCore>) {
+pub(crate) fn search_placeholder(mode: noctune_cache::MusicProviderMode) -> &'static str {
+    match mode {
+        noctune_cache::MusicProviderMode::YoutubeOnly => "Поиск в YouTube Music",
+        noctune_cache::MusicProviderMode::Hybrid => "Трек, артист или альбом (ЯМ + YT)",
+        noctune_cache::MusicProviderMode::YandexOnly => "Трек, артист или альбом",
+    }
+}
+
+pub(crate) fn sync_search_placeholder(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    mode: noctune_cache::MusicProviderMode,
+) {
+    let placeholder = search_placeholder(mode);
+    let input = ui.text_input(cx, ids!(search_field.input));
+    let needs_update = input
+        .borrow()
+        .is_some_and(|ti| ti.empty_text() != placeholder);
+    if needs_update {
+        let mut ti_w = ui.widget(cx, ids!(search_field.input));
+        script_apply_eval!(cx, ti_w, {
+            empty_text: #(placeholder)
+        });
+    }
+}
+
+pub(crate) fn format_search_status(
+    q_up: &str,
+    in_progress: bool,
+    has_entries: bool,
+    mode: noctune_cache::MusicProviderMode,
+    unified_active: bool,
+) -> String {
+    if in_progress {
+        format!("ИЩЕМ «{q_up}»…")
+    } else if has_entries {
+        if mode.is_youtube_only() {
+            format!("YOUTUBE MUSIC ПО ЗАПРОСУ «{q_up}»")
+        } else if mode.is_hybrid() && unified_active {
+            format!("YM + YT ПО ЗАПРОСУ «{q_up}»")
+        } else {
+            format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
+        }
+    } else {
+        format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
+    }
+}
+
+pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     if state.interface == crate::state::MobileInterface::Classic {
-        classic::sync(ui, cx, state, _core);
+        classic::sync(ui, cx, state, core);
         return;
     }
+    let mode = core
+        .map(|c| c.state.read().settings.effective_provider_mode())
+        .unwrap_or(state.provider_mode);
+    sync_search_placeholder(ui, cx, mode);
     for (i, id) in [
         ids!(filter_0),
         ids!(filter_1),
@@ -230,17 +283,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
             .unified_search
             .as_ref()
             .is_some_and(|u| u.query.trim().eq_ignore_ascii_case(q_trimmed));
-        let text = if in_progress {
-            format!("ИЩЕМ «{q_up}»…")
-        } else if has_entries {
-            if unified_active {
-                format!("YM + YT ПО ЗАПРОСУ «{q_up}»")
-            } else {
-                format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
-            }
-        } else {
-            format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
-        };
+        let text = format_search_status(&q_up, in_progress, has_entries, mode, unified_active);
         status_lbl.set_text(cx, &text);
     }
 }
@@ -310,6 +353,7 @@ pub(crate) fn handle_actions(
         state.unified_search = None;
         state.search_pages = [0; 4];
         state.search_exhausted = [false; 4];
+        state.yt_search_tabs_fetched = [false; 4];
         state.search_loading_more = false;
         {
             let mut snap = render_snapshot().write();
@@ -348,6 +392,26 @@ pub(crate) fn handle_actions(
         if tapped(ui.widget(cx, id), actions, cx) {
             state.search_filter = i;
             reset_scroll(ui, cx);
+            let mode = runtime::get_core()
+                .map(|c| c.provider_mode())
+                .unwrap_or(state.provider_mode);
+            let q = state.search_query.trim().to_owned();
+            if mode.is_youtube_only() && !q.is_empty() && !state.yt_search_tabs_fetched[i] {
+                let tab_empty = state.unified_search.as_ref().is_none_or(|u| match i {
+                    0 => u.tracks.is_empty(),
+                    1 => u.artists.is_empty(),
+                    2 => u.albums.is_empty(),
+                    3 => u.playlists.is_empty(),
+                    _ => false,
+                });
+                if tab_empty || i != 0 {
+                    state.yt_search_tabs_fetched[i] = true;
+                    out.push(UiAction::FetchSearchCategory {
+                        query: q,
+                        filter_idx: i,
+                    });
+                }
+            }
             out.push(UiAction::RebuildLists);
             out.push(UiAction::SyncUi);
             return out;

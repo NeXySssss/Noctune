@@ -382,6 +382,7 @@ pub struct NoctuneApp {
     confirm_clear_offline: bool,
     confirm_import_backup: bool,
     confirm_logout: bool,
+    confirm_yt_logout: bool,
     holiday_section_open: bool,
     input_select_all: bool,
     profile_refreshing: bool,
@@ -731,6 +732,7 @@ impl NoctuneApp {
             confirm_clear_offline: false,
             confirm_import_backup: false,
             confirm_logout: false,
+            confirm_yt_logout: false,
             holiday_section_open: false,
             input_select_all: false,
             profile_refreshing: false,
@@ -1765,14 +1767,15 @@ impl NoctuneApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            if field == ActiveField::Search {
+                                this.clear_search(cx);
+                                return;
+                            }
                             this.active_field = field;
                             this.input_select_all = false;
                             this.active_text_mut().clear();
                             if field == ActiveField::LikesFilter {
                                 this.center_scroll.reset();
-                            } else if field == ActiveField::Search {
-                                this.search_result = None;
-                                this.search_error = None;
                             }
                             cx.notify();
                         }))

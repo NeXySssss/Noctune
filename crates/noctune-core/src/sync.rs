@@ -1661,7 +1661,7 @@ impl PlayerCore {
         }
     }
 
-    async fn sync_via_webdav(&self, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
+    async fn sync_via_webdav(self: &Arc<Self>, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
         let client = WebDavClient::from_config(cfg)?;
         client.ensure_dir().await?;
         let remote_files = client.list_files().await?;
@@ -1785,7 +1785,7 @@ impl PlayerCore {
         })
     }
 
-    async fn sync_via_nostr(&self, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
+    async fn sync_via_nostr(self: &Arc<Self>, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
         let crypto = SyncCrypto::from_sync_key(&cfg.nostr_sync_key)?;
         let relays = active_nostr_relays(cfg);
         let (remote_slots, _relays_ok) = nostr_fetch_all_slots(&relays, &crypto).await?;
@@ -1888,10 +1888,11 @@ impl PlayerCore {
     }
 
     async fn reconcile_profile(
-        &self,
+        self: &Arc<Self>,
         remote: Option<SyncedProfile>,
         local_ts_hint: i64,
     ) -> Result<(SyncedProfile, bool, bool)> {
+        let prev_mode = self.provider_mode();
         let local_tags = self.cache.load_all_tags();
         let local_ratings = self.cache.load_all_ratings();
         let local_hybrids = self.cache.load_hybrid_playlists();
@@ -1931,8 +1932,7 @@ impl PlayerCore {
             for hp in &merged.hybrid_playlists {
                 let _ = self.cache.save_hybrid_playlist(hp);
             }
-            let refreshed_playlists = self.cache.load_playlists();
-            let (eq, norm, crossfade, tagify_enabled, unc_disabled, unc_should_reload) = {
+            let (eq, norm, crossfade, tagify_enabled, unc_disabled, unc_should_reload, after_mode) = {
                 let mut st = self.state.write();
                 let before_unc = st.settings.modules.prefer_original_tracks;
                 let before_urls = st.settings.modules.effective_uncensor_manifest_urls();
@@ -1941,10 +1941,10 @@ impl PlayerCore {
                     is_mobile,
                     preserve_local_quality,
                 );
-                st.playlists = refreshed_playlists;
                 if let Some(locked_q) = self.locked_quality {
                     st.settings.quality = locked_q;
                 }
+                let after_mode = st.settings.effective_provider_mode();
                 let after_unc = st.settings.modules.prefer_original_tracks;
                 let after_urls = st.settings.modules.effective_uncensor_manifest_urls();
                 if !after_unc {
@@ -1965,8 +1965,10 @@ impl PlayerCore {
                     tagify,
                     !after_unc,
                     after_unc && !after_urls.is_empty() && (!before_unc || before_urls != after_urls),
+                    after_mode,
                 )
             };
+            self.filter_state_for_provider_mode(after_mode);
             if tagify_enabled {
                 let updated_tags = self.cache.load_all_tags();
                 let updated_ratings = self.cache.load_all_ratings();
@@ -1992,14 +1994,25 @@ impl PlayerCore {
             self.audio
                 .send(noctune_audio::AudioCommand::SetCrossfadeSecs(crossfade));
             self.sync_audio_spectrum_needed();
-            self.sync_yt_service_from_settings();
+            if after_mode != prev_mode {
+                let mode_gen = self
+                    .provider_mode_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+                self.yt_search_continuations.write().clear();
+                self.set_provider_mode_transition(prev_mode, after_mode, mode_gen)
+                    .await;
+            } else {
+                self.sync_yt_service_from_settings();
+            }
         }
 
         Ok((merged, changed_local, remote_needs_push))
     }
 
     fn reconcile_yt_auth(
-        &self,
+        self: &Arc<Self>,
         remote: Option<SyncedYtAuth>,
     ) -> (Option<SyncedYtAuth>, bool, bool) {
         let now = Utc::now().timestamp();
@@ -2035,6 +2048,13 @@ impl PlayerCore {
             self.sync_yt_service_from_settings();
             self.yt.bump_network_generation();
             self.yt.clear_stream_cache();
+            if self.is_youtube_only() {
+                let me = Arc::clone(self);
+                self.rt_handle.spawn(async move {
+                    me.load_landing().await;
+                    me.sync_library().await;
+                });
+            }
         } else if needs_push
             && let Some(ref pushed) = result
             && local.updated_at <= 0

@@ -179,6 +179,8 @@ pub struct YtArtistDetail {
     pub top_tracks: Vec<YtTrack>,
     pub albums: Vec<YtAlbum>,
     pub singles: Vec<YtAlbum>,
+    #[serde(default)]
+    pub similar_artists: Vec<YtArtistDetail>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -199,6 +201,8 @@ pub struct YtSearchResults {
     pub albums: Vec<YtAlbum>,
     pub artists: Vec<YtArtistDetail>,
     pub playlists: Vec<YtPlaylist>,
+    #[serde(default)]
+    pub continuation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,6 +264,9 @@ pub struct YtHomeShelf {
 pub struct YtLyrics {
     pub text: String,
     pub source: Option<String>,
+    /// Timed lyrics lines as `(start_time_ms, text)` when provided by `musicTimedLyricsRenderer`.
+    #[serde(default)]
+    pub timed_lines: Vec<(u64, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

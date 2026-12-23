@@ -920,7 +920,10 @@ impl PlayerCore {
             ));
             return;
         }
-        let Some(cli) = self.client() else {
+        let save_as_hybrid = self.is_youtube_only()
+            || self.client().is_none()
+            || tracks.iter().any(Track::is_youtube);
+        if save_as_hybrid {
             let rec = noctune_cache::HybridPlaylistRecord {
                 id: format!("hybrid:{}", uuid::Uuid::new_v4()),
                 kind: 0,
@@ -961,7 +964,8 @@ impl PlayerCore {
                 }
             }
             return;
-        };
+        }
+        let Some(cli) = self.client() else { return };
         match cli.create_playlist(&clean, "private").await {
             Ok(mut pl) => {
                 let mut inserted = 0usize;
@@ -1010,27 +1014,128 @@ impl PlayerCore {
     }
 
     async fn generate_ai_playlist_youtube_only(self: &Arc<Self>, req: AiPlaylistRequest) {
-        let (liked_tracks, disliked_ids) = {
+        let (
+            liked_tracks,
+            liked_ids,
+            history_tracks,
+            disliked_ids,
+            trashbin_enabled,
+            blocked_tracks,
+            blocked_artists,
+            unavailable_ids,
+        ) = {
             let st = self.state.read();
-            (st.liked_tracks.clone(), st.disliked_ids.clone())
+            (
+                st.liked_tracks.clone(),
+                st.liked_ids.clone(),
+                st.history_tracks.clone(),
+                st.disliked_ids.clone(),
+                st.settings.modules.trashbin,
+                st.settings.modules.blocked_tracks.clone(),
+                st.settings
+                    .modules
+                    .blocked_artists
+                    .iter()
+                    .map(|a| a.trim().to_lowercase())
+                    .filter(|a| !a.is_empty())
+                    .collect::<HashSet<_>>(),
+                st.unavailable_track_ids.clone(),
+            )
         };
+        let is_blocked = |tr: &Track| -> bool {
+            !tr.available
+                || unavailable_ids.contains(&tr.id)
+                || disliked_ids.contains(&tr.id)
+                || (!req.allow_explicit && is_explicit_track(tr))
+                || (trashbin_enabled
+                    && (blocked_tracks.iter().any(|id| id == &tr.id)
+                        || tr
+                            .artists
+                            .iter()
+                            .any(|a| blocked_artists.contains(&a.name.trim().to_lowercase()))))
+        };
+        let canonical_key = |tr: &Track| -> Option<(String, String)> {
+            let norm_t = noctune_cache::normalize_match_text(&tr.display_title());
+            let norm_a = noctune_cache::normalize_match_text(&tr.artist_names());
+            (!norm_t.is_empty() && !norm_a.is_empty()).then_some((norm_t, norm_a))
+        };
+
         let target_count = req.track_count.clamp(10, 80);
         let prompt = req.prompt.trim().to_string();
+        let prompt_words: Vec<String> = prompt
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 3)
+            .map(str::to_string)
+            .collect();
 
         let mut queries: Vec<String> = Vec::new();
+        let mut seed_vids: Vec<String> = Vec::new();
+        let push_seed_vid = |vids: &mut Vec<String>, vid: String| {
+            let v = vid.trim();
+            if !v.is_empty() && vids.len() < 4 && !vids.iter().any(|s| s == v) {
+                vids.push(v.to_string());
+            }
+        };
+
         if !prompt.is_empty() {
-            queries.push(prompt.clone());
+            push_unique(&mut queries, prompt.clone());
         }
-        for s in &req.extra_seeds {
-            if let Some((_, val)) = s.split_once(':') {
-                let cleaned = val.replace('_', " ").trim().to_string();
-                if !cleaned.is_empty() && !cleaned.chars().all(|c| c.is_ascii_digit()) {
-                    queries.push(cleaned);
+        // Resolve structured extra_seeds cleanly (YT entities + Yandex slug mapping)
+        for raw_seed in &req.extra_seeds {
+            let s = raw_seed.trim();
+            if let Some(vid) = s.strip_prefix("track:yt:").map(str::trim).filter(|v| !v.is_empty())
+            {
+                push_seed_vid(&mut seed_vids, vid.to_string());
+            } else if let Some(cid) = s
+                .strip_prefix("artist:yt:")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if let Ok(detail) = self.yt.client().get_artist(cid).await {
+                    if let Some(first) = detail.top_tracks.first() {
+                        push_seed_vid(&mut seed_vids, first.video_id.clone());
+                    }
+                    if !detail.name.trim().is_empty() {
+                        push_unique(&mut queries, detail.name);
+                    }
                 }
+            } else if let Some(bid) = s
+                .strip_prefix("album:yt:")
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                if let Ok(alb) = self.yt.client().get_album(bid).await {
+                    if let Some(first) = alb.tracks.first() {
+                        push_seed_vid(&mut seed_vids, first.video_id.clone());
+                    }
+                    if !alb.title.trim().is_empty() {
+                        push_unique(&mut queries, alb.title);
+                    }
+                }
+            } else if let Some(kind_str) = s
+                .strip_prefix("playlist:0:")
+                .or_else(|| s.strip_prefix("playlist:0_"))
+                .map(str::trim)
+                && let Ok(kind) = kind_str.parse::<u64>()
+                && let Ok(pl) = self
+                    .resolve_yt_or_hybrid_playlist_with_client(self.yt.client(), kind)
+                    .await
+            {
+                if let Some(vid) = pl
+                    .tracks
+                    .iter()
+                    .filter_map(|e| e.track.as_ref())
+                    .find_map(|t| t.youtube_video_id().map(str::to_string))
+                {
+                    push_seed_vid(&mut seed_vids, vid);
+                }
+            } else if let Some(mapped) = crate::wave::map_wave_seed_to_yt_query(s) {
+                push_unique(&mut queries, mapped);
             }
         }
-        if queries.is_empty() {
-            if let Some(first) = liked_tracks.first() {
+        if queries.is_empty() && seed_vids.is_empty() {
+            if let Some(first) = liked_tracks.first().or_else(|| history_tracks.first()) {
                 queries.push(format!("{} {}", first.artist_names(), first.title));
             } else {
                 queries.push("popular music mix".to_string());
@@ -1039,102 +1144,132 @@ impl PlayerCore {
 
         let mut pool: Vec<AiPlaylistTrack> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut seed_vids: Vec<String> = Vec::new();
+        let mut seen_canon: HashSet<(String, String)> = HashSet::new();
 
-        // 1. Pull matching liked tracks when familiarity > 0
+        let try_push = |tr: Track,
+                        from_library: bool,
+                        pool: &mut Vec<AiPlaylistTrack>,
+                        seen_ids: &mut HashSet<String>,
+                        seen_canon: &mut HashSet<(String, String)>|
+         -> bool {
+            if is_blocked(&tr) {
+                return false;
+            }
+            if !seen_ids.insert(tr.id.clone()) {
+                return false;
+            }
+            if let Some(ck) = canonical_key(&tr)
+                && !seen_canon.insert(ck)
+            {
+                return false;
+            }
+            pool.push(AiPlaylistTrack {
+                track: tr,
+                bpm: None,
+                energy: None,
+                hue: None,
+                from_library,
+            });
+            true
+        };
+
+        // 1. Library candidates (liked_tracks + history_tracks) scored by prompt match
         let want_lib = if req.familiarity_pct == 0 {
             0
+        } else if req.familiarity_pct >= 100 {
+            target_count
         } else {
             ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize
         };
-        let lower_prompt = prompt.to_lowercase();
-        for tr in &liked_tracks {
-            if pool.len() >= want_lib {
-                break;
-            }
-            if disliked_ids.contains(&tr.id) || (!req.allow_explicit && is_explicit_track(tr)) {
-                continue;
-            }
-            let matches_prompt = lower_prompt.is_empty()
-                || tr.title.to_lowercase().contains(&lower_prompt)
-                || tr.artist_names().to_lowercase().contains(&lower_prompt);
-            if matches_prompt && seen_ids.insert(tr.id.clone()) {
-                if let Some(vid) = tr.youtube_video_id()
-                    && seed_vids.len() < 3
-                {
-                    seed_vids.push(vid.to_string());
-                }
-                pool.push(AiPlaylistTrack {
-                    track: tr.clone(),
-                    bpm: None,
-                    energy: None,
-                    hue: None,
-                    from_library: true,
-                });
-            }
-        }
 
-        // 2. Search YouTube Music for prompt & seeds
-        for q in queries.iter().take(4) {
-            if let Ok(sr) = self
-                .yt
-                .client()
-                .search(q, noctune_ytmusic::YtSearchFilter::Songs)
-                .await
+        if want_lib > 0 {
+            let mut scored_lib: Vec<(i32, Track)> = Vec::new();
+            let mut lib_dedup: HashSet<String> = HashSet::new();
+            for (is_liked, tr) in liked_tracks
+                .iter()
+                .map(|t| (true, t))
+                .chain(history_tracks.iter().map(|t| (false, t)))
             {
-                for yt_tr in sr.tracks.into_iter().take(15) {
-                    let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
-                    if disliked_ids.contains(&tr.id)
-                        || (!req.allow_explicit && is_explicit_track(&tr))
-                    {
-                        continue;
+                if is_blocked(tr) || !lib_dedup.insert(tr.id.clone()) {
+                    continue;
+                }
+                let mut score: i32 = if is_liked { 4 } else { 2 };
+                let title_low = tr.title.to_lowercase();
+                let art_low = tr.artist_names().to_lowercase();
+                for w in &prompt_words {
+                    if art_low.contains(w) || title_low.contains(w) {
+                        score += 10;
                     }
-                    if seed_vids.len() < 3 {
-                        seed_vids.push(yt_tr.video_id.clone());
-                    }
-                    if seen_ids.insert(tr.id.clone()) {
-                        pool.push(AiPlaylistTrack {
-                            track: tr,
-                            bpm: None,
-                            energy: None,
-                            hue: None,
-                            from_library: false,
-                        });
-                    }
+                }
+                scored_lib.push((score, tr.clone()));
+            }
+            scored_lib.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+
+            for (_, tr) in scored_lib {
+                if pool.len() >= want_lib {
+                    break;
+                }
+                let vid_opt = tr.youtube_video_id().map(str::to_string);
+                if try_push(tr, true, &mut pool, &mut seen_ids, &mut seen_canon)
+                    && let Some(vid) = vid_opt
+                {
+                    push_seed_vid(&mut seed_vids, vid);
                 }
             }
         }
 
-        // 3. Expand with YouTube Music Radio from top seed videos
-        for vid in seed_vids {
-            if pool.len() >= target_count {
-                break;
+        // 2. When familiarity_pct < 100, expand via YT Search + YT Radio
+        if req.familiarity_pct < 100 && pool.len() < target_count {
+            let exclude_liked = req.familiarity_pct == 0;
+
+            for q in queries.iter().take(4) {
+                if pool.len() >= target_count {
+                    break;
+                }
+                if let Ok(sr) = self
+                    .yt
+                    .client()
+                    .search(q, noctune_ytmusic::YtSearchFilter::Songs)
+                    .await
+                {
+                    for yt_tr in sr.tracks.into_iter().take(20) {
+                        if pool.len() >= target_count {
+                            break;
+                        }
+                        let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
+                        if exclude_liked && liked_ids.contains(&tr.id) {
+                            continue;
+                        }
+                        push_seed_vid(&mut seed_vids, yt_tr.video_id.clone());
+                        let from_lib = liked_ids.contains(&tr.id);
+                        try_push(tr, from_lib, &mut pool, &mut seen_ids, &mut seen_canon);
+                    }
+                }
             }
-            if let Ok(radio) = self.yt.client().get_next_radio(Some(&vid), None, None).await {
-                for yt_tr in radio {
-                    if pool.len() >= target_count {
-                        break;
-                    }
-                    let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
-                    if disliked_ids.contains(&tr.id)
-                        || (!req.allow_explicit && is_explicit_track(&tr))
-                    {
-                        continue;
-                    }
-                    if seen_ids.insert(tr.id.clone()) {
-                        pool.push(AiPlaylistTrack {
-                            track: tr,
-                            bpm: None,
-                            energy: None,
-                            hue: None,
-                            from_library: false,
-                        });
+
+            // 3. Expand with YouTube Music Radio from seed videos
+            for vid in seed_vids {
+                if pool.len() >= target_count {
+                    break;
+                }
+                if let Ok(radio) = self.yt.client().get_next_radio(Some(&vid), None, None).await {
+                    for yt_tr in radio {
+                        if pool.len() >= target_count {
+                            break;
+                        }
+                        let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
+                        if exclude_liked && liked_ids.contains(&tr.id) {
+                            continue;
+                        }
+                        let from_lib = liked_ids.contains(&tr.id);
+                        try_push(tr, from_lib, &mut pool, &mut seen_ids, &mut seen_canon);
                     }
                 }
             }
         }
 
         pool.truncate(target_count);
+        avoid_back_to_back_artists(&mut pool);
         if pool.is_empty() {
             self.emit(CoreNotification::AiPlaylistFailed(
                 "YouTube Music не вернул треки по запросу — проверь сеть или прокси".into(),

@@ -243,31 +243,38 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         !is_opened_detail && active_sub == LibrarySubTab::History,
     );
 
-    let (guest, in_folder_name, empty_folder, liked_albums_count, liked_artists_count) =
-        if let Some(core) = core {
-            let st = core.state.read();
-            let guest = st.jam.role == JamRole::Guest;
-            let folder_name = st
-                .settings
-                .folders
-                .iter()
-                .find(|f| Some(&f.id) == state.folder.as_ref())
-                .map(|f| f.name.clone());
-            let empty = st
-                .settings
-                .folders
-                .iter()
-                .any(|f| Some(&f.id) == state.folder.as_ref() && f.items.is_empty());
-            (
-                guest,
-                folder_name,
-                empty,
-                st.liked_albums.len(),
-                st.liked_artists.len(),
-            )
-        } else {
-            (false, None, false, 0, 0)
-        };
+    let (
+        guest,
+        in_folder_name,
+        empty_folder,
+        liked_albums_count,
+        liked_artists_count,
+        provider_mode,
+    ) = if let Some(core) = core {
+        let st = core.state.read();
+        let guest = st.jam.role == JamRole::Guest;
+        let folder_name = st
+            .settings
+            .folders
+            .iter()
+            .find(|f| Some(&f.id) == state.folder.as_ref())
+            .map(|f| f.name.clone());
+        let empty = st
+            .settings
+            .folders
+            .iter()
+            .any(|f| Some(&f.id) == state.folder.as_ref() && f.items.is_empty());
+        (
+            guest,
+            folder_name,
+            empty,
+            st.liked_albums.len(),
+            st.liked_artists.len(),
+            st.settings.effective_provider_mode(),
+        )
+    } else {
+        (false, None, false, 0, 0, state.provider_mode)
+    };
 
     let show_albums_mode =
         !is_opened_detail && active_sub == LibrarySubTab::Albums && liked_artists_count > 0;
@@ -342,8 +349,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let browsing = active_sub == LibrarySubTab::Playlists && !is_opened_detail;
     let choosing = state.moving_playlist.is_some();
     let in_folder = state.folder.is_some() && !choosing;
-    ui.view(cx, ids!(lib_playlists_actions))
-        .set_visible(cx, browsing && !in_folder && !choosing);
+    ui.view(cx, ids!(lib_playlists_actions)).set_visible(
+        cx,
+        browsing && !in_folder && !choosing && provider_mode.uses_youtube(),
+    );
     ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
     ui.view(cx, ids!(remove_empty_folder))
         .set_visible(cx, browsing && in_folder && empty_folder);

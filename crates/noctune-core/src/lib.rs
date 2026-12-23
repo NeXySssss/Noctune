@@ -94,7 +94,14 @@ pub struct PlaybackClockSnapshot {
     pub is_buffering: bool,
 }
 
-type PreloadedBadges = (String, String, Option<String>);
+type PreloadedBadges = (String, String, Option<String>, PlaybackOrigin);
+
+#[derive(Default)]
+pub(crate) struct YtWaveSessionState {
+    pub(crate) continuation: Option<String>,
+    pub(crate) used_seeds: HashSet<String>,
+    pub(crate) seed_query: Option<String>,
+}
 
 pub(crate) struct PreparedTransfer {
     pub transfer_id: u64,
@@ -162,6 +169,7 @@ pub struct PlayerCoreOptions {
     pub yt_proxy_override: Option<String>,
     pub yt_lan_gateway_enabled: Option<bool>,
     pub yt_lan_gateway_port: Option<u16>,
+    pub provider_mode_override: Option<noctune_cache::MusicProviderMode>,
 }
 
 pub struct PlayerCore {
@@ -255,6 +263,9 @@ pub struct PlayerCore {
     pub(crate) yt_to_ym_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
     pub(crate) yt_discovered_playlists: Arc<RwLock<HashMap<u64, noctune_api::Playlist>>>,
     pub(crate) wave_consecutive_err_skips: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) provider_mode_gen: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) yt_wave_state: Arc<RwLock<YtWaveSessionState>>,
+    pub(crate) yt_search_continuations: Arc<RwLock<HashMap<(String, String), String>>>,
 }
 
 
@@ -392,12 +403,27 @@ impl PlayerCore {
         if let Some(port) = yt_lan_gateway_port_override {
             settings.yt_music.lan_gateway_port = port;
         }
+        if let Some(mode) = opts.provider_mode_override {
+            settings.set_provider_mode(mode);
+        }
+        let init_provider_mode = settings.effective_provider_mode();
+        let init_yt_enabled = init_provider_mode.uses_youtube() && settings.yt_music.enabled;
         let yt = Arc::new(ytmusic::YtService::new(
             &settings.yt_music,
             yt_proxy_override.as_deref(),
         ));
-        let init_yt_status = yt.status();
-        let init_yt_status_text = yt.status_text();
+        let init_yt_status = if init_yt_enabled {
+            yt.status()
+        } else {
+            YtTransportStatus::Unavailable {
+                reason: "YouTube Music отключён".to_string(),
+            }
+        };
+        let init_yt_status_text = if init_yt_enabled {
+            init_yt_status.ui_label()
+        } else {
+            "YT: отключён".to_string()
+        };
         let max_volume = opts
             .max_volume
             .map(|v| {
@@ -765,7 +791,13 @@ impl PlayerCore {
             yt_to_ym_cache: Arc::new(RwLock::new(HashMap::new())),
             yt_discovered_playlists: Arc::new(RwLock::new(HashMap::new())),
             wave_consecutive_err_skips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            provider_mode_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            yt_wave_state: Arc::new(RwLock::new(YtWaveSessionState::default())),
+            yt_search_continuations: Arc::new(RwLock::new(HashMap::new())),
         });
+
+        // Project initial cached library strictly for the active provider mode.
+        core.filter_state_for_provider_mode(core.provider_mode());
 
         // Background task 0b: Preload configured replacement manifests if uncensor is enabled
         if core.effective_uncensor_enabled() && !core.effective_uncensor_manifest_urls().is_empty()
@@ -1073,9 +1105,17 @@ impl PlayerCore {
                 ai_injected_ids: st.ai_injected_ids.iter().cloned().collect(),
             };
             let owner = if cfg!(any(target_os = "android", target_os = "ios")) {
-                let Some(account) = st.account.as_ref() else { return };
-                Some(account.account.uid)
-            } else { None };
+                let uid = st.account.as_ref().map(|a| a.account.uid).or_else(|| {
+                    st.settings
+                        .effective_provider_mode()
+                        .is_youtube_only()
+                        .then_some(0)
+                });
+                let Some(uid) = uid else { return };
+                Some(uid)
+            } else {
+                None
+            };
             (s, tid, owner)
         };
         *self.last_saved_session_pos.write() = (track_id, live_pos);
@@ -1093,18 +1133,36 @@ impl PlayerCore {
             .filter(|s| s.wave_active && s.queue_index < s.queue.len())
     }
 
+    fn effective_mobile_session_uid(&self) -> Option<u64> {
+        let st = self.state.read();
+        st.account.as_ref().map(|a| a.account.uid).or_else(|| {
+            st.settings
+                .effective_provider_mode()
+                .is_youtube_only()
+                .then_some(0)
+        })
+    }
+
     pub async fn mobile_wave_preview(&self) -> Option<Track> {
-        let uid = self.state.read().account.as_ref()?.account.uid;
+        let uid = self.effective_mobile_session_uid()?;
         let session = Self::saved_mobile_wave(uid).await?;
-        if self.state.read().account.as_ref()?.account.uid != uid { return None; }
+        if self.effective_mobile_session_uid() != Some(uid) {
+            return None;
+        }
         session.queue.into_iter().nth(session.queue_index)
     }
 
     /// Resume the user's station independently of a more recent playlist.
     pub async fn resume_mobile_wave(self: &Arc<Self>) {
         if self.guard_jam_guest_transport() { return; }
+        let yt_only = self.is_youtube_only();
         if self.playback_target().is_remote() {
-            self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
+            let title = if yt_only {
+                "Волна YouTube Music"
+            } else {
+                "Моя волна"
+            };
+            self.start_wave(vec!["user:onyourwave".into()], title.into())
                 .await;
             return;
         }
@@ -1114,22 +1172,44 @@ impl PlayerCore {
         }
         let (user, revision, generation) = {
             let st = self.state.read();
-            (st.account.as_ref().map(|a| a.account.uid), st.queue_revision,
-             self.play_generation.load(std::sync::atomic::Ordering::Acquire))
+            let uid = st.account.as_ref().map(|a| a.account.uid).or_else(|| {
+                st.settings
+                    .effective_provider_mode()
+                    .is_youtube_only()
+                    .then_some(0)
+            });
+            (
+                uid,
+                st.queue_revision,
+                self.play_generation.load(std::sync::atomic::Ordering::Acquire),
+            )
         };
         let Some(uid) = user else { return };
         let saved = Self::saved_mobile_wave(uid).await;
         if self.guard_jam_guest_transport() { return; }
         {
             let st = self.state.read();
-            if st.account.as_ref().map(|a| a.account.uid) != Some(uid)
+            let cur_uid = st.account.as_ref().map(|a| a.account.uid).or_else(|| {
+                st.settings
+                    .effective_provider_mode()
+                    .is_youtube_only()
+                    .then_some(0)
+            });
+            if cur_uid != Some(uid)
                 || st.queue_revision != revision
                 || self.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation {
                 return;
             }
         }
+        let saved = saved.filter(|s| !yt_only || s.queue.iter().any(Track::is_youtube));
         let Some(saved) = saved else {
-            self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
+            let title = if yt_only {
+                "Волна YouTube Music"
+            } else {
+                "Моя волна"
+            };
+            self.start_wave(vec!["user:onyourwave".into()], title.into())
+                .await;
             return;
         };
         self.save_session_now();

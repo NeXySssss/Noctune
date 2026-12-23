@@ -19,7 +19,8 @@ use noctune_api::{
     Track,
 };
 use noctune_audio::EqSettings;
-use noctune_core::{CoreNotification, JamRole};
+use noctune_cache::MusicProviderMode;
+use noctune_core::{CoreNotification, JamRole, UnifiedSearchResponse};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
@@ -863,10 +864,14 @@ impl App {
             return true;
         }
         if self.state.auth_visible && !self.state.auth_pick_style {
-            self.state.auth_pick_style = true;
-            screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
-            self.ui.redraw(cx);
-            return true;
+            let onboarding_done = runtime::get_core()
+                .is_some_and(|c| c.state.read().settings.mobile_onboarding_done);
+            if !onboarding_done {
+                self.state.auth_pick_style = true;
+                screens::overlays::sync_auth_overlay(&self.ui, cx, &self.state);
+                self.ui.redraw(cx);
+                return true;
+            }
         }
         if self.state.pending_track.is_some() {
             screens::overlays::close_track_actions(&self.ui, cx, &mut self.state);
@@ -1283,6 +1288,141 @@ impl App {
         }
     }
 
+    fn apply_provider_mode_reset(&mut self, prev: MusicProviderMode, next: MusicProviderMode) {
+        self.state.provider_mode = next;
+        render_snapshot().write().provider_mode = next;
+        if next.is_youtube_only() {
+            self.state.auth_visible = false;
+            self.state.auth_dismissible = true;
+            self.state.auth_pick_style = false;
+            self.auth_flow = None;
+            self.state.auth_busy = false;
+            self.state.auth_code = None;
+            self.state.auth_copied = false;
+            self.state.confirm_url = None;
+            self.state.auth_error.clear();
+        }
+        if prev != next {
+            if prev.is_youtube_only() != next.is_youtube_only() {
+                self.state.landing = None;
+                self.state.landing_failed = false;
+                self.state.landing_fetched_at = None;
+                self.state.landing_last_attempt = None;
+            }
+            self.state.unified_search = None;
+            self.state.search_resp = None;
+            self.state.search_pages = [0; 4];
+            self.state.search_exhausted = [false; 4];
+            self.state.yt_search_tabs_fetched = [false; 4];
+            self.state.search_loading_more = false;
+            self.search_rx = None;
+            {
+                let mut snap = render_snapshot().write();
+                snap.search_entries = Arc::default();
+                snap.search_in_progress = false;
+                snap.search_failed = false;
+                snap.search_has_response = false;
+            }
+            self.state.yt_versions_sheet = YtVersionsSheetState::default();
+            self.state.studio.stations.clear();
+            self.state.studio.loading = false;
+            self.state.studio.page = 0;
+            self.state.wave_preview = None;
+            self.wave_rx = None;
+            if let Some(ref col) = self.state.opened_playlist {
+                let disabled_yt =
+                    !next.uses_youtube() && col.tracks.iter().any(|t| t.is_youtube());
+                let disabled_ym =
+                    !next.uses_yandex() && col.tracks.iter().any(|t| !t.is_youtube());
+                if disabled_yt || disabled_ym {
+                    self.state.opened_playlist = None;
+                }
+            }
+            if let Some(ref artist) = self.state.opened_artist {
+                let is_yt = artist.artist.id.starts_with("yt:");
+                if (!next.uses_youtube() && is_yt) || (!next.uses_yandex() && !is_yt) {
+                    self.state.opened_artist = None;
+                }
+            }
+            self.state.playback_stamp = None;
+            if let Some(core) = runtime::get_core() {
+                let st = core.state.read();
+                self.state.rebuild_lists(&st);
+            }
+        }
+    }
+
+    fn apply_provider_mode_switch(&mut self, cx: &mut Cx, mode: MusicProviderMode) {
+        let core_opt = runtime::get_core();
+        let prev = core_opt
+            .as_ref()
+            .map(|c| c.provider_mode())
+            .unwrap_or(self.state.provider_mode);
+        if let Some(ref core) = core_opt {
+            if mode.is_youtube_only() {
+                core.mutate_settings(|s| {
+                    s.mobile_onboarding_done = true;
+                });
+            }
+            core.switch_provider_mode(mode);
+        }
+        self.apply_provider_mode_reset(prev, mode);
+        if mode.is_youtube_only() {
+            self.finish_auth(cx, "");
+            screens::overlays::show_auth_overlay(&self.ui, cx, &mut self.state, false, true);
+            self.maybe_prompt_notifications_once();
+        }
+        self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
+    }
+
+    fn apply_unified_search_loaded(&mut self, incoming: UnifiedSearchResponse) {
+        if let Some(ref mut cur) = self.state.unified_search
+            && cur.query.trim().eq_ignore_ascii_case(incoming.query.trim())
+        {
+            if !incoming.tracks.is_empty() {
+                cur.tracks = incoming.tracks;
+            }
+            if !incoming.artists.is_empty() {
+                cur.artists = incoming.artists;
+            }
+            if !incoming.albums.is_empty() {
+                cur.albums = incoming.albums;
+            }
+            if !incoming.playlists.is_empty() {
+                cur.playlists = incoming.playlists;
+            }
+        } else {
+            self.state.unified_search = Some(incoming);
+        }
+    }
+
+    fn apply_search_loaded(&mut self, incoming: SearchResponse) {
+        if let Some(ref mut cur) = self.state.search_resp {
+            if let Some(b) = incoming.tracks
+                && !b.results.is_empty()
+            {
+                cur.tracks = Some(b);
+            }
+            if let Some(b) = incoming.artists
+                && !b.results.is_empty()
+            {
+                cur.artists = Some(b);
+            }
+            if let Some(b) = incoming.albums
+                && !b.results.is_empty()
+            {
+                cur.albums = Some(b);
+            }
+            if let Some(b) = incoming.playlists
+                && !b.results.is_empty()
+            {
+                cur.playlists = Some(b);
+            }
+        } else {
+            self.state.search_resp = Some(incoming);
+        }
+    }
+
     fn maybe_refresh_landing(&mut self, force: bool) {
         let Some(core) = runtime::get_core() else {
             return;
@@ -1568,6 +1708,7 @@ impl App {
         self.state.unified_search = None;
         self.state.search_pages = [0; 4];
         self.state.search_exhausted = [false; 4];
+        self.state.yt_search_tabs_fetched = [false; 4];
         self.state.search_loading_more = false;
         let Some(core) = runtime::get_core() else {
             self.search_rx = None;
@@ -1579,10 +1720,11 @@ impl App {
             self.ui.redraw(cx);
             return;
         };
-        let (yt_enabled, unified_enabled) = {
+        let (is_yt_only, yt_enabled, unified_enabled) = {
             let st = core.state.read();
             let mode = st.settings.effective_provider_mode();
             (
+                mode.is_youtube_only(),
                 mode.uses_youtube() && st.settings.yt_music.enabled,
                 mode.is_youtube_only() || st.settings.yt_music.unified_search,
             )
@@ -1597,9 +1739,37 @@ impl App {
                 snap.search_failed = false;
                 snap.search_has_response = false;
             }
+            let active_tab = self.state.search_filter;
+            let extra_kind: Option<&'static str> = if is_yt_only {
+                match active_tab {
+                    1 => {
+                        self.state.yt_search_tabs_fetched[1] = true;
+                        Some("artist")
+                    }
+                    2 => {
+                        self.state.yt_search_tabs_fetched[2] = true;
+                        Some("album")
+                    }
+                    3 => {
+                        self.state.yt_search_tabs_fetched[3] = true;
+                        Some("playlist")
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             self.ui.redraw(cx);
             runtime::spawn(async move {
-                core.search_page(q, "all".into(), 0).await;
+                if let Some(kind) = extra_kind {
+                    let q_cat = q.clone();
+                    tokio::join!(
+                        core.search_page(q, "all".into(), 0),
+                        core.search_page(q_cat, kind.into(), 0),
+                    );
+                } else {
+                    core.search_page(q, "all".into(), 0).await;
+                }
                 runtime::notify_ui();
             });
             return;
@@ -2382,30 +2552,7 @@ impl App {
                 return;
             }
             ChoiceValue::ProviderMode(mode) => {
-                self.state.provider_mode = mode;
-                if mode.is_youtube_only() {
-                    self.state.auth_pick_style = false;
-                    self.finish_auth(cx, "");
-                    screens::overlays::show_auth_overlay(
-                        &self.ui,
-                        cx,
-                        &mut self.state,
-                        false,
-                        true,
-                    );
-                    self.state.landing = None;
-                    self.state.landing_failed = false;
-                    self.state.landing_fetched_at = None;
-                    self.state.landing_last_attempt = None;
-                }
-                if mode.is_yandex_only() {
-                    self.state.unified_search = None;
-                }
-                let core_bg = core.clone();
-                runtime::spawn(async move {
-                    core_bg.set_provider_mode(mode).await;
-                });
-                self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
+                self.apply_provider_mode_switch(cx, mode);
             }
         }
         self.sync_ui(cx);
@@ -2432,7 +2579,12 @@ impl App {
                 self.navigate(cx, NavRoute::Library);
             }
             EntryAction::WavePreset { seeds, title } => {
-                self.show_toast(cx, &format!("Моя волна: {title}"));
+                let prefix = if core.is_youtube_only() {
+                    "Волна YouTube"
+                } else {
+                    "Моя волна"
+                };
+                self.show_toast(cx, &format!("{prefix}: {title}"));
                 runtime::spawn(async move {
                     core.start_wave(seeds, title).await;
                 });
@@ -3307,6 +3459,12 @@ impl App {
                     }
                 }
                 UiAction::YtVersionsLoad(track) => {
+                    let uses_yt = runtime::get_core()
+                        .map(|c| c.provider_mode().uses_youtube())
+                        .unwrap_or(self.state.provider_mode.uses_youtube());
+                    if !uses_yt {
+                        continue;
+                    }
                     self.state.yt_versions_sheet = YtVersionsSheetState {
                         open: true,
                         loading: true,
@@ -3588,7 +3746,10 @@ impl App {
                 }
                 UiAction::YtToggleEnabled(enabled) => {
                     if let Some(core) = runtime::get_core() {
+                        let prev = core.provider_mode();
                         core.set_yt_enabled(enabled);
+                        let next = core.provider_mode();
+                        self.apply_provider_mode_reset(prev, next);
                         self.show_toast(
                             cx,
                             if enabled {
@@ -3631,33 +3792,37 @@ impl App {
                     }
                 }
                 UiAction::SetProviderMode(mode) => {
-                    self.state.provider_mode = mode;
-                    if mode.is_youtube_only() {
-                        self.state.auth_pick_style = false;
-                        self.finish_auth(cx, "");
-                        screens::overlays::show_auth_overlay(
-                            &self.ui,
-                            cx,
-                            &mut self.state,
-                            false,
-                            true,
-                        );
-                        self.state.landing = None;
-                        self.state.landing_failed = false;
-                        self.state.landing_fetched_at = None;
-                        self.state.landing_last_attempt = None;
-                    }
-                    if mode.is_yandex_only() {
-                        self.state.unified_search = None;
-                    }
+                    self.apply_provider_mode_switch(cx, mode);
+                    self.sync_ui(cx);
+                }
+                UiAction::FetchSearchCategory { query, filter_idx } => {
                     if let Some(core) = runtime::get_core() {
-                        let core_bg = core.clone();
+                        let kind = match filter_idx {
+                            0 => "track",
+                            1 => "artist",
+                            2 => "album",
+                            3 => "playlist",
+                            _ => "all",
+                        };
+                        let has_any =
+                            self.state.unified_search.as_ref().is_some_and(|u| match filter_idx {
+                                0 => !u.tracks.is_empty(),
+                                1 => !u.artists.is_empty(),
+                                2 => !u.albums.is_empty(),
+                                3 => !u.playlists.is_empty(),
+                                _ => false,
+                            });
+                        if !has_any {
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = true;
+                            snap.search_failed = false;
+                        }
+                        let kind = kind.to_owned();
                         runtime::spawn(async move {
-                            core_bg.set_provider_mode(mode).await;
+                            core.search_page(query, kind, 0).await;
+                            runtime::notify_ui();
                         });
                     }
-                    self.show_toast(cx, &format!("Режим: {}", mode.label_ru()));
-                    self.sync_ui(cx);
                 }
                 UiAction::OpenProviderModePicker => {
                     let current = runtime::get_core()
@@ -3717,11 +3882,15 @@ impl App {
             let Some(core) = runtime::get_core() else {
                 return;
             };
-            let (has_acc, already_prompted) = {
+            let (can_prompt, already_prompted) = {
                 let st = core.state.read();
-                (st.account.is_some(), st.settings.mobile_notif_prompted)
+                (
+                    st.account.is_some()
+                        || st.settings.effective_provider_mode().is_youtube_only(),
+                    st.settings.mobile_notif_prompted,
+                )
             };
-            if !has_acc || already_prompted {
+            if !can_prompt || already_prompted {
                 return;
             }
             self.refresh_platform_permissions();
@@ -4039,6 +4208,11 @@ impl App {
                     }
                 }
                 CoreNotification::AuthRequired(err) => {
+                    if self.state.provider_mode.is_youtube_only()
+                        || runtime::get_core().is_some_and(|c| c.is_youtube_only())
+                    {
+                        continue;
+                    }
                     let has_saved = load_saved_auth().is_some();
                     let first_run = !has_saved
                         && runtime::get_core()
@@ -4221,31 +4395,43 @@ impl App {
                     self.state.yt_status_text = text;
                 }
                 CoreNotification::ProviderModeChanged(mode) => {
-                    self.state.provider_mode = mode;
-                    if mode.is_youtube_only() {
-                        self.state.auth_visible = false;
-                        self.state.auth_dismissible = true;
-                        self.state.auth_pick_style = false;
-                        self.auth_flow = None;
-                        self.state.auth_busy = false;
-                        self.state.auth_code = None;
-                        self.state.auth_copied = false;
-                        self.state.confirm_url = None;
-                        self.state.auth_error.clear();
-                        self.state.landing = None;
-                        self.state.landing_failed = false;
-                        self.state.landing_fetched_at = None;
-                        self.state.landing_last_attempt = None;
-                    }
-                    if mode.is_yandex_only() {
-                        self.state.unified_search = None;
-                    }
+                    let prev = self.state.provider_mode;
+                    self.apply_provider_mode_reset(prev, mode);
                 }
                 CoreNotification::UnifiedSearchLoaded(unified) => {
-                    self.state.unified_search = Some(unified);
+                    if !self.state.search_query.trim().is_empty()
+                        && unified
+                            .query
+                            .eq_ignore_ascii_case(self.state.search_query.trim())
+                    {
+                        self.apply_unified_search_loaded(unified);
+                    }
                 }
                 CoreNotification::SearchLoaded(resp) => {
-                    self.state.search_resp = Some(resp);
+                    if !self.state.search_query.trim().is_empty() {
+                        self.apply_search_loaded(resp);
+                    }
+                }
+                CoreNotification::LyricsLoaded(mut lyr) => {
+                    let mut snap = render_snapshot().write();
+                    if snap.lyrics_track_id.as_deref() == Some(lyr.track_id.as_str())
+                        && snap.lyrics.is_none()
+                    {
+                        if lyr.synced {
+                            lyr.lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                        }
+                        snap.lyrics = Some(Arc::new(lyr));
+                        snap.lyrics_loading = false;
+                        snap.lyrics_failed = false;
+                    }
+                }
+                CoreNotification::SearchFailed(_) => {
+                    let mut snap = render_snapshot().write();
+                    snap.search_in_progress = false;
+                    snap.search_failed = snap.search_entries.is_empty();
+                    if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
+                        self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
+                    }
                 }
                 CoreNotification::YtVersionsLoaded { track_id, versions }
                     if self
@@ -4339,6 +4525,11 @@ impl App {
                     need_rebuild = true;
                 }
                 CoreNotification::AuthRequired(err) => {
+                    if self.state.provider_mode.is_youtube_only()
+                        || runtime::get_core().is_some_and(|c| c.is_youtube_only())
+                    {
+                        continue;
+                    }
                     let has_saved = load_saved_auth().is_some();
                     let first_run = !has_saved
                         && runtime::get_core()
@@ -4538,19 +4729,39 @@ impl App {
                         self.show_toast(cx, "В плейлисте нет доступных треков");
                     }
                 }
-                CoreNotification::ArtistLoadFailed { artist_id, .. } => {
+                CoreNotification::ArtistLoadFailed { artist_id, error } => {
                     self.clear_loading_toast_for(cx, &PendingDetailLoad::Artist(artist_id));
+                    let msg = if error.trim().is_empty() {
+                        "Не удалось открыть артиста".to_owned()
+                    } else {
+                        format!("Не удалось открыть артиста: {error}")
+                    };
+                    self.show_toast(cx, &msg);
                 }
-                CoreNotification::AlbumLoadFailed { album_id, .. } => {
+                CoreNotification::AlbumLoadFailed { album_id, error } => {
                     self.clear_loading_toast_for(cx, &PendingDetailLoad::Album(album_id));
+                    let msg = if error.trim().is_empty() {
+                        "Не удалось открыть альбом".to_owned()
+                    } else {
+                        format!("Не удалось открыть альбом: {error}")
+                    };
+                    self.show_toast(cx, &msg);
                 }
                 CoreNotification::PlaylistLoadFailed {
-                    owner_uid, kind, ..
+                    owner_uid,
+                    kind,
+                    error,
                 } => {
                     self.clear_loading_toast_for(
                         cx,
                         &PendingDetailLoad::Playlist { owner_uid, kind },
                     );
+                    let msg = if error.trim().is_empty() {
+                        "Не удалось открыть плейлист".to_owned()
+                    } else {
+                        format!("Не удалось открыть плейлист: {error}")
+                    };
+                    self.show_toast(cx, &msg);
                 }
                 CoreNotification::CoverReady { url, path } => {
                     if self.state.metrics.enabled {
@@ -4613,9 +4824,9 @@ impl App {
                     render_snapshot().write().yt_status_text = text;
                 }
                 CoreNotification::ProviderModeChanged(mode) => {
-                    self.state.provider_mode = mode;
+                    let prev = self.state.provider_mode;
+                    self.apply_provider_mode_reset(prev, mode);
                     if mode.is_youtube_only() {
-                        self.state.auth_pick_style = false;
                         if let Some(core) = runtime::get_core()
                             && !core.state.read().settings.mobile_onboarding_done
                         {
@@ -4629,13 +4840,7 @@ impl App {
                             false,
                             true,
                         );
-                        self.state.landing = None;
-                        self.state.landing_failed = false;
-                        self.state.landing_fetched_at = None;
-                        self.state.landing_last_attempt = None;
-                    }
-                    if mode.is_yandex_only() {
-                        self.state.unified_search = None;
+                        self.maybe_prompt_notifications_once();
                     }
                     need_rebuild = true;
                 }
@@ -4645,7 +4850,7 @@ impl App {
                             .query
                             .eq_ignore_ascii_case(self.state.search_query.trim())
                     {
-                        self.state.unified_search = Some(unified);
+                        self.apply_unified_search_loaded(unified);
                         {
                             let mut snap = render_snapshot().write();
                             snap.search_in_progress = false;
@@ -4657,7 +4862,7 @@ impl App {
                 }
                 CoreNotification::SearchLoaded(resp) => {
                     if !self.state.search_query.trim().is_empty() {
-                        self.state.search_resp = Some(resp);
+                        self.apply_search_loaded(resp);
                         {
                             let mut snap = render_snapshot().write();
                             snap.search_in_progress = false;
@@ -4667,11 +4872,36 @@ impl App {
                         need_rebuild = true;
                     }
                 }
+                CoreNotification::LyricsLoaded(mut lyr) => {
+                    let matched = {
+                        let mut snap = render_snapshot().write();
+                        if snap.lyrics_track_id.as_deref() == Some(lyr.track_id.as_str())
+                            && snap.lyrics.is_none()
+                        {
+                            if lyr.synced {
+                                lyr.lines.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                            }
+                            snap.lyrics = Some(Arc::new(lyr));
+                            snap.lyrics_loading = false;
+                            snap.lyrics_failed = false;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if matched {
+                        self.ui.view(cx, ids!(lyrics_retry)).set_visible(cx, false);
+                        self.ui.widget(cx, ids!(np_lyrics_stage)).redraw(cx);
+                    }
+                }
                 CoreNotification::SearchFailed(err) => {
-                    if self.state.unified_search.is_none() && self.state.search_resp.is_none() {
+                    {
                         let mut snap = render_snapshot().write();
                         snap.search_in_progress = false;
-                        snap.search_failed = true;
+                        snap.search_failed = snap.search_entries.is_empty();
+                    }
+                    if self.state.search_filter < self.state.yt_search_tabs_fetched.len() {
+                        self.state.yt_search_tabs_fetched[self.state.search_filter] = false;
                     }
                     self.show_toast(cx, &format!("Ошибка поиска: {err}"));
                 }
@@ -4923,9 +5153,10 @@ impl App {
             return;
         }
         runtime::sync_connect_state_from_core(&mut self.state.connect, &core);
-        {
+        let mode_transition = {
             let st = core.state.read();
-            self.state.provider_mode = st.settings.effective_provider_mode();
+            let next_mode = st.settings.effective_provider_mode();
+            let prev_mode = self.state.provider_mode;
             self.state.current_playback_origin = st.current_playback_origin;
             if !st.yt_transport_status_text.is_empty()
                 && self.state.yt_status_text == noctune_core::YtTransportStatus::default().ui_label()
@@ -4933,6 +5164,10 @@ impl App {
                 self.state.yt_transport_status = st.yt_transport_status.clone();
                 self.state.yt_status_text = st.yt_transport_status_text.clone();
             }
+            (prev_mode != next_mode).then_some((prev_mode, next_mode))
+        };
+        if let Some((prev_mode, next_mode)) = mode_transition {
+            self.apply_provider_mode_reset(prev_mode, next_mode);
         }
         let live_pos = core.playback_clock_snapshot().position_secs;
         let date = chrono::Local::now().date_naive();
@@ -5043,7 +5278,10 @@ impl App {
         }
         {
             let st = core.state.read();
-            if st.wave_active && owner.is_some() && st.current_track.is_some() {
+            if st.wave_active
+                && (owner.is_some() || core.is_youtube_only())
+                && st.current_track.is_some()
+            {
                 self.wave_rx = None;
                 self.state.wave_preview = st.current_track.clone();
             }
@@ -5137,6 +5375,9 @@ impl MatchEvent for App {
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.refresh_platform_permissions();
         self.navigate_with(cx, NavRoute::Home, NavTransition::Instant);
+        if self.state.provider_mode.is_youtube_only() {
+            self.maybe_prompt_notifications_once();
+        }
     }
 
     fn handle_signal(&mut self, cx: &mut Cx) {
@@ -8032,6 +8273,7 @@ mod tests {
             assert!(!app.ui.label(&cx, ids!(wave_sub_lbl)).text().contains("YT"));
 
             app.state.provider_mode = noctune_cache::MusicProviderMode::Hybrid;
+            render_snapshot().write().provider_mode = noctune_cache::MusicProviderMode::Hybrid;
             screens::settings::sync(&app.ui, &mut cx, &app.state, None);
 
             let yt_sync_pad = app.ui.widget(&cx, ids!(pref_sync_yt_auth.press_pad)).widget_uid();
@@ -8119,5 +8361,761 @@ mod tests {
         assert!(pinned_opts
             .iter()
             .any(|o| matches!(o.value, ChoiceValue::YtVersionUnpin(ref id) if id == "100")));
+    }
+
+    #[test]
+    fn provider_mode_strict_visibility_and_copy_across_monolith_and_classic() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let size = dvec2(390.0, 844.0);
+        cx.display_context.screen_size = size;
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            let is_classic = iface == crate::state::MobileInterface::Classic;
+            assert!(app.show_interface(&mut cx, iface));
+
+            // 1. Settings strict visibility in YoutubeOnly
+            app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
+            app.state.provider_mode = MusicProviderMode::YoutubeOnly;
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
+
+            for hidden in [
+                ids!(pref_quality) as &[LiveId],
+                ids!(pref_adaptive_quality),
+                ids!(settings_heading_uncensor),
+                ids!(pref_uncensor),
+                ids!(pref_uncensor_manifests),
+                ids!(pref_local_audio_dir),
+                ids!(pref_uncensor_overrides),
+                ids!(uncensor_status_note),
+                ids!(pref_ynison),
+                ids!(pref_yt_enabled),
+                ids!(pref_yt_fallback),
+                ids!(pref_yt_uncensor),
+                ids!(pref_yt_unified_search),
+                ids!(pref_yt_wave_mix),
+            ] {
+                assert!(
+                    !app.ui.widget(&cx, hidden).visible(),
+                    "{hidden:?} must be hidden in YoutubeOnly ({iface:?})"
+                );
+            }
+            for shown in [
+                ids!(pref_sync_yt_auth) as &[LiveId],
+                ids!(pref_yt_proxy),
+                ids!(pref_yt_lan_client),
+                ids!(pref_yt_auth),
+                ids!(yt_check_wrap),
+                ids!(btn_yt_check),
+            ] {
+                assert!(
+                    app.ui.widget(&cx, shown).visible(),
+                    "{shown:?} must be visible in YoutubeOnly ({iface:?})"
+                );
+            }
+            if is_classic {
+                for hidden_div in [
+                    ids!(settings_div_0) as &[LiveId],
+                    ids!(settings_div_audio_adapt),
+                    ids!(settings_group_uncensor),
+                    ids!(settings_div_9),
+                    ids!(settings_div_yt_0),
+                    ids!(settings_div_yt_2),
+                    ids!(settings_div_yt_3),
+                    ids!(settings_div_yt_4),
+                    ids!(settings_div_yt_5),
+                    ids!(device_info),
+                ] {
+                    assert!(
+                        !app.ui.widget(&cx, hidden_div).visible(),
+                        "Classic {hidden_div:?} must be hidden in YoutubeOnly"
+                    );
+                }
+                for shown_div in [
+                    ids!(settings_div_sync_3) as &[LiveId],
+                    ids!(settings_div_yt_1),
+                    ids!(settings_div_yt_6),
+                ] {
+                    assert!(
+                        app.ui.widget(&cx, shown_div).visible(),
+                        "Classic {shown_div:?} must be visible in YoutubeOnly"
+                    );
+                }
+            }
+
+            // 2. Settings strict visibility in YandexOnly
+            app.state.provider_mode = MusicProviderMode::YandexOnly;
+            screens::settings::sync(&app.ui, &mut cx, &app.state, None);
+
+            for hidden in [
+                ids!(pref_sync_yt_auth) as &[LiveId],
+                ids!(pref_yt_proxy),
+                ids!(pref_yt_lan_client),
+                ids!(pref_yt_auth),
+                ids!(yt_check_wrap),
+                ids!(btn_yt_check),
+                ids!(pref_yt_fallback),
+                ids!(pref_yt_uncensor),
+                ids!(pref_yt_unified_search),
+                ids!(pref_yt_wave_mix),
+            ] {
+                assert!(
+                    !app.ui.widget(&cx, hidden).visible(),
+                    "{hidden:?} must be hidden in YandexOnly ({iface:?})"
+                );
+            }
+            for shown in [
+                ids!(pref_quality) as &[LiveId],
+                ids!(pref_adaptive_quality),
+                ids!(settings_heading_uncensor),
+                ids!(pref_uncensor),
+                ids!(pref_ynison),
+                ids!(pref_yt_enabled),
+            ] {
+                assert!(
+                    app.ui.widget(&cx, shown).visible(),
+                    "{shown:?} must be visible in YandexOnly ({iface:?})"
+                );
+            }
+            if is_classic {
+                for hidden_div in [
+                    ids!(settings_div_sync_3) as &[LiveId],
+                    ids!(settings_div_yt_0),
+                    ids!(settings_div_yt_1),
+                    ids!(settings_div_yt_2),
+                    ids!(settings_div_yt_3),
+                    ids!(settings_div_yt_4),
+                    ids!(settings_div_yt_5),
+                    ids!(settings_div_yt_6),
+                ] {
+                    assert!(
+                        !app.ui.widget(&cx, hidden_div).visible(),
+                        "Classic {hidden_div:?} must be hidden in YandexOnly"
+                    );
+                }
+            }
+
+            // 3. Studio Neuro & Multivibe gating + restart copy
+            app.navigate_with(&mut cx, NavRoute::Studio, NavTransition::Instant);
+            app.state.studio.ai = false;
+            app.state.provider_mode = MusicProviderMode::YoutubeOnly;
+            screens::studio::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(!app.ui.label(&cx, ids!(neuro_title)).visible());
+            assert!(!app.ui.view(&cx, ids!(gen_focus)).visible());
+            if is_classic {
+                assert!(!app.ui.label(&cx, ids!(rooms_title)).visible());
+                assert!(!app.ui.view(&cx, ids!(room_create)).visible());
+                assert_eq!(
+                    app.ui.label(&cx, ids!(studio_restart.label)).text(),
+                    "Волна YouTube заново"
+                );
+            } else {
+                assert!(!app.ui.view(&cx, ids!(multivibe_card)).visible());
+                assert_eq!(
+                    app.ui.label(&cx, ids!(studio_restart.lbl)).text(),
+                    "Волна YouTube заново"
+                );
+            }
+
+            app.state.provider_mode = MusicProviderMode::Hybrid;
+            screens::studio::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(app.ui.label(&cx, ids!(neuro_title)).visible());
+            assert!(app.ui.view(&cx, ids!(gen_focus)).visible());
+            if is_classic {
+                assert!(app.ui.label(&cx, ids!(rooms_title)).visible());
+                assert_eq!(
+                    app.ui.label(&cx, ids!(studio_restart.label)).text(),
+                    "Моя волна заново"
+                );
+            } else {
+                assert!(app.ui.view(&cx, ids!(multivibe_card)).visible());
+                assert_eq!(
+                    app.ui.label(&cx, ids!(studio_restart.lbl)).text(),
+                    "Моя волна заново"
+                );
+            }
+
+            // 4. Library "YouTube · Плейлист по URL" gating
+            app.navigate_with(&mut cx, NavRoute::Library, NavTransition::Instant);
+            app.state.lib_sub = LibrarySubTab::Playlists;
+            app.state.opened_playlist = None;
+            app.state.opened_artist = None;
+            app.state.folder = None;
+            app.state.moving_playlist = None;
+            app.state.provider_mode = MusicProviderMode::YandexOnly;
+            screens::library::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                !app.ui.view(&cx, ids!(lib_playlists_actions)).visible(),
+                "lib_playlists_actions must be hidden in YandexOnly ({iface:?})"
+            );
+            app.state.provider_mode = MusicProviderMode::YoutubeOnly;
+            screens::library::sync(&app.ui, &mut cx, &app.state, None);
+            assert!(
+                app.ui.view(&cx, ids!(lib_playlists_actions)).visible(),
+                "lib_playlists_actions must be visible in YoutubeOnly ({iface:?})"
+            );
+
+            // 5. Home: never leak FLAC in YoutubeOnly, relabel editorial & wave tune, show chart_tracks_section
+            app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
+            {
+                let mut snap = render_snapshot().write();
+                snap.chart_tracks_title = "Quick Picks".into();
+                snap.chart_track_cards = Arc::new(vec![crate::state::CardEntry {
+                    title: "YT Track".into(),
+                    subtitle: "YT Artist".into(),
+                    cover_url: None,
+                    action: EntryAction::PlayTrackInList {
+                        tracks: Arc::new(Vec::new()),
+                        index: 0,
+                    },
+                }]);
+            }
+            app.state.provider_mode = MusicProviderMode::YoutubeOnly;
+            screens::home::sync(&app.ui, &mut cx, &app.state, None);
+            assert_eq!(app.ui.label(&cx, ids!(home_quality_lbl)).text(), "YT");
+            assert!(app.ui.view(&cx, ids!(chart_tracks_section)).visible());
+            if is_classic {
+                assert_eq!(
+                    app.ui.label(&cx, ids!(home_title_chart_tracks)).text(),
+                    "Quick Picks"
+                );
+                assert_eq!(
+                    app.ui.label(&cx, ids!(home_title_editorial)).text(),
+                    "Для вас · YouTube Music"
+                );
+            } else {
+                assert_eq!(
+                    app.ui.label(&cx, ids!(home_title_chart_tracks)).text(),
+                    "QUICK PICKS"
+                );
+                assert_eq!(
+                    app.ui.label(&cx, ids!(home_title_editorial)).text(),
+                    "ДЛЯ ВАС · YOUTUBE MUSIC"
+                );
+                assert_eq!(
+                    app.ui.label(&cx, ids!(btn_wave_tune.content.label)).text(),
+                    "Настроить волну"
+                );
+            }
+
+            // 6. Search header & placeholder adapt per provider mode
+            app.navigate_with(&mut cx, NavRoute::Search, NavTransition::Instant);
+            app.state.search_query = "daft punk".into();
+            app.state.unified_search = Some(UnifiedSearchResponse {
+                query: "daft punk".into(),
+                tracks: Vec::new(),
+                artists: Vec::new(),
+                albums: Vec::new(),
+                playlists: Vec::new(),
+            });
+            {
+                let mut snap = render_snapshot().write();
+                snap.search_in_progress = false;
+                snap.search_has_response = true;
+                snap.search_entries = Arc::new(vec![crate::state::ListEntry {
+                    title: "One More Time".into(),
+                    subtitle: "Daft Punk".into(),
+                    meta: "5:20".into(),
+                    is_ai: false,
+                    cover_url: None,
+                    is_liked: false,
+                    can_like: true,
+                    source_badge: Some("YT".into()),
+                    alt_switch_action: None,
+                    yt_versions_track: None,
+                    action: EntryAction::PlayTrackInList {
+                        tracks: Arc::new(Vec::new()),
+                        index: 0,
+                    },
+                }]);
+            }
+            for (mode, expected_hdr, expected_ph) in [
+                (
+                    MusicProviderMode::YoutubeOnly,
+                    "YOUTUBE MUSIC ПО ЗАПРОСУ «DAFT PUNK»",
+                    "Поиск в YouTube Music",
+                ),
+                (
+                    MusicProviderMode::Hybrid,
+                    "YM + YT ПО ЗАПРОСУ «DAFT PUNK»",
+                    "Трек, артист или альбом (ЯМ + YT)",
+                ),
+                (
+                    MusicProviderMode::YandexOnly,
+                    "НАЙДЕНО ПО ЗАПРОСУ «DAFT PUNK»",
+                    "Трек, артист или альбом",
+                ),
+            ] {
+                app.state.provider_mode = mode;
+                screens::search::sync(&app.ui, &mut cx, &app.state, None);
+                assert_eq!(
+                    app.ui.label(&cx, ids!(search_status_label)).text(),
+                    expected_hdr,
+                    "Search header mismatch in {mode:?} ({iface:?})"
+                );
+                let ti = app.ui.text_input(&cx, ids!(search_field.input));
+                assert_eq!(
+                    ti.borrow().map(|t| t.empty_text().to_owned()),
+                    Some(expected_ph.to_owned()),
+                    "Search placeholder mismatch in {mode:?} ({iface:?})"
+                );
+            }
+
+            // 7. AuthOverlay updated copy
+            assert_eq!(
+                app.ui.label(&cx, ids!(auth_kicker)).text(),
+                "ЯНДЕКС МУЗЫКА · YOUTUBE MUSIC · FLAC · JAM"
+            );
+            assert!(app.ui.label(&cx, ids!(auth_desc)).text().contains("YouTube Music"));
+        }
+
+        // Home quality header helper never leaks FLAC in YoutubeOnly
+        assert_eq!(
+            screens::home::format_home_header_quality(
+                "YT · OPUS 160",
+                noctune_api::AudioQuality::Lossless,
+                noctune_core::PlaybackOrigin::Yt,
+                true,
+                MusicProviderMode::YoutubeOnly,
+            ),
+            ("OPUS", false)
+        );
+        assert_eq!(
+            screens::home::format_home_header_quality(
+                "AAC 128",
+                noctune_api::AudioQuality::Lossless,
+                noctune_core::PlaybackOrigin::Yt,
+                true,
+                MusicProviderMode::YoutubeOnly,
+            ),
+            ("AAC", false)
+        );
+        assert_eq!(
+            screens::home::format_home_header_quality(
+                "FLAC 24/96",
+                noctune_api::AudioQuality::Lossless,
+                noctune_core::PlaybackOrigin::YmFlac,
+                false,
+                MusicProviderMode::YoutubeOnly,
+            ),
+            ("YT", false)
+        );
+
+        render_snapshot().write().provider_mode = MusicProviderMode::Hybrid;
+        render_snapshot().write().reduce_motion = false;
+    }
+
+    #[test]
+    fn yt_tracks_can_like_chart_shelf_and_playlist_subtitle_projection() {
+        let _guard = crate::state::snapshot_test_guard();
+        let make_yt_track = |vid: &str, title: &str| Track {
+            id: format!("yt:{vid}"),
+            title: title.into(),
+            duration_ms: 190_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "yt:UC1".into(),
+                name: "YT Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let t1 = make_yt_track("abc1", "Quick Song 1");
+        let t2 = make_yt_track("abc2", "Quick Song 2");
+        let ym_t = Track {
+            id: "12345".into(),
+            title: "Quick Song 1".into(),
+            duration_ms: 190_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "99".into(),
+                name: "YT Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let empty_yt_pl = Playlist {
+            kind: 7001,
+            uid: 0,
+            title: "Discover Mix".into(),
+            track_count: 0,
+            ..Default::default()
+        };
+
+        let mut st = noctune_core::PlayerUiState::default();
+        st.settings.set_provider_mode(MusicProviderMode::YoutubeOnly);
+        st.settings.wave_presets.push(noctune_cache::WavePreset {
+            id: "preset-1".into(),
+            name: "YM Preset".into(),
+            seeds: vec!["mood:calm".into()],
+            subtitle: String::new(),
+            cover_url: None,
+            session_id: None,
+            saved_feedbacks: Vec::new(),
+            incognito: false,
+            ai_content_reduced: false,
+        });
+        st.playlists = vec![empty_yt_pl.clone()];
+        st.offline_tracks = vec![(t1.clone(), 4 * 1_048_576)];
+        st.history_tracks = vec![t2.clone()];
+        st.queue = vec![t1.clone(), t2.clone()];
+        st.liked_tracks = vec![t1.clone()];
+
+        let dual_group = noctune_core::UnifiedTrackGroup {
+            canonical_key: "yt artist::quick song 1".into(),
+            ym_track: Some(ym_t),
+            yt_track: Some(t1.clone()),
+            default_source: noctune_core::TrackSource::YouTube {
+                video_id: "abc1".into(),
+            },
+            selected_source: noctune_core::TrackSource::YouTube {
+                video_id: "abc1".into(),
+            },
+            badge: "YT".into(),
+        };
+
+        let mut ms = MobileState::default();
+        ms.provider_mode = MusicProviderMode::YoutubeOnly;
+        ms.search_query = "quick".into();
+        ms.search_filter = 0;
+        ms.unified_search = Some(UnifiedSearchResponse {
+            query: "quick".into(),
+            tracks: vec![dual_group],
+            artists: Vec::new(),
+            albums: Vec::new(),
+            playlists: vec![empty_yt_pl.clone()],
+        });
+        ms.landing = Some(noctune_api::LandingResponse {
+            blocks: vec![
+                noctune_api::LandingBlock {
+                    id: "yt-home-tracks-0".into(),
+                    block_type: "chart".into(),
+                    title: "Quick Picks".into(),
+                    entities: vec![
+                        noctune_api::LandingEntity {
+                            id: "e1".into(),
+                            entity_type: "track".into(),
+                            data: serde_json::json!({ "track": t1 }),
+                        },
+                        noctune_api::LandingEntity {
+                            id: "e2".into(),
+                            entity_type: "track".into(),
+                            data: serde_json::json!({ "track": t2 }),
+                        },
+                    ],
+                },
+                noctune_api::LandingBlock {
+                    id: "yt-home-playlists-1".into(),
+                    block_type: "personal-playlists".into(),
+                    title: "Mixes".into(),
+                    entities: vec![noctune_api::LandingEntity {
+                        id: "p1".into(),
+                        entity_type: "playlist".into(),
+                        data: serde_json::to_value(&empty_yt_pl).unwrap_or_default(),
+                    }],
+                },
+            ],
+        });
+
+        // 1. Unified search (YoutubeOnly): can_like == true, alt_switch_action == None (not Hybrid!)
+        //    Chart shelf projected with PlayTrackInList; YM wave_presets NOT injected; YT empty playlist != "0 треков".
+        ms.rebuild_lists(&st);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.chart_tracks_title, "Quick Picks");
+            assert_eq!(snap.chart_track_cards.len(), 2);
+            assert!(matches!(
+                &snap.chart_track_cards[1].action,
+                EntryAction::PlayTrackInList { tracks, index: 1 } if tracks.len() == 2 && tracks[1].id == "yt:abc2"
+            ));
+            assert_eq!(snap.editorial_cards.len(), 1);
+            assert_eq!(snap.editorial_cards[0].title, "Discover Mix");
+            assert_eq!(snap.editorial_cards[0].subtitle, "YouTube Music");
+            assert_eq!(snap.playlist_cards[0].subtitle, "YouTube Music");
+            assert_eq!(snap.search_entries.len(), 1);
+            assert!(snap.search_entries[0].can_like);
+            assert!(snap.search_entries[0].alt_switch_action.is_none());
+            assert_eq!(snap.queue_entries.len(), 2);
+            assert!(snap.queue_entries.iter().all(|e| e.can_like));
+            assert!(snap.library_hide_like);
+        }
+
+        // 2. Search playlists tab: empty YT playlist shows "Плейлист YT"
+        ms.search_filter = 3;
+        ms.rebuild_lists(&st);
+        assert_eq!(
+            render_snapshot().read().search_entries[0].subtitle,
+            "Плейлист YT"
+        );
+
+        // 3. In Hybrid mode, dual group enables alt_switch_action ("YT ⇄ YM")
+        ms.search_filter = 0;
+        st.settings.set_provider_mode(MusicProviderMode::Hybrid);
+        ms.rebuild_lists(&st);
+        {
+            let snap = render_snapshot().read();
+            assert!(snap.search_entries[0].can_like);
+            assert!(snap.search_entries[0].alt_switch_action.is_some());
+            assert_eq!(snap.search_entries[0].source_badge.as_deref(), Some("YT ⇄ YM"));
+            // YM wave_preset appears in Hybrid editorial shelf
+            assert!(snap.editorial_cards.iter().any(|c| c.title == "YM Preset"));
+        }
+
+        // 4. All remaining list builders set can_like: true for YT tracks:
+        //    Offline, History, Opened Playlist, Opened Artist popular tracks
+        ms.lib_sub = LibrarySubTab::Offline;
+        ms.rebuild_lists(&st);
+        assert!(render_snapshot().read().library_entries[0].can_like);
+        assert!(!render_snapshot().read().library_hide_like);
+
+        ms.lib_sub = LibrarySubTab::History;
+        ms.rebuild_lists(&st);
+        assert!(render_snapshot().read().library_entries[0].can_like);
+
+        ms.opened_playlist = Some(OpenedCollection {
+            title: "YT Mix".into(),
+            kind_label: "ПЛЕЙЛИСТ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: vec![t1.clone()],
+        });
+        ms.rebuild_lists(&st);
+        assert!(render_snapshot().read().library_entries[0].can_like);
+
+        ms.opened_playlist = None;
+        ms.opened_artist = Some(ArtistBriefInfo {
+            artist: noctune_api::Artist {
+                id: "yt:UC1".into(),
+                name: "YT Artist".into(),
+                ..Default::default()
+            },
+            popular_tracks: vec![t2.clone()],
+            ..Default::default()
+        });
+        ms.rebuild_lists(&st);
+        assert!(render_snapshot().read().library_entries[0].can_like);
+
+        render_snapshot().write().provider_mode = MusicProviderMode::Hybrid;
+    }
+
+    #[test]
+    fn track_actions_sheet_gating_geometry_and_hot_switch_reset_across_themes() {
+        let _guard = crate::state::snapshot_test_guard();
+        render_snapshot().write().reduce_motion = true;
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        cx.display_context.screen_size = dvec2(390.0, 844.0);
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        let yt_track = Track {
+            id: "yt:vid42".into(),
+            title: "YT Track".into(),
+            duration_ms: 200_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "yt:UC1".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let ym_track = Track {
+            id: "555".into(),
+            title: "YM Track".into(),
+            duration_ms: 200_000,
+            available: true,
+            artists: vec![noctune_api::Artist {
+                id: "1".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        for iface in [
+            crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::Classic,
+        ] {
+            let is_classic = iface == crate::state::MobileInterface::Classic;
+            assert!(app.show_interface(&mut cx, iface));
+
+            // YoutubeOnly + YT track: hide uncensor, show yt_versions, never stamp FLAC
+            let mut st_yt = noctune_core::PlayerUiState::default();
+            st_yt.settings.set_provider_mode(MusicProviderMode::YoutubeOnly);
+            st_yt.settings.quality = noctune_api::AudioQuality::Lossless;
+            let data_yt = screens::overlays::TrackActionsViewData::from_state(&st_yt, &yt_track, None);
+            screens::overlays::apply_track_actions_view_data(&app.ui, &mut cx, &app.state, &data_yt);
+            assert!(!app.ui.view(&cx, ids!(btn_track_uncensor)).visible());
+            assert!(app.ui.widget(&cx, ids!(btn_track_yt_versions)).visible());
+            if !is_classic {
+                assert_eq!(app.ui.label(&cx, ids!(btn_save_track.meta)).text(), "");
+            }
+
+            // YandexOnly + YM track: show uncensor, hide yt_versions, FLAC allowed
+            let mut st_ym = noctune_core::PlayerUiState::default();
+            st_ym.settings.set_provider_mode(MusicProviderMode::YandexOnly);
+            st_ym.settings.quality = noctune_api::AudioQuality::Lossless;
+            let data_ym = screens::overlays::TrackActionsViewData::from_state(&st_ym, &ym_track, None);
+            screens::overlays::apply_track_actions_view_data(&app.ui, &mut cx, &app.state, &data_ym);
+            assert!(app.ui.view(&cx, ids!(btn_track_uncensor)).visible());
+            assert!(!app.ui.widget(&cx, ids!(btn_track_yt_versions)).visible());
+            if !is_classic {
+                assert_eq!(app.ui.label(&cx, ids!(btn_save_track.meta)).text(), "FLAC");
+            }
+
+            // Dynamic height grows strictly when adding optional rows (never clips YT versions)
+            let h_base = screens::overlays::compute_track_actions_height(
+                is_classic, false, false, false, false, 12.0, 900.0,
+            );
+            let h_yt = screens::overlays::compute_track_actions_height(
+                is_classic, false, false, false, true, 12.0, 900.0,
+            );
+            let h_both = screens::overlays::compute_track_actions_height(
+                is_classic, false, false, true, true, 12.0, 900.0,
+            );
+            let h_rem = screens::overlays::compute_track_actions_height(
+                is_classic, false, true, true, true, 12.0, 900.0,
+            );
+            assert!(h_yt > h_base);
+            assert!(h_both > h_yt);
+            assert!(h_rem > h_both);
+        }
+
+        // Hot-switch reset: Hybrid -> YandexOnly closes YT playlist/artist & clears search/studio/wave
+        app.state.landing = Some(noctune_api::LandingResponse { blocks: Vec::new() });
+        app.state.landing_fetched_at = Some(std::time::Instant::now());
+        app.state.search_query = "rock".into();
+        app.state.unified_search = Some(UnifiedSearchResponse {
+            query: "rock".into(),
+            tracks: Vec::new(),
+            artists: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+        });
+        app.state.search_resp = Some(SearchResponse::default());
+        app.state.search_pages = [2, 1, 0, 0];
+        app.state.search_exhausted = [true, false, false, false];
+        app.state.yt_search_tabs_fetched = [true, true, false, false];
+        app.state.yt_versions_sheet.open = true;
+        app.state.yt_versions_sheet.track = Some(yt_track.clone());
+        app.state.studio.stations.push(noctune_api::RotorStationItem::default());
+        app.state.wave_preview = Some(yt_track.clone());
+        app.state.opened_playlist = Some(OpenedCollection {
+            title: "YT Pl".into(),
+            kind_label: "ПЛЕЙЛИСТ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: vec![yt_track.clone()],
+        });
+        app.state.opened_artist = Some(ArtistBriefInfo {
+            artist: noctune_api::Artist {
+                id: "yt:UC1".into(),
+                name: "YT Artist".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        app.apply_provider_mode_reset(MusicProviderMode::Hybrid, MusicProviderMode::YandexOnly);
+        assert_eq!(app.state.provider_mode, MusicProviderMode::YandexOnly);
+        assert!(app.state.landing.is_some()); // still Yandex landing
+        assert!(app.state.unified_search.is_none());
+        assert!(app.state.search_resp.is_none());
+        assert_eq!(app.state.search_pages, [0; 4]);
+        assert_eq!(app.state.search_exhausted, [false; 4]);
+        assert_eq!(app.state.yt_search_tabs_fetched, [false; 4]);
+        assert!(!app.state.yt_versions_sheet.open);
+        assert!(app.state.studio.stations.is_empty());
+        assert!(app.state.wave_preview.is_none());
+        assert!(app.state.opened_playlist.is_none());
+        assert!(app.state.opened_artist.is_none());
+
+        // YandexOnly -> YoutubeOnly clears landing + closes YM opened items + hides auth
+        app.state.auth_visible = true;
+        app.state.opened_playlist = Some(OpenedCollection {
+            title: "YM Pl".into(),
+            kind_label: "ПЛЕЙЛИСТ".into(),
+            subtitle: None,
+            cover_url: None,
+            tracks: vec![ym_track.clone()],
+        });
+        app.state.opened_artist = Some(ArtistBriefInfo {
+            artist: noctune_api::Artist {
+                id: "99".into(),
+                name: "YM Artist".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        app.apply_provider_mode_reset(MusicProviderMode::YandexOnly, MusicProviderMode::YoutubeOnly);
+        assert!(app.state.landing.is_none());
+        assert!(app.state.landing_fetched_at.is_none());
+        assert!(app.state.opened_playlist.is_none());
+        assert!(app.state.opened_artist.is_none());
+        assert!(!app.state.auth_visible);
+
+        // Search category merge preserves tracks when artists response arrives
+        app.state.search_query = "metallica".into();
+        app.apply_unified_search_loaded(UnifiedSearchResponse {
+            query: "metallica".into(),
+            tracks: vec![noctune_core::UnifiedTrackGroup {
+                canonical_key: "metallica::one".into(),
+                ym_track: None,
+                yt_track: Some(yt_track.clone()),
+                default_source: noctune_core::TrackSource::YouTube {
+                    video_id: "vid42".into(),
+                },
+                selected_source: noctune_core::TrackSource::YouTube {
+                    video_id: "vid42".into(),
+                },
+                badge: "YT".into(),
+            }],
+            artists: Vec::new(),
+            albums: Vec::new(),
+            playlists: Vec::new(),
+        });
+        app.apply_unified_search_loaded(UnifiedSearchResponse {
+            query: "metallica".into(),
+            tracks: Vec::new(),
+            artists: vec![noctune_api::Artist {
+                id: "yt:UCmeta".into(),
+                name: "Metallica".into(),
+                ..Default::default()
+            }],
+            albums: Vec::new(),
+            playlists: Vec::new(),
+        });
+        let merged = app.state.unified_search.as_ref().expect("merged search");
+        assert_eq!(merged.tracks.len(), 1);
+        assert_eq!(merged.artists.len(), 1);
+
+        // NowPlaying source pill in YoutubeOnly wave has no duplicate YOUTUBE suffix
+        let mut np_st = noctune_core::PlayerUiState::default();
+        np_st.settings.set_provider_mode(MusicProviderMode::YoutubeOnly);
+        np_st.wave_active = true;
+        np_st.current_playback_origin = noctune_core::PlaybackOrigin::Yt;
+        np_st.current_track = Some(yt_track);
+        assert_eq!(screens::player::format_np_source(&np_st, false), "ВОЛНА YT");
+        assert_eq!(
+            screens::player::format_np_source(&np_st, true),
+            "ВОЛНА YT · СКАЧАНО"
+        );
+
+        render_snapshot().write().provider_mode = MusicProviderMode::Hybrid;
+        render_snapshot().write().reduce_motion = false;
     }
 }

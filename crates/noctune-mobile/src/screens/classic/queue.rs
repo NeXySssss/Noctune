@@ -147,10 +147,12 @@ fn sync_state_locked(
     )
     .len();
     let guest = st.jam.role == JamRole::Guest;
+    let can_save_or_rec =
+        st.account.is_some() || st.settings.effective_provider_mode().is_youtube_only();
     let has_actions = state.queue_show_played
         || (has_current && st.queue_index > 0)
         || (!guest
-            && (st.account.is_some()
+            && (can_save_or_rec
                 || (has_current && st.queue_index + 1 < st.queue.len())));
 
     ui.view(cx, ids!(btn_queue_more)).set_visible(cx, has_actions);

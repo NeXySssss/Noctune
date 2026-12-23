@@ -406,7 +406,16 @@ impl Render for PipLyricsView {
                                 )),
                         )
                     })
-                    .when(snap.can_translate, |d| {
+                    .when(
+                        snap.can_translate
+                            && !self
+                                .core
+                                .state
+                                .read()
+                                .settings
+                                .effective_provider_mode()
+                                .is_youtube_only(),
+                        |d| {
                         let tr_on = snap.translate_enabled;
                         d.child(
                             div()

@@ -243,16 +243,8 @@ impl NoctuneApp {
             let art_b = tr_b.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
             let tr_b_rmb = tr_b.clone();
             let next_q_idx = self.ui.queue_index + 1;
-            let origin_a = origin_badge_for_track(
-                tr_a,
-                Some(tr_a.id.as_str()),
-                self.ui.current_playback_origin,
-            );
-            let origin_b = origin_badge_for_track(
-                tr_b,
-                Some(tr_a.id.as_str()),
-                self.ui.current_playback_origin,
-            );
+            let origin_a = self.track_origin_badge(tr_a, Some(tr_a.id.as_str()));
+            let origin_b = self.track_origin_badge(tr_b, Some(tr_a.id.as_str()));
 
             div()
                 .flex_1()
@@ -539,11 +531,7 @@ impl NoctuneApp {
                 }
             }
 
-            let origin_pill = origin_badge_for_track(
-                tr,
-                Some(tr.id.as_str()),
-                self.ui.current_playback_origin,
-            );
+            let origin_pill = self.track_origin_badge(tr, Some(tr.id.as_str()));
             let extra_uncensor_badge = self
                 .ui
                 .current_track_uncensor_badge
@@ -680,7 +668,7 @@ impl NoctuneApp {
                                 .truncate()
                                 .text_xs()
                                 .text_color(theme::text_muted())
-                                .child("Нажми Play для Моей волны"),
+                                .child(format!("Нажми Play для {}", self.wave_label_gen())),
                         ),
                 )
         };
@@ -1554,16 +1542,7 @@ impl NoctuneApp {
                 )
             })
             .when(show_badge, |d| {
-                let is_yt = self.ui.current_playback_origin.is_youtube()
-                    || self.ui.quality_badge.starts_with("YT");
-                let is_flac = !is_yt && self.ui.quality_badge.contains("FLAC");
-                let badge_col = if is_yt {
-                    theme::danger_red()
-                } else if is_flac {
-                    theme::badge_green()
-                } else {
-                    theme::accent_gold()
-                };
+                let badge_col = self.quality_badge_color();
                 d.child(
                     div()
                         .flex_shrink_0()

@@ -890,6 +890,7 @@ impl PlayerCore {
         // 2a. YouTube Music tracks: when Yandex Music is logged in, try matching & playing
         // the track in Yandex Music (FLAC/AAC) FIRST, and fall back to YouTube Music audio
         // only when YM has no match or cannot stream it!
+        let yt_enabled = self.is_youtube_enabled();
         if let Some(vid) = track.youtube_video_id() {
             let mut matched_ym: Option<Track> = None;
             let mut tried_ym = false;
@@ -903,7 +904,7 @@ impl PlayerCore {
                     .is_some_and(|l| l.link_kind == CanonicalLinkKind::Uncut);
                 let ym_censored = ym_match.is_clean_version() || linked_as_uncut;
                 let want_yt_uncut_first =
-                    auto_uncensor && yt_settings.enabled && yt_settings.auto_uncensor && ym_censored;
+                    auto_uncensor && yt_enabled && yt_settings.auto_uncensor && ym_censored;
                 yt_uncut_preferred = want_yt_uncut_first;
                 if !want_yt_uncut_first {
                     tried_ym = true;
@@ -925,7 +926,7 @@ impl PlayerCore {
                 matched_ym = Some(ym_match);
             }
 
-            if !yt_settings.enabled {
+            if !yt_enabled {
                 let yt_key = crate::stream_cache::yt_stream_cache_key(vid);
                 if let Some(cached) = self.stream_cache.get_any_fallback(&yt_key) {
                     let badge = format!("CACHE {}", cached.codec.to_uppercase());
@@ -988,7 +989,7 @@ impl PlayerCore {
         }
 
         // 2aa. Pinned manual YouTube version (`pin_yt_version`) takes priority over YM default when active
-        if yt_settings.enabled
+        if yt_enabled
             && !pinned_original
             && manual_catalog_id.is_none()
             && let Some(manual_yt) = self
@@ -1135,7 +1136,7 @@ impl PlayerCore {
             let yt_fallback_ok = mode.is_youtube_only()
                 || (mode.uses_youtube()
                     && crate::uncensor::should_trigger_yt_fallback(
-                        yt_settings.enabled,
+                        yt_enabled,
                         yt_settings.auto_fallback,
                         track,
                     ));
@@ -1200,7 +1201,7 @@ impl PlayerCore {
         // 4a. Auto-Fallback (`YT FALLBACK`) when YM marks the track unavailable & no YM twin exists
         if resolved_ym_twin_id.is_none()
             && crate::uncensor::should_trigger_yt_fallback(
-                yt_settings.enabled,
+                yt_enabled,
                 yt_settings.auto_fallback,
                 track,
             )
@@ -1215,7 +1216,7 @@ impl PlayerCore {
         // Intact YM tracks strictly remain in YM FLAC.
         if crate::uncensor::should_trigger_yt_uncensor(
             auto_uncensor,
-            yt_settings.enabled,
+            yt_enabled,
             yt_settings.auto_uncensor,
             track,
             resolved_ym_twin_id,
@@ -1320,7 +1321,7 @@ impl PlayerCore {
                     && !raw_err.contains("HTTP 401")
                     && (has_plus || !raw_err.contains("no-rights"));
                 if is_fatal_unavail
-                    && yt_settings.enabled
+                    && yt_enabled
                     && yt_settings.auto_fallback
                     && let Ok(res) = self
                         .resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone())
@@ -2299,7 +2300,9 @@ impl PlayerCore {
                     if expected.as_deref() != Some(expected_id.as_str()) {
                         return;
                     }
-                    *me.preloaded_track_badges.write() = Some((expected_id, badge, uncensor_badge));
+                    let origin = infer_playback_origin(&next, &badge, uncensor_badge.as_deref());
+                    *me.preloaded_track_badges.write() =
+                        Some((expected_id, badge, uncensor_badge, origin));
                     *me.next_track_req.write() = Some(req.clone());
                 }
                 me.spawn_dj_analyze(&req);

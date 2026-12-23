@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use noctune_api::AudioQuality;
 use noctune_cache::{
-    ConnectRelayMode, cache_dir as default_cache_dir, connect_config_path, connect_secrets_path,
-    normalize_relay_http_base, settings::sync_config_path,
+    ConnectRelayMode, MusicProviderMode, cache_dir as default_cache_dir, connect_config_path,
+    connect_secrets_path, normalize_relay_http_base, settings::sync_config_path,
 };
 use noctune_connect_proto::is_valid_remote_uncensor_url;
 use noctune_core::UncensorInheritanceMode;
@@ -235,6 +235,67 @@ impl<'de> Deserialize<'de> for SpeakerUncensorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeakerProviderMode {
+    /// Yandex Music + YouTube Music combined (default)
+    #[default]
+    Hybrid,
+    /// Strict Yandex Music only (YouTube Music completely disabled)
+    YandexOnly,
+    /// Strict YouTube Music only (Yandex Music completely disabled; no YM login required)
+    YoutubeOnly,
+}
+
+impl SpeakerProviderMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hybrid => "hybrid",
+            Self::YandexOnly => "yandex-only",
+            Self::YoutubeOnly => "youtube-only",
+        }
+    }
+
+    pub fn to_core_mode(self) -> MusicProviderMode {
+        match self {
+            Self::Hybrid => MusicProviderMode::Hybrid,
+            Self::YandexOnly => MusicProviderMode::YandexOnly,
+            Self::YoutubeOnly => MusicProviderMode::YoutubeOnly,
+        }
+    }
+}
+
+impl fmt::Display for SpeakerProviderMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SpeakerProviderMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hybrid" => Ok(Self::Hybrid),
+            "yandex-only" | "yandex_only" | "yandex" => Ok(Self::YandexOnly),
+            "youtube-only" | "youtube_only" | "youtube" => Ok(Self::YoutubeOnly),
+            other => bail!(
+                "unsupported provider_mode '{other}' (expected hybrid|yandex-only|youtube-only)"
+            ),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SpeakerProviderMode {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        <Self as FromStr>::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 fn validate_uncensor_manifests(urls: &[String]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for raw in urls {
@@ -276,6 +337,7 @@ pub struct SpeakerTomlConfig {
     pub yt_lan_gateway: bool,
     #[serde(default = "default_yt_lan_gateway_port")]
     pub yt_lan_gateway_port: u16,
+    pub provider_mode: Option<SpeakerProviderMode>,
 }
 
 impl Default for SpeakerTomlConfig {
@@ -298,6 +360,7 @@ impl Default for SpeakerTomlConfig {
             yt_proxy: None,
             yt_lan_gateway: false,
             yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
+            provider_mode: None,
         }
     }
 }
@@ -367,6 +430,7 @@ pub struct RunCliOverrides {
     pub yt_proxy: Option<String>,
     pub yt_lan_gateway: bool,
     pub yt_lan_gateway_port: u16,
+    pub provider_mode: Option<SpeakerProviderMode>,
 }
 
 impl Default for RunCliOverrides {
@@ -390,6 +454,7 @@ impl Default for RunCliOverrides {
             yt_proxy: None,
             yt_lan_gateway: false,
             yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
+            provider_mode: None,
         }
     }
 }
@@ -414,6 +479,7 @@ pub struct ResolvedRunConfig {
     pub yt_proxy: Option<String>,
     pub yt_lan_gateway: bool,
     pub yt_lan_gateway_port: u16,
+    pub provider_mode: Option<SpeakerProviderMode>,
 }
 
 impl Default for ResolvedRunConfig {
@@ -437,6 +503,7 @@ impl Default for ResolvedRunConfig {
             yt_proxy: None,
             yt_lan_gateway: false,
             yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
+            provider_mode: None,
         }
     }
 }
@@ -528,6 +595,7 @@ impl ResolvedRunConfig {
         } else {
             toml_cfg.yt_lan_gateway_port
         };
+        let provider_mode = cli.provider_mode.or(toml_cfg.provider_mode);
 
         Ok(Self {
             name,
@@ -548,6 +616,7 @@ impl ResolvedRunConfig {
             yt_proxy,
             yt_lan_gateway,
             yt_lan_gateway_port,
+            provider_mode,
         })
     }
 
@@ -910,5 +979,54 @@ yt_lan_gateway_port = 48123
                 "resolve() must reject CLI '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn provider_mode_toml_and_cli_resolution() {
+        assert_eq!(
+            "youtube-only"
+                .parse::<SpeakerProviderMode>()
+                .unwrap()
+                .to_core_mode(),
+            MusicProviderMode::YoutubeOnly
+        );
+        assert_eq!(
+            "yandex_only"
+                .parse::<SpeakerProviderMode>()
+                .unwrap()
+                .to_core_mode(),
+            MusicProviderMode::YandexOnly
+        );
+        assert_eq!(
+            "HYBRID"
+                .parse::<SpeakerProviderMode>()
+                .unwrap()
+                .to_core_mode(),
+            MusicProviderMode::Hybrid
+        );
+        assert!("spotify".parse::<SpeakerProviderMode>().is_err());
+
+        let toml_cfg: SpeakerTomlConfig =
+            toml::from_str(r#"provider_mode = "youtube-only""#).unwrap();
+        toml_cfg.validate().unwrap();
+        let resolved_toml =
+            ResolvedRunConfig::resolve(&toml_cfg, &RunCliOverrides::default()).unwrap();
+        assert_eq!(
+            resolved_toml.provider_mode,
+            Some(SpeakerProviderMode::YoutubeOnly)
+        );
+
+        let resolved_cli = ResolvedRunConfig::resolve(
+            &toml_cfg,
+            &RunCliOverrides {
+                provider_mode: Some(SpeakerProviderMode::YandexOnly),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_cli.provider_mode,
+            Some(SpeakerProviderMode::YandexOnly)
+        );
     }
 }

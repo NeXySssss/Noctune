@@ -50,6 +50,11 @@ impl NoctuneApp {
         {
             return alb.clone();
         }
+        if let Some(ref us) = self.unified_search
+            && let Some(alb) = us.albums.iter().find(|a| a.id == album_id)
+        {
+            return alb.clone();
+        }
         Album {
             id: album_id.to_string(),
             title: original_title.to_string(),
@@ -97,6 +102,14 @@ impl NoctuneApp {
         {
             return pl.clone();
         }
+        if let Some(ref us) = self.unified_search
+            && let Some(pl) = us
+                .playlists
+                .iter()
+                .find(|p| p.owner_uid() == owner_uid && p.kind == kind)
+        {
+            return pl.clone();
+        }
         Playlist {
             uid: owner_uid,
             kind,
@@ -126,6 +139,11 @@ impl NoctuneApp {
         if let Some(ref sr) = self.search_result
             && let Some(ref ab) = sr.artists
             && let Some(art) = ab.results.iter().find(|a| a.id == artist_id)
+        {
+            return art.clone();
+        }
+        if let Some(ref us) = self.unified_search
+            && let Some(art) = us.artists.iter().find(|a| a.id == artist_id)
         {
             return art.clone();
         }
@@ -931,11 +949,13 @@ impl NoctuneApp {
             Some((o.parse::<u64>().ok()?, k.parse::<u64>().ok()?))
         });
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
-        let own_deletable_pl = parsed_pl.filter(|&(owner, kind)| my_uid == Some(owner) && kind != 3);
+        let own_deletable_pl = parsed_pl.filter(|&(owner, kind)| {
+            (my_uid == Some(owner) && kind != 3) || self.is_editable_local_playlist(owner, kind)
+        });
         let lib_toggle_saved: Option<bool> = if let Some(ref alb_id) = parsed_alb_id {
             Some(self.ui.liked_albums.iter().any(|a| a.id == *alb_id))
         } else if let Some((owner, kind)) = parsed_pl {
-            if my_uid == Some(owner) {
+            if my_uid == Some(owner) || own_deletable_pl.is_some() {
                 None
             } else {
                 Some(
@@ -952,11 +972,54 @@ impl NoctuneApp {
         let min_top = self.top_inset() + 8.0;
         let menu_w = self.s(260.0);
         let item_url = if let Some(ref alb_id) = parsed_alb_id {
-            Some(format!("https://music.yandex.ru/album/{alb_id}"))
+            if let Some(raw) = alb_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
+                Some(format!("https://music.youtube.com/browse/{raw}"))
+            } else {
+                Some(format!("https://music.yandex.ru/album/{alb_id}"))
+            }
         } else if let Some((owner, kind)) = parsed_pl {
-            Some(format!(
-                "https://music.yandex.ru/users/{owner}/playlists/{kind}"
-            ))
+            if owner == 0 {
+                self.core
+                    .cache()
+                    .get_hybrid_playlist_by_kind(kind)
+                    .and_then(|rec| rec.source_yt_playlist_id)
+                    .or_else(|| {
+                        let pl = self.resolve_playlist_for_menu(
+                            owner,
+                            kind,
+                            &menu.original_title,
+                            menu.cover_url.as_deref(),
+                        );
+                        pl.description
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| {
+                                s.starts_with("http://")
+                                    || s.starts_with("https://")
+                                    || s.starts_with("VL")
+                                    || s.starts_with("PL")
+                                    || s.starts_with("RD")
+                                    || s.starts_with("OLAK")
+                            })
+                            .map(str::to_string)
+                    })
+                    .and_then(|raw| {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                            return Some(trimmed.to_string());
+                        }
+                        let pid = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+                        (!pid.is_empty())
+                            .then(|| format!("https://music.youtube.com/playlist?list={pid}"))
+                    })
+            } else {
+                Some(format!(
+                    "https://music.yandex.ru/users/{owner}/playlists/{kind}"
+                ))
+            }
         } else {
             None
         };
@@ -1652,7 +1715,11 @@ impl NoctuneApp {
                             let k = item_key.clone();
                             let k_rm = k.clone();
                             let disp = self.item_display_name(&k, &pl.title);
-                            let sub = format!("Плейлист • {}", pl.track_count);
+                            let sub = if owner == 0 && pl.track_count == 0 {
+                                "YouTube Music".to_string()
+                            } else {
+                                format!("Плейлист • {}", pl.track_count)
+                            };
                             let orig = pl.title.clone();
                             let cov = pl.cover_url(300);
                             let wave_seed = format!("playlist:{owner}_{kind}");
@@ -1952,7 +2019,11 @@ impl NoctuneApp {
         let cov_wave = menu.cover_url.clone();
         let aid_mix = menu.artist_id.clone();
         let name_mix = menu.artist_name.clone();
-        let artist_url = format!("https://music.yandex.ru/artist/{}", menu.artist_id);
+        let artist_url = if let Some(raw) = menu.artist_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
+            format!("https://music.youtube.com/channel/{raw}")
+        } else {
+            format!("https://music.yandex.ru/artist/{}", menu.artist_id)
+        };
         let name_block = menu.artist_name.clone();
 
         let is_lg = self.is_liquid_glass();
@@ -2717,8 +2788,10 @@ impl NoctuneApp {
             let source_pill_label = if is_hybrid_or_yt {
                 if has_ym_tracks && has_yt_tracks {
                     Some("ГИБРИД")
-                } else {
+                } else if !self.is_youtube_only() {
                     Some("YT")
+                } else {
+                    None
                 }
             } else {
                 None
@@ -3471,13 +3544,19 @@ impl NoctuneApp {
                                             .text_color(theme::white())
                                             .child("Импорт плейлиста YouTube Music"),
                                     )
-                                    .child(self.render_source_pill("YT", true, false)),
+                                    .when(!self.is_youtube_only(), |d| {
+                                        d.child(self.render_source_pill("YT", true, false))
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("Вставь ссылку на плейлист или ID (PL...) — создастся гибридный плейлист"),
+                                    .child(if self.is_youtube_only() {
+                                        "Вставь ссылку на плейлист или ID (PL...) — плейлист добавится в медиатеку"
+                                    } else {
+                                        "Вставь ссылку на плейлист или ID (PL...) — создастся гибридный плейлист"
+                                    }),
                             ),
                     )
                     .child(

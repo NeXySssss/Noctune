@@ -1,4 +1,6 @@
-use crate::config::{ResolvedRunConfig, SpeakerPaths, normalize_optional_yt_proxy};
+use crate::config::{
+    ResolvedRunConfig, SpeakerPaths, SpeakerProviderMode, normalize_optional_yt_proxy,
+};
 use anyhow::{Context, Result, bail};
 use noctune_cache::{
     ConnectConfig, load_connect_config, load_or_init_connect_secrets,
@@ -187,6 +189,10 @@ impl SpeakerDaemon {
             yt_proxy_override,
             yt_lan_gateway_enabled: Some(opts.config.yt_lan_gateway),
             yt_lan_gateway_port: Some(opts.config.yt_lan_gateway_port),
+            provider_mode_override: opts
+                .config
+                .provider_mode
+                .map(SpeakerProviderMode::to_core_mode),
         };
 
         let (core, notify_rx) = PlayerCore::start_with_options(player_opts)
@@ -230,7 +236,7 @@ impl SpeakerDaemon {
                     }
                 }
             }
-        } else if !opts.allow_unauthenticated {
+        } else if !opts.allow_unauthenticated && !core.provider_mode().is_youtube_only() {
             notify_drain_task.abort();
             core.shutdown_gracefully().await;
             bail!("Isolated mode requires allow_unauthenticated = true or explicit token setup");
@@ -368,5 +374,35 @@ mod tests {
         let mut disabled = IdleReleaseTracker::new(0);
         assert!(!disabled.poll(false, true, t0));
         assert!(!disabled.poll(false, true, t0 + Duration::from_secs(10_000)));
+    }
+
+    #[tokio::test]
+    async fn speaker_daemon_boots_in_youtube_only_mode_without_yandex_auth() {
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-speaker-yt-only-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let daemon = SpeakerDaemon::start(SpeakerDaemonOptions {
+            config: ResolvedRunConfig {
+                headless_audio: true,
+                provider_mode: Some(SpeakerProviderMode::YoutubeOnly),
+                ..Default::default()
+            },
+            isolated_dir: Some(iso.clone()),
+            coordinator_pk_override: None,
+            allow_unauthenticated: false,
+            bus_suffix: Some("noctune_spk_yt_only_test".into()),
+        })
+        .await
+        .expect("speaker daemon must boot straight into youtube-only mode without YM auth");
+
+        assert!(daemon.core().provider_mode().is_youtube_only());
+        assert!(daemon.core().is_youtube_enabled());
+        assert!(daemon.core().client().is_none());
+
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

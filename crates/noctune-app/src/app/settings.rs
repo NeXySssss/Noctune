@@ -1356,7 +1356,10 @@ impl NoctuneApp {
                                                     div()
                                                         .text_xs()
                                                         .text_color(theme::text_muted())
-                                                        .child("С 15 декабря по 15 января. На звезде — «Моя волна», а на ветках висят твои частые исполнители (клик запускает Волну по артисту)."),
+                                                        .child(format!(
+                                                            "С 15 декабря по 15 января. На звезде — «{}», а на ветках висят твои частые исполнители (клик запускает Волну по артисту).",
+                                                            self.wave_label()
+                                                        )),
                                                 ),
                                         )
                                         .child(macos_toggle("set_tree_tog", s.holiday_tree)),
@@ -2991,13 +2994,51 @@ impl NoctuneApp {
                                                 this.yt_verify_account(cx);
                                             }),
                                         ))
-                                        .child(self.action_chip(
-                                            "set_yt_cookie_clear",
-                                            "Выйти",
-                                            cx.listener(|this, _, _, cx| {
-                                                this.clear_yt_cookies(cx);
-                                            }),
-                                        )),
+                                        .child(
+                                            div()
+                                                .id("set_yt_cookie_clear")
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_full()
+                                                .bg(if self.confirm_yt_logout {
+                                                    theme::danger_red()
+                                                } else {
+                                                    rgba(0xff4d4f18).into()
+                                                })
+                                                .hover(|s| {
+                                                    s.bg(if self.confirm_yt_logout {
+                                                        theme::danger_red()
+                                                    } else {
+                                                        rgba(0xff4d4f2c).into()
+                                                    })
+                                                })
+                                                .active(|s| s.opacity(0.72))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if self.confirm_yt_logout {
+                                                    theme::white()
+                                                } else {
+                                                    theme::danger_red()
+                                                })
+                                                .whitespace_nowrap()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.confirm_yt_logout {
+                                                        this.clear_yt_cookies(cx);
+                                                    } else {
+                                                        this.confirm_yt_logout = true;
+                                                        this.show_toast(
+                                                            "Нажми «Точно выйти?» ещё раз для выхода из YouTube Music",
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(if self.confirm_yt_logout {
+                                                    "Точно выйти?"
+                                                } else {
+                                                    "Выйти"
+                                                }),
+                                        ),
                                 ),
                         )
                         .when_some(yt_qr_matrix, |panel, (side, modules)| {
@@ -3278,7 +3319,10 @@ impl NoctuneApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child("Собирает состояние плеера, Моей волны, аудио и последние логи. Токены, пароли и ключи автоматически вырезаются."),
+                            .child(format!(
+                                "Собирает состояние плеера, {}, аудио и последние логи. Токены, пароли и ключи автоматически вырезаются.",
+                                self.wave_label_gen()
+                            )),
                     ),
             )
             .child(
@@ -3543,7 +3587,8 @@ impl NoctuneApp {
                                 if this.sync_webdav_dir.trim().is_empty() {
                                     this.sync_webdav_dir = "NoctuneSync".to_string();
                                 }
-                                if this.sync_webdav_user.trim().is_empty()
+                                if !this.is_youtube_only()
+                                    && this.sync_webdav_user.trim().is_empty()
                                     && let Some(ref acc) = this.ui.account
                                 {
                                     this.sync_webdav_user = acc.account.login.clone();
@@ -3793,43 +3838,6 @@ impl NoctuneApp {
                                 .child("Синхронизировать настройки, теги, оценки, папки и пресеты Волны"),
                         )
                         .child(macos_toggle("sync_profile_tog", self.sync_profile)),
-                )
-                .child(
-                    div()
-                        .id("sync_toggle_yt_auth")
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_sync_yt_auth(cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme::text_secondary())
-                                        .child("Синхронизировать вход YouTube Music (E2E)"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::text_muted())
-                                        .child(if self.sync_backend == CloudSyncBackend::WebDav {
-                                            "Отдельный файл yt_auth.enc с локальным ключом NYTK1 (ChaCha20-Poly1305) — владелец WebDAV и Noctune не могут его расшифровать; для других устройств обнови QR / Код переноса"
-                                        } else {
-                                            "Отдельный слот с двойным E2E-шифрованием (HKDF-SHA256 + ChaCha20-Poly1305) — сервер Noctune не участвует, релеи видят только шифротекст"
-                                        }),
-                                ),
-                        )
-                        .child(macos_toggle("sync_yt_auth_tog", self.sync_yt_auth)),
                 )
                 .child(
                     div()

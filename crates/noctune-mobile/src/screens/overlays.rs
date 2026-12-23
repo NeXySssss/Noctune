@@ -795,7 +795,7 @@ script_mod! {
                     auth_kicker := Label{
                         width: Fill padding: 0
                         align: Align{x: 0.5}
-                        text: "ЯНДЕКС МУЗЫКА · FLAC · NOCTUNE JAM"
+                        text: "ЯНДЕКС МУЗЫКА · YOUTUBE MUSIC · FLAC · JAM"
                         draw_text.color: #x9c9891
                         draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
@@ -803,7 +803,7 @@ script_mod! {
                     auth_desc := Label{
                         width: Fill padding: Inset{left: 8 right: 8 top: 4 bottom: 4}
                         align: Align{x: 0.5}
-                        text: "Подтвердите вход в Яндексе и вернитесь в Noctune. Пароль остаётся у Яндекса."
+                        text: "Войдите через Яндекс ID или переключитесь на YouTube Music без аккаунта Яндекса. Пароль остаётся у Яндекса."
                         draw_text.color: #x9c9891
                         draw_text.text_style: theme.font_regular{font_size: 10.5}
                     }
@@ -1619,11 +1619,13 @@ fn sync_sleep_strip(
     }
 }
 
-struct TrackActionsViewData {
+pub(crate) struct TrackActionsViewData {
     guest: bool,
     removable: bool,
     saved: bool,
     liked: bool,
+    show_uncensor: bool,
+    show_yt_versions: bool,
     artist_line: String,
     save_meta: String,
     unc_meta: &'static str,
@@ -1634,11 +1636,14 @@ struct TrackActionsViewData {
 }
 
 impl TrackActionsViewData {
-    fn from_state(
+    pub(crate) fn from_state(
         st: &noctune_core::PlayerUiState,
         track: &Track,
         slot: Option<(usize, u64)>,
     ) -> Self {
+        let provider_mode = st.settings.effective_provider_mode();
+        let show_uncensor = !provider_mode.is_youtube_only() && !track.is_youtube();
+        let show_yt_versions = provider_mode.uses_youtube();
         let guest = st.jam.role == JamRole::Guest;
         let removable = !guest && slot.is_some_and(|(i, _)| i != st.queue_index);
         let offline_bytes = st
@@ -1653,11 +1658,16 @@ impl TrackActionsViewData {
             .as_ref()
             .is_some_and(|cur| cur.id == track.id);
         let unc_status = crate::uncensor_ui::track_uncensor_status(st, track);
-        let unc_meta = unc_status.short_meta();
-        let unc_is_local = matches!(
-            unc_status,
-            crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)
-        );
+        let unc_meta = if show_uncensor {
+            unc_status.short_meta()
+        } else {
+            ""
+        };
+        let unc_is_local = show_uncensor
+            && matches!(
+                unc_status,
+                crate::uncensor_ui::TrackUncensorStatus::LocalFile(_)
+            );
         let base_artist = if is_current && !st.quality_badge.trim().is_empty() {
             format!(
                 "{} · {}",
@@ -1672,14 +1682,17 @@ impl TrackActionsViewData {
         } else {
             base_artist
         };
+        let is_lossless_ym = !track.is_youtube()
+            && !provider_mode.is_youtube_only()
+            && st.settings.quality == AudioQuality::Lossless;
         let save_meta = if let Some(bytes) = offline_bytes {
             let mb = bytes as f64 / 1_048_576.0;
-            if st.settings.quality == AudioQuality::Lossless {
+            if is_lossless_ym {
                 format!("FLAC · {mb:.0} МБ")
             } else {
                 format!("{mb:.0} МБ")
             }
-        } else if st.settings.quality == AudioQuality::Lossless {
+        } else if is_lossless_ym {
             "FLAC".into()
         } else {
             String::new()
@@ -1691,6 +1704,8 @@ impl TrackActionsViewData {
             removable,
             saved,
             liked,
+            show_uncensor,
+            show_yt_versions,
             artist_line,
             save_meta,
             unc_meta,
@@ -1702,7 +1717,7 @@ impl TrackActionsViewData {
     }
 }
 
-fn apply_track_actions_view_data(
+pub(crate) fn apply_track_actions_view_data(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
@@ -1767,34 +1782,46 @@ fn apply_track_actions_view_data(
         ui.label(cx, ids!(btn_save_track.meta))
             .set_text(cx, &data.save_meta);
     }
-    if is_classic {
-        let classic_unc_label = if data.unc_meta.is_empty() {
-            "Оригинал / Explicit".to_owned()
-        } else {
-            format!("Оригинал / Explicit · {}", data.unc_meta)
-        };
-        ui.label(cx, ids!(btn_track_uncensor.label))
-            .set_text(cx, &classic_unc_label);
-    } else {
-        ui.label(cx, ids!(btn_track_uncensor.label))
-            .set_text(cx, "Оригинал / Explicit версия");
-        ui.label(cx, ids!(btn_track_uncensor.meta))
-            .set_text(cx, data.unc_meta);
-        ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
-            cx,
-            if data.unc_is_local {
-                palette.mint
+    ui.view(cx, ids!(btn_track_uncensor))
+        .set_visible(cx, data.show_uncensor);
+    if data.show_uncensor {
+        if is_classic {
+            let classic_unc_label = if data.unc_meta.is_empty() {
+                "Оригинал / Explicit".to_owned()
             } else {
-                palette.accent_primary
-            },
-        );
+                format!("Оригинал / Explicit · {}", data.unc_meta)
+            };
+            ui.label(cx, ids!(btn_track_uncensor.label))
+                .set_text(cx, &classic_unc_label);
+        } else {
+            ui.label(cx, ids!(btn_track_uncensor.label))
+                .set_text(cx, "Оригинал / Explicit версия");
+            ui.label(cx, ids!(btn_track_uncensor.meta))
+                .set_text(cx, data.unc_meta);
+            ui.label(cx, ids!(btn_track_uncensor.meta)).set_text_color(
+                cx,
+                if data.unc_is_local {
+                    palette.mint
+                } else {
+                    palette.accent_primary
+                },
+            );
+        }
     }
 
     ui.widget(cx, ids!(btn_track_yt_versions))
-        .set_visible(cx, state.provider_mode.uses_youtube());
+        .set_visible(cx, data.show_yt_versions);
 
     sync_sleep_strip(ui, cx, &palette, data.sleep_after, data.sleep_end_ts);
-    apply_track_actions_geometry(ui, cx, state, data.guest, data.removable);
+    apply_track_actions_geometry(
+        ui,
+        cx,
+        state,
+        data.guest,
+        data.removable,
+        data.show_uncensor,
+        data.show_yt_versions,
+    );
 }
 
 fn reset_track_actions_scroll(
@@ -1880,12 +1907,44 @@ fn available_overlay_height(ui: &WidgetRef, cx: &Cx, state: &MobileState) -> f64
     }
 }
 
+pub(crate) fn compute_track_actions_height(
+    is_classic: bool,
+    guest: bool,
+    removable: bool,
+    show_uncensor: bool,
+    show_yt_versions: bool,
+    bottom_pad: f64,
+    available: f64,
+) -> f64 {
+    let wanted = if is_classic {
+        // top(20) + title/artist(~72) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
+        let btn_count = if guest { 1usize } else { 2usize }
+            + 2 // track_like + save_track
+            + usize::from(show_uncensor)
+            + usize::from(show_yt_versions)
+            + usize::from(removable);
+        20.0 + 72.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
+    } else {
+        // top(8) + handle(12) + header(64) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
+        let row_count = if guest { 1usize } else { 4usize }
+            + 3 // track_like + save_track + sleep_menu
+            + usize::from(show_uncensor)
+            + usize::from(show_yt_versions)
+            + usize::from(removable);
+        8.0 + 12.0 + 64.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
+    };
+    let max_h = (available - 24.0).max(200.0);
+    wanted.min(max_h)
+}
+
 fn apply_track_actions_geometry(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     guest: bool,
     removable: bool,
+    show_uncensor: bool,
+    show_yt_versions: bool,
 ) {
     let available = available_overlay_height(ui, cx, state);
     let panel = ui.widget(cx, ids!(track_actions_panel));
@@ -1894,25 +1953,15 @@ fn apply_track_actions_geometry(
         .borrow()
         .map_or(10.0, |v| v.layout.padding.bottom);
     let is_classic = crate::screens::is_classic(ui, cx);
-    let wanted = if is_classic {
-        // top(20) + title/artist(~66) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
-        let btn_count = if guest {
-            5usize
-        } else {
-            6usize + usize::from(removable)
-        };
-        20.0 + 68.0 + 20.0 + btn_count as f64 * 58.0 + 48.0 + bottom_pad
-    } else {
-        // top(8) + handle(12) + header(58) + div(1) + rows(48 each) + sleep_strip(54) + bottom_pad
-        let row_count = if guest {
-            6usize
-        } else {
-            9usize + usize::from(removable)
-        };
-        8.0 + 12.0 + 58.0 + 1.0 + row_count as f64 * 48.0 + 54.0 + bottom_pad
-    };
-    let max_h = (available - 24.0).max(200.0);
-    let height = wanted.min(max_h);
+    let height = compute_track_actions_height(
+        is_classic,
+        guest,
+        removable,
+        show_uncensor,
+        show_yt_versions,
+        bottom_pad,
+        available,
+    );
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
     panel.as_view().set_walk(cx, walk);
@@ -3417,10 +3466,14 @@ pub(crate) fn handle_actions(
             close_track_actions(ui, cx, state);
             if let (Some((track, slot)), Some(core)) = (pending, runtime::get_core()) {
                 if yt_versions {
-                    out.push(UiAction::YtVersionsLoad(track));
+                    if core.provider_mode().uses_youtube() {
+                        out.push(UiAction::YtVersionsLoad(track));
+                    }
                     return out;
                 } else if uncensor {
-                    out.push(UiAction::ApplyChoice(ChoiceValue::UncensorSearchTrack(track)));
+                    if !core.is_youtube_only() && !track.is_youtube() {
+                        out.push(UiAction::ApplyChoice(ChoiceValue::UncensorSearchTrack(track)));
+                    }
                     return out;
                 } else if send {
                     if core.state.read().jam.role == JamRole::Guest {

@@ -128,13 +128,9 @@ impl NoctuneApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text_on_accent())
                             .child(if default_wave_playing {
-                                if self.is_youtube_only() {
-                                    "YouTube-волна • Пауза"
-                                } else {
-                                    "Моя волна • Пауза"
-                                }
+                                format!("{} • Пауза", self.wave_label())
                             } else {
-                                self.wave_label()
+                                self.wave_label().to_string()
                             }),
                     ),
             );
@@ -943,7 +939,10 @@ impl NoctuneApp {
                                     cx,
                                 );
                             } else {
-                                this.show_toast(format!("Запускаю Я.Волну по {art_name}…"));
+                                this.show_toast(format!(
+                                    "Запускаю {} по {art_name}…",
+                                    this.wave_label_acc()
+                                ));
                                 this.core.start_artist_wave_by_name(art_name.clone());
                             }
                         }))
@@ -1029,14 +1028,15 @@ impl NoctuneApp {
                 Some(a) => (
                     a.name.clone(),
                     format!(
-                        "{} • клик — Я.Волна",
-                        holiday_tree::format_artist_badge(a.plays, a.from_history)
+                        "{} • клик — {}",
+                        holiday_tree::format_artist_badge(a.plays, a.from_history),
+                        self.wave_label()
                     ),
                     false,
                 ),
                 None => (
                     "Новогодняя ёлка".to_string(),
-                    "Клик по шарику — Я.Волна по артисту".to_string(),
+                    format!("Клик по шарику — {} по артисту", self.wave_label()),
                     false,
                 ),
             },
@@ -1157,11 +1157,15 @@ impl NoctuneApp {
                     let grp = SharedString::from(format!("card_pl_{bi}_{ei}"));
                     let rmb_key = playlist_key(owner, kind);
                     let display_title = self.item_display_name(&rmb_key, &pl.title);
-                    let track_count_label = format!(
-                        "{} {}",
-                        pl.track_count,
-                        theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
-                    );
+                    let track_count_label = if owner == 0 && pl.track_count == 0 {
+                        "YouTube Music".to_string()
+                    } else {
+                        format!(
+                            "{} {}",
+                            pl.track_count,
+                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                        )
+                    };
                     let rmb_orig = pl.title.clone();
                     let rmb_cover = pl.cover_url(300);
                     let wave_seed = format!("playlist:{owner}_{kind}");
@@ -1921,10 +1925,9 @@ impl NoctuneApp {
                             )
                             .when(is_blocked_ym, |d| d.child(self.blocked_track_badge()))
                             .when_some(
-                                origin_badge_for_track(
+                                self.track_origin_badge(
                                     track,
                                     self.ui.current_track.as_ref().map(|t| t.id.as_str()),
-                                    self.ui.current_playback_origin,
                                 ),
                                 |d, (label, is_yt)| {
                                     d.child(self.render_source_pill(
@@ -2103,21 +2106,19 @@ impl NoctuneApp {
                         .flex_col()
                         .items_center()
                         .gap_2()
-                        .when(!is_yt, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_artist_context_menu(
-                                        rmb_id.clone(),
-                                        rmb_name.clone(),
-                                        rmb_cov.clone(),
-                                        ev.position,
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_artist_context_menu(
+                                    rmb_id.clone(),
+                                    rmb_name.clone(),
+                                    rmb_cov.clone(),
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Artist(aid.clone()), cx);
                         }))
@@ -2139,7 +2140,9 @@ impl NoctuneApp {
                                         .text_color(theme::white())
                                         .child(a.name.clone()),
                                 )
-                                .when(is_yt, |d| d.child(self.render_source_pill("YT", true, false))),
+                                .when(is_yt && !self.is_youtube_only(), |d| {
+                                    d.child(self.render_source_pill("YT", true, false))
+                                }),
                         ),
                 );
             }
@@ -2164,7 +2167,7 @@ impl NoctuneApp {
                             this.search_tab = SearchTab::Artists;
                             this.submit_search(cx);
                         }))
-                        .child("Все (YM) ›"),
+                        .child("Все ›"),
                 );
             }
             col = col.child(div().flex().flex_col().gap_3().child(hdr).child(grid));
@@ -2183,7 +2186,7 @@ impl NoctuneApp {
                 let is_yt_selected =
                     matches!(group.selected_source, CoreTrackSource::YouTube { .. });
                 let is_blocked_ym = !is_yt_selected && self.is_track_blocked_by_ym(track);
-                let liked = !track.is_youtube() && self.ui.liked_ids.contains(&track.id);
+                let liked = self.ui.liked_ids.contains(&track.id);
                 let can_switch = group.can_switch_source();
                 let canonical_key = group.canonical_key.clone();
                 let ver_track = group.ym_track.clone().unwrap_or_else(|| track.clone());
@@ -2194,11 +2197,8 @@ impl NoctuneApp {
 
                 let badge_is_flac = group.badge.contains("FLAC");
                 let badge_is_yt = is_yt_selected || group.badge == "YT";
-                let origin_pill = origin_badge_for_track(
-                    track,
-                    active_id,
-                    self.ui.current_playback_origin,
-                );
+                let show_group_badge = !(self.is_youtube_only() && group.badge == "YT");
+                let origin_pill = self.track_origin_badge(track, active_id);
 
                 let red = theme::danger_red();
                 let row = div()
@@ -2298,11 +2298,13 @@ impl NoctuneApp {
                                             })
                                             .child(track.display_title()),
                                     )
-                                    .child(self.render_source_pill(
-                                        group.badge,
-                                        badge_is_yt,
-                                        badge_is_flac,
-                                    ))
+                                    .when(show_group_badge, |d| {
+                                        d.child(self.render_source_pill(
+                                            group.badge,
+                                            badge_is_yt,
+                                            badge_is_flac,
+                                        ))
+                                    })
                                     .when_some(origin_pill, |d, (lbl, o_yt)| {
                                         if lbl == "YT FALLBACK" || lbl == "YT UNCUT" {
                                             d.child(self.render_source_pill(lbl, o_yt, false))
@@ -2407,38 +2409,40 @@ impl NoctuneApp {
                                 cx.stop_propagation();
                                 this.open_yt_versions(ver_track.clone(), cx);
                             }))
-                            .child("Версии YT"),
+                            .child(if self.is_youtube_only() {
+                                "Версии"
+                            } else {
+                                "Версии YT"
+                            }),
                     )
-                    .when(!track.is_youtube(), |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("us_like_{i}")))
-                                .flex_shrink_0()
-                                .p_1p5()
-                                .rounded_full()
-                                .hover(|s| s.bg(theme::bg_chip()))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_like_from_source(TrackSource::Search, i);
-                                }))
-                                .child(icon(
-                                    if liked {
-                                        Icon::HeartFilled
-                                    } else {
-                                        Icon::HeartOutline
-                                    },
-                                    self.s(15.0),
-                                    if liked {
-                                        theme::heart_red()
-                                    } else {
-                                        theme::text_muted()
-                                    },
-                                )),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("us_like_{i}")))
+                            .flex_shrink_0()
+                            .p_1p5()
+                            .rounded_full()
+                            .hover(|s| s.bg(theme::bg_chip()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_like_from_source(TrackSource::Search, i);
+                            }))
+                            .child(icon(
+                                if liked {
+                                    Icon::HeartFilled
+                                } else {
+                                    Icon::HeartOutline
+                                },
+                                self.s(15.0),
+                                if liked {
+                                    theme::heart_red()
+                                } else {
+                                    theme::text_muted()
+                                },
+                            )),
+                    )
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2494,10 +2498,8 @@ impl NoctuneApp {
                         .items_center()
                         .gap_2()
                         .child(div().text_lg().font_weight(FontWeight::BOLD).child("Треки"))
-                        .child(if self.is_youtube_only() {
-                            self.render_source_pill("YouTube Music", true, false)
-                        } else {
-                            self.render_source_pill("YM + YT", false, false)
+                        .when(!self.is_youtube_only(), |d| {
+                            d.child(self.render_source_pill("YM + YT", false, false))
                         }),
                 );
             if self.search_tab == SearchTab::All && unified.tracks.len() > track_limit {
@@ -2528,7 +2530,7 @@ impl NoctuneApp {
             for (i, alb) in unified.albums.iter().take(8).enumerate() {
                 let aid = alb.id.clone();
                 let is_yt = aid.starts_with("yt:");
-                let rmb_key = format!("album:{}", alb.id);
+                let rmb_key = album_key(&alb.id);
                 let display_title = self.item_display_name(&rmb_key, &alb.title);
                 let rmb_orig = alb.title.clone();
                 let rmb_cov = alb.cover_url(300);
@@ -2560,26 +2562,24 @@ impl NoctuneApp {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .when(!is_yt, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_lib_context_menu(
-                                        LibraryContextMenu {
-                                            key: rmb_key.clone(),
-                                            original_title: rmb_orig.clone(),
-                                            cover_url: rmb_cov.clone(),
-                                            is_album: true,
-                                            wave_seed: wave_seed.clone(),
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_lib_context_menu(
+                                    LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        cover_url: rmb_cov.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Album(aid.clone()), cx);
                         }))
@@ -2598,7 +2598,9 @@ impl NoctuneApp {
                                         .font_weight(FontWeight::BOLD)
                                         .child(display_title),
                                 )
-                                .when(is_yt, |d| d.child(self.render_source_pill("YT", true, false))),
+                                .when(is_yt && !self.is_youtube_only(), |d| {
+                                    d.child(self.render_source_pill("YT", true, false))
+                                }),
                         )
                         .child(
                             div()
@@ -2639,7 +2641,7 @@ impl NoctuneApp {
                             this.search_tab = SearchTab::Albums;
                             this.submit_search(cx);
                         }))
-                        .child("Все (YM) ›"),
+                        .child("Все ›"),
                 );
             }
             col = col.child(div().flex().flex_col().gap_3().child(hdr).child(grid));
@@ -2652,7 +2654,6 @@ impl NoctuneApp {
                 let owner = pl.owner_uid();
                 let kind = pl.kind;
                 let is_yt = owner == 0 || pl.is_hybrid_or_youtube();
-                let yt_import_url = pl.description.clone().unwrap_or_default();
                 let rmb_key = playlist_key(owner, kind);
                 let display_title = self.item_display_name(&rmb_key, &pl.title);
                 let rmb_orig = pl.title.clone();
@@ -2673,44 +2674,32 @@ impl NoctuneApp {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .when(!is_yt, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_lib_context_menu(
-                                        LibraryContextMenu {
-                                            key: rmb_key.clone(),
-                                            original_title: rmb_orig.clone(),
-                                            cover_url: rmb_cov.clone(),
-                                            is_album: false,
-                                            wave_seed: wave_seed.clone(),
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let saved_locally = owner == 0
-                                && this
-                                    .ui
-                                    .playlists
-                                    .iter()
-                                    .any(|p| p.owner_uid() == 0 && p.kind == kind);
-                            if owner == 0 && !saved_locally && !yt_import_url.trim().is_empty() {
-                                this.submit_yt_playlist_import(yt_import_url.clone(), cx);
-                            } else {
-                                this.navigate(
-                                    Page::Playlist {
-                                        owner_uid: owner,
-                                        kind,
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_lib_context_menu(
+                                    LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        cover_url: rmb_cov.clone(),
+                                        is_album: false,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
                                     },
                                     cx,
                                 );
-                            }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate(
+                                Page::Playlist {
+                                    owner_uid: owner,
+                                    kind,
+                                },
+                                cx,
+                            );
                         }))
                         .child(self.cover_img(pl.cover_url(200), 144.0, card_cov_r))
                         .child(
@@ -2727,7 +2716,9 @@ impl NoctuneApp {
                                         .font_weight(FontWeight::BOLD)
                                         .child(display_title),
                                 )
-                                .when(is_yt, |d| d.child(self.render_source_pill("YT", true, false))),
+                                .when(is_yt && !self.is_youtube_only(), |d| {
+                                    d.child(self.render_source_pill("YT", true, false))
+                                }),
                         ),
                 );
             }
@@ -2752,7 +2743,7 @@ impl NoctuneApp {
                             this.search_tab = SearchTab::Playlists;
                             this.submit_search(cx);
                         }))
-                        .child("Все (YM) ›"),
+                        .child("Все ›"),
                 );
             }
             col = col.child(div().flex().flex_col().gap_3().child(hdr).child(grid));

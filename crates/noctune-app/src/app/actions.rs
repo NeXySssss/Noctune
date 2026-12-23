@@ -429,6 +429,66 @@ impl NoctuneApp {
         }
     }
 
+    pub(super) fn wave_label_acc(&self) -> &'static str {
+        if self.is_youtube_only() {
+            "YouTube-волну"
+        } else {
+            "Мою волну"
+        }
+    }
+
+    pub(super) fn wave_label_gen(&self) -> &'static str {
+        if self.is_youtube_only() {
+            "YouTube-волны"
+        } else {
+            "Моей волны"
+        }
+    }
+
+    pub(super) fn is_editable_local_playlist(&self, owner: u64, kind: u64) -> bool {
+        owner == 0 && self.core.cache().get_hybrid_playlist_by_kind(kind).is_some()
+    }
+
+    pub(super) fn track_origin_badge(
+        &self,
+        track: &Track,
+        active_id: Option<&str>,
+    ) -> Option<(&'static str, bool)> {
+        origin_badge_for_track_in_mode(
+            track,
+            active_id,
+            self.ui.current_playback_origin,
+            self.is_youtube_only(),
+        )
+    }
+
+    pub(super) fn quality_badge_color(&self) -> gpui::Hsla {
+        let is_yt = self.ui.current_playback_origin.is_youtube()
+            || self.ui.quality_badge.starts_with("YT");
+        let is_flac = !is_yt && self.ui.quality_badge.contains("FLAC");
+        if is_yt {
+            theme::danger_red()
+        } else if is_flac {
+            theme::badge_green()
+        } else {
+            theme::accent_gold()
+        }
+    }
+
+    pub(super) fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::Search;
+        self.input_select_all = false;
+        self.search_query.clear();
+        self.search_result = None;
+        self.unified_search = None;
+        self.ui.unified_search = None;
+        self.search_error = None;
+        self.search_loading = false;
+        self.search_loading_more = false;
+        self.core.state.write().unified_search = None;
+        cx.notify();
+    }
+
     pub(super) fn set_provider_mode(
         &mut self,
         mode: noctune_core::MusicProviderMode,
@@ -440,15 +500,15 @@ impl NoctuneApp {
             self.unified_search = None;
         }
         if mode.is_youtube_only() {
+            if self.auth_required {
+                self.page = Page::Home;
+            }
             self.auth_required = false;
             self.auth_busy = false;
             self.cancel_auth_flows();
             self.auth_error = None;
         }
-        let c = self.core.clone();
-        self.rt.spawn(async move {
-            c.set_provider_mode(mode).await;
-        });
+        self.core.switch_provider_mode(mode);
         self.show_toast(format!("Режим: {}", mode.label_ru()));
         cx.notify();
     }
@@ -494,6 +554,9 @@ impl NoctuneApp {
                 self.show_toast(format!("Не удалось обновить профиль: {err}"));
             }
             CoreNotification::AuthRequired(err) => {
+                if self.is_youtube_only() {
+                    return;
+                }
                 // Wipe previous account's UI state so switching accounts never leaks old pages/data.
                 self.auth_required = true;
                 self.auth_busy = false;
@@ -777,6 +840,13 @@ impl NoctuneApp {
                 }
             }
             CoreNotification::SearchLoaded(sr) => {
+                let cur_q = self.search_query.trim();
+                let resp_q = sr.text.trim();
+                if cur_q.is_empty()
+                    || (!resp_q.is_empty() && resp_q.to_lowercase() != cur_q.to_lowercase())
+                {
+                    return;
+                }
                 self.search_loading = false;
                 self.search_loading_more = false;
                 self.search_page = 0;
@@ -1337,6 +1407,13 @@ impl NoctuneApp {
                 }
             }
             CoreNotification::UnifiedSearchLoaded(unified) => {
+                let cur_q = self.search_query.trim();
+                let resp_q = unified.query.trim();
+                if cur_q.is_empty()
+                    || (!resp_q.is_empty() && resp_q.to_lowercase() != cur_q.to_lowercase())
+                {
+                    return;
+                }
                 let tracks: Vec<Track> = unified
                     .tracks
                     .iter()
@@ -1371,6 +1448,7 @@ impl NoctuneApp {
                 self.yt_import_error = Some(err);
             }
             CoreNotification::ProviderModeChanged(mode) => {
+                let was_auth = self.auth_required;
                 self.ui.settings.set_provider_mode(mode);
                 self.auth_provider_mode = mode;
                 if mode.is_youtube_only() {
@@ -1378,14 +1456,55 @@ impl NoctuneApp {
                     self.auth_busy = false;
                     self.cancel_auth_flows();
                     self.auth_error = None;
-                    self.landing_loaded = false;
-                    self.landing_error = None;
-                    self.rotor_catalog_loaded = false;
+                }
+                self.landing_loaded = false;
+                self.landing_fetched_at = None;
+                self.landing_error = None;
+                self.landing_blocks.clear();
+                self.rotor_catalog_loaded = false;
+                self.rotor_stations.clear();
+                self.rotor_dashboard.clear();
+                self.rotor_last_wave = None;
+                self.search_result = None;
+                self.unified_search = None;
+                self.ui.unified_search = None;
+                self.search_error = None;
+                self.core.state.write().unified_search = None;
+                self.artist_detail = None;
+                self.artist_fetched_at = None;
+                self.album_detail = None;
+                self.playlist_detail = None;
+                self.ai_pl_result = None;
+                self.ai_pl_saved_playlist = None;
+                self.back_stack.clear();
+                self.forward_stack.clear();
+
+                let on_disabled_entity = match &self.page {
+                    Page::Artist(id) | Page::Album(id) => {
+                        let is_yt = id.starts_with(noctune_api::YT_ID_PREFIX);
+                        (mode.is_youtube_only() && !is_yt) || (mode.is_yandex_only() && is_yt)
+                    }
+                    Page::Playlist { owner_uid, .. } => {
+                        let is_yt = *owner_uid == 0;
+                        (mode.is_youtube_only() && !is_yt) || (mode.is_yandex_only() && is_yt)
+                    }
+                    _ => false,
+                };
+                if (was_auth && mode.is_youtube_only()) || on_disabled_entity {
                     self.page = Page::Home;
+                    self.activate_page(true, false, cx);
+                } else if matches!(
+                    self.page,
+                    Page::Home
+                        | Page::Wave
+                        | Page::AiPlaylist
+                        | Page::Artist(_)
+                        | Page::Album(_)
+                        | Page::Playlist { .. }
+                ) {
+                    self.activate_page(true, false, cx);
                 }
-                if mode.is_yandex_only() {
-                    self.unified_search = None;
-                }
+                self.sync_pip_snapshot();
                 cx.notify();
             }
             CoreNotification::Toast(msg) => self.show_toast(msg),
@@ -1424,6 +1543,7 @@ impl NoctuneApp {
         self.confirm_clear_offline = false;
         self.confirm_import_backup = false;
         self.confirm_logout = false;
+        self.confirm_yt_logout = false;
         self.fullscreen = false;
         self.track_sort = TrackSortMode::Default;
         self.track_sort_asc = true;
@@ -2027,6 +2147,7 @@ impl NoctuneApp {
     }
 
     pub(crate) fn clear_yt_cookies(&mut self, cx: &mut Context<Self>) {
+        self.confirm_yt_logout = false;
         self.yt_cookie_buf.clear();
         self.yt_auth_busy = false;
         self.yt_auth_error = None;
@@ -2045,43 +2166,6 @@ impl NoctuneApp {
             self.active_field = ActiveField::None;
         }
         cx.notify();
-    }
-
-    pub(crate) fn delete_hybrid_playlist(&mut self, kind: u64, cx: &mut Context<Self>) {
-        let Some(rec) = self.core.cache().get_hybrid_playlist_by_kind(kind) else {
-            self.show_toast("Гибридный плейлист не найден");
-            return;
-        };
-        match self.core.cache().delete_hybrid_playlist(&rec.id) {
-            Ok(true) => {
-                {
-                    let mut st = self.core.state.write();
-                    st.playlists
-                        .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
-                    let pl_key = format!("pl:0:{kind}");
-                    st.settings.custom_names.remove(&pl_key);
-                    st.settings.pinned_items.retain(|k| k != &pl_key);
-                    st.settings.remove_item_from_folders(&pl_key);
-                    let _ = st.settings.save();
-                }
-                self.ui
-                    .playlists
-                    .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
-                self.core.emit(CoreNotification::PlaylistDeleted {
-                    owner_uid: 0,
-                    kind,
-                });
-                self.core.emit(CoreNotification::LibraryUpdated);
-                self.show_toast("Гибридный плейлист удалён");
-                cx.notify();
-            }
-            Ok(false) => {
-                self.show_toast("Гибридный плейлист не найден");
-            }
-            Err(err) => {
-                self.show_toast(format!("Не удалось удалить плейлист: {err}"));
-            }
-        }
     }
 
     pub(super) fn submit_search(&mut self, cx: &mut Context<Self>) {
@@ -2282,7 +2366,7 @@ impl NoctuneApp {
                 key,
                 original_title,
             } => {
-                // If renaming an owned playlist, rename directly on Yandex Music (clearing any old local alias).
+                // If renaming an owned YM or editable local/hybrid playlist, rename directly (clearing any old local alias).
                 let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
                 let own_pl_kind = key
                     .strip_prefix("pl:")
@@ -2290,7 +2374,8 @@ impl NoctuneApp {
                     .and_then(|(u, k)| {
                         let uid: u64 = u.parse().ok()?;
                         let kind: u64 = k.parse().ok()?;
-                        (Some(uid) == my_uid).then_some(kind)
+                        (Some(uid) == my_uid || self.is_editable_local_playlist(uid, kind))
+                            .then_some(kind)
                     });
                 if let Some(kind) = own_pl_kind {
                     if !value.is_empty() && value != original_title {
@@ -2487,7 +2572,7 @@ impl NoctuneApp {
             && self.lyrics.is_none()
             && self.lyrics_error.is_none();
         snap.lyrics_error = self.lyrics_error.clone();
-        snap.can_translate = self.ui.settings.modules.lyrics_plus;
+        snap.can_translate = self.ui.settings.modules.lyrics_plus && !self.is_youtube_only();
         snap.translate_enabled = self.lyrics_translate_enabled;
         snap.translations = if self.lyrics_translate_enabled
             && self.lyrics_translations_track_id.as_deref() == self.lyrics_track_id.as_deref()
@@ -2505,7 +2590,7 @@ impl NoctuneApp {
         let Some(tid) = self.ui.current_track.as_ref().map(|t| t.id.clone()) else {
             return;
         };
-        if tid.starts_with("generative:") {
+        if tid.starts_with("generative:") || tid.starts_with(noctune_api::YT_ID_PREFIX) {
             return;
         }
         if self.track_credits_id.as_deref() == Some(tid.as_str()) {
@@ -3488,7 +3573,9 @@ impl NoctuneApp {
             Page::Playlist { .. } => fields.push(ActiveField::PlaylistFilter),
             Page::Wave => {
                 fields.push(ActiveField::WaveStationSearch);
-                fields.push(ActiveField::MultivibeJoin);
+                if !self.is_youtube_only() {
+                    fields.push(ActiveField::MultivibeJoin);
+                }
             }
             Page::AiPlaylist => {
                 fields.push(ActiveField::AiPlaylistPrompt);
@@ -3504,14 +3591,20 @@ impl NoctuneApp {
                     ActiveField::ModuleJamUrl,
                     ActiveField::ModuleBackupPath,
                     ActiveField::ModuleCombineTitle,
-                    ActiveField::ModuleUncensorManifest,
                 ]);
+                if !self.is_youtube_only() {
+                    fields.push(ActiveField::ModuleUncensorManifest);
+                }
             }
             Page::Settings => {
+                if self.is_yt_ui_enabled() {
+                    fields.extend_from_slice(&[
+                        ActiveField::YtProxyUrl,
+                        ActiveField::YtGatewayPort,
+                        ActiveField::YtCookieImport,
+                    ]);
+                }
                 fields.extend_from_slice(&[
-                    ActiveField::YtProxyUrl,
-                    ActiveField::YtGatewayPort,
-                    ActiveField::YtCookieImport,
                     ActiveField::SyncWebDavUrl,
                     ActiveField::SyncWebDavDir,
                     ActiveField::SyncWebDavUser,

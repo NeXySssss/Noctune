@@ -293,6 +293,25 @@ script_mod! {
             }
         }
 
+        // Section: БЫСТРЫЙ ВЫБОР / ТРЕКИ С ГЛАВНОЙ (YT Quick Picks / Trending / Chart)
+        chart_tracks_section := View{
+            visible: false
+            width: Fill height: Fit
+            flow: Down spacing: 0
+            chart_tracks_header := View{
+                width: Fill height: Fit
+                padding: Inset{left: 24 right: 24 top: 18 bottom: 10}
+                home_title_chart_tracks := Label{
+                    width: Fill padding: 0
+                    max_lines: 1 text_overflow: Ellipsis
+                    text: "БЫСТРЫЙ ВЫБОР"
+                    draw_text.color: #x8a8680
+                    draw_text.text_style: theme.font_code{font_size: 8.25}
+                }
+            }
+            chart_tracks_carousel := ChartTracksCarousel{}
+        }
+
         // Section: ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ
         editorial_section := View{
             visible: false
@@ -374,6 +393,7 @@ impl HomeBody {
             ids!(home_coll_header),
             ids!(home_coll_list),
             ids!(releases_header),
+            ids!(chart_tracks_header),
             ids!(editorial_header),
             ids!(playlists_header),
         ] {
@@ -470,6 +490,32 @@ pub fn format_home_quality(badge: &str, quality: AudioQuality) -> (&'static str,
     }
 }
 
+pub(crate) fn format_home_header_quality(
+    badge: &str,
+    quality: AudioQuality,
+    origin: noctune_core::PlaybackOrigin,
+    cur_is_yt: bool,
+    mode: noctune_cache::MusicProviderMode,
+) -> (&'static str, bool) {
+    if matches!(
+        origin,
+        noctune_core::PlaybackOrigin::YtUncut | noctune_core::PlaybackOrigin::YtFallback
+    ) {
+        return (origin.badge(), false);
+    }
+    if mode.is_youtube_only() || cur_is_yt || origin.is_youtube() {
+        let upper = badge.to_ascii_uppercase();
+        if upper.contains("OPUS") {
+            return ("OPUS", false);
+        }
+        if upper.contains("AAC") || upper.contains("M4A") {
+            return ("AAC", false);
+        }
+        return ("YT", false);
+    }
+    format_home_quality(badge, quality)
+}
+
 fn show_wave_preview(ui: &WidgetRef, cx: &mut Cx, track: Option<&Track>, liked: bool) {
     ui.view(cx, ids!(wave_resume))
         .set_visible(cx, track.is_some());
@@ -558,14 +604,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         )
     };
 
-    let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
-    let (header_qual, header_mint) = if playback_origin.is_youtube() {
-        (playback_origin.badge(), false)
-    } else if cur_is_yt || (provider_mode.is_youtube_only() && q_badge.is_empty()) {
-        ("YT", false)
-    } else {
-        (qual_txt, is_lossless)
-    };
+    let (header_qual, header_mint) =
+        format_home_header_quality(&q_badge, q_setting, playback_origin, cur_is_yt, provider_mode);
     ui.label(cx, ids!(home_quality_lbl))
         .set_text(cx, header_qual);
     let palette = render_snapshot().read().palette;
@@ -626,6 +666,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         "Бесконечный поток под ваш вкус".to_owned()
     };
     ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, &wave_sub);
+    ui.label(cx, ids!(btn_wave_tune.content.label)).set_text(
+        cx,
+        if provider_mode.uses_yandex() {
+            "Настроить волну · На двоих"
+        } else {
+            "Настроить волну"
+        },
+    );
 
     let likes_sub = if core.is_some() {
         plural_ru(liked_count, "трек", "трека", "треков")
@@ -635,11 +683,13 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(row_home_likes.content.row_top.body.sub))
         .set_text(cx, &likes_sub);
 
-    let (has_nr, nr_shown, has_ed, has_pl) = {
+    let (has_nr, nr_shown, has_chart, chart_title, has_ed, has_pl) = {
         let snap = render_snapshot().read();
         (
             snap.new_releases_total > 0,
             snap.new_release_cards.len(),
+            !snap.chart_track_cards.is_empty(),
+            snap.chart_tracks_title.clone(),
             !snap.editorial_cards.is_empty(),
             !snap.playlist_cards.is_empty(),
         )
@@ -653,6 +703,25 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             "Альбомы"
         } else {
             "Все"
+        },
+    );
+    ui.view(cx, ids!(chart_tracks_section))
+        .set_visible(cx, has_chart);
+    if has_chart {
+        let heading = if chart_title.trim().is_empty() {
+            "БЫСТРЫЙ ВЫБОР".to_owned()
+        } else {
+            chart_title.to_uppercase()
+        };
+        ui.label(cx, ids!(home_title_chart_tracks))
+            .set_text(cx, &heading);
+    }
+    ui.label(cx, ids!(home_title_editorial)).set_text(
+        cx,
+        if provider_mode.is_youtube_only() {
+            "ДЛЯ ВАС · YOUTUBE MUSIC"
+        } else {
+            "ДЛЯ ВАС · ПРЕСЕТЫ ВОЛНЫ"
         },
     );
     ui.view(cx, ids!(editorial_section)).set_visible(cx, has_ed);
@@ -707,6 +776,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     for title_id in [
         ids!(home_title_releases),
+        ids!(home_title_chart_tracks),
         ids!(home_title_editorial),
         ids!(home_title_collection),
         ids!(home_title_playlists),
@@ -783,7 +853,9 @@ pub(crate) fn handle_actions(
 
     if tapped(ui.widget(cx, ids!(btn_wave_like)), actions, cx) {
         if let (Some(core), Some(track)) = (core.as_ref(), state.wave_preview.clone()) {
-            if core.state.read().account.as_ref().map(|a| a.account.uid) == state.wave_owner {
+            if core.is_youtube_only()
+                || core.state.read().account.as_ref().map(|a| a.account.uid) == state.wave_owner
+            {
                 let c = core.clone();
                 runtime::spawn(async move {
                     c.toggle_like_track(track).await;
@@ -815,7 +887,15 @@ pub(crate) fn handle_actions(
                 };
                 out.push(UiAction::ShowToast(toast.into()));
                 runtime::spawn(async move {
-                    core.resume_mobile_wave().await;
+                    if core.is_youtube_only() && !core.state.read().wave_active {
+                        core.start_wave(
+                            vec!["user:onyourwave".into()],
+                            "Волна YouTube Music".into(),
+                        )
+                        .await;
+                    } else {
+                        core.resume_mobile_wave().await;
+                    }
                 });
             }
         }
@@ -836,6 +916,10 @@ pub(crate) fn handle_actions(
                 runtime::spawn(async move {
                     core.play_queue_dj_mix(tracks, 0).await;
                 });
+            } else {
+                out.push(UiAction::ShowToast(
+                    "Добавьте треки в «Мне нравится», чтобы запустить DJ-сет".into(),
+                ));
             }
         }
         return out;
@@ -856,21 +940,27 @@ pub(crate) fn handle_actions(
                     core.play_queue_smart_shuffle(tracks, Some("Мне нравится".into()))
                         .await;
                 });
+            } else {
+                out.push(UiAction::ShowToast(
+                    "Добавьте треки в «Мне нравится», чтобы запустить Умный микс".into(),
+                ));
             }
         }
         return out;
     }
 
-    let (nr_cards, ed_cards, pl_cards) = {
+    let (nr_cards, chart_cards, ed_cards, pl_cards) = {
         let snap = render_snapshot().read();
         (
             snap.new_release_cards.clone(),
+            snap.chart_track_cards.clone(),
             snap.editorial_cards.clone(),
             snap.playlist_cards.clone(),
         )
     };
     for (carousel_id, cards) in [
         (ids!(releases_carousel), nr_cards),
+        (ids!(chart_tracks_carousel), chart_cards),
         (ids!(editorial_carousel), ed_cards),
         (ids!(playlists_carousel), pl_cards),
     ] {

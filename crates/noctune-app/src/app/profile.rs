@@ -400,19 +400,44 @@ impl NoctuneApp {
                         .px_3p5()
                         .h(self.spx(34.))
                         .rounded_full()
-                        .bg(rgba(0xff4d4f18))
-                        .hover(|s| s.bg(rgba(0xff4d4f2c)))
+                        .bg(if self.confirm_yt_logout {
+                            theme::danger_red()
+                        } else {
+                            rgba(0xff4d4f18).into()
+                        })
+                        .hover(|s| {
+                            s.bg(if self.confirm_yt_logout {
+                                theme::danger_red()
+                            } else {
+                                rgba(0xff4d4f2c).into()
+                            })
+                        })
                         .cursor_pointer()
                         .flex()
                         .items_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::danger_red())
+                        .text_color(if self.confirm_yt_logout {
+                            theme::white()
+                        } else {
+                            theme::danger_red()
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.clear_yt_cookies(cx);
-                            this.show_toast("Выход из аккаунта YouTube Music выполнен");
+                            if this.confirm_yt_logout {
+                                this.clear_yt_cookies(cx);
+                            } else {
+                                this.confirm_yt_logout = true;
+                                this.show_toast(
+                                    "Нажми «Точно выйти?» ещё раз для выхода из YouTube Music",
+                                );
+                                cx.notify();
+                            }
                         }))
-                        .child("Выйти из YT"),
+                        .child(if self.confirm_yt_logout {
+                            "Точно выйти?"
+                        } else {
+                            "Выйти из YT"
+                        }),
                 )
             });
 

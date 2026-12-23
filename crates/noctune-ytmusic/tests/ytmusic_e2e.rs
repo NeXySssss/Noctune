@@ -1747,6 +1747,7 @@ async fn innertube_home_shelves_lyrics_like_status_and_library_endpoints() {
         Some(YtLyrics {
             text: "Verse 1 line 1\nVerse 1 line 2\n\nChorus line".to_string(),
             source: Some("Source: LyricFind".to_string()),
+            timed_lines: Vec::new(),
         })
     );
 
@@ -1857,4 +1858,1335 @@ async fn innertube_home_shelves_lyrics_like_status_and_library_endpoints() {
     }
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn innertube_web_remix_two_column_cyrillic_dedup_suggestions_and_actions() {
+    let recorded: Arc<Mutex<Vec<RecordedReq>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = Arc::clone(&recorded);
+
+    let (addr, handle) = spawn_test_server(move |req| {
+        let recorded_srv = Arc::clone(&recorded_srv);
+        async move {
+            let (method, uri, headers, body) = read_req(req).await;
+            let hdrs: Vec<(String, String)> = headers
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|vs| (k.as_str().to_string(), vs.to_string()))
+                })
+                .collect();
+            recorded_srv.lock().push(RecordedReq {
+                method: method.to_string(),
+                uri: uri.clone(),
+                headers: hdrs,
+                body: body.clone(),
+            });
+
+            if uri == "/" {
+                return Response::new(full_body(
+                    r#"<html><script>ytcfg.set({"VISITOR_DATA":"CgtMOCK2COLVIS"});</script></html>"#,
+                ));
+            }
+
+            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let resp_json = if uri.starts_with("/youtubei/v1/browse") {
+                if let Some(cont) = parsed.get("continuation").and_then(Value::as_str) {
+                    match cont {
+                        "PL_REAL_CONT_2" => json!({
+                            "onResponseReceivedActions": [{
+                                "appendContinuationItemsAction": {
+                                    "continuationItems": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "LM_VID_2" },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Second Liked Song" }] } } },
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                    { "text": "Песня" }, { "text": " • " },
+                                                    { "text": "Кино", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_KINO" } } },
+                                                    { "text": " • " },
+                                                    { "text": "3:40" }
+                                                ] } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }],
+                            // Unrelated suggested shelf must NOT leak into playlist continuation
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "title": { "runs": [{ "text": "Suggestions" }] },
+                                    "contents": [{
+                                        "musicResponsiveListItemRenderer": {
+                                            "playlistItemData": { "videoId": "SUGGESTED_LEAK_CONT" },
+                                            "flexColumns": [
+                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Leaked Suggestion" }] } } }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }),
+                        "LIB_ALBUMS_CONT_2" => json!({
+                            "continuationContents": {
+                                "gridContinuation": {
+                                    "items": [{
+                                        "musicTwoRowItemRenderer": {
+                                            "title": { "runs": [{ "text": "Page 2 Album" }] },
+                                            "subtitle": { "runs": [{ "text": "Альбом" }, { "text": " • " }, { "text": "2024" }] },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "MPREb_LIB_P2" }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }),
+                        "LIB_PL_CONT_2" => json!({
+                            "onResponseReceivedActions": [{
+                                "appendContinuationItemsAction": {
+                                    "continuationItems": [{
+                                        "musicTwoRowItemRenderer": {
+                                            "title": { "runs": [{ "text": "Page 2 Playlist" }] },
+                                            "subtitle": { "runs": [{ "text": "Me" }] },
+                                            "navigationEndpoint": {
+                                                "browseEndpoint": { "browseId": "VLPL_P2" }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }),
+                        _ => json!({}),
+                    }
+                } else {
+                    let bid = parsed.get("browseId").and_then(Value::as_str).unwrap_or("");
+                    match bid {
+                        // 1. twoColumnBrowseResultsRenderer album with straplineTextOne, Cyrillic "Альбом", secondSubtitle year, microformat cover fallback
+                        "MPREb_2COL" => json!({
+                            "microformat": {
+                                "microformatDataRenderer": {
+                                    "title": "Microformat Fallback Title",
+                                    "thumbnail": {
+                                        "thumbnails": [{ "url": "https://lh3.googleusercontent.com/micro-alb", "width": 544, "height": 544 }]
+                                    }
+                                }
+                            },
+                            "contents": {
+                                "twoColumnBrowseResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [{
+                                                        "musicResponsiveHeaderRenderer": {
+                                                            "title": { "runs": [{ "text": "Группа крови" }] },
+                                                            "straplineTextOne": {
+                                                                "runs": [{
+                                                                    "text": "Кино",
+                                                                    "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_KINO" } }
+                                                                }]
+                                                            },
+                                                            "subtitle": { "runs": [{ "text": "Альбом" }] },
+                                                            "secondSubtitle": { "runs": [{ "text": "1988" }, { "text": " • " }, { "text": "11 треков" }] }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }],
+                                    "secondaryContents": {
+                                        "sectionListRenderer": {
+                                            "contents": [{
+                                                "musicShelfRenderer": {
+                                                    "contents": [{
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "playlistItemData": { "videoId": "VID_KINO_1" },
+                                                            "flexColumns": [
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Группа крови" }] } } },
+                                                                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "4:45" }] } } }
+                                                            ]
+                                                        }
+                                                    }]
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                        // 2. twoColumnBrowseResultsRenderer LM playlist with straplineTextOne, Suggestions shelf & root continuation trap
+                        "VLLM" => json!({
+                            "microformat": {
+                                "microformatDataRenderer": {
+                                    "thumbnail": {
+                                        "thumbnails": [{ "url": "https://lh3.googleusercontent.com/lm-cover", "width": 576, "height": 576 }]
+                                    }
+                                }
+                            },
+                            "contents": {
+                                "twoColumnBrowseResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [{
+                                                        "musicEditablePlaylistDetailHeaderRenderer": {
+                                                            "header": {
+                                                                "musicResponsiveHeaderRenderer": {
+                                                                    "title": { "runs": [{ "text": "Понравившиеся" }] },
+                                                                    "straplineTextOne": { "runs": [{ "text": "NeXyS" }] },
+                                                                    "subtitle": { "runs": [{ "text": "Автоплейлист" }] }
+                                                                }
+                                                            }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    }],
+                                    "secondaryContents": {
+                                        "sectionListRenderer": {
+                                            "continuations": [{ "nextContinuationData": { "continuation": "SUGGESTIONS_ROOT_CONT_TRAP" } }],
+                                            "contents": [
+                                                {
+                                                    "musicPlaylistShelfRenderer": {
+                                                        "contents": [
+                                                            {
+                                                                "musicResponsiveListItemRenderer": {
+                                                                    "playlistItemData": { "videoId": "LM_VID_1" },
+                                                                    "flexColumns": [
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Звезда по имени Солнце" }] } } },
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                                                                            { "text": "Песня" }, { "text": " • " },
+                                                                            { "text": "Кино" }, { "text": " • " },
+                                                                            { "text": "3:45" }
+                                                                        ] } } }
+                                                                    ]
+                                                                }
+                                                            },
+                                                            {
+                                                                "continuationItemRenderer": {
+                                                                    "continuationEndpoint": {
+                                                                        "continuationCommand": { "token": "PL_REAL_CONT_2" }
+                                                                    }
+                                                                }
+                                                            }
+                                                        ]
+                                                    }
+                                                },
+                                                {
+                                                    "musicShelfRenderer": {
+                                                        "title": { "runs": [{ "text": "Рекомендации" }] },
+                                                        "contents": [{
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "playlistItemData": { "videoId": "SUGGESTED_LEAK_1" },
+                                                                "flexColumns": [
+                                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Should Not Appear" }] } } }
+                                                                ]
+                                                            }
+                                                        }]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                        // 3. Playlist with NO shelf continuation, ONLY root Suggestions continuation -> must NOT follow trap
+                        "VLPL_NO_CONT" => json!({
+                            "header": {
+                                "musicResponsiveHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Compact Playlist" }] },
+                                    "straplineTextOne": { "runs": [{ "text": "Curator" }] }
+                                }
+                            },
+                            "contents": {
+                                "twoColumnBrowseResultsRenderer": {
+                                    "secondaryContents": {
+                                        "sectionListRenderer": {
+                                            "continuations": [{ "nextContinuationData": { "continuation": "SUGGESTIONS_TRAP_NEVER_CALL" } }],
+                                            "contents": [
+                                                {
+                                                    "musicPlaylistShelfRenderer": {
+                                                        "contents": [{
+                                                            "musicResponsiveListItemRenderer": {
+                                                                "playlistItemData": { "videoId": "COMPACT_VID_1" },
+                                                                "flexColumns": [
+                                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Only Track" }] } } },
+                                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist" }] } } }
+                                                                ]
+                                                            }
+                                                        }]
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                        // 4. Home + Explore parallel merge, watchPlaylistEndpoint Supermix, gridRenderer, multiRow
+                        "FEmusic_home" => json!({
+                            "contents": {
+                                "singleColumnBrowseResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Mixed for you" }] } } },
+                                                                "contents": [
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "My Supermix" }] },
+                                                                            "subtitle": { "runs": [{ "text": "Кино, ДДТ и другие" }] },
+                                                                            "navigationEndpoint": {
+                                                                                "watchPlaylistEndpoint": { "playlistId": "RDTMAK5uy_SUPERMIX_1" }
+                                                                            }
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "Replay Mix" }] },
+                                                                            "subtitle": { "runs": [{ "text": "YouTube Music" }] },
+                                                                            "navigationEndpoint": {
+                                                                                "browseEndpoint": { "browseId": "OLAK5uy_REPLAY_1" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Quick picks" }] } } },
+                                                                "contents": [{
+                                                                    "musicTwoRowItemRenderer": {
+                                                                        "title": { "runs": [{ "text": "Кукушка" }] },
+                                                                        "subtitle": { "simpleText": "Песня • Кино" },
+                                                                        "navigationEndpoint": { "watchEndpoint": { "videoId": "HOME_CYR_1" } }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }),
+                        "FEmusic_explore" => json!({
+                            "contents": {
+                                "singleColumnBrowseResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [
+                                                        // Duplicate title (different case) -> must be deduplicated against Home!
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "QUICK PICKS" }] } } },
+                                                                "contents": [{
+                                                                    "musicTwoRowItemRenderer": {
+                                                                        "title": { "runs": [{ "text": "Duplicate Shelf Item" }] },
+                                                                        "navigationEndpoint": { "watchEndpoint": { "videoId": "DUP_VID" } }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        // Unique Explore gridRenderer + musicMultiRowListItemRenderer
+                                                        {
+                                                            "gridRenderer": {
+                                                                "header": { "gridHeaderRenderer": { "title": { "runs": [{ "text": "Новые альбомы" }] } } },
+                                                                "items": [{
+                                                                    "musicTwoRowItemRenderer": {
+                                                                        "title": { "runs": [{ "text": "Explore Album" }] },
+                                                                        "subtitle": { "runs": [{ "text": "Альбом" }, { "text": " • " }, { "text": "2026" }] },
+                                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_EXP_1" } }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicShelfRenderer": {
+                                                                "title": { "runs": [{ "text": "Trending Episodes" }] },
+                                                                "contents": [{
+                                                                    "musicMultiRowListItemRenderer": {
+                                                                        "title": { "runs": [{ "text": "MultiRow Track" }] },
+                                                                        "subtitle": { "runs": [{ "text": "Подкаст" }, { "text": " • " }, { "text": "Host Name" }, { "text": " • " }, { "text": "5:10" }] },
+                                                                        "onTap": { "watchEndpoint": { "videoId": "MULTI_VID_1" } }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }),
+                        // 5. Library artists (subscribed + track_artists with MPLAUC normalization & non-artist filtering)
+                        "FEmusic_library_corpus_artists" => json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_SUB_1" } },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Subscribed Artist" }] } } }
+                                                ]
+                                            }
+                                        },
+                                        // Non-artist item (playlist) -> MUST be rejected!
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL_NOT_ARTIST" } },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Bogus Playlist" }] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        "FEmusic_library_corpus_track_artists" => json!({
+                            "contents": {
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        // Duplicate of UC_SUB_1 with MPLA prefix -> normalized & deduplicated!
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "MPLAUC_SUB_1" } },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Subscribed Artist" }] } } }
+                                                ]
+                                            }
+                                        },
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "MPLAUC_TRACK_2" } },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Track Artist Two" }] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        // 6. Library albums with non-album guard + pagination
+                        "FEmusic_liked_albums" => json!({
+                            "contents": {
+                                "gridRenderer": {
+                                    "continuations": [{ "nextContinuationData": { "continuation": "LIB_ALBUMS_CONT_2" } }],
+                                    "items": [
+                                        {
+                                            "musicTwoRowItemRenderer": {
+                                                "title": { "runs": [{ "text": "Valid Album" }] },
+                                                "subtitle": { "runs": [{ "text": "Альбом" }, { "text": " • " }, { "text": "2023" }] },
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_LIB_P1" } }
+                                            }
+                                        },
+                                        // Non-album responsive item -> MUST be rejected!
+                                        {
+                                            "musicResponsiveListItemRenderer": {
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL_STRAY" } },
+                                                "flexColumns": [
+                                                    { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Stray Playlist" }] } } }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        "FEmusic_liked_playlists" => json!({
+                            "contents": {
+                                "gridRenderer": {
+                                    "items": [
+                                        {
+                                            "musicTwoRowItemRenderer": {
+                                                "title": { "runs": [{ "text": "Page 1 Playlist" }] },
+                                                "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL_P1" } }
+                                            }
+                                        },
+                                        {
+                                            "continuationItemRenderer": {
+                                                "continuationEndpoint": { "continuationCommand": { "token": "LIB_PL_CONT_2" } }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        // 7. Artist detail with similar_artists + album type guard (rejects VL/RDCLAK/UC from albums!)
+                        "UC_KINO" => json!({
+                            "header": {
+                                "musicImmersiveHeaderRenderer": {
+                                    "title": { "runs": [{ "text": "Кино" }] }
+                                }
+                            },
+                            "contents": {
+                                "singleColumnBrowseResultsRenderer": {
+                                    "tabs": [{
+                                        "tabRenderer": {
+                                            "content": {
+                                                "sectionListRenderer": {
+                                                    "contents": [
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Альбомы" }] } } },
+                                                                "contents": [
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "Группа крови" }] },
+                                                                            "subtitle": { "runs": [{ "text": "Альбом" }, { "text": " • " }, { "text": "1988" }] },
+                                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_GK" } }
+                                                                        }
+                                                                    },
+                                                                    // Stray playlist inside carousel must NOT become an album!
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "Best of Kino" }] },
+                                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "RDCLAK5uy_KINO" } }
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Синглы" }] } } },
+                                                                "contents": [{
+                                                                    "musicTwoRowItemRenderer": {
+                                                                        "title": { "runs": [{ "text": "Последний герой" }] },
+                                                                        "subtitle": { "runs": [{ "text": "Сингл" }, { "text": " • " }, { "text": "1989" }] },
+                                                                        "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_SINGLE_1" } }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicCarouselShelfRenderer": {
+                                                                "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Похожие исполнители" }] } } },
+                                                                "contents": [
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "Наутилус Помпилиус" }] },
+                                                                            "subtitle": { "runs": [{ "text": "500K subscribers" }] },
+                                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_NAUTILUS" } }
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "Наутилус Помпилиус" }] },
+                                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_NAUTILUS" } }
+                                                                        }
+                                                                    },
+                                                                    {
+                                                                        "musicTwoRowItemRenderer": {
+                                                                            "title": { "runs": [{ "text": "ДДТ" }] },
+                                                                            "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_DDT" } }
+                                                                        }
+                                                                    }
+                                                                ]
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }),
+                        // 9. Timed lyrics browse
+                        "MPLYt_TIMED_1" => json!({
+                            "contents": {
+                                "musicTimedLyricsRenderer": {
+                                    "lyricsData": {
+                                        "timedLyricsData": [
+                                            {
+                                                "lyricLine": "Тёплое место, но улицы ждут",
+                                                "cueRange": { "startTimeMilliseconds": "12400", "endTimeMilliseconds": "16200" }
+                                            },
+                                            {
+                                                "lyricLine": "Отпечатков наших ног",
+                                                "cueRange": { "startTimeMilliseconds": 16200, "endTimeMilliseconds": 20100 }
+                                            }
+                                        ],
+                                        "sourceMessage": "Source: Musixmatch"
+                                    }
+                                }
+                            }
+                        }),
+                        _ => json!({}),
+                    }
+                }
+            } else if uri.starts_with("/youtubei/v1/next") {
+                if let Some(cont) = parsed.get("continuation").and_then(Value::as_str) {
+                    assert_eq!(cont, "RADIO_CONT_2");
+                    json!({
+                        "continuationContents": {
+                            "playlistPanelContinuation": {
+                                "contents": [{
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "RADIO_P2_VID",
+                                        "title": { "runs": [{ "text": "Next Page Radio Track" }] },
+                                        "longBylineText": { "runs": [{ "text": "Кино" }] },
+                                        "lengthText": { "runs": [{ "text": "3:15" }] }
+                                    }
+                                }]
+                            }
+                        }
+                    })
+                } else {
+                    let vid = parsed.get("videoId").and_then(Value::as_str).unwrap_or("");
+                    let pid = parsed.get("playlistId").and_then(Value::as_str).unwrap_or("");
+                    if vid == "VID_TIMED" {
+                        json!({
+                            "contents": {
+                                "singleColumnMusicWatchNextResultsRenderer": {
+                                    "tabbedRenderer": {
+                                        "watchNextTabbedResultsRenderer": {
+                                            "tabs": [{
+                                                "tabRenderer": {
+                                                    "title": "Текст",
+                                                    "endpoint": { "browseEndpoint": { "browseId": "MPLYt_TIMED_1" } }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else if pid == "RDTMAK5uy_SUPERMIX_1" {
+                        json!({
+                            "contents": {
+                                "singleColumnMusicWatchNextResultsRenderer": {
+                                    "tabbedRenderer": {
+                                        "watchNextTabbedResultsRenderer": {
+                                            "tabs": [{
+                                                "tabRenderer": {
+                                                    "content": {
+                                                        "musicQueueRenderer": {
+                                                            "content": {
+                                                                "playlistPanelRenderer": {
+                                                                    "title": "Мой супермикс",
+                                                                    "continuations": [{ "nextRadioContinuationData": { "continuation": "SUPERMIX_CONT_2" } }],
+                                                                    "contents": [{
+                                                                        "playlistPanelVideoWrapperRenderer": {
+                                                                            "primaryRenderer": {
+                                                                                "playlistPanelVideoRenderer": {
+                                                                                    "videoId": "MIX_SONG_1",
+                                                                                    "title": { "runs": [{ "text": "Спокойная ночь" }] },
+                                                                                    "longBylineText": { "runs": [{ "text": "Кино" }] },
+                                                                                    "lengthText": { "runs": [{ "text": "6:07" }] }
+                                                                                }
+                                                                            },
+                                                                            "counterpart": [{
+                                                                                "counterpartRenderer": {
+                                                                                    "playlistPanelVideoRenderer": {
+                                                                                        "videoId": "MIX_VIDEO_COUNTERPART_1",
+                                                                                        "title": { "runs": [{ "text": "Спокойная ночь (Video)" }] }
+                                                                                    }
+                                                                                }
+                                                                            }]
+                                                                        }
+                                                                    }]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                    } else {
+                        // Verify VL prefix was stripped!
+                        assert_eq!(pid, "PL_STRIPPED");
+                        json!({
+                            "contents": {
+                                "playlistPanelRenderer": {
+                                    "continuations": [{ "nextRadioContinuationData": { "continuation": "RADIO_CONT_2" } }],
+                                    "contents": [{
+                                        "playlistPanelVideoWrapperRenderer": {
+                                            "primaryRenderer": {
+                                                "playlistPanelVideoRenderer": {
+                                                    "videoId": "PRIMARY_SONG_1",
+                                                    "title": { "runs": [{ "text": "Primary Audio Track" }] },
+                                                    "longBylineText": { "runs": [{ "text": "Artist Primary" }] },
+                                                    "lengthText": { "runs": [{ "text": "3:30" }] }
+                                                }
+                                            },
+                                            "counterpart": [{
+                                                "counterpartRenderer": {
+                                                    "playlistPanelVideoRenderer": {
+                                                        "videoId": "COUNTERPART_VIDEO_DUP",
+                                                        "title": { "runs": [{ "text": "Counterpart Video" }] }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        })
+                    }
+                }
+            } else if uri.starts_with("/youtubei/v1/search") {
+                if let Some(cont) = parsed.get("continuation").and_then(Value::as_str) {
+                    assert_eq!(cont, "SEARCH_CONT_PAGE_2");
+                    json!({
+                        "continuationContents": {
+                            "musicShelfContinuation": {
+                                "contents": [{
+                                    "musicResponsiveListItemRenderer": {
+                                        "playlistItemData": { "videoId": "SEARCH_P2_VID" },
+                                        "flexColumns": [
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Page 2 Song" }] } } },
+                                            { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Песня" }, { "text": " • " }, { "text": "Кино" }] } } }
+                                        ]
+                                    }
+                                }]
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "contents": {
+                            "tabbedSearchResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "content": {
+                                            "sectionListRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "musicCardShelfRenderer": {
+                                                            "title": {
+                                                                "runs": [{
+                                                                    "text": "Кино",
+                                                                    "navigationEndpoint": {
+                                                                        "browseEndpoint": {
+                                                                            "browseId": "UC_KINO",
+                                                                            "browseEndpointContextSupportedConfigs": {
+                                                                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ARTIST" }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }]
+                                                            },
+                                                            "subtitle": { "runs": [{ "text": "Исполнитель • 2M подписчиков" }] },
+                                                            "contents": [{
+                                                                "musicResponsiveListItemRenderer": {
+                                                                    "playlistItemData": { "videoId": "TOP_NESTED_VID" },
+                                                                    "flexColumns": [
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Пачка сигарет" }] } } },
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Песня" }, { "text": " • " }, { "text": "Кино" }, { "text": " • " }, { "text": "4:28" }] } } }
+                                                                    ]
+                                                                }
+                                                            }]
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicShelfRenderer": {
+                                                            "title": { "runs": [{ "text": "Треки" }] },
+                                                            "continuations": [{ "nextContinuationData": { "continuation": "SEARCH_CONT_PAGE_2" } }],
+                                                            "contents": [{
+                                                                "musicResponsiveListItemRenderer": {
+                                                                    "playlistItemData": { "videoId": "SHELF_VID_1" },
+                                                                    "flexColumns": [
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Перемен" }] } } },
+                                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Трек" }, { "text": " • " }, { "text": "Кино" }] } } }
+                                                                    ]
+                                                                }
+                                                            }]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    }
+                                }]
+                            }
+                        }
+                    })
+                }
+            } else if uri.starts_with("/youtubei/v1/subscription/")
+                || uri.starts_with("/youtubei/v1/like/")
+            {
+                json!({ "status": "STATUS_SUCCEEDED" })
+            } else {
+                json!({})
+            };
+
+            let mut resp = Response::new(full_body(resp_json.to_string()));
+            resp.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+    })
+    .await;
+
+    let base_url = format!("http://{addr}");
+    let router = Arc::new(
+        YtGatewayRouter::new(YtTransportConfig::default()).expect("create yt gateway router"),
+    );
+    let client = YtMusicClient::with_endpoints(router, YtEndpointConfig::with_mock_base(&base_url));
+
+    // 1. twoColumnBrowseResultsRenderer album: straplineTextOne artist, Cyrillic "Альбом", secondSubtitle year, microformat cover
+    let album = client.get_album("MPREb_2COL").await.expect("get_album 2col");
+    assert_eq!(album.title, "Группа крови");
+    assert_eq!(album.artists.len(), 1);
+    assert_eq!(album.artists[0].name, "Кино");
+    assert_eq!(album.artists[0].browse_id.as_deref(), Some("UC_KINO"));
+    assert_eq!(album.album_type.as_deref(), Some("album"));
+    assert_eq!(album.year, Some(1988));
+    assert_eq!(
+        album.cover_url.as_deref(),
+        Some("https://lh3.googleusercontent.com/micro-alb")
+    );
+    assert_eq!(album.tracks.len(), 1);
+    assert_eq!(album.tracks[0].artists[0].name, "Кино");
+
+    // 2. twoColumnBrowseResultsRenderer LM playlist: straplineTextOne author, Suggestions excluded, Cyrillic "Песня" stripped, appendContinuationItemsAction pagination
+    let lm = client.get_playlist("LM").await.expect("get_playlist LM");
+    assert_eq!(lm.title, "Понравившиеся");
+    assert_eq!(lm.author.as_deref(), Some("NeXyS"));
+    assert_eq!(
+        lm.cover_url.as_deref(),
+        Some("https://lh3.googleusercontent.com/lm-cover")
+    );
+    assert_eq!(lm.tracks.len(), 2);
+    assert_eq!(lm.tracks[0].video_id, "LM_VID_1");
+    assert_eq!(lm.tracks[0].artists.len(), 1);
+    assert_eq!(lm.tracks[0].artists[0].name, "Кино");
+    assert_eq!(lm.tracks[1].video_id, "LM_VID_2");
+    assert_eq!(lm.tracks[1].artists[0].name, "Кино");
+    assert!(!lm.tracks.iter().any(|t| t.video_id.starts_with("SUGGESTED_")));
+
+    // Compact playlist must NOT follow root-level Suggestions continuation
+    let compact = client
+        .get_playlist("PL_NO_CONT")
+        .await
+        .expect("get_playlist compact");
+    assert_eq!(compact.tracks.len(), 1);
+    assert!(compact.continuation.is_none());
+
+    // 3. playlistPanelVideoWrapperRenderer dedup + VL stripping + get_next_radio_page pagination
+    let (radio_p1, radio_cont) = client
+        .get_next_radio_page(None, Some("VLPL_STRIPPED"), None, None)
+        .await
+        .expect("get_next_radio_page p1");
+    assert_eq!(radio_p1.len(), 1);
+    assert_eq!(radio_p1[0].video_id, "PRIMARY_SONG_1");
+    assert_eq!(radio_cont.as_deref(), Some("RADIO_CONT_2"));
+
+    let (radio_p2, radio_cont2) = client
+        .get_next_radio_page(None, None, None, radio_cont.as_deref())
+        .await
+        .expect("get_next_radio_page p2");
+    assert_eq!(radio_p2.len(), 1);
+    assert_eq!(radio_p2[0].video_id, "RADIO_P2_VID");
+    assert!(radio_cont2.is_none());
+
+    // 4. Radio-Mix playlist routed through /next + counterpart dedup
+    let supermix = client
+        .get_playlist("RDTMAK5uy_SUPERMIX_1")
+        .await
+        .expect("get_playlist supermix");
+    assert_eq!(supermix.playlist_id, "RDTMAK5uy_SUPERMIX_1");
+    assert_eq!(supermix.title, "Мой супермикс");
+    assert_eq!(supermix.tracks.len(), 1);
+    assert_eq!(supermix.tracks[0].video_id, "MIX_SONG_1");
+    assert_eq!(supermix.continuation.as_deref(), Some("SUPERMIX_CONT_2"));
+
+    // 5. Home + Explore parallel merge, dedup by lowercase title, watchPlaylistEndpoint Supermix, gridRenderer & multiRow
+    let shelves = client.get_home_shelves().await.expect("get_home_shelves");
+    assert_eq!(shelves.len(), 4);
+    assert_eq!(shelves[0].title, "Mixed for you");
+    assert_eq!(shelves[0].items.len(), 2);
+    match &shelves[0].items[0] {
+        YtHomeItem::Playlist(pl) => {
+            assert_eq!(pl.playlist_id, "RDTMAK5uy_SUPERMIX_1");
+            assert_eq!(pl.title, "My Supermix");
+        }
+        other => panic!("expected Supermix playlist, got {other:?}"),
+    }
+    match &shelves[0].items[1] {
+        YtHomeItem::Playlist(pl) => {
+            assert_eq!(pl.playlist_id, "OLAK5uy_REPLAY_1");
+        }
+        other => panic!("expected OLAK5uy_ playlist, got {other:?}"),
+    }
+    assert_eq!(shelves[1].title, "Quick picks");
+    match &shelves[1].items[0] {
+        YtHomeItem::Track(tr) => {
+            assert_eq!(tr.video_id, "HOME_CYR_1");
+            assert_eq!(tr.artists.len(), 1);
+            assert_eq!(tr.artists[0].name, "Кино");
+        }
+        other => panic!("expected two-row track with Cyrillic stripped, got {other:?}"),
+    }
+    assert_eq!(shelves[2].title, "Новые альбомы");
+    assert!(matches!(shelves[2].items[0], YtHomeItem::Album(_)));
+    assert_eq!(shelves[3].title, "Trending Episodes");
+    match &shelves[3].items[0] {
+        YtHomeItem::Track(tr) => {
+            assert_eq!(tr.video_id, "MULTI_VID_1");
+            assert_eq!(tr.artists[0].name, "Host Name");
+            assert_eq!(tr.duration_secs, Some(310));
+        }
+        other => panic!("expected multi-row track, got {other:?}"),
+    }
+
+    // 6. Library artists (both endpoints merged + MPLAUC normalized + non-artist filtered), albums & playlists paginated
+    let lib_artists = client
+        .get_library_artists()
+        .await
+        .expect("get_library_artists");
+    assert_eq!(lib_artists.len(), 2);
+    assert_eq!(lib_artists[0].browse_id, "UC_SUB_1");
+    assert_eq!(lib_artists[1].browse_id, "UC_TRACK_2");
+
+    let lib_albums = client
+        .get_library_albums()
+        .await
+        .expect("get_library_albums");
+    assert_eq!(lib_albums.len(), 2);
+    assert_eq!(lib_albums[0].browse_id, "MPREb_LIB_P1");
+    assert_eq!(lib_albums[1].browse_id, "MPREb_LIB_P2");
+
+    let lib_pls = client
+        .get_library_playlists()
+        .await
+        .expect("get_library_playlists");
+    assert_eq!(lib_pls.len(), 2);
+    assert_eq!(lib_pls[0].playlist_id, "PL_P1");
+    assert_eq!(lib_pls[1].playlist_id, "PL_P2");
+
+    // 7. Artist detail: similar_artists populated + deduped, album guard rejects RDCLAK playlist
+    let artist = client.get_artist("UC_KINO").await.expect("get_artist");
+    assert_eq!(artist.albums.len(), 1);
+    assert_eq!(artist.albums[0].browse_id, "MPREb_GK");
+    assert_eq!(artist.singles.len(), 1);
+    assert_eq!(artist.singles[0].browse_id, "MPREb_SINGLE_1");
+    assert_eq!(artist.similar_artists.len(), 2);
+    assert_eq!(artist.similar_artists[0].browse_id, "UC_NAUTILUS");
+    assert_eq!(artist.similar_artists[1].browse_id, "UC_DDT");
+
+    // 8. Search musicCardShelfRenderer Top Result + nested contents + search_continuation
+    let search_p1 = client
+        .search("Кино", YtSearchFilter::All)
+        .await
+        .expect("search p1");
+    assert_eq!(search_p1.artists.len(), 1);
+    assert_eq!(search_p1.artists[0].browse_id, "UC_KINO");
+    assert_eq!(search_p1.tracks.len(), 2);
+    assert_eq!(search_p1.tracks[0].video_id, "TOP_NESTED_VID");
+    assert_eq!(search_p1.tracks[0].artists[0].name, "Кино");
+    assert_eq!(search_p1.tracks[1].video_id, "SHELF_VID_1");
+    assert_eq!(search_p1.tracks[1].artists[0].name, "Кино");
+    assert_eq!(search_p1.continuation.as_deref(), Some("SEARCH_CONT_PAGE_2"));
+
+    let search_p2 = client
+        .search_continuation("SEARCH_CONT_PAGE_2", YtSearchFilter::All)
+        .await
+        .expect("search p2");
+    assert_eq!(search_p2.tracks.len(), 1);
+    assert_eq!(search_p2.tracks[0].video_id, "SEARCH_P2_VID");
+    assert_eq!(search_p2.tracks[0].artists[0].name, "Кино");
+
+    // 9. Timed lyrics + set_artist_subscribed & set_playlist_liked (auth guard + payloads)
+    let timed = client
+        .get_lyrics("VID_TIMED")
+        .await
+        .expect("get_lyrics timed")
+        .expect("timed lyrics present");
+    assert_eq!(timed.source.as_deref(), Some("Source: Musixmatch"));
+    assert_eq!(
+        timed.timed_lines,
+        vec![
+            (12_400, "Тёплое место, но улицы ждут".to_string()),
+            (16_200, "Отпечатков наших ног".to_string()),
+        ]
+    );
+    assert!(timed.text.contains("Тёплое место"));
+
+    // Unauthenticated subscribe / playlist-like rejected with Unauthorized
+    assert!(matches!(
+        client.set_artist_subscribed("UC_KINO", true).await,
+        Err(YtMusicError::Unauthorized(_))
+    ));
+    assert!(matches!(
+        client.set_playlist_liked("VLPL_P1", true).await,
+        Err(YtMusicError::Unauthorized(_))
+    ));
+
+    // Authenticated subscribe / unsubscribe & playlist like / unlike
+    client.set_auth(Some(YtCookieAuth::from_cookie_str(
+        "SID=abc; SAPISID=sub_secret_sapisid",
+    )));
+    client
+        .set_artist_subscribed("MPLAUC_KINO", true)
+        .await
+        .expect("subscribe");
+    client
+        .set_artist_subscribed("yt:UC_KINO", false)
+        .await
+        .expect("unsubscribe");
+    client
+        .set_playlist_liked("VLPL_P1", true)
+        .await
+        .expect("playlist like");
+    client
+        .set_playlist_liked("PL_P1", false)
+        .await
+        .expect("playlist unlike");
+
+    let reqs = recorded.lock();
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| r.body.contains("SUGGESTIONS_TRAP_NEVER_CALL")
+                || r.body.contains("SUGGESTIONS_ROOT_CONT_TRAP")),
+        "root Suggestions continuation must NEVER be requested"
+    );
+
+    let sub_req = reqs
+        .iter()
+        .find(|r| r.uri.starts_with("/youtubei/v1/subscription/subscribe"))
+        .expect("subscription/subscribe recorded");
+    let sub_body: Value = serde_json::from_str(&sub_req.body).expect("valid sub json");
+    assert_eq!(sub_body.pointer("/channelIds/0").and_then(Value::as_str), Some("UC_KINO"));
+
+    let unsub_req = reqs
+        .iter()
+        .find(|r| r.uri.starts_with("/youtubei/v1/subscription/unsubscribe"))
+        .expect("subscription/unsubscribe recorded");
+    let unsub_body: Value = serde_json::from_str(&unsub_req.body).expect("valid unsub json");
+    assert_eq!(unsub_body.pointer("/channelIds/0").and_then(Value::as_str), Some("UC_KINO"));
+
+    let pl_like_req = reqs
+        .iter()
+        .find(|r| r.uri.starts_with("/youtubei/v1/like/like"))
+        .expect("playlist like/like recorded");
+    let pl_like_body: Value = serde_json::from_str(&pl_like_req.body).expect("valid pl like json");
+    assert_eq!(
+        pl_like_body.pointer("/target/playlistId").and_then(Value::as_str),
+        Some("PL_P1")
+    );
+
+    let pl_unlike_req = reqs
+        .iter()
+        .find(|r| r.uri.starts_with("/youtubei/v1/like/removelike"))
+        .expect("playlist like/removelike recorded");
+    let pl_unlike_body: Value =
+        serde_json::from_str(&pl_unlike_req.body).expect("valid pl unlike json");
+    assert_eq!(
+        pl_unlike_body.pointer("/target/playlistId").and_then(Value::as_str),
+        Some("PL_P1")
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn get_home_shelves_survives_partial_failure_and_search_card_handles_track_and_album() {
+    let (addr, handle) = spawn_test_server(move |req| async move {
+        let (_method, uri, _headers, body) = read_req(req).await;
+        if uri == "/" {
+            return Response::new(full_body(
+                r#"<html><script>ytcfg.set({"VISITOR_DATA":"CgtPARTIALHOME"});</script></html>"#,
+            ));
+        }
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if uri.starts_with("/youtubei/v1/browse") {
+            let bid = parsed.get("browseId").and_then(Value::as_str).unwrap_or("");
+            if bid == "FEmusic_home" {
+                let mut resp = Response::new(full_body("upstream home unavailable"));
+                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                return resp;
+            }
+            if bid == "FEmusic_explore" {
+                let body_json = json!({
+                    "contents": {
+                        "musicCarouselShelfRenderer": {
+                            "header": { "musicCarouselShelfBasicHeaderRenderer": { "title": { "runs": [{ "text": "Explore Fallback" }] } } },
+                            "contents": [{
+                                "musicTwoRowItemRenderer": {
+                                    "title": { "runs": [{ "text": "Trending Song" }] },
+                                    "subtitle": { "runs": [{ "text": "Песня" }, { "text": " • " }, { "text": "Fallback Artist" }] },
+                                    "navigationEndpoint": { "watchEndpoint": { "videoId": "EXP_ONLY_VID" } }
+                                }
+                            }]
+                        }
+                    }
+                });
+                return Response::new(full_body(body_json.to_string()));
+            }
+        }
+        if uri.starts_with("/youtubei/v1/search") {
+            let query = parsed.get("query").and_then(Value::as_str).unwrap_or("");
+            let resp_json = if query == "track-card" {
+                json!({
+                    "contents": {
+                        "musicCardShelfRenderer": {
+                            "title": {
+                                "runs": [{
+                                    "text": "Nightcall",
+                                    "navigationEndpoint": {
+                                        "watchEndpoint": {
+                                            "videoId": "CARD_TRK_1",
+                                            "watchEndpointMusicSupportedConfigs": {
+                                                "watchEndpointMusicConfig": { "musicVideoType": "MUSIC_VIDEO_TYPE_ATV" }
+                                            }
+                                        }
+                                    }
+                                }]
+                            },
+                            "subtitle": {
+                                "runs": [
+                                    { "text": "Песня" },
+                                    { "text": " • " },
+                                    { "text": "Kavinsky", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_KAV" } } },
+                                    { "text": " • " },
+                                    { "text": "4:18" }
+                                ]
+                            },
+                            "subtitleBadges": [{ "musicInlineBadgeRenderer": { "icon": { "iconType": "MUSIC_EXPLICIT_BADGE" } } }]
+                        }
+                    }
+                })
+            } else {
+                json!({
+                    "contents": {
+                        "musicCardShelfRenderer": {
+                            "title": {
+                                "runs": [{
+                                    "text": "OutRun",
+                                    "navigationEndpoint": {
+                                        "browseEndpoint": {
+                                            "browseId": "MPREb_CARD_ALB",
+                                            "browseEndpointContextSupportedConfigs": {
+                                                "browseEndpointContextMusicConfig": { "pageType": "MUSIC_PAGE_TYPE_ALBUM" }
+                                            }
+                                        }
+                                    }
+                                }]
+                            },
+                            "subtitle": {
+                                "runs": [
+                                    { "text": "Альбом" },
+                                    { "text": " • " },
+                                    { "text": "Kavinsky", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_KAV" } } },
+                                    { "text": " • " },
+                                    { "text": "2013" }
+                                ]
+                            }
+                        }
+                    }
+                })
+            };
+            return Response::new(full_body(resp_json.to_string()));
+        }
+        Response::new(full_body("{}"))
+    })
+    .await;
+
+    let base_url = format!("http://{addr}");
+    let router = Arc::new(
+        YtGatewayRouter::new(YtTransportConfig::default()).expect("create yt gateway router"),
+    );
+    let client = YtMusicClient::with_endpoints(router, YtEndpointConfig::with_mock_base(&base_url));
+
+    // Even when FEmusic_home returns 500, get_home_shelves returns FEmusic_explore cleanly
+    let shelves = client.get_home_shelves().await.expect("partial home failure fallback");
+    assert_eq!(shelves.len(), 1);
+    assert_eq!(shelves[0].title, "Explore Fallback");
+    match &shelves[0].items[0] {
+        YtHomeItem::Track(tr) => {
+            assert_eq!(tr.video_id, "EXP_ONLY_VID");
+            assert_eq!(tr.artists.len(), 1);
+            assert_eq!(tr.artists[0].name, "Fallback Artist");
+        }
+        other => panic!("expected Explore track, got {other:?}"),
+    }
+
+    // musicCardShelfRenderer Track Top Result
+    let tr_res = client.search("track-card", YtSearchFilter::All).await.expect("track card");
+    assert_eq!(tr_res.tracks.len(), 1);
+    assert_eq!(tr_res.tracks[0].video_id, "CARD_TRK_1");
+    assert_eq!(tr_res.tracks[0].artists[0].name, "Kavinsky");
+    assert_eq!(tr_res.tracks[0].duration_secs, Some(258));
+    assert!(tr_res.tracks[0].is_explicit);
+
+    // musicCardShelfRenderer Album Top Result
+    let alb_res = client.search("album-card", YtSearchFilter::All).await.expect("album card");
+    assert_eq!(alb_res.albums.len(), 1);
+    assert_eq!(alb_res.albums[0].browse_id, "MPREb_CARD_ALB");
+    assert_eq!(alb_res.albums[0].album_type.as_deref(), Some("album"));
+    assert_eq!(alb_res.albums[0].year, Some(2013));
+    assert_eq!(alb_res.albums[0].artists[0].name, "Kavinsky");
+
+    handle.abort();
+}
+
+#[tokio::test]
+#[ignore = "live read-only probe against music.youtube.com"]
+async fn live_innertube_full_youtube_only_smoke() {
+    let router = Arc::new(
+        YtGatewayRouter::new(YtTransportConfig::default()).expect("create yt gateway router"),
+    );
+    let client = YtMusicClient::new(router);
+
+    // 1. Live Home + Explore merged shelves
+    let shelves = client.get_home_shelves().await.expect("live get_home_shelves");
+    assert!(!shelves.is_empty(), "expected non-empty live YT home shelves");
+    let mut first_album_id = None;
+    let mut first_playlist_id = None;
+    let mut track_count = 0usize;
+    for sh in &shelves {
+        eprintln!("[LIVE HOME] shelf={:?} items={}", sh.title, sh.items.len());
+        for it in &sh.items {
+            match it {
+                YtHomeItem::Track(t) => {
+                    track_count += 1;
+                    assert!(
+                        !t.artists.iter().any(|a| a.name.eq_ignore_ascii_case("song") || a.name == "Песня"),
+                        "bad artist token parsed on track {:?}",
+                        t
+                    );
+                }
+                YtHomeItem::Album(a) => {
+                    if first_album_id.is_none() {
+                        first_album_id = Some(a.browse_id.clone());
+                    }
+                }
+                YtHomeItem::Playlist(p) => {
+                    if first_playlist_id.is_none() {
+                        first_playlist_id = Some(p.browse_id.clone());
+                    }
+                }
+                YtHomeItem::Artist(_) => {}
+            }
+        }
+    }
+    assert!(track_count > 0, "expected trending/home tracks from merged Home+Explore");
+    let alb_id = first_album_id.expect("expected at least one album from Home+Explore");
+    let pl_id = first_playlist_id.expect("expected at least one playlist from Home+Explore");
+
+    // 2. Live Album open (twoColumnBrowseResultsRenderer + straplineTextOne)
+    let alb = client.get_album(&alb_id).await.expect("live get_album");
+    eprintln!(
+        "[LIVE ALBUM] title={:?} artists={:?} year={:?} cover={} tracks={}",
+        alb.title,
+        alb.artists.iter().map(|a| &a.name).collect::<Vec<_>>(),
+        alb.year,
+        alb.cover_url.is_some(),
+        alb.tracks.len()
+    );
+    assert!(!alb.title.is_empty());
+    assert!(!alb.tracks.is_empty(), "live album must have tracks");
+    assert!(alb.cover_url.is_some(), "live album must have cover");
+
+    // 3. Live Playlist open
+    let pl = client.get_playlist(&pl_id).await.expect("live get_playlist");
+    eprintln!(
+        "[LIVE PLAYLIST] title={:?} author={:?} cover={} tracks={}",
+        pl.title,
+        pl.author,
+        pl.cover_url.is_some(),
+        pl.tracks.len()
+    );
+    assert!(!pl.title.is_empty());
+    assert!(!pl.tracks.is_empty(), "live playlist must have tracks");
+    assert!(pl.cover_url.is_some(), "live playlist must have cover");
+
+    // 4. Live Search (All + Cyrillic artist check + Artist detail + similar_artists)
+    let sr = client.search("Linkin Park", YtSearchFilter::All).await.expect("live search");
+    eprintln!(
+        "[LIVE SEARCH] tracks={} albums={} artists={} playlists={} cont={}",
+        sr.tracks.len(),
+        sr.albums.len(),
+        sr.artists.len(),
+        sr.playlists.len(),
+        sr.continuation.is_some()
+    );
+    assert!(!sr.tracks.is_empty());
+    assert!(!sr.albums.is_empty(), "expected albums from live itemSectionRenderer All search");
+    assert!(!sr.playlists.is_empty(), "expected playlists from live itemSectionRenderer All search");
+    for t in &sr.tracks {
+        assert!(
+            !t.artists.iter().any(|a| a.name == "Песня" || a.name == "Видео"),
+            "Cyrillic token leaked as artist: {:?}",
+            t
+        );
+    }
+    let art_id = sr.artists.first().expect("expected Linkin Park in artists").browse_id.clone();
+    let art = client.get_artist(&art_id).await.expect("live get_artist");
+    eprintln!(
+        "[LIVE ARTIST] name={:?} top_tracks={} albums={} singles={} similar={}",
+        art.name,
+        art.top_tracks.len(),
+        art.albums.len(),
+        art.singles.len(),
+        art.similar_artists.len()
+    );
+    assert!(!art.top_tracks.is_empty());
+    assert!(!art.albums.is_empty());
+    assert!(
+        art.albums.iter().all(|a| a.browse_id.starts_with("MPREb")),
+        "non-album leaked into artist.albums: {:?}",
+        art.albums.iter().map(|a| &a.browse_id).collect::<Vec<_>>()
+    );
+    assert!(!art.similar_artists.is_empty(), "expected similar_artists on live artist");
+
+    // 5. Live Radio / Wave (no consecutive duplicate Song+Video!)
+    let (radio_tracks, cont) = client
+        .get_next_radio_page(Some("dQw4w9WgXcQ"), None, None, None)
+        .await
+        .expect("live get_next_radio_page");
+    eprintln!("[LIVE RADIO] tracks={} cont={}", radio_tracks.len(), cont.is_some());
+    assert!(radio_tracks.len() >= 10);
+    for pair in radio_tracks.windows(2) {
+        assert_ne!(
+            pair[0].title.to_lowercase(),
+            pair[1].title.to_lowercase(),
+            "consecutive duplicate Song+Video in radio: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // 6. Live Lyrics
+    let lyr = client
+        .get_lyrics("dQw4w9WgXcQ")
+        .await
+        .expect("live get_lyrics")
+        .expect("expected lyrics for dQw4w9WgXcQ");
+    eprintln!(
+        "[LIVE LYRICS] len={} source={:?} timed={}",
+        lyr.text.len(),
+        lyr.source,
+        lyr.timed_lines.len()
+    );
+    assert!(lyr.text.contains("strangers to love"));
 }

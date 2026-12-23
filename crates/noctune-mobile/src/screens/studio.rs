@@ -791,6 +791,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let st = core
         .map(|c| c.state.read().clone())
         .unwrap_or_else(PlayerUiState::default);
+    let provider_mode = core
+        .map(|c| c.state.read().settings.effective_provider_mode())
+        .unwrap_or(state.provider_mode);
+    let uses_yandex = provider_mode.uses_yandex();
     let s = &state.studio;
     let req = &s.request;
     let cfg = &st.settings;
@@ -1066,6 +1070,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     text_at!(station_total, &total);
 
     ui.view(cx, ids!(studio_restart)).set_visible(cx, !s.ai);
+    ui.label(cx, ids!(studio_restart.lbl)).set_text(
+        cx,
+        if uses_yandex {
+            "Моя волна заново"
+        } else {
+            "Волна YouTube заново"
+        },
+    );
     ui.view(cx, ids!(studio_start.content.start_play_ico))
         .set_visible(cx, !s.ai);
     ui.view(cx, ids!(studio_start.content.start_spark_ico))
@@ -1141,11 +1153,25 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         .set_visible(cx, preset.is_some());
     ui.view(cx, ids!(preset_drawer)).set_visible(cx, preset_open);
 
+    ui.label(cx, ids!(neuro_title)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(neuro_row)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(neuro_div)).set_visible(cx, uses_yandex);
+    for id in [
+        ids!(gen_focus),
+        ids!(gen_relax),
+        ids!(gen_energy),
+        ids!(gen_lucky),
+    ] {
+        ui.view(cx, id).set_visible(cx, uses_yandex);
+    }
+    ui.view(cx, ids!(multivibe_card))
+        .set_visible(cx, uses_yandex);
+
     // Волна на двоих matte card
     ui.view(cx, ids!(room_next))
-        .set_visible(cx, st.multivibe_rooms.len() > 1);
+        .set_visible(cx, uses_yandex && st.multivibe_rooms.len() > 1);
     let room = st.multivibe_rooms.get(s.room);
-    let ready = room.is_some_and(|r| r.is_ready());
+    let ready = uses_yandex && room.is_some_and(|r| r.is_ready());
     let this_room_playing = room.is_some_and(|r| {
         st.wave_active && st.is_playing && st.wave_seeds == r.seeds()
     });
@@ -1484,8 +1510,13 @@ pub(crate) fn handle_actions(
                 "Воспроизведением управляет ведущий Jam".into(),
             ));
         } else if let Some(core) = core {
+            let wave_title = if core.is_youtube_only() {
+                "Волна YouTube Music"
+            } else {
+                "Моя волна"
+            };
             runtime::spawn(async move {
-                core.start_wave(vec!["user:onyourwave".into()], "Моя волна".into())
+                core.start_wave(vec!["user:onyourwave".into()], wave_title.into())
                     .await;
             });
             out.push(UiAction::Navigate(NavRoute::Home));

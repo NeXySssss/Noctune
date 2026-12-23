@@ -213,6 +213,25 @@ script_mod! {
                 }
             }
 
+            // Section 0b: Track / Chart Shelf (YT Quick Picks / Trending)
+            chart_tracks_section := View{
+                visible: false
+                width: Fill height: Fit
+                flow: Down spacing: 0
+                View{
+                    width: Fill height: Fit
+                    padding: Inset{left: 16 right: 16 top: 6 bottom: 12}
+                    home_title_chart_tracks := Label{
+                        width: Fill padding: 0
+                        max_lines: 1 text_overflow: Ellipsis
+                        text: "Быстрый выбор"
+                        draw_text.color: #xf5f5f7
+                        draw_text.text_style: theme.font_bold{font_size: 14.25}
+                    }
+                }
+                chart_tracks_carousel := ClassicChartTracksCarousel{}
+            }
+
             // Section 1: "Для вас"
             editorial_section := View{
                 visible: false
@@ -368,14 +387,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         )
     };
 
-    let (qual_txt, is_lossless) = format_home_quality(&q_badge, q_setting);
-    let (header_qual, header_mint) = if playback_origin.is_youtube() {
-        (playback_origin.badge(), false)
-    } else if cur_is_yt || (provider_mode.is_youtube_only() && q_badge.is_empty()) {
-        ("YT", false)
-    } else {
-        (qual_txt, is_lossless)
-    };
+    let (header_qual, header_mint) =
+        format_home_header_quality(&q_badge, q_setting, playback_origin, cur_is_yt, provider_mode);
     ui.label(cx, ids!(home_quality_lbl))
         .set_text(cx, header_qual);
     let palette = render_snapshot().read().palette;
@@ -441,11 +454,13 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(row_home_likes.content.body.sub))
         .set_text(cx, &likes_sub);
 
-    let (has_nr, nr_shown, has_ed, has_pl) = {
+    let (has_nr, nr_shown, has_chart, chart_title, has_ed, has_pl) = {
         let snap = render_snapshot().read();
         (
             snap.new_releases_total > 0,
             snap.new_release_cards.len(),
+            !snap.chart_track_cards.is_empty(),
+            snap.chart_tracks_title.clone(),
             !snap.editorial_cards.is_empty(),
             !snap.playlist_cards.is_empty(),
         )
@@ -459,6 +474,25 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             "Альбомы"
         } else {
             "Все"
+        },
+    );
+    ui.view(cx, ids!(chart_tracks_section))
+        .set_visible(cx, has_chart);
+    if has_chart {
+        let heading = if chart_title.trim().is_empty() {
+            "Быстрый выбор"
+        } else {
+            chart_title.trim()
+        };
+        ui.label(cx, ids!(home_title_chart_tracks))
+            .set_text(cx, heading);
+    }
+    ui.label(cx, ids!(home_title_editorial)).set_text(
+        cx,
+        if provider_mode.is_youtube_only() {
+            "Для вас · YouTube Music"
+        } else {
+            "Для вас"
         },
     );
     ui.view(cx, ids!(editorial_section)).set_visible(cx, has_ed);
@@ -523,6 +557,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     }
     for title_id in [
         ids!(home_title_releases),
+        ids!(home_title_chart_tracks),
         ids!(home_title_editorial),
         ids!(home_title_collection),
         ids!(home_title_playlists),

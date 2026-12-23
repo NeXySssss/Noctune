@@ -236,7 +236,13 @@ impl NoctuneApp {
                             })
                             .child(if self.ai_pl_prompt.is_empty() {
                                 if prompt_focused {
-                                    "Например: ночной драйв, шугейз 90-х 120-140 bpm...|".to_string()
+                                    if self.is_youtube_only() {
+                                        "Например: ночной драйв, чилл лоу-фай, инди-рок...|".to_string()
+                                    } else {
+                                        "Например: ночной драйв, шугейз 90-х 120-140 bpm...|".to_string()
+                                    }
+                                } else if self.is_youtube_only() {
+                                    "Опиши настроение, жанр или артиста (похоже на ...)".to_string()
                                 } else {
                                     "Опиши настроение, жанр, эпоху, BPM или артиста (похоже на ...)".to_string()
                                 }
@@ -313,13 +319,23 @@ impl NoctuneApp {
             );
 
         // Quick starter prompts
-        let starters: &[(&str, &str)] = &[
-            ("Ночной драйв 90-х", "ночной драйв в тачке, шугейз и постпанк 90-е"),
-            ("Фокус без слов", "работа и кодинг без слов, спокойная электроника"),
-            ("Свежие открытия", "свежие незнакомые треки под мой вкус"),
-            ("Тренировка 130+", "качалка энергичный драйв 130-160 bpm"),
-            ("Грустный инди", "меланхоличный инди-рок и дрим-поп на вечер"),
-        ];
+        let starters: &[(&str, &str)] = if self.is_youtube_only() {
+            &[
+                ("Ночной драйв 90-х", "ночной драйв в тачке, шугейз и постпанк 90-е"),
+                ("Фокус без слов", "работа и кодинг без слов, спокойная электроника"),
+                ("Свежие открытия", "свежие незнакомые треки под мой вкус"),
+                ("Тренировка", "качалка энергичный драйв для тренировки"),
+                ("Грустный инди", "меланхоличный инди-рок и дрим-поп на вечер"),
+            ]
+        } else {
+            &[
+                ("Ночной драйв 90-х", "ночной драйв в тачке, шугейз и постпанк 90-е"),
+                ("Фокус без слов", "работа и кодинг без слов, спокойная электроника"),
+                ("Свежие открытия", "свежие незнакомые треки под мой вкус"),
+                ("Тренировка 130+", "качалка энергичный драйв 130-160 bpm"),
+                ("Грустный инди", "меланхоличный инди-рок и дрим-поп на вечер"),
+            ]
+        };
         let busy = self.ai_pl_generating;
         let mut starter_row = div().flex().flex_wrap().items_center().gap_1p5();
         for (si, (label, text)) in starters.iter().enumerate() {
@@ -553,34 +569,36 @@ impl NoctuneApp {
             .items_center()
             .gap_5()
             .pt_1()
-            .child(
-                div()
-                    .id("ai_sw_noai_row")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.ai_pl_ai_reduced = !this.ai_pl_ai_reduced;
-                        if this.ai_pl_result.is_some() {
-                            this.ai_pl_params_dirty = true;
-                            this.ai_pl_saved_playlist = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(compact_toggle("ai_pl_sw_noai", self.ai_pl_ai_reduced))
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(if self.ai_pl_ai_reduced {
-                                theme::white()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .child("Без AI-треков"),
-                    ),
-            )
+            .when(!self.is_youtube_only(), |d| {
+                d.child(
+                    div()
+                        .id("ai_sw_noai_row")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ai_pl_ai_reduced = !this.ai_pl_ai_reduced;
+                            if this.ai_pl_result.is_some() {
+                                this.ai_pl_params_dirty = true;
+                                this.ai_pl_saved_playlist = None;
+                            }
+                            cx.notify();
+                        }))
+                        .child(compact_toggle("ai_pl_sw_noai", self.ai_pl_ai_reduced))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(if self.ai_pl_ai_reduced {
+                                    theme::white()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child("Без AI-треков"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("ai_sw_exp_row")
@@ -648,6 +666,7 @@ impl NoctuneApp {
         }
 
         let wide = self.center_w() >= self.s(980.0);
+        let hide_ym_audio_params = self.is_youtube_only();
         let params_grid = if wide {
             div()
                 .flex()
@@ -660,7 +679,9 @@ impl NoctuneApp {
                         .flex_col()
                         .gap_2()
                         .child(seg_row("Баланс", fam_seg))
-                        .child(seg_row("Драматургия", arc_seg)),
+                        .when(!hide_ym_audio_params, |d| {
+                            d.child(seg_row("Драматургия", arc_seg))
+                        }),
                 )
                 .child(
                     div()
@@ -670,7 +691,9 @@ impl NoctuneApp {
                         .flex_col()
                         .gap_2()
                         .child(seg_row("Длина", count_seg))
-                        .child(seg_row("Темп BPM", bpm_seg)),
+                        .when(!hide_ym_audio_params, |d| {
+                            d.child(seg_row("Темп BPM", bpm_seg))
+                        }),
                 )
         } else {
             div()
@@ -678,9 +701,13 @@ impl NoctuneApp {
                 .flex_col()
                 .gap_2()
                 .child(seg_row("Баланс", fam_seg))
-                .child(seg_row("Драматургия", arc_seg))
+                .when(!hide_ym_audio_params, |d| {
+                    d.child(seg_row("Драматургия", arc_seg))
+                })
                 .child(seg_row("Длина", count_seg))
-                .child(seg_row("Темп BPM", bpm_seg))
+                .when(!hide_ym_audio_params, |d| {
+                    d.child(seg_row("Темп BPM", bpm_seg))
+                })
         };
 
         // Live Yandex tag suggestions based on what's typed in prompt (click to pin exact API seed!)
@@ -985,7 +1012,13 @@ impl NoctuneApp {
                                     })
                                     .child(if self.ai_pl_genre_query.is_empty() {
                                         if genre_search_focused {
-                                            "гиперпоп, металкор, шугейз...|".to_string()
+                                            if self.is_youtube_only() {
+                                                "рок, чилл, хип-хоп, фокус...|".to_string()
+                                            } else {
+                                                "гиперпоп, металкор, шугейз...|".to_string()
+                                            }
+                                        } else if self.is_youtube_only() {
+                                            "Найти жанр или настроение...".to_string()
                                         } else {
                                             "Найти любой из 700 жанров...".to_string()
                                         }

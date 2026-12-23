@@ -143,7 +143,7 @@ impl NoctuneApp {
                             .items_center()
                             .gap_2()
                             .child(div().text_xs().text_color(theme::white()).child("Исполнитель"))
-                            .when(is_yt_artist, |d| {
+                            .when(is_yt_artist && !self.is_youtube_only(), |d| {
                                 d.child(self.render_source_pill("YouTube Music", true, false))
                             })
                             .when(!is_yt_artist && has_yt_content, |d| {
@@ -183,99 +183,95 @@ impl NoctuneApp {
                     }))
                     .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
             )
-            .when(!is_yt_artist, |d| {
-                d.child(
-                    div()
-                        .id("art_like_btn")
-                        .px_4()
-                        .h(self.spx(36.))
-                        .rounded_full()
-                        .bg(if art_liked {
-                            theme::with_alpha(theme::heart_red(), 0.16)
+            .child(
+                div()
+                    .id("art_like_btn")
+                    .px_4()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if art_liked {
+                        theme::with_alpha(theme::heart_red(), 0.16)
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .border_1()
+                    .border_color(if art_liked {
+                        theme::with_alpha(theme::heart_red(), 0.40)
+                    } else {
+                        theme::hairline()
+                    })
+                    .hover(move |s| {
+                        s.bg(if art_liked {
+                            theme::with_alpha(theme::heart_red(), 0.24)
                         } else {
-                            theme::bg_chip()
+                            theme::bg_chip_hover()
                         })
-                        .border_1()
-                        .border_color(if art_liked {
-                            theme::with_alpha(theme::heart_red(), 0.40)
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = this.core.clone();
+                        let art = artist_for_like.clone();
+                        this.rt.spawn(async move {
+                            c.toggle_like_artist(art).await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if art_liked {
+                            Icon::HeartFilled
                         } else {
-                            theme::hairline()
-                        })
-                        .hover(move |s| {
-                            s.bg(if art_liked {
-                                theme::with_alpha(theme::heart_red(), 0.24)
-                            } else {
-                                theme::bg_chip_hover()
-                            })
-                        })
-                        .active(|s| s.opacity(0.78))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::white())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let c = this.core.clone();
-                            let art = artist_for_like.clone();
-                            this.rt.spawn(async move {
-                                c.toggle_like_artist(art).await;
-                            });
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            if art_liked {
-                                Icon::HeartFilled
-                            } else {
-                                Icon::HeartOutline
-                            },
-                            self.s(15.0),
-                            if art_liked {
-                                theme::heart_red()
-                            } else {
-                                theme::text_secondary()
-                            },
-                        ))
-                        .child(if art_liked {
-                            "В избранном"
+                            Icon::HeartOutline
+                        },
+                        self.s(15.0),
+                        if art_liked {
+                            theme::heart_red()
                         } else {
-                            "В избранное"
-                        }),
-                )
-            })
-            .when(!is_yt_artist, |d| {
-                d.child(
-                    div()
-                        .id("art_wave")
-                        .px_4()
-                        .h(self.spx(36.))
-                        .rounded_full()
-                        .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let cov = this
-                                .artist_detail
-                                .as_ref()
-                                .and_then(|d| d.artist.cover_url(300));
-                            this.start_wave_full(
-                                vec![format!("artist:{art_id}")],
-                                format!("Похоже на {art_name}"),
-                                Some(format!("По артисту • {art_name}")),
-                                cov,
-                                cx,
-                            );
-                        }))
-                        .child(icon(Icon::Wave, self.s(15.0), theme::white()))
-                        .child("Волна по артисту"),
-                )
-            })
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if art_liked {
+                        "В избранном"
+                    } else {
+                        "В избранное"
+                    }),
+            )
+            .child(
+                div()
+                    .id("art_wave")
+                    .px_4()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(theme::bg_chip())
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cov = this
+                            .artist_detail
+                            .as_ref()
+                            .and_then(|d| d.artist.cover_url(300));
+                        this.start_wave_full(
+                            vec![format!("artist:{art_id}")],
+                            format!("Похоже на {art_name}"),
+                            Some(format!("По артисту • {art_name}")),
+                            cov,
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Wave, self.s(15.0), theme::white()))
+                    .child("Волна по артисту"),
+            )
             .child(
                 div()
                     .id("art_refresh_btn")
@@ -354,26 +350,24 @@ impl NoctuneApp {
                         .flex()
                         .items_center()
                         .gap_4()
-                        .when(!is_yt_latest, |d| {
-                            d.on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_lib_context_menu(
-                                        LibraryContextMenu {
-                                            key: rmb_key.clone(),
-                                            original_title: rmb_orig.clone(),
-                                            cover_url: rmb_cov.clone(),
-                                            is_album: true,
-                                            wave_seed: wave_seed.clone(),
-                                            x: f32::from(ev.position.x),
-                                            y: f32::from(ev.position.y),
-                                        },
-                                        cx,
-                                    );
-                                }),
-                            )
-                        })
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_lib_context_menu(
+                                    LibraryContextMenu {
+                                        key: rmb_key.clone(),
+                                        original_title: rmb_orig.clone(),
+                                        cover_url: rmb_cov.clone(),
+                                        is_album: true,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    },
+                                    cx,
+                                );
+                            }),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.navigate(Page::Album(aid.clone()), cx);
                         }))
@@ -415,7 +409,7 @@ impl NoctuneApp {
                                                     .child("НОВИНКА"),
                                             )
                                         })
-                                        .when(is_yt_latest, |d| {
+                                        .when(is_yt_latest && !self.is_youtube_only(), |d| {
                                             d.child(self.render_source_pill("YT", true, false))
                                         }),
                                 )
@@ -748,7 +742,84 @@ impl NoctuneApp {
                 )
                 .child(also_grid);
         }
-        if !has_tracks && !has_albums && !has_also {
+        let has_similar = !info.similar_artists.is_empty();
+        if has_similar {
+            let card_r = self.lg_card_radius(8.0);
+            let mut sim_grid = div().px_6().flex().flex_wrap().gap_4();
+            for (si, sim) in info.similar_artists.iter().take(12).enumerate() {
+                let sid = sim.id.clone();
+                let rmb_id = sim.id.clone();
+                let rmb_name = sim.name.clone();
+                let rmb_cov = sim.cover_url(300);
+                let sim_is_yt = sid.starts_with(noctune_api::YT_ID_PREFIX);
+                sim_grid = sim_grid.child(
+                    div()
+                        .id(SharedString::from(format!("art_sim_{si}")))
+                        .w(self.spx(148.))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .when(is_lg, |d| d.p(px(LgViewTokens::CARD_COVER_PAD)))
+                        .when(!is_lg, |d| d.p_2p5())
+                        .rounded(px(card_r))
+                        .bg(theme::bg_card())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_artist_context_menu(
+                                    rmb_id.clone(),
+                                    rmb_name.clone(),
+                                    rmb_cov.clone(),
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate(Page::Artist(sid.clone()), cx);
+                        }))
+                        .child(self.cover_img(sim.cover_url(200), 124.0, 62.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(sim.name.clone()),
+                                )
+                                .when(sim_is_yt && !self.is_youtube_only(), |d| {
+                                    d.child(self.render_source_pill("YT", true, false))
+                                }),
+                        ),
+                );
+            }
+            page = page
+                .child(
+                    div()
+                        .px_6()
+                        .pt_4()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Похожие исполнители"),
+                )
+                .child(sim_grid);
+        }
+        if !has_tracks && !has_albums && !has_also && !has_similar {
             page = page.child(
                 div()
                     .px_6()
@@ -803,26 +874,24 @@ impl NoctuneApp {
             .flex()
             .flex_col()
             .gap_2()
-            .when(!is_yt, |d| {
-                d.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.open_lib_context_menu(
-                            LibraryContextMenu {
-                                key: rmb_key.clone(),
-                                original_title: rmb_orig.clone(),
-                                cover_url: rmb_cov.clone(),
-                                is_album: true,
-                                wave_seed: wave_seed.clone(),
-                                x: f32::from(ev.position.x),
-                                y: f32::from(ev.position.y),
-                            },
-                            cx,
-                        );
-                    }),
-                )
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_lib_context_menu(
+                        LibraryContextMenu {
+                            key: rmb_key.clone(),
+                            original_title: rmb_orig.clone(),
+                            cover_url: rmb_cov.clone(),
+                            is_album: true,
+                            wave_seed: wave_seed.clone(),
+                            x: f32::from(ev.position.x),
+                            y: f32::from(ev.position.y),
+                        },
+                        cx,
+                    );
+                }),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.navigate(Page::Album(aid.clone()), cx);
             }))
@@ -847,7 +916,7 @@ impl NoctuneApp {
                                 .child("NEW"),
                         )
                     })
-                    .when(is_yt, |d| {
+                    .when(is_yt && !self.is_youtube_only(), |d| {
                         d.child(
                             div()
                                 .absolute()
@@ -1025,7 +1094,7 @@ impl NoctuneApp {
                             .items_center()
                             .gap_2()
                             .child(div().text_xs().text_color(theme::white()).child(alb.kind_label()))
-                            .when(is_yt_album, |d| {
+                            .when(is_yt_album && !self.is_youtube_only(), |d| {
                                 d.child(self.render_source_pill("YouTube Music", true, false))
                             }),
                     )
@@ -1077,67 +1146,65 @@ impl NoctuneApp {
                     }))
                     .child(icon(Icon::Shuffle, self.s(20.0), theme::text_secondary())),
             )
-            .when(!is_yt_album, |d| {
-                d.child(
-                    div()
-                        .id("alb_like_btn")
-                        .px_3p5()
-                        .h(self.spx(36.))
-                        .rounded_full()
-                        .bg(if alb_liked {
-                            theme::with_alpha(theme::heart_red(), 0.16)
+            .child(
+                div()
+                    .id("alb_like_btn")
+                    .px_3p5()
+                    .h(self.spx(36.))
+                    .rounded_full()
+                    .bg(if alb_liked {
+                        theme::with_alpha(theme::heart_red(), 0.16)
+                    } else {
+                        theme::bg_chip()
+                    })
+                    .border_1()
+                    .border_color(if alb_liked {
+                        theme::with_alpha(theme::heart_red(), 0.40)
+                    } else {
+                        theme::hairline()
+                    })
+                    .hover(move |s| {
+                        s.bg(if alb_liked {
+                            theme::with_alpha(theme::heart_red(), 0.24)
                         } else {
-                            theme::bg_chip()
+                            theme::bg_chip_hover()
                         })
-                        .border_1()
-                        .border_color(if alb_liked {
-                            theme::with_alpha(theme::heart_red(), 0.40)
+                    })
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::white())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let c = this.core.clone();
+                        let a = album_for_like.clone();
+                        this.rt.spawn(async move {
+                            c.toggle_like_album(a).await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if alb_liked {
+                            Icon::HeartFilled
                         } else {
-                            theme::hairline()
-                        })
-                        .hover(move |s| {
-                            s.bg(if alb_liked {
-                                theme::with_alpha(theme::heart_red(), 0.24)
-                            } else {
-                                theme::bg_chip_hover()
-                            })
-                        })
-                        .active(|s| s.opacity(0.78))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::white())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let c = this.core.clone();
-                            let a = album_for_like.clone();
-                            this.rt.spawn(async move {
-                                c.toggle_like_album(a).await;
-                            });
-                            cx.notify();
-                        }))
-                        .child(icon(
-                            if alb_liked {
-                                Icon::HeartFilled
-                            } else {
-                                Icon::HeartOutline
-                            },
-                            self.s(14.0),
-                            if alb_liked {
-                                theme::heart_red()
-                            } else {
-                                theme::text_secondary()
-                            },
-                        ))
-                        .child(if alb_liked {
-                            "В медиатеке"
+                            Icon::HeartOutline
+                        },
+                        self.s(14.0),
+                        if alb_liked {
+                            theme::heart_red()
                         } else {
-                            "Сохранить"
-                        }),
-                )
-            })
+                            theme::text_secondary()
+                        },
+                    ))
+                    .child(if alb_liked {
+                        "В медиатеке"
+                    } else {
+                        "Сохранить"
+                    }),
+            )
             .child(
                 div()
                     .id("alb_smart_shuf")
@@ -1404,6 +1471,8 @@ impl NoctuneApp {
             .unwrap_or(false);
         let owner_uid = pl.owner_uid();
         let kind = pl.kind;
+        let is_local_editable = self.is_editable_local_playlist(owner_uid, kind);
+        let can_edit = (is_mine && kind != 3) || is_local_editable;
         let is_hybrid_or_yt = owner_uid == 0 || pl.is_hybrid_or_youtube();
         let has_ym_tracks = track_refs.iter().any(|t| !t.is_youtube());
         let has_yt_tracks = track_refs.iter().any(|t| t.is_youtube());
@@ -1454,18 +1523,23 @@ impl NoctuneApp {
                             .items_center()
                             .gap_2()
                             .child(div().text_xs().text_color(theme::white()).child("Плейлист"))
-                            .when(is_hybrid_or_yt, |d| {
-                                let is_mixed = has_ym_tracks && has_yt_tracks;
-                                d.child(self.render_source_pill(
-                                    if is_mixed {
-                                        "Гибрид · YM + YT"
-                                    } else {
-                                        "YouTube Music"
-                                    },
-                                    !is_mixed,
-                                    false,
-                                ))
-                            }),
+                            .when(
+                                is_hybrid_or_yt
+                                    && ((has_ym_tracks && has_yt_tracks)
+                                        || !self.is_youtube_only()),
+                                |d| {
+                                    let is_mixed = has_ym_tracks && has_yt_tracks;
+                                    d.child(self.render_source_pill(
+                                        if is_mixed {
+                                            "Гибрид · YM + YT"
+                                        } else {
+                                            "YouTube Music"
+                                        },
+                                        !is_mixed,
+                                        false,
+                                    ))
+                                },
+                            ),
                     )
                     .child(
                         div()
@@ -1603,7 +1677,7 @@ impl NoctuneApp {
                         .child("Волна"),
                 )
             })
-            .when(!is_mine && !is_hybrid_or_yt, |d| {
+            .when(!is_mine && !is_local_editable, |d| {
                 d.child(
                     div()
                         .id("pl_like_btn")
@@ -1660,7 +1734,7 @@ impl NoctuneApp {
                         .child(if pl_liked {
                             "В медиатеке"
                         } else {
-                            "Сохранить"
+                            "Сохранить в медиатеку"
                         }),
                 )
             })
@@ -1739,7 +1813,7 @@ impl NoctuneApp {
                     ))
                     .child(if pl_pinned { "Закреплён" } else { "Закрепить" }),
             )
-            .when(!is_mine, |d| {
+            .when(!is_mine && !is_local_editable, |d| {
                 d.child(
                     div()
                         .id("pl_local_ren_btn")
@@ -1800,7 +1874,7 @@ impl NoctuneApp {
                     .child(icon(Icon::Offline, self.s(18.0), theme::text_secondary())),
             );
 
-        if is_mine && kind != 3 {
+        if can_edit {
             if self.ui.settings.modules.playlist_tools {
                 actions = actions.child(
                     div()
@@ -1925,57 +1999,6 @@ impl NoctuneApp {
                         }))
                         .child(if confirming { "Точно удалить?" } else { "Удалить" })
                 });
-        } else if owner_uid == 0 {
-            let confirming = self.confirm_delete_playlist == Some((owner_uid, kind));
-            actions = actions.child(
-                div()
-                    .id("pl_del_hybrid")
-                    .px_3()
-                    .h(self.spx(36.))
-                    .rounded_full()
-                    .bg(if confirming {
-                        theme::danger_red()
-                    } else {
-                        theme::bg_chip()
-                    })
-                    .hover(|s| {
-                        if confirming {
-                            s.bg(theme::danger_red())
-                        } else {
-                            s.bg(theme::bg_chip_hover())
-                        }
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(if confirming {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if confirming {
-                        theme::white()
-                    } else {
-                        theme::danger_red()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.confirm_delete_playlist == Some((owner_uid, kind)) {
-                            this.confirm_delete_playlist = None;
-                            this.delete_hybrid_playlist(kind, cx);
-                            this.navigate(Page::Collection(CollectionTab::Playlists), cx);
-                        } else {
-                            this.confirm_delete_playlist = Some((owner_uid, kind));
-                            this.show_toast("Нажми ещё раз, чтобы удалить гибридный плейлист");
-                            cx.notify();
-                        }
-                    }))
-                    .child(if confirming {
-                        "Точно удалить?"
-                    } else {
-                        "Удалить плейлист"
-                    }),
-            );
         }
 
         let filter_row = div()
@@ -1992,7 +2015,7 @@ impl NoctuneApp {
                 cx,
             )));
 
-        let rem_kind = if is_mine && kind != 3 { Some(kind) } else { None };
+        let rem_kind = if can_edit { Some(kind) } else { None };
         let header_offset = if is_lg {
             414.0 + self.lg_hero_extra_top_unscaled()
         } else {

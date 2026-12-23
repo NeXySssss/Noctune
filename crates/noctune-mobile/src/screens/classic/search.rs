@@ -66,7 +66,11 @@ script_mod! {
     }
 }
 
-pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Option<&PlayerCore>) {
+pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
+    let mode = core
+        .map(|c| c.state.read().settings.effective_provider_mode())
+        .unwrap_or(state.provider_mode);
+    super::sync_search_placeholder(ui, cx, mode);
     for (i, id) in [
         ids!(filter_0),
         ids!(filter_1),
@@ -109,17 +113,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, _core: Opti
             .unified_search
             .as_ref()
             .is_some_and(|u| u.query.trim().eq_ignore_ascii_case(q_trimmed));
-        let text = if in_progress {
-            format!("ИЩЕМ «{q_up}»…")
-        } else if has_entries {
-            if unified_active {
-                format!("YM + YT ПО ЗАПРОСУ «{q_up}»")
-            } else {
-                format!("НАЙДЕНО ПО ЗАПРОСУ «{q_up}»")
-            }
-        } else {
-            format!("ПО ЗАПРОСУ «{q_up}» НИЧЕГО НЕ НАЙДЕНО")
-        };
+        let text =
+            super::format_search_status(&q_up, in_progress, has_entries, mode, unified_active);
         status_lbl.set_text(cx, &text);
     }
 }

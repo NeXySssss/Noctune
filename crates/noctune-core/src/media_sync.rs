@@ -562,7 +562,7 @@ impl PlayerCore {
                     st.dj_next_track = None;
                     st.ab_loop_a = None;
                     st.ab_loop_b = None;
-                    if let Some((bid, mut badge, uncensor_badge)) =
+                    if let Some((bid, mut badge, uncensor_badge, origin)) =
                         self.preloaded_track_badges.read().clone()
                     {
                         if bid == tr.id {
@@ -574,11 +574,22 @@ impl PlayerCore {
                             }
                             st.quality_badge = badge;
                             st.current_track_uncensor_badge = uncensor_badge;
+                            st.current_playback_origin = origin;
                         } else {
                             st.current_track_uncensor_badge = None;
+                            st.current_playback_origin = if tr.is_youtube() {
+                                PlaybackOrigin::Yt
+                            } else {
+                                PlaybackOrigin::YmFlac
+                            };
                         }
                     } else {
                         st.current_track_uncensor_badge = None;
+                        st.current_playback_origin = if tr.is_youtube() {
+                            PlaybackOrigin::Yt
+                        } else {
+                            PlaybackOrigin::YmFlac
+                        };
                     }
                     Some(tr)
                 } else {
@@ -1198,7 +1209,9 @@ impl PlayerCore {
                         *cur = None;
                     }
                 }
-                if let Some(cli) = self.client() {
+                let cli_opt = self.client();
+                let yt_enabled = self.is_youtube_enabled();
+                if cli_opt.is_some() || yt_enabled {
                     let mut req = self.live_lyrics_requested.write();
                     if req.as_deref() != Some(track_id.as_str()) {
                         *req = Some(track_id.clone());
@@ -1210,49 +1223,103 @@ impl PlayerCore {
                         let lyrics_slot = Arc::clone(&self.live_lyrics);
                         let state_slot = Arc::clone(&self.state);
                         let wake = Arc::clone(&self.tick_wake);
+                        let yt_client = self.yt.client_arc().clone();
+                        let http = self.http.clone();
                         self.rt_handle.spawn(async move {
-                            let lyr_opt = if let Some(vid) =
-                                tid.strip_prefix(noctune_api::YT_ID_PREFIX)
-                            {
-                                let linked = if let Some(link) = cache.get_canonical_link_for_yt(vid)
+                            let yt_vid = tid
+                                .strip_prefix(noctune_api::YT_ID_PREFIX)
+                                .map(str::to_string);
+                            let mut lyr_opt = if let Some(ref cli) = cli_opt {
+                                if let Some(ref vid) = yt_vid {
+                                    let linked =
+                                        if let Some(link) = cache.get_canonical_link_for_yt(vid) {
+                                            cli.get_lyrics(&link.ym_track_id)
+                                                .await
+                                                .ok()
+                                                .filter(|l| !l.lines.is_empty())
+                                        } else {
+                                            None
+                                        };
+                                    if linked.is_some() {
+                                        linked
+                                    } else if !meta_title.is_empty() {
+                                        let query = if meta_artist.is_empty() {
+                                            meta_title.clone()
+                                        } else {
+                                            format!("{meta_artist} {meta_title}")
+                                        };
+                                        let mut found_lyr = None;
+                                        if let Ok(sr) = cli.search(&query, "track", 0).await
+                                            && let Some(tracks) = sr.tracks
+                                            && let Some(cand) =
+                                                tracks.results.into_iter().find(|cand| {
+                                                    noctune_cache::is_canonical_track_match(
+                                                        &cand.artist_names(),
+                                                        &cand.display_title(),
+                                                        cand.duration_ms,
+                                                        None,
+                                                        &meta_artist,
+                                                        &meta_title,
+                                                        track_duration_ms,
+                                                        None,
+                                                    )
+                                                })
+                                        {
+                                            found_lyr = cli
+                                                .get_lyrics(&cand.id)
+                                                .await
+                                                .ok()
+                                                .filter(|l| !l.lines.is_empty());
+                                        }
+                                        found_lyr
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    cli.get_lyrics(&tid)
+                                        .await
+                                        .ok()
+                                        .filter(|l| !l.lines.is_empty())
+                                }
+                            } else {
+                                None
+                            };
+
+                            if lyr_opt.is_none() {
+                                let yt_model = if yt_enabled
+                                    && let Some(ref vid) = yt_vid
                                 {
-                                    cli.get_lyrics(&link.ym_track_id).await.ok()
+                                    yt_client
+                                        .get_lyrics(vid)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .map(|yl| crate::ytmusic::yt_lyrics_to_model(&tid, yl))
+                                        .filter(|l| !l.lines.is_empty())
                                 } else {
                                     None
                                 };
-                                if linked.is_some() {
-                                    linked
-                                } else if !meta_title.is_empty() {
-                                    let query = if meta_artist.is_empty() {
-                                        meta_title.clone()
-                                    } else {
-                                        format!("{meta_artist} {meta_title}")
-                                    };
-                                    let mut found_lyr = None;
-                                    if let Ok(sr) = cli.search(&query, "track", 0).await
-                                        && let Some(tracks) = sr.tracks
-                                        && let Some(cand) = tracks.results.into_iter().find(|cand| {
-                                            noctune_cache::is_canonical_track_match(
-                                                &cand.artist_names(),
-                                                &cand.display_title(),
-                                                cand.duration_ms,
-                                                None,
-                                                &meta_artist,
-                                                &meta_title,
-                                                track_duration_ms,
-                                                None,
-                                            )
-                                        })
-                                    {
-                                        found_lyr = cli.get_lyrics(&cand.id).await.ok();
-                                    }
-                                    found_lyr
+                                if yt_model.as_ref().is_some_and(|l| l.synced) {
+                                    lyr_opt = yt_model;
                                 } else {
-                                    None
+                                    let dur_secs =
+                                        (track_duration_ms > 0).then_some(track_duration_ms / 1000);
+                                    let lrclib = crate::library::fetch_lrclib_lyrics(
+                                        &http,
+                                        &tid,
+                                        &meta_title,
+                                        &meta_artist,
+                                        dur_secs,
+                                    )
+                                    .await;
+                                    if lrclib.as_ref().is_some_and(|l| l.synced && !l.lines.is_empty()) {
+                                        lyr_opt = lrclib;
+                                    } else {
+                                        lyr_opt = yt_model.or(lrclib);
+                                    }
                                 }
-                            } else {
-                                cli.get_lyrics(&tid).await.ok()
-                            };
+                            }
+
                             if let Some(mut lyr) = lyr_opt {
                                 lyr.track_id = tid.clone();
                                 let still_cur = state_slot
@@ -1537,16 +1604,11 @@ impl PlayerCore {
                     if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next())
                         && let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>())
                     {
-                        let pl_opt = if owner == 0 {
-                            self.cache
-                                .get_hybrid_playlist_by_kind(kind)
-                                .map(|rec| rec.to_playlist())
-                        } else if let Some(client) = self.client() {
-                            client.get_playlist(owner, kind).await.ok()
-                        } else {
-                            None
-                        };
-                        if let Some(pl) = pl_opt {
+                        if owner == 0 {
+                            self.play_playlist_by_id(0, kind).await;
+                        } else if let Some(client) = self.client()
+                            && let Ok(pl) = client.get_playlist(owner, kind).await
+                        {
                             let tracks: Vec<Track> = pl
                                 .tracks
                                 .into_iter()
@@ -1582,12 +1644,30 @@ impl PlayerCore {
                     self.resume_mobile_wave().await;
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
-                } else if let Some(client) = self.client()
-                    && let Ok(res) = client.search(&q, "track", 0).await
+                } else if let Some(client) = self.client() {
+                    if let Ok(res) = client.search(&q, "track", 0).await
                         && let Some(tr_res) = res.tracks
-                            && !tr_res.results.is_empty() {
-                                self.play_queue(tr_res.results, 0, false).await;
-                            }
+                        && !tr_res.results.is_empty()
+                    {
+                        self.play_queue(tr_res.results, 0, false).await;
+                    }
+                } else if self.is_youtube_enabled()
+                    && let Ok(res) = self
+                        .yt
+                        .client()
+                        .search(&q, noctune_ytmusic::YtSearchFilter::Songs)
+                        .await
+                {
+                    let tracks: Vec<Track> = res
+                        .tracks
+                        .iter()
+                        .map(crate::ytmusic::yt_track_to_model)
+                        .collect();
+                    if !tracks.is_empty() {
+                        let _ = self.cache.upsert_tracks(&tracks);
+                        self.play_queue(tracks, 0, false).await;
+                    }
+                }
             }
         }
         self.sync_mobile_browse_tree();
@@ -1987,6 +2067,7 @@ impl PlayerCore {
     /// via `NoctuneApiClient::get_tracks` (Yandex) and `CacheStore`/`YtMusicClient` (`yt:`).
     pub fn hydrate_queue_range(self: &Arc<Self>, range: std::ops::Range<usize>) {
         let cli_opt = self.client();
+        let yt_enabled = self.is_youtube_enabled();
         let ids_to_fetch: Vec<String> = {
             let st = self.state.read();
             let len = st.queue.len();
@@ -2001,7 +2082,8 @@ impl PlayerCore {
             for tr in &st.queue[start..end] {
                 if tr.is_placeholder()
                     && !tr.id.is_empty()
-                    && (tr.id.starts_with(noctune_api::YT_ID_PREFIX) || cli_opt.is_some())
+                    && ((tr.id.starts_with(noctune_api::YT_ID_PREFIX) && yt_enabled)
+                        || cli_opt.is_some())
                     && !inf.contains(&tr.id)
                     && seen.insert(tr.id.clone())
                 {
@@ -2031,7 +2113,8 @@ impl PlayerCore {
                         resolved_all.push(cached);
                         continue;
                     }
-                    if let Some(vid) = yt_id.strip_prefix(noctune_api::YT_ID_PREFIX)
+                    if me.is_youtube_enabled()
+                        && let Some(vid) = yt_id.strip_prefix(noctune_api::YT_ID_PREFIX)
                         && let Ok(Some(meta)) = me.yt.client_arc().get_track_meta(vid).await
                     {
                         let tr = crate::ytmusic::yt_track_to_model(&meta);
@@ -2191,24 +2274,26 @@ impl PlayerCore {
                 let current_gk = self.connect.current_group_key();
                 if current_gk.is_some() && self.yt.group_key() != current_gk {
                     self.yt.set_group_key(current_gk);
-                    let me = self.clone();
-                    self.rt_handle.spawn(async move {
-                        me.sync_yt_lan_gateway().await;
-                        me.sync_local_yt_gateway_presence();
-                    });
+                    if self.is_youtube_enabled() {
+                        let me = self.clone();
+                        self.rt_handle.spawn(async move {
+                            if me.is_youtube_enabled() {
+                                me.sync_yt_lan_gateway().await;
+                                me.sync_local_yt_gateway_presence();
+                            }
+                        });
+                    }
                 }
                 let prev_peers = Self::build_yt_lan_peers_from_snapshot(&prev_connect_snap);
                 let new_peers = Self::build_yt_lan_peers_from_snapshot(&snap);
                 let peers_changed = prev_peers != new_peers;
                 self.yt.update_lan_peers(new_peers);
-                if peers_changed {
+                if peers_changed && self.is_youtube_enabled() {
                     let me = self.clone();
                     self.rt_handle.spawn(async move {
-                        let status = me.yt.check_connectivity().await;
-                        me.emit(CoreNotification::YtStatusUpdated {
-                            status,
-                            text: me.yt.status_text(),
-                        });
+                        if me.is_youtube_enabled() {
+                            let _ = me.check_yt_connectivity().await;
+                        }
                     });
                 }
                 self.emit(CoreNotification::ConnectUpdated(snap));
@@ -2224,30 +2309,30 @@ impl PlayerCore {
                 }
                 let snap = self.connect.snapshot();
                 self.refresh_yt_lan_peers_from_snapshot(&snap);
-                let me = self.clone();
-                self.rt_handle.spawn(async move {
-                    let status = me.yt.check_connectivity().await;
-                    me.emit(CoreNotification::YtStatusUpdated {
-                        status,
-                        text: me.yt.status_text(),
+                if self.is_youtube_enabled() {
+                    let me = self.clone();
+                    self.rt_handle.spawn(async move {
+                        if me.is_youtube_enabled() {
+                            let _ = me.check_yt_connectivity().await;
+                        }
                     });
-                });
+                }
             }
             ConnectEngineEvent::GroupKeyChanged {
                 key_epoch: _,
                 group_key,
             } => {
                 self.yt.set_group_key(Some(group_key));
-                let me = self.clone();
-                self.rt_handle.spawn(async move {
-                    me.sync_yt_lan_gateway().await;
-                    me.sync_local_yt_gateway_presence();
-                    let status = me.yt.check_connectivity().await;
-                    me.emit(CoreNotification::YtStatusUpdated {
-                        status,
-                        text: me.yt.status_text(),
+                if self.is_youtube_enabled() {
+                    let me = self.clone();
+                    self.rt_handle.spawn(async move {
+                        if me.is_youtube_enabled() {
+                            me.sync_yt_lan_gateway().await;
+                            me.sync_local_yt_gateway_presence();
+                            let _ = me.check_yt_connectivity().await;
+                        }
                     });
-                });
+                }
             }
             ConnectEngineEvent::PrepareTransferPlayback {
                 transfer_id,

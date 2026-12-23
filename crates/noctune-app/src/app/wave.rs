@@ -381,6 +381,7 @@ impl NoctuneApp {
                 )
         };
 
+        let is_yt_only_ctrl = self.is_youtube_only();
         let mut controls_bar = div()
             .flex()
             .flex_wrap()
@@ -394,48 +395,50 @@ impl NoctuneApp {
                     .flex_wrap()
                     .items_center()
                     .gap_4()
-                    .child(switch_row_item(
-                        "wt_ai_reduced",
-                        "wt_sw_ai",
-                        "Без AI-треков",
-                        ai_red,
-                        Box::new(|this, cx| {
-                            let next = !this.ui.settings.wave_ai_reduced;
-                            let inc = this.ui.settings.wave_incognito;
-                            let exp = this.ui.settings.wave_allow_explicit;
-                            let ch = this.ui.settings.wave_child_safe;
-                            this.ui.settings.wave_ai_reduced = next;
-                            this.ui.wave_ai_reduced = next;
-                            this.core.set_wave_options(next, inc, exp, ch);
-                            this.show_toast(if next {
-                                "Фильтр AI-треков включён"
-                            } else {
-                                "Фильтр AI-треков выключен"
-                            });
-                            cx.notify();
-                        }),
-                    ))
-                    .child(switch_row_item(
-                        "wt_incognito",
-                        "wt_sw_incog",
-                        "Инкогнито",
-                        incog,
-                        Box::new(|this, cx| {
-                            let ai = this.ui.settings.wave_ai_reduced;
-                            let next = !this.ui.settings.wave_incognito;
-                            let exp = this.ui.settings.wave_allow_explicit;
-                            let ch = this.ui.settings.wave_child_safe;
-                            this.ui.settings.wave_incognito = next;
-                            this.ui.wave_incognito = next;
-                            this.core.set_wave_options(ai, next, exp, ch);
-                            this.show_toast(if next {
-                                "Инкогнито: прослушивания не влияют на рекомендации"
-                            } else {
-                                "Обычный режим рекомендаций"
-                            });
-                            cx.notify();
-                        }),
-                    ))
+                    .when(!is_yt_only_ctrl, |row| {
+                        row.child(switch_row_item(
+                            "wt_ai_reduced",
+                            "wt_sw_ai",
+                            "Без AI-треков",
+                            ai_red,
+                            Box::new(|this, cx| {
+                                let next = !this.ui.settings.wave_ai_reduced;
+                                let inc = this.ui.settings.wave_incognito;
+                                let exp = this.ui.settings.wave_allow_explicit;
+                                let ch = this.ui.settings.wave_child_safe;
+                                this.ui.settings.wave_ai_reduced = next;
+                                this.ui.wave_ai_reduced = next;
+                                this.core.set_wave_options(next, inc, exp, ch);
+                                this.show_toast(if next {
+                                    "Фильтр AI-треков включён"
+                                } else {
+                                    "Фильтр AI-треков выключен"
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(switch_row_item(
+                            "wt_incognito",
+                            "wt_sw_incog",
+                            "Инкогнито",
+                            incog,
+                            Box::new(|this, cx| {
+                                let ai = this.ui.settings.wave_ai_reduced;
+                                let next = !this.ui.settings.wave_incognito;
+                                let exp = this.ui.settings.wave_allow_explicit;
+                                let ch = this.ui.settings.wave_child_safe;
+                                this.ui.settings.wave_incognito = next;
+                                this.ui.wave_incognito = next;
+                                this.core.set_wave_options(ai, next, exp, ch);
+                                this.show_toast(if next {
+                                    "Инкогнито: прослушивания не влияют на рекомендации"
+                                } else {
+                                    "Обычный режим рекомендаций"
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(switch_row_item(
                         "wt_no_explicit",
                         "wt_sw_exp",
@@ -548,7 +551,7 @@ impl NoctuneApp {
                 bar.child(mix_row)
             });
 
-        if let Some(ref lw) = self.rotor_last_wave {
+        if !is_yt_only_ctrl && let Some(ref lw) = self.rotor_last_wave {
             let lw_seeds = lw.seeds.clone();
             let lw_name = if lw.name.is_empty() {
                 self.describe_wave_seeds(&lw.seeds)
@@ -676,13 +679,6 @@ impl NoctuneApp {
                                                     .text_color(theme::white())
                                                     .child(self.wave_label()),
                                             )
-                                            .when(self.is_youtube_only(), |d| {
-                                                d.child(self.render_source_pill(
-                                                    "YouTube Music",
-                                                    true,
-                                                    false,
-                                                ))
-                                            })
                                             .when(
                                                 self.provider_mode().is_hybrid()
                                                     && self.ui.settings.yt_music.enabled
@@ -1645,7 +1641,11 @@ impl NoctuneApp {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(if tab == WavePresetsTab::Saved {
-                        "Сохраняют разогретую историю сессии"
+                        if self.is_youtube_only() {
+                            "Сохраняют параметры станции для быстрого запуска"
+                        } else {
+                            "Сохраняют разогретую историю сессии"
+                        }
                     } else {
                         "Нажми ★ чтобы закрепить волну в пресетах"
                     }),
@@ -2334,7 +2334,11 @@ impl NoctuneApp {
                     })
                     .child(if self.wave_station_search.is_empty() {
                         if search_focused {
-                            "Шугейз, 90-е, постпанк...|".to_string()
+                            if is_yt_only {
+                                "Рок, чилл, фокус, хип-хоп...|".to_string()
+                            } else {
+                                "Шугейз, 90-е, постпанк...|".to_string()
+                            }
                         } else if is_yt_only {
                             format!("Поиск по {} станциям...", total.max(14))
                         } else {

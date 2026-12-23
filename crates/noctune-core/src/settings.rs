@@ -295,8 +295,18 @@ impl PlayerCore {
         {
             tracing::warn!("Failed applying YouTube Music settings: {err:#}");
         }
-        let status = self.yt.status();
-        let text = status.ui_label();
+        let (status, text) = if self.is_youtube_enabled() {
+            let s = self.yt.status();
+            let t = s.ui_label();
+            (s, t)
+        } else {
+            (
+                noctune_ytmusic::YtTransportStatus::Unavailable {
+                    reason: "YouTube Music отключён".to_string(),
+                },
+                "YT: отключён".to_string(),
+            )
+        };
         {
             let mut st = self.state.write();
             st.yt_transport_status = status.clone();
@@ -306,9 +316,13 @@ impl PlayerCore {
     }
 
     pub async fn sync_yt_lan_gateway(&self) {
+        let mode_gen = self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let yt_enabled = self.is_youtube_enabled();
         let (enabled, port, egress_proxy) = {
             let st = self.state.read();
-            let enabled = if cfg!(any(target_os = "android", target_os = "ios")) {
+            let enabled = if !yt_enabled || cfg!(any(target_os = "android", target_os = "ios")) {
                 false
             } else {
                 self.yt_lan_gateway_override
@@ -333,9 +347,24 @@ impl PlayerCore {
             .await
         {
             Ok(_) => {
+                if self
+                    .provider_mode_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != mode_gen
+                    && !self.is_youtube_enabled()
+                {
+                    self.yt.stop_lan_gateway().await;
+                }
                 self.sync_local_yt_gateway_presence();
             }
             Err(err) => {
+                if self
+                    .provider_mode_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != mode_gen
+                {
+                    return;
+                }
                 tracing::warn!("Failed starting/updating YT LAN gateway: {err:#}");
                 self.emit(CoreNotification::Toast(format!(
                     "Не удалось запустить LAN-шлюз YT: {err}"
@@ -345,8 +374,37 @@ impl PlayerCore {
     }
 
     pub async fn check_yt_connectivity(&self) -> noctune_ytmusic::YtTransportStatus {
+        let mode_gen = self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !self.is_youtube_enabled() {
+            let status = noctune_ytmusic::YtTransportStatus::Unavailable {
+                reason: "YouTube Music отключён".to_string(),
+            };
+            let text = "YT: отключён".to_string();
+            {
+                let mut st = self.state.write();
+                st.yt_transport_status = status.clone();
+                st.yt_transport_status_text = text.clone();
+            }
+            self.emit(CoreNotification::YtStatusUpdated {
+                status: status.clone(),
+                text,
+            });
+            return status;
+        }
         self.yt.bump_network_generation();
         let status = self.yt.check_connectivity().await;
+        if self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            != mode_gen
+            || !self.is_youtube_enabled()
+        {
+            return noctune_ytmusic::YtTransportStatus::Unavailable {
+                reason: "YouTube Music отключён".to_string(),
+            };
+        }
         let text = status.ui_label();
         {
             let mut st = self.state.write();
@@ -360,26 +418,60 @@ impl PlayerCore {
         status
     }
 
+    /// Synchronously switch `MusicProviderMode` (updating settings, bumping `provider_mode_gen`,
+    /// filtering in-memory library state for the new mode) and spawn the async transition
+    /// (landing/library reload, YT gateway toggle, or YM auth restore).
+    /// Prefer this from UI callers so the UI state cannot snap back before the async task runs.
+    pub fn switch_provider_mode(self: &Arc<Self>, mode: noctune_cache::MusicProviderMode) {
+        let prev = self.provider_mode();
+        let mode_gen = self
+            .provider_mode_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+        self.yt_search_continuations.write().clear();
+        {
+            let mut st = self.state.write();
+            st.settings.set_provider_mode(mode);
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.filter_state_for_provider_mode(mode);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.set_provider_mode_transition(prev, mode, mode_gen).await;
+        });
+    }
+
     pub async fn set_provider_mode(
         self: &Arc<Self>,
         mode: noctune_cache::MusicProviderMode,
     ) {
         let prev = self.provider_mode();
+        let mode_gen = self
+            .provider_mode_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+        self.yt_search_continuations.write().clear();
         {
             let mut st = self.state.write();
             st.settings.set_provider_mode(mode);
-            if mode.is_yandex_only() {
-                st.unified_search = None;
-            }
-            if mode.is_youtube_only() {
-                st.ynison = None;
-                st.multivibe_rooms.clear();
-            }
             self.save_settings_if_persistent(&st.settings);
         }
+        self.filter_state_for_provider_mode(mode);
+        self.set_provider_mode_transition(prev, mode, mode_gen).await;
+    }
+
+    pub(crate) async fn set_provider_mode_transition(
+        self: &Arc<Self>,
+        prev: noctune_cache::MusicProviderMode,
+        mode: noctune_cache::MusicProviderMode,
+        mode_gen: u64,
+    ) {
         self.sync_yt_service_from_settings();
         self.clear_preload_sync();
         self.mark_sync_dirty();
+        self.sync_mobile_browse_tree();
         self.emit(CoreNotification::ProviderModeChanged(mode));
 
         if mode.uses_youtube() {
@@ -391,6 +483,14 @@ impl PlayerCore {
         } else {
             self.yt.stop_lan_gateway().await;
             self.sync_local_yt_gateway_presence();
+        }
+
+        if self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            != mode_gen
+        {
+            return;
         }
 
         if mode.is_youtube_only() {
@@ -412,6 +512,7 @@ impl PlayerCore {
             if let Some(acc) = self.state.read().account.clone() {
                 self.emit(CoreNotification::AuthReady(acc));
             }
+            self.emit(CoreNotification::LibraryUpdated);
             if prev.is_youtube_only() {
                 let me_l = self.clone();
                 self.rt_handle.spawn(async move {
@@ -421,15 +522,34 @@ impl PlayerCore {
                 self.rt_handle.spawn(async move {
                     me_s.sync_library().await;
                 });
-            } else {
-                self.emit(CoreNotification::LibraryUpdated);
+            } else if prev != mode {
+                let me_s = self.clone();
+                self.rt_handle.spawn(async move {
+                    me_s.sync_library().await;
+                });
             }
         } else {
             // Try seamlessly restoring saved Yandex session; if none exists, open Yandex login.
             match self.try_restore_saved_auth().await {
                 Ok(Some(_)) => {}
-                Ok(None) => self.emit(CoreNotification::AuthRequired(None)),
-                Err(e) => self.emit(CoreNotification::AuthRequired(Some(e.to_string()))),
+                Ok(None) => {
+                    if self
+                        .provider_mode_gen
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == mode_gen
+                    {
+                        self.emit(CoreNotification::AuthRequired(None));
+                    }
+                }
+                Err(e) => {
+                    if self
+                        .provider_mode_gen
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == mode_gen
+                    {
+                        self.emit(CoreNotification::AuthRequired(Some(e.to_string())));
+                    }
+                }
             }
         }
     }
@@ -440,38 +560,31 @@ impl PlayerCore {
     }
 
     pub fn set_yt_enabled(self: &Arc<Self>, enabled: bool) {
-        let next_mode = {
-            let mut st = self.state.write();
-            let cur = st.settings.effective_provider_mode();
-            let next = if enabled {
-                if cur.is_yandex_only() {
-                    noctune_cache::MusicProviderMode::Hybrid
-                } else {
-                    cur
-                }
+        let prev = self.provider_mode();
+        let next = if enabled {
+            if prev.is_yandex_only() {
+                noctune_cache::MusicProviderMode::Hybrid
             } else {
-                noctune_cache::MusicProviderMode::YandexOnly
-            };
-            st.settings.set_provider_mode(next);
-            if next.is_yandex_only() {
-                st.unified_search = None;
+                prev
             }
-            self.save_settings_if_persistent(&st.settings);
-            next
+        } else {
+            noctune_cache::MusicProviderMode::YandexOnly
         };
-        self.sync_yt_service_from_settings();
-        self.mark_sync_dirty();
-        self.emit(CoreNotification::ProviderModeChanged(next_mode));
-        self.emit(CoreNotification::LibraryUpdated);
+        let mode_gen = self
+            .provider_mode_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+        self.yt_search_continuations.write().clear();
+        {
+            let mut st = self.state.write();
+            st.settings.set_provider_mode(next);
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.filter_state_for_provider_mode(next);
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            if enabled {
-                me.sync_yt_lan_gateway().await;
-                me.check_yt_connectivity().await;
-            } else {
-                me.yt.stop_lan_gateway().await;
-                me.sync_local_yt_gateway_presence();
-            }
+            me.set_provider_mode_transition(prev, next, mode_gen).await;
         });
     }
 
@@ -499,11 +612,13 @@ impl PlayerCore {
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
         self.emit(CoreNotification::LibraryUpdated);
-        let me = self.clone();
-        self.rt_handle.spawn(async move {
-            me.sync_yt_lan_gateway().await;
-            me.check_yt_connectivity().await;
-        });
+        if self.is_youtube_enabled() {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.sync_yt_lan_gateway().await;
+                me.check_yt_connectivity().await;
+            });
+        }
     }
 
     pub fn set_yt_use_lan_gateway(self: &Arc<Self>, enabled: bool) {
@@ -515,10 +630,12 @@ impl PlayerCore {
         self.sync_yt_service_from_settings();
         self.mark_sync_dirty();
         self.emit(CoreNotification::LibraryUpdated);
-        let me = self.clone();
-        self.rt_handle.spawn(async move {
-            me.check_yt_connectivity().await;
-        });
+        if self.is_youtube_enabled() {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.check_yt_connectivity().await;
+            });
+        }
     }
 
     pub fn set_yt_lan_gateway_host(self: &Arc<Self>, enabled: bool, port: u16) {
@@ -536,10 +653,12 @@ impl PlayerCore {
             self.save_settings_if_persistent(&st.settings);
         }
         self.emit(CoreNotification::LibraryUpdated);
-        let me = self.clone();
-        self.rt_handle.spawn(async move {
-            me.sync_yt_lan_gateway().await;
-        });
+        if self.is_youtube_enabled() {
+            let me = self.clone();
+            self.rt_handle.spawn(async move {
+                me.sync_yt_lan_gateway().await;
+            });
+        }
     }
 
     pub fn set_yt_auto_fallback(&self, enabled: bool) {
@@ -596,7 +715,11 @@ impl PlayerCore {
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    pub fn import_yt_cookies(&self, cookie_header: String, oauth_token: Option<String>) {
+    pub fn import_yt_cookies(
+        self: &Arc<Self>,
+        cookie_header: String,
+        oauth_token: Option<String>,
+    ) {
         let clean_cookie = cookie_header.trim().to_string();
         let clean_oauth = oauth_token
             .map(|s| s.trim().to_string())
@@ -616,6 +739,13 @@ impl PlayerCore {
         self.emit(CoreNotification::Toast(
             "Данные аккаунта YouTube Music сохранены".into(),
         ));
+        if self.is_youtube_only() {
+            let me = Arc::clone(self);
+            self.rt_handle.spawn(async move {
+                me.load_landing().await;
+                me.sync_library().await;
+            });
+        }
     }
 
     pub fn yt_apply_authenticated_session(
@@ -833,7 +963,7 @@ impl PlayerCore {
         }
     }
 
-    pub fn clear_yt_cookies(&self) {
+    pub fn clear_yt_cookies(self: &Arc<Self>) {
         {
             let mut st = self.state.write();
             st.settings.yt_music.cookie_header.clear();
@@ -853,5 +983,12 @@ impl PlayerCore {
         self.emit(CoreNotification::Toast(
             "Выход из аккаунта YouTube Music выполнен".into(),
         ));
+        if self.is_youtube_only() {
+            let me = Arc::clone(self);
+            self.rt_handle.spawn(async move {
+                me.load_landing().await;
+                me.sync_library().await;
+            });
+        }
     }
 }

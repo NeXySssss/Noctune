@@ -893,8 +893,11 @@ pub(crate) fn format_np_quality_pill(st: &PlayerUiState) -> (String, bool, bool)
 
 pub fn format_np_source(st: &PlayerUiState, saved: bool) -> String {
     let mut parts: Vec<&'static str> = Vec::with_capacity(4);
+    let is_yt_wave = st.wave_active && st.settings.effective_provider_mode().is_youtube_only();
     if st.wave_generative_active {
         parts.push("НЕЙРОМУЗЫКА");
+    } else if is_yt_wave {
+        parts.push("ВОЛНА YT");
     } else if st.wave_active {
         parts.push("МОЯ ВОЛНА");
     } else if st.jam.role != JamRole::Off {
@@ -912,10 +915,12 @@ pub fn format_np_source(st: &PlayerUiState, saved: bool) -> String {
     {
         parts.push(crate::uncensor_ui::uncensor_source_badge(badge));
     } else if st.current_playback_origin.is_youtube() {
-        parts.push(crate::uncensor_ui::uncensor_source_badge(
-            st.current_playback_origin.badge(),
-        ));
-    } else if st.current_track.as_ref().is_some_and(|t| t.is_youtube()) {
+        if !(is_yt_wave && matches!(st.current_playback_origin, noctune_core::PlaybackOrigin::Yt)) {
+            parts.push(crate::uncensor_ui::uncensor_source_badge(
+                st.current_playback_origin.badge(),
+            ));
+        }
+    } else if st.current_track.as_ref().is_some_and(|t| t.is_youtube()) && !is_yt_wave {
         parts.push("YOUTUBE");
     }
     parts.join(" · ")
@@ -1393,30 +1398,23 @@ pub(crate) fn request_lyrics(
     runtime::spawn(async move {
         let lyrics = if let Some(lyr) = core_for_la.cached_live_lyrics_for(&track_id) {
             Some(lyr)
-        } else if let Some(client) = client {
-            let mut cached_after_load = None;
-            let target_id = if let Some(vid) = track_id.strip_prefix(noctune_api::YT_ID_PREFIX) {
-                if let Some(link) = core_for_la.cache().get_canonical_link_for_yt(vid) {
-                    Some(link.ym_track_id)
+        } else {
+            // Unconditionally invoke PlayerCore::load_lyrics so YoutubeOnly (native YT Music
+            // lyrics / LRCLIB), Hybrid (Cross-Karaoke / YT fallback), and YandexOnly all load
+            // cleanly and keep Live Activity state updated.
+            core_for_la.load_lyrics(track_id.clone()).await;
+            if let Some(lyr) = core_for_la.cached_live_lyrics_for(&track_id) {
+                Some(lyr)
+            } else if let Some(client) = client {
+                let target_id = if let Some(vid) = track_id.strip_prefix(noctune_api::YT_ID_PREFIX)
+                {
+                    core_for_la
+                        .cache()
+                        .get_canonical_link_for_yt(vid)
+                        .map(|link| link.ym_track_id)
                 } else {
-                    // Cold-cache Cross-Karaoke: let PlayerCore resolve, cache & fetch lyrics once.
-                    core_for_la.load_lyrics(track_id.clone()).await;
-                    cached_after_load = core_for_la.cached_live_lyrics_for(&track_id);
-                    if cached_after_load.is_some() {
-                        None
-                    } else {
-                        core_for_la
-                            .cache()
-                            .get_canonical_link_for_yt(vid)
-                            .map(|link| link.ym_track_id)
-                    }
-                }
-            } else {
-                Some(track_id.clone())
-            };
-            if cached_after_load.is_some() {
-                cached_after_load
-            } else {
+                    Some(track_id.clone())
+                };
                 let fetched = match target_id {
                     Some(id) => client.get_lyrics(&id).await.ok().map(|mut lyr| {
                         lyr.track_id = track_id.clone();
@@ -1428,9 +1426,9 @@ pub(crate) fn request_lyrics(
                     core_for_la.cache_live_lyrics(lyr.clone());
                 }
                 fetched
+            } else {
+                None
             }
-        } else {
-            None
         };
         let _ = send.send(lyrics);
         runtime::notify_ui();
@@ -2267,7 +2265,10 @@ pub(crate) fn handle_actions(
         && tapped(ui.widget(cx, ids!(np_quality_pill)), actions, cx)
     {
         if let Some(core) = runtime::get_core() {
-            if let Some(track) = core.state.read().current_track.clone() {
+            let st = core.state.read();
+            if st.settings.effective_provider_mode().uses_youtube()
+                && let Some(track) = st.current_track.clone()
+            {
                 return vec![UiAction::YtVersionsLoad(track)];
             }
         }

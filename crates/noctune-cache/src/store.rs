@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use noctune_api::{Playlist, Track};
+use noctune_api::{Album, Artist, Playlist, Track};
 
 #[derive(Debug, Clone)]
 pub struct OfflineEntry {
@@ -242,7 +242,31 @@ impl CacheStore {
                  source_yt_playlist_id TEXT,
                  tracks_json TEXT NOT NULL,
                  updated_at INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS yt_liked_tracks (
+                 track_id TEXT PRIMARY KEY,
+                 position INTEGER NOT NULL,
+                 json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS yt_liked_albums (
+                 album_id TEXT PRIMARY KEY,
+                 json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS yt_liked_artists (
+                 artist_id TEXT PRIMARY KEY,
+                 json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS yt_saved_playlists (
+                 playlist_id TEXT PRIMARY KEY,
+                 kind INTEGER NOT NULL,
+                 json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_yt_saved_playlists_kind
+                 ON yt_saved_playlists (kind);",
         )?;
         Ok(())
     }
@@ -374,6 +398,205 @@ impl CacheStore {
                 }
             }
         (rev, out)
+    }
+
+    pub fn load_yt_liked_tracks(&self) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT json FROM yt_liked_tracks ORDER BY position ASC")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(t) = serde_json::from_str::<Track>(&json) {
+                    out.push(t);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn save_yt_liked_tracks(&self, tracks: &[Track]) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM yt_liked_tracks", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO yt_liked_tracks (track_id, position, json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (idx, t) in tracks.iter().enumerate() {
+                if t.id.trim().is_empty() {
+                    continue;
+                }
+                let j = serde_json::to_string(t)?;
+                stmt.execute(params![t.id, idx as i64, j, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_yt_liked_albums(&self) -> Vec<Album> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT json FROM yt_liked_albums ORDER BY updated_at DESC, rowid ASC")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(alb) = serde_json::from_str::<Album>(&json) {
+                    out.push(alb);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn save_yt_liked_albums(&self, albums: &[Album]) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM yt_liked_albums", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO yt_liked_albums (album_id, json, updated_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for alb in albums {
+                if alb.id.trim().is_empty() {
+                    continue;
+                }
+                let j = serde_json::to_string(alb)?;
+                stmt.execute(params![alb.id, j, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_yt_liked_album(&self, album: &Album) -> Result<()> {
+        if album.id.trim().is_empty() {
+            anyhow::bail!("yt liked album id cannot be empty");
+        }
+        let now = Utc::now().timestamp();
+        let j = serde_json::to_string(album)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO yt_liked_albums (album_id, json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![album.id, j, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_yt_liked_album(&self, album_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM yt_liked_albums WHERE album_id = ?1", [album_id])?;
+        Ok(())
+    }
+
+    pub fn load_yt_liked_artists(&self) -> Vec<Artist> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT json FROM yt_liked_artists ORDER BY updated_at DESC, rowid ASC")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(art) = serde_json::from_str::<Artist>(&json) {
+                    out.push(art);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn save_yt_liked_artists(&self, artists: &[Artist]) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM yt_liked_artists", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO yt_liked_artists (artist_id, json, updated_at)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for art in artists {
+                if art.id.trim().is_empty() {
+                    continue;
+                }
+                let j = serde_json::to_string(art)?;
+                stmt.execute(params![art.id, j, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_yt_liked_artist(&self, artist: &Artist) -> Result<()> {
+        if artist.id.trim().is_empty() {
+            anyhow::bail!("yt liked artist id cannot be empty");
+        }
+        let now = Utc::now().timestamp();
+        let j = serde_json::to_string(artist)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO yt_liked_artists (artist_id, json, updated_at)
+             VALUES (?1, ?2, ?3)",
+            params![artist.id, j, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_yt_liked_artist(&self, artist_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM yt_liked_artists WHERE artist_id = ?1",
+            [artist_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_yt_saved_playlists(&self) -> Vec<Playlist> {
+        let conn = self.conn.lock();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT json FROM yt_saved_playlists ORDER BY updated_at DESC, rowid ASC",
+        ) && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(pl) = serde_json::from_str::<Playlist>(&json) {
+                    out.push(pl);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn upsert_yt_saved_playlist(&self, playlist_id: &str, pl: &Playlist) -> Result<()> {
+        if playlist_id.trim().is_empty() {
+            anyhow::bail!("yt saved playlist id cannot be empty");
+        }
+        let now = Utc::now().timestamp();
+        let j = serde_json::to_string(pl)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO yt_saved_playlists (playlist_id, kind, json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id, pl.kind as i64, j, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_yt_saved_playlist_by_kind(&self, kind: u64) -> Result<bool> {
+        let conn = self.conn.lock();
+        let affected = conn.execute(
+            "DELETE FROM yt_saved_playlists WHERE kind = ?1",
+            [kind as i64],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn save_playlists(&self, playlists: &[Playlist]) -> Result<()> {
@@ -2063,5 +2286,200 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn yt_liked_tracks_stay_isolated_from_yandex_likes_and_revision() {
+        use noctune_api::Track;
+
+        let store = CacheStore::open_in_memory().unwrap();
+        let ym_1 = Track {
+            id: "1001".into(),
+            title: "YM Track 1".into(),
+            available: true,
+            ..Default::default()
+        };
+        let ym_2 = Track {
+            id: "1002".into(),
+            title: "YM Track 2".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .save_liked_tracks(42, &[ym_1.clone(), ym_2.clone()])
+            .unwrap();
+
+        let yt_1 = Track {
+            id: "yt:vid_alpha".into(),
+            title: "YT Track Alpha".into(),
+            available: true,
+            ..Default::default()
+        };
+        let yt_2 = Track {
+            id: "yt:vid_beta".into(),
+            title: "YT Track Beta".into(),
+            available: true,
+            ..Default::default()
+        };
+        store
+            .save_yt_liked_tracks(&[yt_1.clone(), yt_2.clone()])
+            .unwrap();
+
+        // YT likes roundtrip in exact position order
+        let loaded_yt = store.load_yt_liked_tracks();
+        assert_eq!(loaded_yt.len(), 2);
+        assert_eq!(loaded_yt[0].id, "yt:vid_alpha");
+        assert_eq!(loaded_yt[1].id, "yt:vid_beta");
+
+        // Yandex likes and likes_revision remain completely untouched
+        let (rev, loaded_ym) = store.load_liked_tracks();
+        assert_eq!(rev, 42);
+        assert_eq!(loaded_ym.len(), 2);
+        assert_eq!(loaded_ym[0].id, "1001");
+        assert_eq!(loaded_ym[1].id, "1002");
+
+        // Replacing YT likes does not disturb YM likes or revision
+        store.save_yt_liked_tracks(std::slice::from_ref(&yt_2)).unwrap();
+        let loaded_yt_after = store.load_yt_liked_tracks();
+        assert_eq!(loaded_yt_after.len(), 1);
+        assert_eq!(loaded_yt_after[0].id, "yt:vid_beta");
+
+        let (rev_after, loaded_ym_after) = store.load_liked_tracks();
+        assert_eq!(rev_after, 42);
+        assert_eq!(loaded_ym_after.len(), 2);
+
+        // Replacing YM likes does not disturb YT likes
+        store.save_liked_tracks(99, &[]).unwrap();
+        assert_eq!(store.load_liked_tracks(), (99, vec![]));
+        assert_eq!(store.load_yt_liked_tracks().len(), 1);
+        assert_eq!(store.load_yt_liked_tracks()[0].id, "yt:vid_beta");
+    }
+
+    #[test]
+    fn yt_liked_albums_artists_and_saved_playlists_roundtrip_and_delete() {
+        use noctune_api::{Album, Artist, Playlist};
+
+        let store = CacheStore::open_in_memory().unwrap();
+
+        // 1. YT Liked Albums
+        let alb_1 = Album {
+            id: "yt:MPREb_1".into(),
+            title: "OutRun".into(),
+            year: Some(2013),
+            ..Default::default()
+        };
+        let alb_2 = Album {
+            id: "yt:MPREb_2".into(),
+            title: "Discovery".into(),
+            year: Some(2001),
+            ..Default::default()
+        };
+        store
+            .save_yt_liked_albums(&[alb_1.clone(), alb_2.clone()])
+            .unwrap();
+        let loaded_albums = store.load_yt_liked_albums();
+        assert_eq!(loaded_albums.len(), 2);
+        assert_eq!(loaded_albums[0].id, "yt:MPREb_1");
+        assert_eq!(loaded_albums[1].id, "yt:MPREb_2");
+
+        let alb_3 = Album {
+            id: "yt:MPREb_3".into(),
+            title: "Random Access Memories".into(),
+            year: Some(2013),
+            ..Default::default()
+        };
+        store.upsert_yt_liked_album(&alb_3).unwrap();
+        assert_eq!(store.load_yt_liked_albums().len(), 3);
+
+        // Update existing album via upsert
+        let alb_1_updated = Album {
+            title: "OutRun (Deluxe)".into(),
+            ..alb_1
+        };
+        store.upsert_yt_liked_album(&alb_1_updated).unwrap();
+        let albums_after_upsert = store.load_yt_liked_albums();
+        assert_eq!(albums_after_upsert.len(), 3);
+        assert!(
+            albums_after_upsert
+                .iter()
+                .any(|a| a.id == "yt:MPREb_1" && a.title == "OutRun (Deluxe)")
+        );
+
+        store.delete_yt_liked_album("yt:MPREb_2").unwrap();
+        let albums_after_del = store.load_yt_liked_albums();
+        assert_eq!(albums_after_del.len(), 2);
+        assert!(!albums_after_del.iter().any(|a| a.id == "yt:MPREb_2"));
+
+        // 2. YT Liked Artists
+        let art_1 = Artist {
+            id: "yt:UC_KAV".into(),
+            name: "Kavinsky".into(),
+            ..Default::default()
+        };
+        let art_2 = Artist {
+            id: "yt:UC_DAFT".into(),
+            name: "Daft Punk".into(),
+            ..Default::default()
+        };
+        store
+            .save_yt_liked_artists(&[art_1.clone(), art_2])
+            .unwrap();
+        assert_eq!(store.load_yt_liked_artists().len(), 2);
+
+        let art_3 = Artist {
+            id: "yt:UC_JUSTICE".into(),
+            name: "Justice".into(),
+            ..Default::default()
+        };
+        store.upsert_yt_liked_artist(&art_3).unwrap();
+        assert_eq!(store.load_yt_liked_artists().len(), 3);
+
+        store.delete_yt_liked_artist(&art_1.id).unwrap();
+        let artists_after_del = store.load_yt_liked_artists();
+        assert_eq!(artists_after_del.len(), 2);
+        assert!(!artists_after_del.iter().any(|a| a.id == "yt:UC_KAV"));
+
+        // 3. YT Saved Playlists (isolated from Yandex playlists)
+        let ym_pl = Playlist {
+            uid: 77,
+            kind: 10,
+            title: "YM Playlist".into(),
+            ..Default::default()
+        };
+        store.save_playlists(&[ym_pl]).unwrap();
+
+        let yt_pl_1 = Playlist {
+            uid: 0,
+            kind: 900_001,
+            title: "Synthwave Mix".into(),
+            ..Default::default()
+        };
+        let yt_pl_2 = Playlist {
+            uid: 0,
+            kind: 900_002,
+            title: "Supermix".into(),
+            ..Default::default()
+        };
+        store.upsert_yt_saved_playlist("PL_SYNTH", &yt_pl_1).unwrap();
+        store
+            .upsert_yt_saved_playlist("RDTMAK5uy_SUPER", &yt_pl_2)
+            .unwrap();
+
+        let saved_pls = store.load_yt_saved_playlists();
+        assert_eq!(saved_pls.len(), 2);
+        assert!(saved_pls.iter().any(|p| p.kind == 900_001 && p.title == "Synthwave Mix"));
+        assert!(saved_pls.iter().any(|p| p.kind == 900_002 && p.title == "Supermix"));
+
+        // Isolated from YM load_playlists()
+        let ym_loaded = store.load_playlists();
+        assert_eq!(ym_loaded.len(), 1);
+        assert_eq!(ym_loaded[0].title, "YM Playlist");
+
+        // Delete by kind returns true once, then false
+        assert!(store.delete_yt_saved_playlist_by_kind(900_001).unwrap());
+        assert!(!store.delete_yt_saved_playlist_by_kind(900_001).unwrap());
+        let saved_after_del = store.load_yt_saved_playlists();
+        assert_eq!(saved_after_del.len(), 1);
+        assert_eq!(saved_after_del[0].kind, 900_002);
     }
 }

@@ -705,11 +705,7 @@ impl NoctuneApp {
                         let np_cover = (inner_w / self.ui_scale)
                             .min(320.0)
                             .max(96.0 / self.ui_scale);
-                        let np_origin_pill = origin_badge_for_track(
-                            cur,
-                            Some(cur.id.as_str()),
-                            self.ui.current_playback_origin,
-                        );
+                        let np_origin_pill = self.track_origin_badge(cur, Some(cur.id.as_str()));
                         let np_album_id = cur
                             .albums
                             .first()
@@ -909,17 +905,19 @@ impl NoctuneApp {
                         } else if !self.active_wave_title.is_empty() {
                             self.active_wave_title.clone()
                         } else {
-                            "Моя волна".to_string()
+                            self.wave_label().to_string()
                         };
                         let mut meta_parts = Vec::new();
                         if self.ui.wave_feedback_count > 0 {
                             meta_parts.push(format!("{} сигналов", self.ui.wave_feedback_count));
                         }
-                        if self.ui.wave_ai_reduced {
-                            meta_parts.push("Без AI".to_string());
-                        }
-                        if self.ui.wave_incognito {
-                            meta_parts.push("Инкогнито".to_string());
+                        if !self.is_youtube_only() {
+                            if self.ui.wave_ai_reduced {
+                                meta_parts.push("Без AI".to_string());
+                            }
+                            if self.ui.wave_incognito {
+                                meta_parts.push("Инкогнито".to_string());
+                            }
                         }
                         let meta_line = if meta_parts.is_empty() {
                             "Персональный поток Волны".to_string()
@@ -931,6 +929,7 @@ impl NoctuneApp {
                             noctune_cache::LayoutMode::Classic
                                 | noctune_cache::LayoutMode::LiquidGlass
                         );
+                        let show_clone_btn = !self.is_youtube_only();
                         col = col.child(
                             div()
                                 .p_3()
@@ -971,73 +970,82 @@ impl NoctuneApp {
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .when(classic_wave_btns, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("np_wave_save_btn")
-                                                    .flex_1()
-                                                    .py_1()
-                                                    .px_2()
-                                                    .rounded(px(7.))
-                                                    .bg(theme::with_alpha(theme::accent_gold(), 0.16))
-                                                    .hover(|s| {
-                                                        s.bg(theme::with_alpha(
+                                .when(classic_wave_btns || show_clone_btn, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(classic_wave_btns, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("np_wave_save_btn")
+                                                        .flex_1()
+                                                        .py_1()
+                                                        .px_2()
+                                                        .rounded(px(7.))
+                                                        .bg(theme::with_alpha(
                                                             theme::accent_gold(),
-                                                            0.25,
+                                                            0.16,
                                                         ))
-                                                    })
-                                                    .cursor_pointer()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .gap_1()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme::accent_gold())
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_save_current_wave_modal(
-                                                            window, cx,
-                                                        );
-                                                    }))
-                                                    .child(icon(
-                                                        Icon::StarFilled,
-                                                        12.0,
-                                                        theme::accent_gold(),
-                                                    ))
-                                                    .child("Сохранить"),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id("np_wave_clone_btn")
-                                                .flex_1()
-                                                .py_1()
-                                                .px_2()
-                                                .rounded(px(7.))
-                                                .bg(theme::bg_chip())
-                                                .hover(|s| s.bg(theme::bg_chip_hover()))
-                                                .cursor_pointer()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme::white())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let c = this.core.clone();
-                                                    this.rt.spawn(async move {
-                                                        c.clone_current_wave().await;
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child("⟳ Клон"),
-                                        ),
-                                ),
+                                                        .hover(|s| {
+                                                            s.bg(theme::with_alpha(
+                                                                theme::accent_gold(),
+                                                                0.25,
+                                                            ))
+                                                        })
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap_1()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::accent_gold())
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.open_save_current_wave_modal(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(icon(
+                                                            Icon::StarFilled,
+                                                            12.0,
+                                                            theme::accent_gold(),
+                                                        ))
+                                                        .child("Сохранить"),
+                                                )
+                                            })
+                                            .when(show_clone_btn, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("np_wave_clone_btn")
+                                                        .flex_1()
+                                                        .py_1()
+                                                        .px_2()
+                                                        .rounded(px(7.))
+                                                        .bg(theme::bg_chip())
+                                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme::white())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let c = this.core.clone();
+                                                            this.rt.spawn(async move {
+                                                                c.clone_current_wave().await;
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .child("⟳ Клон"),
+                                                )
+                                            }),
+                                    )
+                                }),
                         );
                     } else if !self.ui.wave_generative_active
                         && matches!(
@@ -1382,102 +1390,111 @@ impl NoctuneApp {
                                     format!("{:.0} BPM · {}", a.bpm, a.camelot)
                                 }
                             });
-                        let credits_loaded =
-                            self.track_credits_id.as_deref() == Some(cur.id.as_str());
+                        let is_yt_track = cur.is_youtube();
+                        if !is_yt_track || dj_text.is_some() {
+                            let credits_loaded =
+                                self.track_credits_id.as_deref() == Some(cur.id.as_str());
 
-                        let mut credits_section = div()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(theme::hairline())
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
+                            let mut credits_section = div()
+                                .pt_3()
+                                .border_t_1()
+                                .border_color(theme::hairline())
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::white())
+                                                .child(if is_yt_track {
+                                                    "DJ-инфо"
+                                                } else {
+                                                    "Об авторах"
+                                                }),
+                                        )
+                                        .when_some(dj_text, |d, txt| {
+                                            d.child(
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(11.0))
+                                                    .text_color(muted_ink)
+                                                    .child(txt),
+                                            )
+                                        }),
+                                );
+
+                            if !is_yt_track {
+                                if self.track_credits_loading {
+                                    credits_section = credits_section.child(
                                         div()
                                             .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::white())
-                                            .child("Об авторах"),
-                                    )
-                                    .when_some(dj_text, |d, txt| {
-                                        d.child(
+                                            .text_color(muted_ink)
+                                            .child("Загружаю сведения…"),
+                                    );
+                                } else if credits_loaded {
+                                    if self.track_credits.is_empty() {
+                                        credits_section = credits_section.child(
                                             div()
-                                                .whitespace_nowrap()
-                                                .text_size(px(11.0))
+                                                .text_xs()
                                                 .text_color(muted_ink)
-                                                .child(txt),
-                                        )
-                                    }),
-                            );
-
-                        if self.track_credits_loading {
-                            credits_section = credits_section.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_ink)
-                                    .child("Загружаю сведения…"),
-                            );
-                        } else if credits_loaded {
-                            if self.track_credits.is_empty() {
-                                credits_section = credits_section.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted_ink)
-                                        .child("Сведения об авторах отсутствуют"),
-                                );
-                            } else {
-                                let mut list = div().flex().flex_col().gap_1p5();
-                                for item in &self.track_credits {
-                                    if item.title.is_empty() && item.value.is_empty() {
-                                        continue;
+                                                .child("Сведения об авторах отсутствуют"),
+                                        );
+                                    } else {
+                                        let mut list = div().flex().flex_col().gap_1p5();
+                                        for item in &self.track_credits {
+                                            if item.title.is_empty() && item.value.is_empty() {
+                                                continue;
+                                            }
+                                            list = list.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(muted_ink)
+                                                            .child(item.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme::white())
+                                                            .child(item.value.clone()),
+                                                    ),
+                                            );
+                                        }
+                                        credits_section = credits_section.child(list);
                                     }
-                                    list = list.child(
+                                } else {
+                                    credits_section = credits_section.child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(1.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5))
-                                                    .text_color(muted_ink)
-                                                    .child(item.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::white())
-                                                    .child(item.value.clone()),
-                                            ),
+                                            .id("np_load_credits_btn")
+                                            .cursor_pointer()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(muted_ink)
+                                            .hover(|s| s.text_color(theme::white()))
+                                            .active(|s| s.opacity(0.75))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ensure_credits_for_current();
+                                                cx.notify();
+                                            }))
+                                            .child("Показать авторов"),
                                     );
                                 }
-                                credits_section = credits_section.child(list);
                             }
-                        } else {
-                            credits_section = credits_section.child(
-                                div()
-                                    .id("np_load_credits_btn")
-                                    .cursor_pointer()
-                                    .whitespace_nowrap()
-                                    .text_xs()
-                                    .text_color(muted_ink)
-                                    .hover(|s| s.text_color(theme::white()))
-                                    .active(|s| s.opacity(0.75))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ensure_credits_for_current();
-                                        cx.notify();
-                                    }))
-                                    .child("Показать авторов"),
-                            );
-                        }
 
-                        col = col.child(credits_section);
+                            col = col.child(credits_section);
+                        }
                     }
 
                     // "Далее в очереди" card (respects RepeatMode::Track & RepeatMode::Playlist wrap-around)
@@ -1503,11 +1520,8 @@ impl NoctuneApp {
                         };
                     if let Some((next_idx, next_tr, next_heading)) = next_entry {
                         let next_tr_rmb = next_tr.clone();
-                        let next_origin_pill = origin_badge_for_track(
-                            next_tr,
-                            Some(cur.id.as_str()),
-                            self.ui.current_playback_origin,
-                        );
+                        let next_origin_pill =
+                            self.track_origin_badge(next_tr, Some(cur.id.as_str()));
                         col = col.child(
                             div()
                                 .p_3()
@@ -1640,7 +1654,7 @@ impl NoctuneApp {
                                 )
                                 .child(self.action_chip(
                                     "np_wave_go",
-                                    "Включить Мою волну",
+                                    format!("Включить {}", self.wave_label_acc()),
                                     cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
                                 )),
                         );
@@ -2335,10 +2349,9 @@ impl NoctuneApp {
                     let is_blocked_ym = self.is_track_blocked_by_ym(tr);
                     let is_blocked = !cur && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
-                    let q_source_pill = origin_badge_for_track(
+                    let q_source_pill = self.track_origin_badge(
                         tr,
                         self.ui.current_track.as_ref().map(|t| t.id.as_str()),
-                        self.ui.current_playback_origin,
                     );
                     let row_grp = SharedString::from(format!("qrow_g_{i}"));
                     let dj_cells = self
@@ -3052,7 +3065,7 @@ impl NoctuneApp {
         if mode == noctune_cache::LayoutMode::MobileHub && effective_tab == RightTab::Library {
             self.render_library_panel(true, cx).into_any_element()
         } else if effective_tab == RightTab::Lyrics {
-            let show_translate = self.ui.settings.modules.lyrics_plus;
+            let show_translate = self.ui.settings.modules.lyrics_plus && !self.is_youtube_only();
             let show_pip = self.ui.settings.modules.pip_lyrics;
             let translate_active = self.lyrics_translate_enabled || self.lyrics_translating;
             let translate_label = if self.lyrics_translating {

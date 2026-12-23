@@ -717,9 +717,15 @@ impl NoctuneApp {
         let sum = self.summary(key);
         let ic_col = if on { theme::accent_gold() } else { theme::text_muted() };
 
+        let display_sub = if key == "uncensor" && self.is_youtube_only() {
+            "Локальные аудиофайлы для подмены отдельных треков"
+        } else {
+            sub
+        };
+
         let text = col(2.).flex_1().min_w_0()
             .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::white()).child(title))
-            .child(div().truncate().text_xs().text_color(theme::text_secondary()).child(sub));
+            .child(div().truncate().text_xs().text_color(theme::text_secondary()).child(display_sub));
         let mut left = row(12.).id(SharedString::from(format!("mod_row_{key}"))).flex_1().min_w_0()
             .child(icon(ic, 16.0, ic_col)).child(text);
         if cfg {
@@ -1027,9 +1033,14 @@ impl NoctuneApp {
         let badge_txt = self.ui.current_track_uncensor_badge.as_deref()
             .map(|b| format!(" · Сейчас: {b}"))
             .unwrap_or_default();
-        let desc = format!(
-            "Автоматически ищет оригинальные версии без цензуры в каталоге Яндекса, подключённых базах и локальных аудиофайлах.{badge_txt}"
-        );
+        let is_yt_only = self.is_youtube_only();
+        let desc = if is_yt_only {
+            format!("Подмена отдельных треков локальными аудиофайлами с диска.{badge_txt}")
+        } else {
+            format!(
+                "Автоматически ищет оригинальные версии без цензуры в каталоге Яндекса, подключённых базах и локальных аудиофайлах.{badge_txt}"
+            )
+        };
 
         let warn_banner = div()
             .w_full()
@@ -1284,6 +1295,12 @@ impl NoctuneApp {
             });
             let del = self.dng(SharedString::from(format!("mod_ov_del_{i}")), "Удалить", Icon::Close, del_cb);
             list = list.child(card_row(SharedString::from(format!("mod_ov_r_{i}")), trunc_w(s), del));
+        }
+
+        if is_yt_only {
+            return drawer()
+                .child(btw().child(div().flex_1().min_w(px(220.)).child(sec_t(desc))).child(btn))
+                .child(list);
         }
 
         drawer()

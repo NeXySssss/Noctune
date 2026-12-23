@@ -632,8 +632,7 @@ impl NoctuneApp {
         };
         let active_id = self.ui.current_track.as_ref().map(|t| t.id.as_str());
         let is_cur = active_id == Some(track.id.as_str());
-        let source_pill =
-            origin_badge_for_track(track, active_id, self.ui.current_playback_origin);
+        let source_pill = self.track_origin_badge(track, active_id);
         let is_blocked_ym = self.is_track_blocked_by_ym(track);
         let is_hidden_trashbin = self.ui.settings.modules.trashbin
             && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, track);
@@ -1191,7 +1190,7 @@ impl NoctuneApp {
     pub(super) fn action_chip(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         div()
@@ -1208,7 +1207,7 @@ impl NoctuneApp {
             .text_color(theme::white())
             .whitespace_nowrap()
             .on_click(on_click)
-            .child(label)
+            .child(label.into())
     }
 
 }

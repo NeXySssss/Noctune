@@ -15,6 +15,17 @@ script_mod! {
         }
     }
 
+    mod.widgets.ClassicChartTracksCarousel = mod.widgets.ChartTracksCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 16 right: 16}
+            Card := mod.widgets.ClassicShelfCard{}
+        }
+    }
+
     mod.widgets.ClassicArtistReleasesCarousel = mod.widgets.ArtistReleasesCarouselBase{
         width: Fill height: 198
         list := PortalList{

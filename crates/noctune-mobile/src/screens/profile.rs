@@ -967,27 +967,44 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             &state.yt_status_text,
             primary_fg,
         );
+        let proxy_val = if !yt_settings.proxy_url.trim().is_empty() {
+            let masked = noctune_ytmusic::mask_proxy_display(&yt_settings.proxy_url);
+            if masked.is_empty() {
+                "Настроен".to_owned()
+            } else {
+                crate::uncensor_ui::truncate_chars(&masked, 22)
+            }
+        } else if yt_settings.use_lan_gateway {
+            "LAN-шлюз".to_owned()
+        } else {
+            "Прямое".to_owned()
+        };
         set_tile(
             ui,
             cx,
             ids!(prof_sess_tile_3),
             "Прокси",
-            if yt_settings.proxy_url.trim().is_empty() {
-                "Прямое / LAN"
-            } else {
-                "Настроен"
-            },
+            &proxy_val,
             p.text_secondary,
         );
         return;
     }
 
-    ui.view(cx, ids!(prof_plus_card)).set_visible(cx, true);
-    ui.label(cx, ids!(btn_prof_plus.label))
-        .set_text(cx, "Управление Плюсом ↗");
+    let has_ym_acc = acc_opt.is_some();
+    ui.view(cx, ids!(prof_plus_card))
+        .set_visible(cx, has_ym_acc);
+    ui.label(cx, ids!(btn_prof_plus.label)).set_text(
+        cx,
+        if has_ym_acc {
+            "Управление Плюсом ↗"
+        } else {
+            "Войти через Яндекс"
+        },
+    );
     ui.label(cx, ids!(btn_prof_copy_link.label))
         .set_text(cx, "Скопировать ссылку");
-    ui.view(cx, ids!(btn_prof_logout)).set_visible(cx, true);
+    ui.view(cx, ids!(btn_prof_logout))
+        .set_visible(cx, has_ym_acc);
     ui.label(cx, ids!(btn_prof_logout.label))
         .set_text(cx, "Выйти");
 
@@ -1294,6 +1311,12 @@ pub(crate) fn handle_actions(
     if tapped(ui.widget(cx, ids!(btn_prof_plus)), actions, cx) {
         if is_yt_only {
             return vec![UiAction::YtOpenAuthSheet];
+        }
+        if core.is_some_and(|c| c.state.read().account.is_none()) {
+            return vec![UiAction::ShowAuthOverlay {
+                visible: true,
+                dismissible: true,
+            }];
         }
         return vec![UiAction::OpenExternalUrl("https://plus.yandex.ru/my".into())];
     }

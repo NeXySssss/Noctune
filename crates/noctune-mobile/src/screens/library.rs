@@ -598,8 +598,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         liked_albums_count,
         liked_artists_count,
         pl_cover_url,
+        provider_mode,
     ) = if let Some(core) = core {
         let st = core.state.read();
+        let mode = st.settings.effective_provider_mode();
         let guest = st.jam.role == JamRole::Guest;
         let folder_name = st
             .settings
@@ -616,8 +618,9 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         let offline_bytes: u64 = st.offline_tracks.iter().map(|(_, sz)| *sz).sum();
         let offline_ids: HashSet<String> =
             st.offline_tracks.iter().map(|(t, _)| t.id.clone()).collect();
-        let is_lossless = st.settings.quality == AudioQuality::Lossless
-            || st.quality_badge.to_ascii_uppercase().contains("FLAC");
+        let is_lossless = !mode.is_youtube_only()
+            && (st.settings.quality == AudioQuality::Lossless
+                || st.quality_badge.to_ascii_uppercase().contains("FLAC"));
         let liked_albums_count = st.liked_albums.len();
         let liked_artists_count = st.liked_artists.len();
         let pl_cover_url = opened_pl
@@ -648,6 +651,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             liked_albums_count,
             liked_artists_count,
             pl_cover_url,
+            mode,
         )
     } else {
         let pl_cover_url = opened_pl
@@ -670,6 +674,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             0,
             0,
             pl_cover_url,
+            state.provider_mode,
         )
     };
 
@@ -735,8 +740,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     }
 
     let browsing = active_sub == LibrarySubTab::Playlists && !is_opened_detail;
-    ui.view(cx, ids!(lib_playlists_actions))
-        .set_visible(cx, browsing && !in_folder && !choosing);
+    ui.view(cx, ids!(lib_playlists_actions)).set_visible(
+        cx,
+        browsing && !in_folder && !choosing && provider_mode.uses_youtube(),
+    );
     ui.view(cx, ids!(folder_controls)).set_visible(cx, browsing);
     ui.view(cx, ids!(remove_empty_folder))
         .set_visible(cx, browsing && in_folder && empty_folder);

@@ -794,6 +794,27 @@ impl NoctuneApp {
                                 );
                             }))
                             .child(format!("Открыть как {yt_name}")),
+                    )
+                    .child(
+                        div()
+                            .id("auth_yt_switch_logout")
+                            .w_full()
+                            .h(px(36.))
+                            .rounded_full()
+                            .bg(theme::bg_chip())
+                            .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
+                            .active(|s| s.opacity(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_yt_cookies(cx);
+                            }))
+                            .child("Сменить аккаунт / Выйти"),
                     );
             } else {
                 card = card.child(

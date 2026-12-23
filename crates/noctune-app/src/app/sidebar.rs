@@ -725,7 +725,11 @@ impl NoctuneApp {
                     let key = playlist_key(owner, kind);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &pl.title);
-                    let subtitle = format!("Плейлист • {}", pl.track_count);
+                    let subtitle = if owner == 0 && pl.track_count == 0 {
+                        "YouTube Music".to_string()
+                    } else {
+                        format!("Плейлист • {}", pl.track_count)
+                    };
                     let active = matches!(
                         self.page,
                         Page::Playlist { owner_uid, kind: k } if owner_uid == owner && k == kind

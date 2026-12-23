@@ -1112,7 +1112,8 @@ impl NoctuneApp {
                 for i in indices {
                     let alb = &self.ui.liked_albums[i];
                     let aid = alb.id.clone();
-                    let yt_tag: Option<&'static str> = aid.starts_with("yt:").then_some("YT");
+                    let yt_tag: Option<&'static str> =
+                        (!self.is_youtube_only() && aid.starts_with("yt:")).then_some("YT");
                     let key = album_key(&aid);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &alb.title);
@@ -1296,8 +1297,10 @@ impl NoctuneApp {
                     let yt_tag = if is_hybrid_or_yt {
                         if has_ym_tracks && has_yt_tracks {
                             Some("Гибрид")
-                        } else {
+                        } else if !self.is_youtube_only() {
                             Some("YT")
+                        } else {
+                            None
                         }
                     } else {
                         None
@@ -1305,22 +1308,26 @@ impl NoctuneApp {
                     let key = playlist_key(owner, kind);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &pl.title);
-                    let subtitle = match yt_tag {
-                        Some("Гибрид") => format!(
-                            "{} {} · YM + YT",
-                            pl.track_count,
-                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
-                        ),
-                        Some(_) => format!(
-                            "{} {} · YouTube Music",
-                            pl.track_count,
-                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
-                        ),
-                        None => format!(
-                            "{} {}",
-                            pl.track_count,
-                            theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
-                        ),
+                    let subtitle = if owner == 0 && pl.track_count == 0 {
+                        "YouTube Music".to_string()
+                    } else {
+                        match yt_tag {
+                            Some("Гибрид") => format!(
+                                "{} {} · YM + YT",
+                                pl.track_count,
+                                theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                            ),
+                            Some(_) => format!(
+                                "{} {} · YouTube Music",
+                                pl.track_count,
+                                theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                            ),
+                            None => format!(
+                                "{} {}",
+                                pl.track_count,
+                                theme::plural_ru(pl.track_count as i64, "трек", "трека", "треков")
+                            ),
+                        }
                     };
                     let drag_item = DragLibraryItem {
                         key: key.clone(),

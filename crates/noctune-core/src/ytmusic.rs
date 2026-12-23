@@ -698,10 +698,16 @@ pub fn yt_artist_to_brief_info(yt: &YtArtistDetail) -> ArtistBriefInfo {
         .map(yt_album_to_model)
         .collect();
     let popular_tracks: Vec<Track> = yt.top_tracks.iter().map(yt_track_to_model).collect();
+    let similar_artists: Vec<Artist> = yt
+        .similar_artists
+        .iter()
+        .map(yt_artist_to_model)
+        .collect();
     ArtistBriefInfo {
         artist,
         albums,
         popular_tracks,
+        similar_artists,
         ..Default::default()
     }
 }
@@ -795,11 +801,13 @@ pub fn yt_playlist_to_model(yt: &YtPlaylist) -> Playlist {
 
 /// Convert YouTube Music Home / Explore shelves into Noctune's native `LandingResponse`
 /// (`chart` for track shelves, `new-releases` for album shelves, `personal-playlists` for
-/// playlist shelves) plus the list of discovered YT playlists so clicking any shelf card
-/// resolves immediately via `resolve_yt_or_hybrid_playlist_with_client`.
+/// playlist shelves, `artists` for artist shelves) plus the list of discovered YT playlists so
+/// clicking any shelf card resolves immediately via `resolve_yt_or_hybrid_playlist_with_client`.
 pub fn yt_home_shelves_to_landing(
     shelves: &[YtHomeShelf],
 ) -> (LandingResponse, Vec<Playlist>) {
+    const SHELF_CAP: usize = 24;
+
     let mut blocks = Vec::new();
     let mut discovered_playlists = Vec::new();
 
@@ -807,6 +815,7 @@ pub fn yt_home_shelves_to_landing(
         let mut tracks = Vec::new();
         let mut albums = Vec::new();
         let mut playlists = Vec::new();
+        let mut artists = Vec::new();
 
         for item in &shelf.items {
             match item {
@@ -817,14 +826,42 @@ pub fn yt_home_shelves_to_landing(
                     discovered_playlists.push(pl.clone());
                     playlists.push(pl);
                 }
-                YtHomeItem::Artist(_) => {}
+                YtHomeItem::Artist(a) => artists.push(yt_artist_to_model(a)),
             }
         }
 
-        if tracks.len() >= albums.len() && tracks.len() >= playlists.len() && !tracks.is_empty() {
+        let bucket_counts = [
+            (!tracks.is_empty(), tracks.len(), 0u8),
+            (!albums.is_empty(), albums.len(), 1u8),
+            (!playlists.is_empty(), playlists.len(), 2u8),
+            (!artists.is_empty(), artists.len(), 3u8),
+        ];
+        let non_empty_buckets = bucket_counts.iter().filter(|(non_empty, _, _)| *non_empty).count();
+        if non_empty_buckets == 0 {
+            continue;
+        }
+        let primary_kind = bucket_counts
+            .iter()
+            .filter(|(non_empty, _, _)| *non_empty)
+            .max_by_key(|(_, len, kind)| (*len, std::cmp::Reverse(*kind)))
+            .map(|(_, _, kind)| *kind)
+            .unwrap_or(0);
+
+        let block_title = |kind: u8, suffix: &str| -> String {
+            let base = shelf.title.trim();
+            if non_empty_buckets == 1 || kind == primary_kind {
+                shelf.title.clone()
+            } else if base.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{base} · {suffix}")
+            }
+        };
+
+        if !tracks.is_empty() {
             let entities = tracks
                 .into_iter()
-                .take(12)
+                .take(SHELF_CAP)
                 .enumerate()
                 .filter_map(|(i, tr)| {
                     serde_json::to_value(&tr).ok().map(|v| LandingEntity {
@@ -837,13 +874,15 @@ pub fn yt_home_shelves_to_landing(
             blocks.push(LandingBlock {
                 id: format!("yt-home-tracks-{idx}"),
                 block_type: "chart".to_string(),
-                title: shelf.title.clone(),
+                title: block_title(0, "Треки"),
                 entities,
             });
-        } else if albums.len() >= playlists.len() && !albums.is_empty() {
+        }
+
+        if !albums.is_empty() {
             let entities = albums
                 .into_iter()
-                .take(24)
+                .take(SHELF_CAP)
                 .enumerate()
                 .filter_map(|(i, alb)| {
                     serde_json::to_value(&alb).ok().map(|v| LandingEntity {
@@ -856,13 +895,15 @@ pub fn yt_home_shelves_to_landing(
             blocks.push(LandingBlock {
                 id: format!("yt-home-albums-{idx}"),
                 block_type: "new-releases".to_string(),
-                title: shelf.title.clone(),
+                title: block_title(1, "Альбомы"),
                 entities,
             });
-        } else if !playlists.is_empty() {
+        }
+
+        if !playlists.is_empty() {
             let entities = playlists
                 .into_iter()
-                .take(12)
+                .take(SHELF_CAP)
                 .enumerate()
                 .filter_map(|(i, pl)| {
                     serde_json::to_value(&pl).ok().map(|v| LandingEntity {
@@ -875,7 +916,28 @@ pub fn yt_home_shelves_to_landing(
             blocks.push(LandingBlock {
                 id: format!("yt-home-playlists-{idx}"),
                 block_type: "personal-playlists".to_string(),
-                title: shelf.title.clone(),
+                title: block_title(2, "Плейлисты"),
+                entities,
+            });
+        }
+
+        if !artists.is_empty() {
+            let entities = artists
+                .into_iter()
+                .take(SHELF_CAP)
+                .enumerate()
+                .filter_map(|(i, art)| {
+                    serde_json::to_value(&art).ok().map(|v| LandingEntity {
+                        id: format!("yt-artist-{idx}-{i}"),
+                        entity_type: "artist".to_string(),
+                        data: v,
+                    })
+                })
+                .collect();
+            blocks.push(LandingBlock {
+                id: format!("yt-home-artists-{idx}"),
+                block_type: "artists".to_string(),
+                title: block_title(3, "Исполнители"),
                 entities,
             });
         }
@@ -885,6 +947,23 @@ pub fn yt_home_shelves_to_landing(
 }
 
 pub fn yt_lyrics_to_model(track_id: &str, lyr: YtLyrics) -> TrackLyrics {
+    let writers: Vec<String> = lyr.source.into_iter().collect();
+    if !lyr.timed_lines.is_empty() {
+        let lines = lyr
+            .timed_lines
+            .into_iter()
+            .map(|(ms, text)| LyricLine {
+                time_secs: ms as f64 / 1000.0,
+                text: text.trim_end().to_string(),
+            })
+            .collect();
+        return TrackLyrics {
+            track_id: track_id.to_string(),
+            synced: true,
+            lines,
+            writers,
+        };
+    }
     let lines = lyr
         .text
         .lines()
@@ -893,7 +972,6 @@ pub fn yt_lyrics_to_model(track_id: &str, lyr: YtLyrics) -> TrackLyrics {
             text: l.trim_end().to_string(),
         })
         .collect();
-    let writers = lyr.source.into_iter().collect();
     TrackLyrics {
         track_id: track_id.to_string(),
         synced: false,
@@ -1120,10 +1198,19 @@ mod tests {
             top_tracks: vec![yt_tr.clone()],
             albums: vec![yt_alb],
             singles: Vec::new(),
+            similar_artists: vec![YtArtistDetail {
+                browse_id: "UC999".to_string(),
+                name: "Nautilus Pompilius".to_string(),
+                ..Default::default()
+            }],
         };
         let art = yt_artist_to_model(&yt_art);
         assert!(art.is_youtube());
         assert_eq!(art.youtube_browse_id(), Some("UC123"));
+        let brief = yt_artist_to_brief_info(&yt_art);
+        assert_eq!(brief.similar_artists.len(), 1);
+        assert_eq!(brief.similar_artists[0].id, "yt:UC999");
+        assert_eq!(brief.similar_artists[0].name, "Nautilus Pompilius");
 
         let yt_pl = YtPlaylist {
             playlist_id: "PLxyz".to_string(),
@@ -1353,8 +1440,8 @@ mod tests {
 
         let (landing, discovered) = yt_home_shelves_to_landing(&shelves);
 
-        // Artist-only shelf is omitted; track/album/playlist shelves map to chart/new-releases/personal-playlists.
-        assert_eq!(landing.blocks.len(), 3);
+        // Track/album/playlist/artist shelves all map cleanly to chart/new-releases/personal-playlists/artists.
+        assert_eq!(landing.blocks.len(), 4);
 
         let chart = &landing.blocks[0];
         assert_eq!(chart.block_type, "chart");
@@ -1395,6 +1482,42 @@ mod tests {
         assert!(parsed_pl.kind > 0);
         assert_eq!(parsed_pl.title, "Synthwave Drive");
 
+        let art_block = &landing.blocks[3];
+        assert_eq!(art_block.block_type, "artists");
+        assert_eq!(art_block.title, "Artists Only");
+        assert_eq!(art_block.entities.len(), 1);
+        assert_eq!(art_block.entities[0].entity_type, "artist");
+        let parsed_art: Artist =
+            serde_json::from_value(art_block.entities[0].data.clone()).expect("deserialize artist");
+        assert_eq!(parsed_art.id, "yt:UC_ONLY");
+        assert_eq!(parsed_art.name, "Solo Artist");
+
+        // Mixed shelf emits separate blocks for each type, and track shelf cap is 24.
+        let mut mixed_items: Vec<YtHomeItem> = (0..28)
+            .map(|i| YtHomeItem::Track(mk_yt_track(&format!("vid{i}"), "Art", &format!("Song {i}"), 180)))
+            .collect();
+        mixed_items.push(YtHomeItem::Album(YtAlbum {
+            browse_id: "MPREb_MIX".to_string(),
+            title: "Mixed Album".to_string(),
+            ..Default::default()
+        }));
+        mixed_items.push(YtHomeItem::Artist(YtArtistDetail {
+            browse_id: "UC_MIX".to_string(),
+            name: "Mixed Artist".to_string(),
+            ..Default::default()
+        }));
+        let (mixed_landing, _) = yt_home_shelves_to_landing(&[YtHomeShelf {
+            title: "Mixed Shelf".to_string(),
+            items: mixed_items,
+        }]);
+        assert_eq!(mixed_landing.blocks.len(), 3);
+        assert_eq!(mixed_landing.blocks[0].block_type, "chart");
+        assert_eq!(mixed_landing.blocks[0].entities.len(), 24);
+        assert_eq!(mixed_landing.blocks[1].block_type, "new-releases");
+        assert_eq!(mixed_landing.blocks[1].entities.len(), 1);
+        assert_eq!(mixed_landing.blocks[2].block_type, "artists");
+        assert_eq!(mixed_landing.blocks[2].entities.len(), 1);
+
         // Discovered playlists match personal-playlists entries for `yt_discovered_playlists`.
         assert_eq!(discovered.len(), 2);
         assert_eq!(discovered[0].kind, parsed_pl.kind);
@@ -1419,6 +1542,7 @@ mod tests {
             YtLyrics {
                 text: "First line\r\nSecond line   \n\nThird line".to_string(),
                 source: Some("Source: LyricFind".to_string()),
+                timed_lines: Vec::new(),
             },
         );
         assert_eq!(lyr.track_id, "yt:homeVid1");
@@ -1436,11 +1560,28 @@ mod tests {
             YtLyrics {
                 text: "Single line".to_string(),
                 source: None,
+                timed_lines: Vec::new(),
             },
         );
         assert!(!lyr_no_src.synced);
         assert!(lyr_no_src.writers.is_empty());
         assert_eq!(lyr_no_src.lines.len(), 1);
         assert_eq!(lyr_no_src.lines[0].text, "Single line");
+
+        // Timed lyrics -> synced == true with seconds converted from ms
+        let lyr_synced = yt_lyrics_to_model(
+            "yt:homeVid3",
+            YtLyrics {
+                text: "ignored fallback".to_string(),
+                source: Some("Musixmatch".to_string()),
+                timed_lines: vec![(12_500, "Line one ".to_string()), (25_000, "Line two".to_string())],
+            },
+        );
+        assert!(lyr_synced.synced);
+        assert_eq!(lyr_synced.lines.len(), 2);
+        assert!((lyr_synced.lines[0].time_secs - 12.5).abs() < 1e-6);
+        assert_eq!(lyr_synced.lines[0].text, "Line one");
+        assert!((lyr_synced.lines[1].time_secs - 25.0).abs() < 1e-6);
+        assert_eq!(lyr_synced.writers, vec!["Musixmatch".to_string()]);
     }
 }

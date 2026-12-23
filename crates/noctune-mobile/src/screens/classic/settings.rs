@@ -316,7 +316,7 @@ script_mod! {
                     settings_div_yt_6 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_yt_auth := ClassicPreference{ row.name.text: "Аккаунт YouTube Music" row.value.width: Fit row.value.text: "Гость" press_pad.a11y_name: "Аккаунт YouTube Music" }
                 }
-                View{
+                yt_check_wrap := View{
                     width: Fill height: Fit
                     padding: Inset{top: 2 bottom: 2}
                     btn_yt_check := ClassicSubtleBtn{
@@ -496,25 +496,64 @@ pub(crate) fn sync_preferences(
     };
     ui.label(cx, ids!(pref_yt_auth.value))
         .set_text(cx, &yt_auth_val);
+    let ym_used = provider_mode.uses_yandex();
     let yt_used = provider_mode.uses_youtube();
     let yt_hybrid = provider_mode.is_hybrid();
-    ui.view(cx, ids!(pref_ynison))
-        .set_visible(cx, provider_mode.uses_yandex());
+    ui.view(cx, ids!(settings_div_sync_3))
+        .set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_sync_yt_auth))
+        .set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_quality)).set_visible(cx, ym_used);
+    ui.view(cx, ids!(settings_div_audio_adapt))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_adaptive_quality))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(settings_div_0)).set_visible(cx, ym_used);
+    ui.label(cx, ids!(settings_heading_uncensor))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(settings_group_uncensor))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor)).set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor_manifests))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_local_audio_dir))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor_overrides))
+        .set_visible(cx, ym_used);
+    ui.label(cx, ids!(uncensor_status_note))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_ynison)).set_visible(cx, ym_used);
+    ui.view(cx, ids!(settings_div_9)).set_visible(cx, ym_used);
     ui.view(cx, ids!(pref_yt_enabled))
         .set_visible(cx, !provider_mode.is_youtube_only());
+    ui.view(cx, ids!(settings_div_yt_0))
+        .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_proxy)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(settings_div_yt_1))
+        .set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_yt_lan_client))
         .set_visible(cx, yt_used);
-    ui.view(cx, ids!(pref_yt_auth)).set_visible(cx, yt_used);
-    ui.view(cx, ids!(btn_yt_check)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(settings_div_yt_2))
+        .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_fallback))
+        .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(settings_div_yt_3))
         .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_uncensor))
         .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(settings_div_yt_4))
+        .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_unified_search))
+        .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(settings_div_yt_5))
         .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_wave_mix))
         .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(settings_div_yt_6))
+        .set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_yt_auth)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(yt_check_wrap)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(btn_yt_check)).set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -873,9 +912,10 @@ pub(crate) fn sync(
                     cam_val.set_text_color(cx, state.palette.text_secondary);
                 }
             }
+            let show_device_info = mode.uses_yandex() && st.settings.ynison_enabled;
             ui.label(cx, ids!(device_info))
-                .set_visible(cx, st.settings.ynison_enabled);
-            if st.settings.ynison_enabled {
+                .set_visible(cx, show_device_info);
+            if show_device_info {
                 let message = st
                     .ynison
                     .as_ref()
@@ -931,6 +971,9 @@ pub(crate) fn sync(
             state.perf_summary.as_deref(),
         );
     } else {
+        if state.route == NavRoute::Settings {
+            ui.label(cx, ids!(device_info)).set_visible(cx, false);
+        }
         if state.route == NavRoute::Settings && state.provider_mode.is_youtube_only() {
             ui.label(cx, ids!(account_kicker))
                 .set_text(cx, "YouTube Music");

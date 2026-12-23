@@ -143,15 +143,18 @@ impl NoctuneApp {
                         }),
                 )
                 .when(show_top_quality, |d| {
+                    let badge_col = self.quality_badge_color();
                     d.child(
                         div()
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(4.))
-                            .bg(theme::with_alpha(theme::accent_gold(), 0.16))
+                            .bg(theme::with_alpha(badge_col, 0.16))
+                            .border_1()
+                            .border_color(theme::with_alpha(badge_col, 0.40))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme::accent_gold())
+                            .text_color(badge_col)
                             .child(self.ui.quality_badge.clone()),
                     )
                 });
@@ -349,7 +352,7 @@ impl NoctuneApp {
                                 .child("Копировать"),
                         );
                     }
-                    if self.ui.settings.modules.lyrics_plus {
+                    if self.ui.settings.modules.lyrics_plus && !self.is_youtube_only() {
                         let active = self.lyrics_translate_enabled;
                         let busy = self.lyrics_translating;
                         actions_cap = actions_cap.child(
@@ -518,7 +521,9 @@ impl NoctuneApp {
                                     .child("Копировать"),
                             )
                         })
-                        .when(self.ui.settings.modules.lyrics_plus, |d| {
+                        .when(
+                            self.ui.settings.modules.lyrics_plus && !self.is_youtube_only(),
+                            |d| {
                             let active = self.lyrics_translate_enabled;
                             let busy = self.lyrics_translating;
                             d.child(
@@ -1187,7 +1192,7 @@ impl NoctuneApp {
                     )
                     .child(self.action_chip(
                         "fs_wave_go",
-                        "Включить Мою волну",
+                        format!("Включить {}", self.wave_label_acc()),
                         cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
                     ))
             };

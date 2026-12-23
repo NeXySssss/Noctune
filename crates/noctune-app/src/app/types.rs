@@ -453,6 +453,22 @@ pub(crate) fn origin_badge_for_track(
     }
 }
 
+/// Mode-aware wrapper around [`origin_badge_for_track`] that suppresses redundant `"YT"` badges
+/// when the app is running in pure YouTube Music mode (every track is already from YT).
+pub(crate) fn origin_badge_for_track_in_mode(
+    track: &Track,
+    active_id: Option<&str>,
+    active_origin: PlaybackOrigin,
+    youtube_only: bool,
+) -> Option<(&'static str, bool /* is_yt */)> {
+    let badge = origin_badge_for_track(track, active_id, active_origin)?;
+    if youtube_only && badge.0 == "YT" {
+        None
+    } else {
+        Some(badge)
+    }
+}
+
 /// Inertial monitor-VSync smooth vertical scroll wrapper around GPUI's `ScrollHandle`.
 /// Intercepts mouse-wheel / trackpad `ScrollEvent` ticks and exponentially damps `offset().y`
 /// toward a strictly clamped target, settling cleanly to 0% CPU once velocity < 0.35px.
@@ -1096,6 +1112,32 @@ mod yt_badge_tests {
         assert_eq!(
             origin_badge_for_track(&ym, Some("999"), PlaybackOrigin::Yt),
             None
+        );
+    }
+
+    #[test]
+    fn origin_badge_in_mode_hides_redundant_yt_pill_in_youtube_only() {
+        let yt = mk_track("yt:dQw4w9WgXcQ");
+        assert_eq!(
+            origin_badge_for_track_in_mode(&yt, Some("yt:dQw4w9WgXcQ"), PlaybackOrigin::Yt, true),
+            None
+        );
+        assert_eq!(
+            origin_badge_for_track_in_mode(&yt, Some("999"), PlaybackOrigin::Yt, true),
+            None
+        );
+        assert_eq!(
+            origin_badge_for_track_in_mode(&yt, Some("yt:dQw4w9WgXcQ"), PlaybackOrigin::Yt, false),
+            Some(("YT", true))
+        );
+        assert_eq!(
+            origin_badge_for_track_in_mode(
+                &yt,
+                Some("yt:dQw4w9WgXcQ"),
+                PlaybackOrigin::YtUncut,
+                true
+            ),
+            Some(("YT UNCUT", true))
         );
     }
 }

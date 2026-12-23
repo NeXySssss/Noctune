@@ -13,6 +13,7 @@ use crate::widgets::touch_pad::TouchPad;
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
+use noctune_cache::MusicProviderMode;
 use std::path::PathBuf;
 
 script_mod! {
@@ -21,6 +22,18 @@ script_mod! {
 
     mod.widgets.NewReleasesCarouselBase = #(NewReleasesCarousel::register_widget(vm))
     mod.widgets.NewReleasesCarousel = set_type_default() do mod.widgets.NewReleasesCarouselBase{
+        width: Fill height: 198
+        list := PortalList{
+            width: Fill height: 198
+            flow: Right
+            spacing: 0
+            padding: Inset{left: 24 right: 24}
+            Card := mod.widgets.ShelfCard{}
+        }
+    }
+
+    mod.widgets.ChartTracksCarouselBase = #(ChartTracksCarousel::register_widget(vm))
+    mod.widgets.ChartTracksCarousel = set_type_default() do mod.widgets.ChartTracksCarouselBase{
         width: Fill height: 198
         list := PortalList{
             width: Fill height: 198
@@ -191,6 +204,14 @@ pub enum ChoiceTemplateKind {
 }
 
 pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection {
+    project_flat_row_for_mode(entry, row_width, MusicProviderMode::Hybrid)
+}
+
+pub fn project_flat_row_for_mode(
+    entry: &ListEntry,
+    row_width: f64,
+    mode: MusicProviderMode,
+) -> FlatRowProjection {
     let base_subtitle = if entry.is_ai {
         format!("AI · {}", entry.subtitle)
     } else {
@@ -222,7 +243,11 @@ pub fn project_flat_row(entry: &ListEntry, row_width: f64) -> FlatRowProjection 
         EntryAction::FiledPlaylist { owner_uid: 0, .. }
             | EntryAction::OpenPlaylist { owner_uid: 0, .. }
     ) {
-        Some("ГИБРИД".to_owned())
+        Some(match mode {
+            MusicProviderMode::YoutubeOnly => "YT".to_owned(),
+            MusicProviderMode::Hybrid => "ГИБРИД".to_owned(),
+            MusicProviderMode::YandexOnly => "ЛОКАЛЬНЫЙ".to_owned(),
+        })
     } else if matches!(
         &entry.action,
         EntryAction::Album(id) | EntryAction::Artist(id) if id.starts_with("yt:")
@@ -260,6 +285,15 @@ pub(crate) fn resolve_flat_row_badge<'a>(
     lossless_setting: bool,
     current_badge_flac: bool,
 ) -> Option<(&'a str, bool)> {
+    let entry_is_yt = entry
+        .yt_versions_track
+        .as_ref()
+        .is_some_and(|t| t.is_youtube())
+        || matches!(
+            &entry.action,
+            EntryAction::PlayTrackInList { tracks, index }
+                if tracks.get(*index).is_some_and(|t| t.is_youtube())
+        );
     if proj.show_source_switch {
         None
     } else if active && current_origin.is_youtube() {
@@ -268,6 +302,8 @@ pub(crate) fn resolve_flat_row_badge<'a>(
         let up = badge.to_ascii_uppercase();
         let is_mint = up == "FLAC" || up == "YM FLAC" || up == "LOCAL";
         Some((badge.as_str(), is_mint))
+    } else if entry_is_yt {
+        Some(("YT", false))
     } else if entry.meta.to_ascii_uppercase().contains("FLAC")
         || (lossless_setting
             && entry.can_like
@@ -442,7 +478,9 @@ fn draw_shelf(
                 item.label(cx, ids!(title)).set_text(cx, &card.title);
                 let subtitle = match &card.action {
                     EntryAction::OpenPlaylist { owner_uid: 0, .. }
-                        if !card.subtitle.contains("YT") && !card.subtitle.contains("Гибрид") =>
+                        if !card.subtitle.contains("YT")
+                            && !card.subtitle.contains("YouTube")
+                            && !card.subtitle.contains("Гибрид") =>
                     {
                         format!("YT · {}", card.subtitle)
                     }
@@ -499,19 +537,22 @@ fn draw_flat_list(
         numbered,
         hide_like,
     } = params;
-    let (palette, current_origin) = {
+    let (palette, current_origin, snap_mode) = {
         let snap = render_snapshot().read();
-        (snap.palette, snap.current_playback_origin)
+        (snap.palette, snap.current_playback_origin, snap.provider_mode)
     };
-    let (lossless_setting, current_badge_flac) = runtime::get_core()
+    let (lossless_setting, current_badge_flac, provider_mode) = runtime::get_core()
         .map(|core| {
             let st = core.state.read();
+            let mode = st.settings.effective_provider_mode();
+            let yt_only = mode.is_youtube_only();
             (
-                st.settings.quality == AudioQuality::Lossless,
-                st.quality_badge.to_ascii_uppercase().contains("FLAC"),
+                !yt_only && st.settings.quality == AudioQuality::Lossless,
+                !yt_only && st.quality_badge.to_ascii_uppercase().contains("FLAC"),
+                mode,
             )
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, snap_mode));
 
     while let Some(step) = view.draw_walk(cx, scope, walk).step() {
         if let Some(mut list) = step.as_portal_list().borrow_mut() {
@@ -538,7 +579,7 @@ fn draw_flat_list(
                         id!(Item)
                     };
                     let row_width = cx.turtle().rect().size.x;
-                    let proj = project_flat_row(entry, row_width);
+                    let proj = project_flat_row_for_mode(entry, row_width, provider_mode);
                     let item = list.item(cx, item_id, tmpl);
 
                     item.view(cx, ids!(lead_bar)).set_visible(cx, active);
@@ -676,6 +717,23 @@ pub struct NewReleasesCarousel {
 impl Widget for NewReleasesCarousel {
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
         let cards = render_snapshot().read().new_release_cards.clone();
+        draw_shelf(&mut self.view, cx, scope, walk, &cards)
+    }
+
+    fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.view.handle_event(cx, event, scope);
+    }
+}
+
+#[derive(Script, ScriptHook, Widget)]
+pub struct ChartTracksCarousel {
+    #[deref]
+    view: View,
+}
+
+impl Widget for ChartTracksCarousel {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+        let cards = render_snapshot().read().chart_track_cards.clone();
         draw_shelf(&mut self.view, cx, scope, walk, &cards)
     }
 
@@ -1446,6 +1504,47 @@ mod tests {
         };
         let proj_hybrid = project_flat_row(&hybrid_pl, 360.0);
         assert_eq!(proj_hybrid.source_badge.as_deref(), Some("ГИБРИД"));
+        assert_eq!(
+            project_flat_row_for_mode(&hybrid_pl, 360.0, MusicProviderMode::YoutubeOnly)
+                .source_badge
+                .as_deref(),
+            Some("YT")
+        );
+        assert_eq!(
+            project_flat_row_for_mode(&hybrid_pl, 360.0, MusicProviderMode::YandexOnly)
+                .source_badge
+                .as_deref(),
+            Some("ЛОКАЛЬНЫЙ")
+        );
+
+        let yt_likeable = ListEntry {
+            title: "YT Likeable".into(),
+            subtitle: "Artist".into(),
+            meta: "3:05".into(),
+            is_ai: false,
+            cover_url: None,
+            is_liked: false,
+            can_like: true,
+            source_badge: None,
+            alt_switch_action: None,
+            yt_versions_track: Some(sample_track("yt:vid2", "YT Likeable", "Artist")),
+            action: EntryAction::JumpQueue {
+                index: 1,
+                revision: 1,
+            },
+        };
+        let proj_yt_q = project_flat_row_for_mode(&yt_likeable, 360.0, MusicProviderMode::YoutubeOnly);
+        assert_eq!(
+            super::resolve_flat_row_badge(
+                &yt_likeable,
+                &proj_yt_q,
+                false,
+                noctune_core::PlaybackOrigin::Yt,
+                true,
+                true,
+            ),
+            Some(("YT", false))
+        );
 
         let ym_track = sample_track("12345", "Lossless Song", "Artist");
         let ym_entry = ListEntry {

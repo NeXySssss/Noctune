@@ -345,7 +345,172 @@ where
     out
 }
 
+struct WaveBlockFilter {
+    trashbin_enabled: bool,
+    blocked_tracks: Vec<String>,
+    blocked_artists: HashSet<String>,
+    disliked_ids: HashSet<String>,
+    unavailable_ids: HashSet<String>,
+}
+
+impl WaveBlockFilter {
+    fn is_blocked(&self, tr: &Track) -> bool {
+        !tr.available
+            || self.unavailable_ids.contains(&tr.id)
+            || self.disliked_ids.contains(&tr.id)
+            || (self.trashbin_enabled
+                && (self.blocked_tracks.iter().any(|id| id == &tr.id)
+                    || tr
+                        .artists
+                        .iter()
+                        .any(|a| self.blocked_artists.contains(&a.name.trim().to_lowercase()))))
+    }
+}
+
+pub(crate) fn has_explicit_wave_seeds(seeds: &[String]) -> bool {
+    seeds.iter().any(|raw| {
+        let s = raw.trim();
+        !s.is_empty() && s != "user:onyourwave"
+    })
+}
+
+pub(crate) fn has_yt_entity_seed(seeds: &[String]) -> bool {
+    seeds.iter().any(|raw| {
+        let s = raw.trim();
+        s.starts_with("track:yt:")
+            || s.starts_with("artist:yt:")
+            || s.starts_with("album:yt:")
+            || s.starts_with("playlist:0:")
+            || s.starts_with("playlist:0_")
+    })
+}
+
+fn looks_like_raw_yt_id(val: &str) -> bool {
+    let v = val.trim();
+    v.starts_with("yt:")
+        || v.starts_with("UC")
+        || v.starts_with("MPREb")
+        || v.starts_with("VLPL")
+        || v.starts_with("OLAK5uy_")
+}
+
+pub(crate) fn map_wave_seed_to_yt_query(raw_seed: &str) -> Option<String> {
+    let s = raw_seed.trim();
+    if s.is_empty() || s == "user:onyourwave" || s.starts_with("multivibe:") {
+        return None;
+    }
+    let (prefix, raw_val) = s.split_once(':')?;
+    let val = raw_val.trim();
+    if val.is_empty() || val.chars().all(|c| c.is_ascii_digit()) || looks_like_raw_yt_id(val) {
+        return None;
+    }
+    if matches!(prefix, "track" | "artist" | "album" | "playlist") {
+        return None;
+    }
+    match (prefix, val) {
+        ("settingMoodEnergy" | "moodEnergy", "active") => {
+            Some("energetic upbeat workout hits".to_string())
+        }
+        ("settingMoodEnergy" | "moodEnergy", "calm") => {
+            Some("calm chill ambient relax music".to_string())
+        }
+        ("settingMoodEnergy" | "moodEnergy", "fun") => {
+            Some("happy upbeat feel good pop".to_string())
+        }
+        ("settingMoodEnergy" | "moodEnergy", "sad") => {
+            Some("sad acoustic indie melancholic".to_string())
+        }
+        ("settingMoodEnergy" | "moodEnergy", "all") => None,
+        ("settingLanguage" | "language", "russian") => Some("russian music".to_string()),
+        ("settingLanguage" | "language", "not-russian") => Some("english pop rock".to_string()),
+        ("settingLanguage" | "language", "without-words") => {
+            Some("instrumental lo-fi study beats".to_string())
+        }
+        ("settingLanguage" | "language", "any") => None,
+        ("settingDiversity" | "diversity", "favorite") => Some("classic favorite hits".to_string()),
+        ("settingDiversity" | "diversity", "discover" | "diverse") => {
+            Some("new indie alternative discovery".to_string())
+        }
+        ("settingDiversity" | "diversity", "popular") => Some("popular top hits".to_string()),
+        ("settingDiversity" | "diversity", "default") => None,
+        ("settingCharacter" | "character", "favorite") => Some("classic favorite hits".to_string()),
+        ("settingCharacter" | "character", "discover") => {
+            Some("new indie alternative discovery".to_string())
+        }
+        ("settingCharacter" | "character", "popular") => Some("popular top hits".to_string()),
+        ("genre" | "micro-genre", "allrock") => Some("rock".to_string()),
+        ("genre" | "micro-genre", "hyperpopgenre") => Some("hyperpop".to_string()),
+        ("genre" | "micro-genre", "phonkgenre") => Some("phonk".to_string()),
+        ("genre" | "micro-genre", "metalcoregenre") => Some("metalcore".to_string()),
+        ("genre" | "micro-genre", "ambientgenre") => Some("ambient".to_string()),
+        ("genre" | "micro-genre", "rusrap") => Some("russian rap hip hop".to_string()),
+        ("genre" | "micro-genre", "rusrock") => Some("russian rock".to_string()),
+        ("genre" | "micro-genre", "ruspop") => Some("russian pop".to_string()),
+        ("genre" | "micro-genre", "rusestrada") => Some("russian pop classics".to_string()),
+        ("genre" | "micro-genre", "foreignrap") => Some("hip hop rap".to_string()),
+        ("genre" | "micro-genre", "electronics") => Some("electronic music".to_string()),
+        ("genre" | "micro-genre", "dnb") => Some("drum and bass".to_string()),
+        ("genre" | "micro-genre", "numetal") => Some("nu metal".to_string()),
+        ("genre" | "micro-genre", "postpunk") => Some("post punk".to_string()),
+        ("genre" | "micro-genre", "postrock") => Some("post rock".to_string()),
+        ("genre" | "micro-genre", "lofi" | "lofi-hip-hop") => Some("lo-fi hip hop".to_string()),
+        ("genre" | "micro-genre", "hip-hop" | "hiphop") => Some("hip hop".to_string()),
+        ("genre" | "micro-genre", "rnb") => Some("r&b soul".to_string()),
+        ("genre" | "micro-genre", "soundtrack") => Some("movie soundtrack score".to_string()),
+        ("genre" | "micro-genre", "classicalmasterpieces") => Some("classical music".to_string()),
+        ("epoch", "fifties") => Some("1950s oldies hits".to_string()),
+        ("epoch", "sixties") => Some("1960s classic hits".to_string()),
+        ("epoch", "seventies") => Some("1970s classic hits".to_string()),
+        ("epoch", "eighties") => Some("1980s retro hits".to_string()),
+        ("epoch", "nineties") => Some("1990s hits".to_string()),
+        ("epoch", "two-thousands" | "2000s") => Some("2000s hits".to_string()),
+        ("epoch", "the-greatest-hits") => Some("greatest hits classics".to_string()),
+        ("activity", "work-background" | "work") => {
+            Some("focus work instrumental background music".to_string())
+        }
+        ("activity", "driving") => Some("driving road trip music".to_string()),
+        ("activity", "workout") => Some("workout gym motivation music".to_string()),
+        ("activity", "run") => Some("running upbeat cardio music".to_string()),
+        ("activity", "fall-asleep" | "sleep") => Some("sleep ambient calm music".to_string()),
+        ("activity", "wake-up") => Some("morning upbeat wake up music".to_string()),
+        ("activity", "party") => Some("party dance hits".to_string()),
+        ("mood", "cool" | "night") => Some("night vibe chill synthwave".to_string()),
+        ("mood", "energy") => Some("energetic upbeat hits".to_string()),
+        ("mood", "calm") => Some("calm relaxing chill".to_string()),
+        ("mood", "aggressive") => Some("aggressive heavy rock metal".to_string()),
+        ("mood", "winter") => Some("winter cozy indie acoustic".to_string()),
+        ("mood", "spring") => Some("spring upbeat indie pop".to_string()),
+        ("mood", "party") => Some("party dance hits".to_string()),
+        _ if prefix.starts_with("setting") => None,
+        _ => {
+            let trimmed_genre = if val.ends_with("genre") && val.len() > 5 {
+                val.strip_suffix("genre").unwrap_or(val)
+            } else {
+                val
+            };
+            let cleaned = trimmed_genre.replace(['_', '-'], " ").trim().to_string();
+            (!cleaned.is_empty()).then_some(cleaned)
+        }
+    }
+}
+
 impl PlayerCore {
+    fn snapshot_wave_block_filter(&self) -> WaveBlockFilter {
+        let st = self.state.read();
+        WaveBlockFilter {
+            trashbin_enabled: st.settings.modules.trashbin,
+            blocked_tracks: st.settings.modules.blocked_tracks.clone(),
+            blocked_artists: st
+                .settings
+                .modules
+                .blocked_artists
+                .iter()
+                .map(|a| a.trim().to_lowercase())
+                .collect(),
+            disliked_ids: st.disliked_ids.clone(),
+            unavailable_ids: st.unavailable_track_ids.clone(),
+        }
+    }
     fn build_wave_options(
         &self,
         seeds: Vec<String>,
@@ -428,54 +593,280 @@ impl PlayerCore {
         seed_track: Option<&Track>,
         seeds: &[String],
     ) -> Option<String> {
-        if let Some(tr) = seed_track {
-            if let Some(vid) = tr.youtube_video_id() {
-                return Some(vid.to_string());
+        self.resolve_yt_seed_video_id_with_client(self.yt.client(), seed_track, seeds)
+            .await
+    }
+
+    pub(crate) async fn resolve_yt_seed_video_id_with_client(
+        &self,
+        yt: &noctune_ytmusic::YtMusicClient,
+        seed_track: Option<&Track>,
+        seeds: &[String],
+    ) -> Option<String> {
+        let search_first_vid = |query: String| async move {
+            if let Ok(Ok(res)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                yt.search(&query, YtSearchFilter::Songs),
+            )
+            .await
+            {
+                return res
+                    .tracks
+                    .first()
+                    .or_else(|| res.videos.first())
+                    .map(|t| t.video_id.clone());
             }
-            if let Some(link) = self.cache.get_canonical_link_for_ym(&tr.id, None) {
-                return Some(link.yt_video_id);
+            None
+        };
+
+        let resolve_track_to_vid = |tr: &Track| {
+            let tr_clone = tr.clone();
+            async move {
+                if let Some(vid) = tr_clone.youtube_video_id() {
+                    return Some(vid.to_string());
+                }
+                if let Some(link) = self.cache.get_canonical_link_for_ym(&tr_clone.id, None) {
+                    return Some(link.yt_video_id);
+                }
+                if !tr_clone.artists.is_empty() && !tr_clone.title.trim().is_empty() {
+                    let q = format!(
+                        "{} {}",
+                        tr_clone.artist_names(),
+                        crate::uncensor::base_title(&tr_clone.title)
+                    );
+                    if let Ok(Ok(res)) = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        yt.search(&q, YtSearchFilter::Songs),
+                    )
+                    .await
+                        && let Some(matched) = res
+                            .tracks
+                            .iter()
+                            .find(|cand| {
+                                is_canonical_track_match(
+                                    &tr_clone.artist_names(),
+                                    &tr_clone.display_title(),
+                                    tr_clone.duration_ms,
+                                    None,
+                                    &cand.artist_names(),
+                                    &cand.title,
+                                    cand.duration_secs.unwrap_or(0).saturating_mul(1000),
+                                    None,
+                                )
+                            })
+                            .or_else(|| res.tracks.first())
+                    {
+                        return Some(matched.video_id.clone());
+                    }
+                }
+                None
             }
-            if !tr.artists.is_empty() && !tr.title.trim().is_empty() {
-                let q = format!("{} {}", tr.artist_names(), crate::uncensor::base_title(&tr.title));
-                if let Ok(Ok(res)) = tokio::time::timeout(
-                    Duration::from_secs(4),
-                    self.yt.client().search(&q, YtSearchFilter::Songs),
-                )
-                .await
-                    && let Some(yt) = res
+        };
+
+        // 1. Evaluate EXPLICIT seeds FIRST before falling back to seed_track/queue/history/likes!
+        if has_explicit_wave_seeds(seeds) {
+            // 1a. Explicit entity seeds (`track:*`, `artist:*`, `album:*`, `playlist:*`)
+            for raw in seeds {
+                let s = raw.trim();
+                if let Some(vid) = s
+                    .strip_prefix("track:yt:")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    return Some(vid.to_string());
+                }
+                if let Some(ym_id) = s
+                    .strip_prefix("track:")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    if let Some(link) = self.cache.get_canonical_link_for_ym(ym_id, None) {
+                        return Some(link.yt_video_id);
+                    }
+                    if let Some(tr) = seed_track.filter(|t| t.id == ym_id)
+                        && let Some(vid) = resolve_track_to_vid(tr).await
+                    {
+                        return Some(vid);
+                    }
+                    let cached_tr = {
+                        let st = self.state.read();
+                        st.queue
+                            .iter()
+                            .chain(st.liked_tracks.iter())
+                            .chain(st.history_tracks.iter())
+                            .find(|t| t.id == ym_id)
+                            .cloned()
+                    }
+                    .or_else(|| self.cache.get_track(ym_id));
+                    if let Some(tr) = cached_tr
+                        && let Some(vid) = resolve_track_to_vid(&tr).await
+                    {
+                        return Some(vid);
+                    }
+                }
+                if let Some(cid) = s
+                    .strip_prefix("artist:yt:")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    if let Ok(Ok(detail)) =
+                        tokio::time::timeout(Duration::from_secs(4), yt.get_artist(cid)).await
+                    {
+                        if let Some(first) = detail.top_tracks.first()
+                            && !first.video_id.trim().is_empty()
+                        {
+                            return Some(first.video_id.clone());
+                        }
+                        if !detail.name.trim().is_empty() {
+                            self.yt_wave_state.write().seed_query = Some(detail.name.clone());
+                            if let Some(vid) = search_first_vid(detail.name).await {
+                                return Some(vid);
+                            }
+                        }
+                    }
+                    let yt_aid = format!("yt:{cid}");
+                    let fallback_name = {
+                        let st = self.state.read();
+                        st.liked_artists
+                            .iter()
+                            .find(|a| a.id == yt_aid)
+                            .map(|a| a.name.clone())
+                            .or_else(|| {
+                                st.queue
+                                    .iter()
+                                    .chain(st.liked_tracks.iter())
+                                    .chain(st.history_tracks.iter())
+                                    .flat_map(|t| t.artists.iter())
+                                    .find(|a| a.id == yt_aid)
+                                    .map(|a| a.name.clone())
+                            })
+                    }
+                    .or_else(|| {
+                        self.cache
+                            .load_yt_liked_artists()
+                            .into_iter()
+                            .find(|a| a.id == yt_aid)
+                            .map(|a| a.name)
+                    });
+                    if let Some(name) = fallback_name.filter(|n| !n.trim().is_empty()) {
+                        self.yt_wave_state.write().seed_query = Some(name.clone());
+                        if let Some(vid) = search_first_vid(name).await {
+                            return Some(vid);
+                        }
+                    }
+                } else if let Some(aid) = s
+                    .strip_prefix("artist:")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let artist_name = {
+                        let st = self.state.read();
+                        st.liked_artists
+                            .iter()
+                            .find(|a| a.id == aid)
+                            .map(|a| a.name.clone())
+                            .or_else(|| {
+                                st.queue
+                                    .iter()
+                                    .chain(st.liked_tracks.iter())
+                                    .chain(st.history_tracks.iter())
+                                    .flat_map(|t| t.artists.iter())
+                                    .find(|a| a.id == aid)
+                                    .map(|a| a.name.clone())
+                            })
+                    };
+                    if let Some(name) = artist_name.filter(|n| !n.trim().is_empty()) {
+                        self.yt_wave_state.write().seed_query = Some(name.clone());
+                        if let Some(vid) = search_first_vid(name).await {
+                            return Some(vid);
+                        }
+                    }
+                }
+                if let Some(bid) = s
+                    .strip_prefix("album:yt:")
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    if let Ok(Ok(alb)) =
+                        tokio::time::timeout(Duration::from_secs(4), yt.get_album(bid)).await
+                    {
+                        if let Some(first) = alb.tracks.first()
+                            && !first.video_id.trim().is_empty()
+                        {
+                            return Some(first.video_id.clone());
+                        }
+                        if !alb.title.trim().is_empty() {
+                            let q = if let Some(art) = alb.artists.first() {
+                                format!("{} {}", art.name, alb.title)
+                            } else {
+                                alb.title
+                            };
+                            self.yt_wave_state.write().seed_query = Some(q.clone());
+                            if let Some(vid) = search_first_vid(q).await {
+                                return Some(vid);
+                            }
+                        }
+                    }
+                    let yt_alb_id = format!("yt:{bid}");
+                    let alb_query = {
+                        let st = self.state.read();
+                        st.liked_albums
+                            .iter()
+                            .find(|a| a.id == yt_alb_id)
+                            .map(|a| format!("{} {}", a.artist_names(), a.title).trim().to_string())
+                    };
+                    if let Some(q) = alb_query.filter(|s| !s.is_empty()) {
+                        self.yt_wave_state.write().seed_query = Some(q.clone());
+                        if let Some(vid) = search_first_vid(q).await {
+                            return Some(vid);
+                        }
+                    }
+                }
+                if let Some(kind_str) = s
+                    .strip_prefix("playlist:0:")
+                    .or_else(|| s.strip_prefix("playlist:0_"))
+                    .map(str::trim)
+                    && let Ok(kind) = kind_str.parse::<u64>()
+                    && let Ok(pl) = self.resolve_yt_or_hybrid_playlist_with_client(yt, kind).await
+                {
+                    if let Some(vid) = pl
                         .tracks
                         .iter()
-                        .find(|yt| {
-                            is_canonical_track_match(
-                                &tr.artist_names(),
-                                &tr.display_title(),
-                                tr.duration_ms,
-                                None,
-                                &yt.artist_names(),
-                                &yt.title,
-                                yt.duration_secs.unwrap_or(0).saturating_mul(1000),
-                                None,
-                            )
-                        })
-                        .or_else(|| res.tracks.first())
-                {
-                    return Some(yt.video_id.clone());
+                        .filter_map(|e| e.track.as_ref())
+                        .find_map(|t| t.youtube_video_id().map(str::to_string))
+                    {
+                        return Some(vid);
+                    }
+                    if let Some(first_tr) = pl.tracks.iter().filter_map(|e| e.track.as_ref()).next()
+                        && let Some(vid) = resolve_track_to_vid(first_tr).await
+                    {
+                        return Some(vid);
+                    }
+                }
+            }
+
+            // 1b. Explicit descriptive/slug seeds (genre, mood, activity, epoch, setting*, etc.)
+            let seed_terms: Vec<String> = seeds
+                .iter()
+                .filter_map(|s| map_wave_seed_to_yt_query(s))
+                .collect();
+            if !seed_terms.is_empty() {
+                let query = seed_terms.join(" ");
+                self.yt_wave_state.write().seed_query = Some(query.clone());
+                if let Some(vid) = search_first_vid(query).await {
+                    return Some(vid);
                 }
             }
         }
 
-        for s in seeds {
-            if let Some(vid) = s.strip_prefix("track:yt:").map(str::trim).filter(|v| !v.is_empty()) {
-                return Some(vid.to_string());
-            }
-            if let Some(ym_id) = s.strip_prefix("track:").map(str::trim).filter(|v| !v.is_empty())
-                && let Some(link) = self.cache.get_canonical_link_for_ym(ym_id, None)
-            {
-                return Some(link.yt_video_id);
-            }
+        // 2. Generic wave (`user:onyourwave` / empty) or fallback after explicit miss:
+        //    anchor on seed_track -> queue -> history -> liked_tracks -> popular hits.
+        if let Some(tr) = seed_track
+            && let Some(vid) = resolve_track_to_vid(tr).await
+        {
+            return Some(vid);
         }
 
-        // Check recent queue/history for a YT track or a liked track to anchor taste
         let fallback_query = {
             let st = self.state.read();
             if let Some(vid) = st
@@ -483,6 +874,7 @@ impl PlayerCore {
                 .iter()
                 .rev()
                 .chain(st.history_tracks.iter())
+                .chain(st.liked_tracks.iter())
                 .find_map(|t| t.youtube_video_id().map(str::to_string))
             {
                 return Some(vid);
@@ -499,59 +891,24 @@ impl PlayerCore {
             {
                 return Some(linked_vid);
             }
-            let seed_terms: Vec<String> = seeds
-                .iter()
-                .filter_map(|s| {
-                    if s == "user:onyourwave" {
-                        None
-                    } else if s == "settingMoodEnergy:active" {
-                        Some("energetic upbeat workout hits".to_string())
-                    } else if s == "settingMoodEnergy:calm" {
-                        Some("calm chill ambient relax music".to_string())
-                    } else if s == "settingMoodEnergy:fun" {
-                        Some("happy upbeat feel good pop".to_string())
-                    } else if s == "settingMoodEnergy:sad" {
-                        Some("sad acoustic indie melancholic".to_string())
-                    } else if s == "settingLanguage:without-words" {
-                        Some("instrumental lo-fi study beats".to_string())
-                    } else if s.starts_with("setting") {
-                        None
-                    } else if let Some((_, val)) = s.split_once(':') {
-                        let v = val.trim();
-                        (!v.is_empty() && !v.chars().all(|c| c.is_ascii_digit()))
-                            .then(|| v.replace('_', " "))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if !seed_terms.is_empty() {
-                seed_terms.join(" ")
-            } else if let Some(tr) = st
+            if let Some(tr) = st
                 .history_tracks
                 .first()
                 .or_else(|| st.liked_tracks.first())
                 .filter(|t| !t.artists.is_empty() && !t.title.trim().is_empty())
             {
-                format!("{} {}", tr.artist_names(), crate::uncensor::base_title(&tr.title))
+                format!(
+                    "{} {}",
+                    tr.artist_names(),
+                    crate::uncensor::base_title(&tr.title)
+                )
             } else {
                 "popular music hits".to_string()
             }
         };
 
-        if let Ok(Ok(res)) = tokio::time::timeout(
-            Duration::from_secs(4),
-            self.yt.client().search(&fallback_query, YtSearchFilter::Songs),
-        )
-        .await
-        {
-            return res
-                .tracks
-                .first()
-                .or_else(|| res.videos.first())
-                .map(|t| t.video_id.clone());
-        }
-        None
+        self.yt_wave_state.write().seed_query = Some(fallback_query.clone());
+        search_first_vid(fallback_query).await
     }
 
     pub(super) async fn fetch_yt_wave_tracks(
@@ -562,14 +919,21 @@ impl PlayerCore {
         let Some(vid) = self.resolve_yt_seed_video_id(seed_track, seeds).await else {
             return Vec::new();
         };
-        let Ok(Ok(yt_tracks)) = tokio::time::timeout(
+        let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
             Duration::from_secs(5),
-            self.yt.client().get_next_radio(Some(&vid), None, None),
+            self.yt
+                .client()
+                .get_next_radio_page(Some(&vid), None, None, None),
         )
         .await
         else {
             return Vec::new();
         };
+        {
+            let mut ws = self.yt_wave_state.write();
+            ws.used_seeds.insert(vid.clone());
+            ws.continuation = next_cont;
+        }
         let models: Vec<Track> = yt_tracks
             .iter()
             .filter(|t| t.video_id != vid || seed_track.is_none())
@@ -579,6 +943,171 @@ impl PlayerCore {
             let _ = self.cache.upsert_tracks(&models);
         }
         models
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_yt_wave_refill_tracks<F>(
+        &self,
+        anchor_tail: Option<&Track>,
+        queue_yt_vids: &[String],
+        liked_yt_vids: &[String],
+        seeds: &[String],
+        dedup_context: &[Track],
+        allow_explicit: bool,
+        child_safe: bool,
+        is_blocked: &F,
+    ) -> Vec<Track>
+    where
+        F: Fn(&Track) -> bool,
+    {
+        const TARGET_MIN_FRESH: usize = 3;
+        let mut accumulated: Vec<Track> = Vec::new();
+        let mut local_dedup: Vec<Track> = dedup_context.to_vec();
+
+        let absorb = |raw: Vec<noctune_ytmusic::YtTrack>,
+                      accumulated: &mut Vec<Track>,
+                      local_dedup: &mut Vec<Track>| {
+            let models: Vec<Track> = raw
+                .iter()
+                .map(crate::ytmusic::yt_track_to_model)
+                .collect();
+            if !models.is_empty() {
+                let _ = self.cache.upsert_tracks(&models);
+            }
+            let fresh = blend_hybrid_wave_tracks(
+                Vec::new(),
+                models,
+                100,
+                local_dedup,
+                allow_explicit,
+                child_safe,
+                is_blocked,
+            );
+            for tr in fresh {
+                local_dedup.push(tr.clone());
+                accumulated.push(tr);
+            }
+        };
+
+        // 1. Try existing YT radio continuation token first!
+        let cont_opt = self.yt_wave_state.write().continuation.take();
+        if let Some(cont) = cont_opt
+            && let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.yt
+                    .client()
+                    .get_next_radio_page(None, None, None, Some(&cont)),
+            )
+            .await
+        {
+            self.yt_wave_state.write().continuation = next_cont;
+            absorb(yt_tracks, &mut accumulated, &mut local_dedup);
+            if accumulated.len() >= TARGET_MIN_FRESH {
+                return accumulated;
+            }
+        }
+
+        // 2. Anchor on the LAST track in queue (NOT current_track!)
+        let mut candidate_vids: Vec<String> = Vec::new();
+        if let Some(tail) = anchor_tail {
+            if let Some(vid) = tail.youtube_video_id() {
+                candidate_vids.push(vid.to_string());
+            } else if let Some(link) = self.cache.get_canonical_link_for_ym(&tail.id, None) {
+                candidate_vids.push(link.yt_video_id);
+            }
+        }
+        // 3. Rotate through unused YT tracks from queue tail -> liked tracks
+        for vid in queue_yt_vids.iter().rev() {
+            if !candidate_vids.iter().any(|v| v == vid) {
+                candidate_vids.push(vid.clone());
+            }
+        }
+        for vid in liked_yt_vids {
+            if !candidate_vids.iter().any(|v| v == vid) {
+                candidate_vids.push(vid.clone());
+            }
+        }
+
+        let mut attempts = 0usize;
+        for vid in candidate_vids {
+            if accumulated.len() >= TARGET_MIN_FRESH || attempts >= 4 {
+                break;
+            }
+            let already_used = self.yt_wave_state.read().used_seeds.contains(&vid);
+            if already_used {
+                continue;
+            }
+            attempts += 1;
+            self.yt_wave_state.write().used_seeds.insert(vid.clone());
+            if let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.yt
+                    .client()
+                    .get_next_radio_page(Some(&vid), None, None, None),
+            )
+            .await
+            {
+                if next_cont.is_some() {
+                    self.yt_wave_state.write().continuation = next_cont;
+                }
+                absorb(yt_tracks, &mut accumulated, &mut local_dedup);
+            }
+        }
+
+        // 4. Final anti-stall fallback: search using seed query / explicit seeds / tail artist
+        if accumulated.len() < TARGET_MIN_FRESH {
+            let query = self
+                .yt_wave_state
+                .read()
+                .seed_query
+                .clone()
+                .filter(|q| !q.trim().is_empty())
+                .or_else(|| {
+                    let terms: Vec<String> = seeds
+                        .iter()
+                        .filter_map(|s| map_wave_seed_to_yt_query(s))
+                        .collect();
+                    (!terms.is_empty()).then(|| terms.join(" "))
+                })
+                .or_else(|| {
+                    anchor_tail
+                        .filter(|t| !t.artists.is_empty())
+                        .map(|t| format!("{} mix", t.artist_names()))
+                })
+                .unwrap_or_else(|| "popular music hits".to_string());
+
+            if let Ok(Ok(res)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.yt.client().search(&query, YtSearchFilter::Songs),
+            )
+            .await
+            {
+                let next_seed = res
+                    .tracks
+                    .iter()
+                    .find(|t| !self.yt_wave_state.read().used_seeds.contains(&t.video_id))
+                    .map(|t| t.video_id.clone());
+                absorb(res.tracks, &mut accumulated, &mut local_dedup);
+                if accumulated.len() < TARGET_MIN_FRESH
+                    && let Some(vid) = next_seed
+                {
+                    self.yt_wave_state.write().used_seeds.insert(vid.clone());
+                    if let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        self.yt
+                            .client()
+                            .get_next_radio_page(Some(&vid), None, None, None),
+                    )
+                    .await
+                    {
+                        self.yt_wave_state.write().continuation = next_cont;
+                        absorb(yt_tracks, &mut accumulated, &mut local_dedup);
+                    }
+                }
+            }
+        }
+
+        accumulated
     }
 
     async fn activate_yt_only_wave(
@@ -662,7 +1191,7 @@ impl PlayerCore {
             resp.sequence.into_iter().map(|s| s.track).collect(),
         );
         let tracks = if yt_percent > 0 && !yt_tracks.is_empty() {
-            let (allow_explicit, child_safe, dedup_ctx, blocked_ids, blocked_artists, trashbin, unavail) = {
+            let (allow_explicit, child_safe, dedup_ctx) = {
                 let st = self.state.read();
                 let mut ctx = st.history_tracks.iter().take(20).cloned().collect::<Vec<_>>();
                 ctx.extend(st.queue.iter().rev().take(10).cloned());
@@ -670,17 +1199,9 @@ impl PlayerCore {
                     st.settings.wave_allow_explicit,
                     st.settings.wave_child_safe,
                     ctx,
-                    st.settings.modules.blocked_tracks.clone(),
-                    st.settings
-                        .modules
-                        .blocked_artists
-                        .iter()
-                        .map(|a| a.trim().to_lowercase())
-                        .collect::<HashSet<_>>(),
-                    st.settings.modules.trashbin,
-                    st.unavailable_track_ids.clone(),
                 )
             };
+            let block_filter = self.snapshot_wave_block_filter();
             blend_hybrid_wave_tracks(
                 ym_tracks,
                 yt_tracks,
@@ -688,15 +1209,7 @@ impl PlayerCore {
                 &dedup_ctx,
                 allow_explicit,
                 child_safe,
-                |tr| {
-                    unavail.contains(&tr.id)
-                        || (trashbin
-                            && (blocked_ids.iter().any(|id| id == &tr.id)
-                                || tr
-                                    .artists
-                                    .iter()
-                                    .any(|a| blocked_artists.contains(&a.name.trim().to_lowercase()))))
-                },
+                |tr| block_filter.is_blocked(tr),
             )
         } else {
             ym_tracks
@@ -831,6 +1344,7 @@ impl PlayerCore {
     }
 
     pub(crate) async fn start_wave_local(self: &Arc<Self>, seeds: Vec<String>, title: String) {
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
         let (yt_only, yt_enabled, yt_percent, recent_ids, incog, ai_red, allow_exp, child_safe, cur_track) = {
             let st = self.state.read();
             let mode = st.settings.effective_provider_mode();
@@ -854,9 +1368,14 @@ impl PlayerCore {
                 st.current_track.clone(),
             )
         };
+        let block_filter = self.snapshot_wave_block_filter();
+        let explicit_seeds = has_explicit_wave_seeds(&seeds);
+        let yt_entity_seed = has_yt_entity_seed(&seeds);
+        let yt_seed_track = (!explicit_seeds).then_some(cur_track.as_ref()).flatten();
+
         let Some(cli) = self.client() else {
             if yt_only || (yt_enabled && yt_percent > 0) {
-                let yt_tracks = self.fetch_yt_wave_tracks(cur_track.as_ref(), &seeds).await;
+                let yt_tracks = self.fetch_yt_wave_tracks(yt_seed_track, &seeds).await;
                 let filtered = blend_hybrid_wave_tracks(
                     Vec::new(),
                     yt_tracks,
@@ -864,7 +1383,7 @@ impl PlayerCore {
                     &[],
                     allow_exp,
                     child_safe,
-                    |t| !t.available,
+                    |t| block_filter.is_blocked(t),
                 );
                 self.activate_yt_only_wave(filtered, seeds, title, incog, ai_red)
                     .await;
@@ -874,8 +1393,10 @@ impl PlayerCore {
             return;
         };
 
-        if yt_enabled && yt_percent == 100 {
-            let yt_tracks = self.fetch_yt_wave_tracks(cur_track.as_ref(), &seeds).await;
+        // Even in Hybrid mode, if ANY seed references a YT entity (`track:yt:`, `artist:yt:`,
+        // `album:yt:`, `playlist:0:`), route directly to YT Wave instead of sending `yt:` IDs to Yandex Rotor!
+        if yt_enabled && (yt_percent == 100 || yt_entity_seed) {
+            let yt_tracks = self.fetch_yt_wave_tracks(yt_seed_track, &seeds).await;
             let filtered = blend_hybrid_wave_tracks(
                 Vec::new(),
                 yt_tracks,
@@ -883,9 +1404,9 @@ impl PlayerCore {
                 &[],
                 allow_exp,
                 child_safe,
-                |t| !t.available,
+                |t| block_filter.is_blocked(t),
             );
-            if !filtered.is_empty() {
+            if !filtered.is_empty() || yt_entity_seed {
                 self.activate_yt_only_wave(filtered, seeds, title, incog, ai_red)
                     .await;
                 return;
@@ -896,7 +1417,7 @@ impl PlayerCore {
         if yt_enabled && (1..=99).contains(&yt_percent) {
             let (ym_res, yt_tracks) = tokio::join!(
                 cli.rotor_session_new_full(&opts),
-                self.fetch_yt_wave_tracks(cur_track.as_ref(), &seeds),
+                self.fetch_yt_wave_tracks(yt_seed_track, &seeds),
             );
             match ym_res {
                 Ok(resp) => {
@@ -913,8 +1434,17 @@ impl PlayerCore {
                     .await;
                 }
                 Err(e) => {
-                    if !yt_tracks.is_empty() {
-                        self.activate_yt_only_wave(yt_tracks, seeds, title, incog, ai_red)
+                    let filtered_yt = blend_hybrid_wave_tracks(
+                        Vec::new(),
+                        yt_tracks,
+                        100,
+                        &[],
+                        allow_exp,
+                        child_safe,
+                        |t| block_filter.is_blocked(t),
+                    );
+                    if !filtered_yt.is_empty() {
+                        self.activate_yt_only_wave(filtered_yt, seeds, title, incog, ai_red)
                             .await;
                     } else {
                         self.emit(CoreNotification::Toast(format!("Ошибка запуска Волны: {e}")));
@@ -1080,6 +1610,7 @@ impl PlayerCore {
             self.emit(CoreNotification::Toast("Для нейромузыки нельзя запустить волну по треку".into()));
             return;
         }
+        let block_filter = self.snapshot_wave_block_filter();
         let cli_opt = self.client();
         if cur.is_youtube() || cli_opt.is_none() || (yt_enabled && yt_percent == 100) {
             if !yt_enabled {
@@ -1093,6 +1624,7 @@ impl PlayerCore {
                 ));
                 return;
             }
+            *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
             let seeds = vec![format!("track:{}", cur.id)];
             let yt_tracks = self.fetch_yt_wave_tracks(Some(&cur), &seeds).await;
             let next_tracks = blend_hybrid_wave_tracks(
@@ -1102,7 +1634,7 @@ impl PlayerCore {
                 std::slice::from_ref(&cur),
                 allow_exp,
                 child_safe,
-                |t| !t.available,
+                |t| block_filter.is_blocked(t),
             );
             if next_tracks.is_empty() {
                 self.emit(CoreNotification::Toast("Волна не вернула продолжение".into()));
@@ -1181,7 +1713,7 @@ impl PlayerCore {
                         std::slice::from_ref(&cur),
                         allow_exp,
                         child_safe,
-                        |t| !t.available,
+                        |t| block_filter.is_blocked(t),
                     )
                 } else {
                     ym_next
@@ -1261,7 +1793,17 @@ impl PlayerCore {
     /// Fork / clone the currently active warmed-up Rotor session (`POST /rotor/session/{id}/clone`)
     /// preserving accumulated feedbacks while refreshing the upcoming track batch!
     pub async fn clone_current_wave(self: &Arc<Self>) {
-        let Some(cli) = self.client() else { return };
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast(
+                if self.is_youtube_only() {
+                    "Клонирование сессии доступно только в режиме Яндекс Музыки"
+                } else {
+                    "Сначала войди в аккаунт"
+                }
+                .into(),
+            ));
+            return;
+        };
         let snap = {
             let rg = self.rotor.read();
             rg.as_ref().map(|r| {
@@ -1405,7 +1947,9 @@ impl PlayerCore {
         let (
             seeds,
             cur_track_id,
-            cur_track_obj,
+            tail_track_obj,
+            queue_yt_vids,
+            liked_yt_vids,
             ai_red,
             incog,
             allow_explicit,
@@ -1414,7 +1958,6 @@ impl PlayerCore {
             existing_queue_ids,
             recent_history_ids,
             dedup_context_tracks,
-            blocked_snapshot,
             yt_enabled,
             yt_percent,
         ) = {
@@ -1443,10 +1986,23 @@ impl PlayerCore {
                 .as_ref()
                 .filter(|t| !t.id.starts_with("generative:") && !t.is_youtube())
                 .map(|t| t.id.clone());
-            let cur_obj = st
-                .current_track
-                .clone()
-                .or_else(|| st.queue.last().cloned());
+            // Anchor YT pagination on the LAST track in `st.queue`, NOT `st.current_track`!
+            let tail_obj = st
+                .queue
+                .last()
+                .cloned()
+                .or_else(|| st.current_track.clone());
+            let q_yt_vids: Vec<String> = st
+                .queue
+                .iter()
+                .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                .collect();
+            let liked_yt_vids: Vec<String> = st
+                .liked_tracks
+                .iter()
+                .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                .take(24)
+                .collect();
             let chrono_ids = collect_recent_wave_queue_ids(&st.queue, &st.history_tracks, 20);
             let existing_ids: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
             let history_ids: HashSet<String> = st
@@ -1457,16 +2013,6 @@ impl PlayerCore {
                 .collect();
             let mut dedup_ctx: Vec<Track> = st.queue.clone();
             dedup_ctx.extend(st.history_tracks.iter().take(30).cloned());
-            let trashbin_enabled = st.settings.modules.trashbin;
-            let blocked_tracks = st.settings.modules.blocked_tracks.clone();
-            let blocked_artists: HashSet<String> = st
-                .settings
-                .modules
-                .blocked_artists
-                .iter()
-                .map(|a| a.trim().to_lowercase())
-                .collect();
-            let unavail = st.unavailable_track_ids.clone();
             let mode = st.settings.effective_provider_mode();
             let yt_on = mode.uses_youtube() && st.settings.yt_music.enabled;
             let yt_pct = if mode.is_youtube_only() {
@@ -1479,7 +2025,9 @@ impl PlayerCore {
             (
                 seeds,
                 cur_id,
-                cur_obj,
+                tail_obj,
+                q_yt_vids,
+                liked_yt_vids,
                 st.wave_ai_reduced,
                 st.wave_incognito,
                 st.wave_allow_explicit,
@@ -1488,41 +2036,32 @@ impl PlayerCore {
                 existing_ids,
                 history_ids,
                 dedup_ctx,
-                (trashbin_enabled, blocked_tracks, blocked_artists, unavail),
                 yt_on,
                 yt_pct,
             )
         };
 
-        let is_blocked = |tr: &Track| -> bool {
-            let (trashbin_enabled, ref b_ids, ref b_artists, ref unavail) = blocked_snapshot;
-            !tr.available
-                || unavail.contains(&tr.id)
-                || (trashbin_enabled
-                    && (b_ids.iter().any(|id| id == &tr.id)
-                        || tr
-                            .artists
-                            .iter()
-                            .any(|a| b_artists.contains(&a.name.trim().to_lowercase()))))
-        };
+        let block_filter = self.snapshot_wave_block_filter();
+        let is_blocked = |tr: &Track| -> bool { block_filter.is_blocked(tr) };
 
         let cli_opt = self.client();
-        if cli_opt.is_none() || (yt_enabled && yt_percent == 100) {
-            if !yt_enabled || yt_percent == 0 {
+        let yt_entity_wave = yt_enabled && has_yt_entity_seed(&seeds) && self.rotor.read().is_none();
+        if cli_opt.is_none() || (yt_enabled && yt_percent == 100) || yt_entity_wave {
+            if !yt_enabled || (yt_percent == 0 && !yt_entity_wave) {
                 return false;
             }
-            let yt_tracks = self
-                .fetch_yt_wave_tracks(cur_track_obj.as_ref(), &seeds)
+            let fresh = self
+                .fetch_yt_wave_refill_tracks(
+                    tail_track_obj.as_ref(),
+                    &queue_yt_vids,
+                    &liked_yt_vids,
+                    &seeds,
+                    &dedup_context_tracks,
+                    allow_explicit,
+                    child_safe,
+                    &is_blocked,
+                )
                 .await;
-            let fresh = blend_hybrid_wave_tracks(
-                Vec::new(),
-                yt_tracks,
-                100,
-                &dedup_context_tracks,
-                allow_explicit,
-                child_safe,
-                is_blocked,
-            );
             if fresh.is_empty() {
                 return false;
             }
@@ -1594,7 +2133,16 @@ impl PlayerCore {
                         self.ingest_rotor_track_params(&params_seq);
                         let blended = if yt_enabled && yt_percent > 0 {
                             let yt_tracks = self
-                                .fetch_yt_wave_tracks(cur_track_obj.as_ref(), &seeds)
+                                .fetch_yt_wave_refill_tracks(
+                                    tail_track_obj.as_ref(),
+                                    &queue_yt_vids,
+                                    &liked_yt_vids,
+                                    &seeds,
+                                    &dedup_context_tracks,
+                                    allow_explicit,
+                                    child_safe,
+                                    &is_blocked,
+                                )
                                 .await;
                             blend_hybrid_wave_tracks(
                                 fresh,
@@ -1703,7 +2251,16 @@ impl PlayerCore {
                     self.ingest_rotor_track_params(&params_seq);
                     let blended = if yt_enabled && yt_percent > 0 {
                         let yt_tracks = self
-                            .fetch_yt_wave_tracks(cur_track_obj.as_ref(), &seeds)
+                            .fetch_yt_wave_refill_tracks(
+                                tail_track_obj.as_ref(),
+                                &queue_yt_vids,
+                                &liked_yt_vids,
+                                &seeds,
+                                &dedup_context_tracks,
+                                allow_explicit,
+                                child_safe,
+                                &is_blocked,
+                            )
                             .await;
                         blend_hybrid_wave_tracks(
                             fresh,
@@ -1808,7 +2365,16 @@ impl PlayerCore {
                 self.ingest_rotor_track_params(&params_seq);
                 let blended = if yt_enabled && yt_percent > 0 {
                     let yt_tracks = self
-                        .fetch_yt_wave_tracks(cur_track_obj.as_ref(), &seeds)
+                        .fetch_yt_wave_refill_tracks(
+                            tail_track_obj.as_ref(),
+                            &queue_yt_vids,
+                            &liked_yt_vids,
+                            &seeds,
+                            &dedup_context_tracks,
+                            allow_explicit,
+                            child_safe,
+                            &is_blocked,
+                        )
                         .await;
                     blend_hybrid_wave_tracks(
                         fresh,
@@ -2093,12 +2659,26 @@ impl PlayerCore {
         let Some(cli) = self.client() else {
             if self.is_youtube_enabled() {
                 if let Some((next_seeds, cur_id, _)) = active_wave_ctx {
-                    let next_tracks: Vec<Track> = self
-                        .fetch_yt_wave_tracks(None, &next_seeds)
-                        .await
-                        .into_iter()
-                        .filter(|t| cur_id.as_deref() != Some(t.id.as_str()))
-                        .collect();
+                    *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+                    let block_filter = self.snapshot_wave_block_filter();
+                    let (allow_exp, child_safe, cur_track_slice) = {
+                        let st = self.state.read();
+                        (
+                            st.settings.wave_allow_explicit,
+                            st.settings.wave_child_safe,
+                            st.current_track.clone().into_iter().collect::<Vec<_>>(),
+                        )
+                    };
+                    let raw_yt = self.fetch_yt_wave_tracks(None, &next_seeds).await;
+                    let next_tracks: Vec<Track> = blend_hybrid_wave_tracks(
+                        Vec::new(),
+                        raw_yt,
+                        100,
+                        &cur_track_slice,
+                        allow_exp,
+                        child_safe,
+                        |t| cur_id.as_deref() == Some(t.id.as_str()) || block_filter.is_blocked(t),
+                    );
                     if !next_tracks.is_empty() {
                         {
                             let mut st = self.state.write();
@@ -2245,7 +2825,14 @@ impl PlayerCore {
     /// `generative:relax`, `generative:energy`, `generative:lucky`).
     pub async fn start_generative_stream(self: &Arc<Self>, station_id: String) {
         let Some(cli) = self.client() else {
-            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            self.emit(CoreNotification::Toast(
+                if self.is_youtube_only() {
+                    "Нейромузыка доступна только в режиме Яндекс Музыки"
+                } else {
+                    "Сначала войди в аккаунт"
+                }
+                .into(),
+            ));
             return;
         };
         let resp = match cli.rotor_generative_stream(&station_id).await {
@@ -2357,7 +2944,10 @@ impl PlayerCore {
             self.emit(CoreNotification::Toast("В очереди нет треков для сохранения".into()));
             return;
         }
-        let Some(cli) = self.client() else {
+        let save_as_hybrid = self.is_youtube_only()
+            || self.client().is_none()
+            || tracks.iter().any(Track::is_youtube);
+        if save_as_hybrid {
             let rec = noctune_cache::HybridPlaylistRecord {
                 id: format!("hybrid:{}", uuid::Uuid::new_v4()),
                 kind: 0,
@@ -2389,7 +2979,8 @@ impl PlayerCore {
                 ))),
             }
             return;
-        };
+        }
+        let Some(cli) = self.client() else { return };
         match cli.create_playlist(&clean_title, "private").await {
             Ok(mut pl) => {
                 let mut inserted = 0usize;
@@ -2447,7 +3038,14 @@ impl PlayerCore {
 
     pub async fn create_multivibe_room(self: &Arc<Self>) {
         let Some(cli) = self.client() else {
-            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            self.emit(CoreNotification::Toast(
+                if self.is_youtube_only() {
+                    "«Моя волна на двоих» доступна только в режиме Яндекс Музыки"
+                } else {
+                    "Сначала войди в аккаунт"
+                }
+                .into(),
+            ));
             return;
         };
         match cli.create_multivibe_room().await {
@@ -2473,7 +3071,14 @@ impl PlayerCore {
 
     pub async fn enter_multivibe_room(self: &Arc<Self>, raw_input: String) {
         let Some(cli) = self.client() else {
-            self.emit(CoreNotification::Toast("Сначала войди в аккаунт".into()));
+            self.emit(CoreNotification::Toast(
+                if self.is_youtube_only() {
+                    "«Моя волна на двоих» доступна только в режиме Яндекс Музыки"
+                } else {
+                    "Сначала войди в аккаунт"
+                }
+                .into(),
+            ));
             return;
         };
         let Some(room_id) = noctune_api::parse_multivibe_room_id(&raw_input) else {
@@ -2853,5 +3458,198 @@ mod tests {
         let twenty_five = blend_hybrid_wave_tracks(ym, yt, 25, &context, true, false, |_| false);
         let ids25: Vec<&str> = twenty_five.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids25, vec!["1", "2", "3", "yt:u1", "4", "yt:u2"]);
+    }
+
+    #[tokio::test]
+    async fn resolve_yt_seed_video_id_prioritizes_explicit_seeds_over_current_track() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("wave-seed-prio-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = crate::PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_wave_seed_prio_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            provider_mode_override: Some(noctune_cache::MusicProviderMode::YoutubeOnly),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let cur_track = Track::from_youtube(
+            "CUR_TRACK_VID",
+            "Current Song".into(),
+            vec![noctune_api::Artist {
+                id: "yt:UCcur".into(),
+                name: "Current Artist".into(),
+                ..Default::default()
+            }],
+            None,
+            200_000,
+            None,
+            false,
+        );
+        core.state.write().current_track = Some(cur_track.clone());
+        core.state.write().set_queue_with_fresh_ids(vec![cur_track.clone()]);
+
+        let captured_bodies = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_bodies);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let search_body = serde_json::json!({
+            "contents": {
+                "tabbedSearchResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Songs" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "GENRE_ROCK_VID" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Rock Anthem" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Rock Band" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let artist_body = serde_json::json!({
+            "header": {
+                "musicImmersiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Target Artist" }] }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Songs" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "ARTIST_TOP_VID" },
+                                                    "flexColumns": [
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Top Track" }] } } },
+                                                        { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Target Artist" }] } } }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        })
+        .to_string();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap = std::sync::Arc::clone(&captured_clone);
+                let s_body = search_body.clone();
+                let a_body = artist_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_txt = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let body_part = req_txt.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                    cap.lock().push(body_part.clone());
+                    let resp_body = if req_txt.contains("/browse") {
+                        a_body
+                    } else {
+                        s_body
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(resp_body.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_yt = noctune_ytmusic::YtMusicClient::with_endpoints(
+            std::sync::Arc::clone(core.yt.router()),
+            noctune_ytmusic::YtEndpointConfig::with_mock_base(format!("http://{addr}")),
+        );
+        mock_yt.set_visitor_data(Some("CgtMOCKVISITOR".into()));
+
+        // 1. Explicit `track:yt:` seed overrides `cur_track` directly with zero network calls!
+        let track_vid = core
+            .resolve_yt_seed_video_id_with_client(
+                &mock_yt,
+                Some(&cur_track),
+                &["track:yt:EXPLICIT_TRACK_VID".to_string()],
+            )
+            .await;
+        assert_eq!(track_vid.as_deref(), Some("EXPLICIT_TRACK_VID"));
+
+        // 2. Explicit `artist:yt:` seed fetches artist top track instead of returning `cur_track`!
+        let art_vid = core
+            .resolve_yt_seed_video_id_with_client(
+                &mock_yt,
+                Some(&cur_track),
+                &["artist:yt:UCtarget123".to_string()],
+            )
+            .await;
+        assert_eq!(art_vid.as_deref(), Some("ARTIST_TOP_VID"));
+
+        // 3. Explicit `genre:allrock` + `settingLanguage:russian` overrides `cur_track` and maps slugs cleanly!
+        captured_bodies.lock().clear();
+        let genre_vid = core
+            .resolve_yt_seed_video_id_with_client(
+                &mock_yt,
+                Some(&cur_track),
+                &[
+                    "genre:allrock".to_string(),
+                    "settingLanguage:russian".to_string(),
+                ],
+            )
+            .await;
+        assert_eq!(genre_vid.as_deref(), Some("GENRE_ROCK_VID"));
+        let sent = captured_bodies.lock().join(" ");
+        assert!(sent.contains("rock"), "expected mapped 'rock' query, got: {sent}");
+        assert!(sent.contains("russian music"), "expected mapped 'russian music', got: {sent}");
+        assert!(!sent.contains("allrock"), "raw Yandex slug 'allrock' must never be sent");
+
+        // 4. Generic `user:onyourwave` falls back to `cur_track` cleanly!
+        let generic_vid = core
+            .resolve_yt_seed_video_id_with_client(
+                &mock_yt,
+                Some(&cur_track),
+                &["user:onyourwave".to_string()],
+            )
+            .await;
+        assert_eq!(generic_vid.as_deref(), Some("CUR_TRACK_VID"));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&iso);
     }
 }

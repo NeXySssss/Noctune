@@ -218,12 +218,12 @@ script_mod! {
                     draw_text.color: #xf5f5f7
                     draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
-                View{
+                neuro_row_0 := View{
                     width: Fill height: Fit flow: Right spacing: 6
                     gen_focus := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Вдохновение" }
                     gen_relax := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Спокойствие" }
                 }
-                View{
+                neuro_row_1 := View{
                     width: Fill height: Fit flow: Right spacing: 6
                     gen_energy := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Бодрость" }
                     gen_lucky := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Мне повезёт" }
@@ -246,7 +246,7 @@ script_mod! {
                     draw_text.color: #xf5f5f7
                     draw_text.text_style: theme.font_bold{font_size: 14.25}
                 }
-                View{
+                room_top_row := View{
                     width: Fill height: Fit flow: Right spacing: 6
                     room_create := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Создать" }
                     room_reload := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Обновить" }
@@ -261,7 +261,7 @@ script_mod! {
                     draw_text.color: #xf5f5f7
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
                 }
-                View{
+                room_bot_row := View{
                     width: Fill height: Fit flow: Right spacing: 6
                     room_next := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Комнаты" }
                     room_play := ClassicVioletBtn{ width: Fill height: 48 content.label.text: "Слушать" }
@@ -275,6 +275,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let st = core
         .map(|c| c.state.read().clone())
         .unwrap_or_else(PlayerUiState::default);
+    let provider_mode = core
+        .map(|c| c.state.read().settings.effective_provider_mode())
+        .unwrap_or(state.provider_mode);
+    let uses_yandex = provider_mode.uses_yandex();
     let s = &state.studio;
     let req = &s.request;
     let cfg = &st.settings;
@@ -463,6 +467,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 
     ui.view(cx, ids!(studio_restart)).set_visible(cx, !s.ai);
     caption!(
+        studio_restart,
+        if uses_yandex {
+            "Моя волна заново"
+        } else {
+            "Волна YouTube заново"
+        }
+    );
+    caption!(
         studio_start,
         if !s.ai {
             "Запустить микс"
@@ -519,11 +531,33 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(preset_play))
         .set_visible(cx, preset.is_some());
 
+    ui.label(cx, ids!(neuro_title)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(neuro_row_0)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(neuro_row_1)).set_visible(cx, uses_yandex);
+    for id in [
+        ids!(gen_focus),
+        ids!(gen_relax),
+        ids!(gen_energy),
+        ids!(gen_lucky),
+    ] {
+        ui.view(cx, id).set_visible(cx, uses_yandex);
+    }
+
+    ui.label(cx, ids!(rooms_title)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_top_row)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_create)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_reload)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_input_field))
+        .set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_join)).set_visible(cx, uses_yandex);
+    ui.label(cx, ids!(room_info)).set_visible(cx, uses_yandex);
+    ui.view(cx, ids!(room_bot_row)).set_visible(cx, uses_yandex);
+
     ui.view(cx, ids!(room_next))
-        .set_visible(cx, st.multivibe_rooms.len() > 1);
+        .set_visible(cx, uses_yandex && st.multivibe_rooms.len() > 1);
     let room = st.multivibe_rooms.get(s.room);
     ui.view(cx, ids!(room_play))
-        .set_visible(cx, room.is_some_and(|r| r.is_ready()));
+        .set_visible(cx, uses_yandex && room.is_some_and(|r| r.is_ready()));
     let info = room
         .map(|r| {
             format!(

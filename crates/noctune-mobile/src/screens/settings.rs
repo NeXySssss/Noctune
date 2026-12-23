@@ -478,7 +478,7 @@ script_mod! {
                 pref_col.pref_div.visible: false
                 press_pad.a11y_name: "Аккаунт YouTube Music"
             }
-            View{
+            yt_check_wrap := View{
                 width: Fill height: Fit
                 padding: Inset{top: 4 bottom: 4}
                 btn_yt_check := MatteBtn{
@@ -759,16 +759,39 @@ pub(crate) fn sync_preferences(
     };
     ui.label(cx, ids!(pref_yt_auth.value))
         .set_text(cx, &yt_auth_val);
+    let ym_used = provider_mode.uses_yandex();
     let yt_used = provider_mode.uses_youtube();
     let yt_hybrid = provider_mode.is_hybrid();
-    ui.view(cx, ids!(pref_ynison))
-        .set_visible(cx, provider_mode.uses_yandex());
+    ui.view(cx, ids!(pref_sync_yt_auth))
+        .set_visible(cx, yt_used);
+    ui.widget(cx, ids!(pref_sync_profile))
+        .view(cx, ids!(pref_col.pref_div))
+        .set_visible(cx, yt_used);
+    ui.view(cx, ids!(pref_quality)).set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_adaptive_quality))
+        .set_visible(cx, ym_used);
+    ui.label(cx, ids!(settings_heading_uncensor))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor)).set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor_manifests))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_local_audio_dir))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_uncensor_overrides))
+        .set_visible(cx, ym_used);
+    ui.label(cx, ids!(uncensor_status_note))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(pref_ynison)).set_visible(cx, ym_used);
     ui.view(cx, ids!(pref_yt_enabled))
         .set_visible(cx, !provider_mode.is_youtube_only());
+    ui.widget(cx, ids!(pref_yt_enabled))
+        .view(cx, ids!(pref_col.pref_div))
+        .set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_yt_proxy)).set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_yt_lan_client))
         .set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_yt_auth)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(yt_check_wrap)).set_visible(cx, yt_used);
     ui.view(cx, ids!(btn_yt_check)).set_visible(cx, yt_used);
     ui.view(cx, ids!(pref_yt_fallback))
         .set_visible(cx, yt_hybrid);

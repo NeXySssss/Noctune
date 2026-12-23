@@ -380,6 +380,8 @@ pub struct RenderSnapshot {
 
     pub new_release_cards: Arc<Vec<CardEntry>>,
     pub new_releases_total: usize,
+    pub chart_track_cards: Arc<Vec<CardEntry>>,
+    pub chart_tracks_title: String,
     pub artist_release_cards: Arc<Vec<CardEntry>>,
     pub editorial_cards: Arc<Vec<CardEntry>>,
     pub playlist_cards: Arc<Vec<CardEntry>>,
@@ -422,6 +424,7 @@ pub struct RenderSnapshot {
     pub connect_is_remote: bool,
     pub connect_connected: bool,
     pub current_playback_origin: PlaybackOrigin,
+    pub provider_mode: MusicProviderMode,
     pub yt_status_text: String,
 }
 
@@ -653,6 +656,8 @@ impl Default for RenderSnapshot {
             hourly_counts: [0; 24],
             new_release_cards: Arc::default(),
             new_releases_total: 0,
+            chart_track_cards: Arc::default(),
+            chart_tracks_title: String::new(),
             artist_release_cards: Arc::default(),
             editorial_cards: Arc::default(),
             playlist_cards: Arc::default(),
@@ -692,6 +697,7 @@ impl Default for RenderSnapshot {
             connect_is_remote: false,
             connect_connected: false,
             current_playback_origin: PlaybackOrigin::default(),
+            provider_mode: noctune_cache::AppSettings::default().effective_provider_mode(),
             yt_status_text: "YT: не проверялось".to_owned(),
         }
     }
@@ -813,6 +819,10 @@ pub enum UiAction {
     YtSetWaveMixPercent(u8),
     SetProviderMode(MusicProviderMode),
     OpenProviderModePicker,
+    FetchSearchCategory {
+        query: String,
+        filter_idx: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1120,6 +1130,7 @@ pub struct MobileState {
     pub search_resp: Option<SearchResponse>,
     pub search_pages: [u32; 4],
     pub search_exhausted: [bool; 4],
+    pub yt_search_tabs_fetched: [bool; 4],
     pub search_loading_more: bool,
     pub landing: Option<LandingResponse>,
     pub landing_failed: bool,
@@ -1219,6 +1230,7 @@ impl Default for MobileState {
             search_resp: None,
             search_pages: [0; 4],
             search_exhausted: [false; 4],
+            yt_search_tabs_fetched: [false; 4],
             search_loading_more: false,
             landing: None,
             landing_failed: false,
@@ -1292,6 +1304,24 @@ fn track_source_badge(st: &PlayerUiState, track: &Track) -> Option<String> {
         Some("YT".to_owned())
     } else {
         None
+    }
+}
+
+pub(crate) fn playlist_subtitle(pl: &Playlist, with_prefix: bool) -> String {
+    let is_yt_or_hybrid = pl.owner_uid() == 0 || pl.is_hybrid_or_youtube();
+    if pl.track_count == 0 && is_yt_or_hybrid {
+        if with_prefix {
+            "Плейлист YT".to_owned()
+        } else {
+            "YouTube Music".to_owned()
+        }
+    } else {
+        let count = plural_ru(pl.track_count as usize, "трек", "трека", "треков");
+        if with_prefix {
+            format!("Плейлист · {count}")
+        } else {
+            count
+        }
     }
 }
 
@@ -1377,6 +1407,7 @@ impl MobileState {
         snap.queue_has_current = Self::current_in_queue(st);
         snap.current_track_id = st.current_track.as_ref().map(|t| t.id.clone());
         snap.current_cover_path = st.current_cover_path.clone();
+        snap.provider_mode = st.settings.effective_provider_mode();
         snap.connect_is_remote = self.connect.is_remote;
         snap.connect_connected = self.connect.connected;
         snap.connect_muted = if self.connect.is_remote {
@@ -1401,10 +1432,16 @@ impl MobileState {
             self.metrics.lists.set(self.metrics.lists.get() + 1);
         }
 
-        // 1a. New Releases Shelf (albums/singles) & Editorial Shelf (playlists + wave presets)
+        let mode = st.settings.effective_provider_mode();
+
+        // 1a. New Releases Shelf (albums/singles), Track/Chart Shelf (YT Quick Picks / Trending / Charts),
+        //     and Editorial Shelf (playlists + wave presets)
         let mut new_releases = Vec::new();
         let mut new_releases_total = 0usize;
         let mut seen_nr = HashSet::new();
+        let mut chart_tracks_raw: Vec<Track> = Vec::new();
+        let mut chart_tracks_title = String::new();
+        let mut seen_chart = HashSet::new();
         let mut editorial = Vec::new();
         let mut seen_ed = HashSet::new();
         if let Some(ref landing) = self.landing {
@@ -1437,6 +1474,27 @@ impl MobileState {
                     continue;
                 }
                 if block.block_type == "chart" {
+                    let mut block_added = false;
+                    for ent in &block.entities {
+                        let tr_opt: Option<Track> = ent
+                            .data
+                            .get("track")
+                            .cloned()
+                            .and_then(|v| serde_json::from_value(v).ok())
+                            .or_else(|| serde_json::from_value(ent.data.clone()).ok());
+                        if let Some(tr) = tr_opt
+                            && !tr.id.is_empty()
+                            && !tr.title.is_empty()
+                            && seen_chart.insert(tr.id.clone())
+                        {
+                            chart_tracks_raw.push(tr);
+                            block_added = true;
+                        }
+                    }
+                    if block_added && chart_tracks_title.is_empty() && !block.title.trim().is_empty()
+                    {
+                        chart_tracks_title = block.title.trim().to_owned();
+                    }
                     continue;
                 }
                 for ent in &block.entities {
@@ -1451,7 +1509,7 @@ impl MobileState {
                     {
                         editorial.push(CardEntry {
                             title: pl.title.clone(),
-                            subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                            subtitle: playlist_subtitle(&pl, false),
                             cover_url: pl.cover_url(400),
                             action: EntryAction::OpenPlaylist {
                                 owner_uid: pl.owner_uid(),
@@ -1463,16 +1521,32 @@ impl MobileState {
                 }
             }
         }
-        for p in &st.settings.wave_presets {
-            editorial.push(CardEntry {
-                title: p.name.clone(),
-                subtitle: "Пресет волны".into(),
-                cover_url: p.cover_url.clone(),
-                action: EntryAction::WavePreset {
-                    seeds: p.seeds.clone(),
-                    title: p.name.clone(),
+        let chart_tracks_arc = Arc::new(chart_tracks_raw);
+        let chart_track_cards: Vec<CardEntry> = chart_tracks_arc
+            .iter()
+            .enumerate()
+            .map(|(index, t)| CardEntry {
+                title: t.display_title(),
+                subtitle: t.artist_names(),
+                cover_url: t.cover_url(400),
+                action: EntryAction::PlayTrackInList {
+                    tracks: Arc::clone(&chart_tracks_arc),
+                    index,
                 },
-            });
+            })
+            .collect();
+        if !mode.is_youtube_only() {
+            for p in &st.settings.wave_presets {
+                editorial.push(CardEntry {
+                    title: p.name.clone(),
+                    subtitle: "Пресет волны".into(),
+                    cover_url: p.cover_url.clone(),
+                    action: EntryAction::WavePreset {
+                        seeds: p.seeds.clone(),
+                        title: p.name.clone(),
+                    },
+                });
+            }
         }
 
         // 1b. Artist Releases Shelf (when viewing an opened artist)
@@ -1499,7 +1573,7 @@ impl MobileState {
         for pl in &st.playlists {
             pls.push(CardEntry {
                 title: pl.title.clone(),
-                subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                subtitle: playlist_subtitle(pl, false),
                 cover_url: pl.cover_url(400),
                 action: EntryAction::OpenPlaylist {
                     owner_uid: pl.owner_uid(),
@@ -1512,7 +1586,6 @@ impl MobileState {
         // 2. Search list
         let mut search = Vec::new();
         let trimmed_query = self.search_query.trim();
-        let mode = st.settings.effective_provider_mode();
         let unified_active = self.unified_search.as_ref().filter(|u| {
             !mode.is_yandex_only()
                 && (trimmed_query.is_empty() || u.query.eq_ignore_ascii_case(trimmed_query))
@@ -1537,7 +1610,8 @@ impl MobileState {
                         let Some(t) = group.active_track() else {
                             continue;
                         };
-                        let badge = if group.can_switch_source() {
+                        let allow_switch = mode.is_hybrid() && group.can_switch_source();
+                        let badge = if allow_switch {
                             Some(match &group.selected_source {
                                 TrackSource::YouTube { .. } => "YT ⇄ YM".to_owned(),
                                 TrackSource::Yandex => "YM ⇄ YT".to_owned(),
@@ -1554,9 +1628,9 @@ impl MobileState {
                             is_ai: false,
                             cover_url: t.cover_url(200),
                             is_liked: st.liked_ids.contains(&t.id),
-                            can_like: !t.is_youtube(),
+                            can_like: true,
                             source_badge: badge,
-                            alt_switch_action: group.can_switch_source().then(|| {
+                            alt_switch_action: allow_switch.then(|| {
                                 UiAction::YtSearchSwitchSource {
                                     canonical_key: group.canonical_key.clone(),
                                 }
@@ -1622,10 +1696,7 @@ impl MobileState {
                         let is_yt = pl.is_hybrid_or_youtube() || pl.owner_uid() == 0;
                         search.push(ListEntry {
                             title: pl.title.clone(),
-                            subtitle: format!(
-                                "Плейлист · {}",
-                                plural_ru(pl.track_count as usize, "трек", "трека", "треков")
-                            ),
+                            subtitle: playlist_subtitle(pl, true),
                             meta: String::new(),
                             is_ai: false,
                             cover_url: pl.cover_url(200),
@@ -1767,10 +1838,7 @@ impl MobileState {
                         let is_yt = pl.is_hybrid_or_youtube() || pl.owner_uid() == 0;
                         search.push(ListEntry {
                             title: pl.title.clone(),
-                            subtitle: format!(
-                                "Плейлист · {}",
-                                plural_ru(pl.track_count as usize, "трек", "трека", "треков")
-                            ),
+                            subtitle: playlist_subtitle(pl, true),
                             meta: String::new(),
                             is_ai: false,
                             cover_url: pl.cover_url(200),
@@ -1811,7 +1879,7 @@ impl MobileState {
                     is_ai: false,
                     cover_url: t.cover_url(200),
                     is_liked: st.liked_ids.contains(&t.id),
-                    can_like: !t.is_youtube(),
+                    can_like: true,
                     source_badge: track_source_badge(st, t),
                     alt_switch_action: None,
                     yt_versions_track: Some(t.clone()),
@@ -1896,7 +1964,7 @@ impl MobileState {
                         is_ai: false,
                         cover_url: t.cover_url(200),
                         is_liked: st.liked_ids.contains(&t.id),
-                        can_like: !t.is_youtube(),
+                        can_like: true,
                         source_badge: track_source_badge(st, t),
                         alt_switch_action: None,
                         yt_versions_track: Some(t.clone()),
@@ -1961,7 +2029,7 @@ impl MobileState {
                         }
                         lib.push(ListEntry {
                             title: pl.title.clone(),
-                            subtitle: plural_ru(pl.track_count as usize, "трек", "трека", "треков"),
+                            subtitle: playlist_subtitle(pl, false),
                             meta: String::new(),
                             is_ai: false,
                             cover_url: pl.cover_url(200),
@@ -2036,7 +2104,7 @@ impl MobileState {
                             is_ai: false,
                             cover_url: t.cover_url(200),
                             is_liked: st.liked_ids.contains(&t.id),
-                            can_like: !t.is_youtube(),
+                            can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
                             yt_versions_track: Some(t.clone()),
@@ -2057,7 +2125,7 @@ impl MobileState {
                             is_ai: false,
                             cover_url: t.cover_url(200),
                             is_liked: st.liked_ids.contains(&t.id),
-                            can_like: !t.is_youtube(),
+                            can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
                             yt_versions_track: Some(t.clone()),
@@ -2082,7 +2150,7 @@ impl MobileState {
                 is_ai,
                 cover_url: t.cover_url(200),
                 is_liked: st.liked_ids.contains(&t.id),
-                can_like: !t.is_youtube(),
+                can_like: true,
                 source_badge: track_source_badge(st, t),
                 alt_switch_action: None,
                 yt_versions_track: Some(t.clone()),
@@ -2096,12 +2164,15 @@ impl MobileState {
         let mut snap = render_snapshot().write();
         snap.new_release_cards = Arc::new(new_releases);
         snap.new_releases_total = new_releases_total;
+        snap.chart_track_cards = Arc::new(chart_track_cards);
+        snap.chart_tracks_title = chart_tracks_title;
         snap.artist_release_cards = Arc::new(artist_releases);
         snap.editorial_cards = Arc::new(editorial);
         snap.playlist_cards = Arc::new(pls);
         snap.search_entries = Arc::new(search);
         snap.search_has_response = self.search_resp.is_some() || unified_active.is_some();
         snap.current_playback_origin = st.current_playback_origin;
+        snap.provider_mode = mode;
         snap.yt_status_text = self.yt_status_text.clone();
         snap.library_entries = Arc::new(lib);
         snap.library_numbered = self.opened_playlist.is_some();

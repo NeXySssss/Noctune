@@ -338,19 +338,20 @@ impl NoctuneApp {
                             .gap_1p5()
                             .min_w_0()
                             .when(!self.ui.quality_badge.is_empty(), |d| {
+                                let badge_col = self.quality_badge_color();
                                 d.child(
                                     div()
                                         .h(px(24.))
                                         .px_2()
                                         .rounded(px(6.))
-                                        .bg(theme::with_alpha(accent, 0.14))
+                                        .bg(theme::with_alpha(badge_col, 0.16))
                                         .border_1()
-                                        .border_color(theme::with_alpha(accent, 0.34))
+                                        .border_color(theme::with_alpha(badge_col, 0.40))
                                         .flex()
                                         .items_center()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(accent)
+                                        .text_color(badge_col)
                                         .whitespace_nowrap()
                                         .child(self.ui.quality_badge.clone()),
                                 )
@@ -779,7 +780,7 @@ impl NoctuneApp {
                     )
                     .child(self.action_chip(
                         "mp_start_wave",
-                        "Включить Мою волну",
+                        format!("Включить {}", self.wave_label_acc()),
                         cx.listener(|this, _, _, cx| this.start_default_wave(cx)),
                     )),
             );
@@ -1247,19 +1248,20 @@ impl NoctuneApp {
                             .items_center()
                             .gap_1p5()
                             .when(!self.ui.quality_badge.is_empty(), |d| {
+                                let badge_col = self.quality_badge_color();
                                 d.child(
                                     div()
                                         .h(px(26.))
                                         .px_2()
                                         .rounded(px(7.))
-                                        .bg(theme::with_alpha(accent, 0.14))
+                                        .bg(theme::with_alpha(badge_col, 0.16))
                                         .border_1()
-                                        .border_color(theme::with_alpha(accent, 0.34))
+                                        .border_color(theme::with_alpha(badge_col, 0.40))
                                         .flex()
                                         .items_center()
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(accent)
+                                        .text_color(badge_col)
                                         .whitespace_nowrap()
                                         .child(self.ui.quality_badge.clone()),
                                 )
@@ -1514,7 +1516,7 @@ impl NoctuneApp {
         } else {
             (
                 "Ничего не играет".to_string(),
-                "Нажми Play для Моей волны".to_string(),
+                format!("Нажми Play для {}", self.wave_label_gen()),
                 None,
                 false,
                 None,
@@ -2325,7 +2327,10 @@ impl NoctuneApp {
                     .text_xs()
                     .text_color(theme::text_secondary())
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
-                    .child("Открой Мою волну и сохрани любимый пресет для запуска в один клик."),
+                    .child(format!(
+                        "Открой {} и сохрани любимый пресет для запуска в один клик.",
+                        self.wave_label_acc()
+                    )),
             );
         } else {
             for (wi, preset) in quick_waves.into_iter().enumerate() {

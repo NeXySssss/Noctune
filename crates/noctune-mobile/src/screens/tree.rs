@@ -183,12 +183,19 @@ pub(crate) fn on_cover_failed(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, 
 
 pub(crate) fn render(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, loading: bool) {
     let artists = &state.tree_artists;
+    let is_yt_only = state.provider_mode.is_youtube_only();
     ui.label(cx, ids!(tree_hint)).set_text(
         cx,
         if loading {
             "Собираем вашу ёлку…"
         } else if artists.is_empty() {
-            "Нажмите звезду для запуска «Моей волны»"
+            if is_yt_only {
+                "Нажмите звезду для запуска «Волны YouTube»"
+            } else {
+                "Нажмите звезду для запуска «Моей волны»"
+            }
+        } else if is_yt_only {
+            "Звезда — волна YouTube. Шар — волна артиста."
         } else {
             "Звезда — моя волна. Шар — волна артиста."
         },
@@ -275,7 +282,12 @@ pub(crate) fn handle_actions(
         )];
     }
     let (seed, title) = if star {
-        ("user:onyourwave".to_owned(), "Моя волна".to_owned())
+        let wave_name = if core.is_youtube_only() {
+            "Волна YouTube"
+        } else {
+            "Моя волна"
+        };
+        ("user:onyourwave".to_owned(), wave_name.to_owned())
     } else if let Some(artist) = ball.and_then(|i| state.tree_artists.get(i)) {
         if artist.artist_id.is_empty() {
             core.start_artist_wave_by_name(artist.name.clone());

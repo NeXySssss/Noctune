@@ -166,10 +166,47 @@ impl NoctuneApp {
             "Сейчас: {:.2}× · {:+.1} ст.",
             self.ui.playback_speed, self.ui.pitch_semitones
         );
+        let is_yt_only = self.is_youtube_only();
+        let wave_title = self.wave_label();
+        let wave_def_title = if is_yt_only {
+            "Запустить YouTube-волну"
+        } else {
+            "Запустить Мою волну"
+        };
+        let wave_sub = if is_yt_only {
+            "Сразу включить чистую YouTube-волну без фильтров"
+        } else {
+            "Сразу включить чистую Мою волну без фильтров"
+        };
+        let wave_cfg_def_title = if is_yt_only {
+            "Настройки YouTube-волны"
+        } else {
+            "Настройки Моей волны"
+        };
+        let wave_cfg_sub = if is_yt_only {
+            "Радио, настроение и станции"
+        } else {
+            "Конструктор, пресеты и 700+ станций"
+        };
+        let profile_def_title = if is_yt_only {
+            "Профиль и YouTube Music"
+        } else {
+            "Профиль и Яндекс Плюс"
+        };
+        let profile_kw = if is_yt_only {
+            "профиль аккаунт youtube music yt подписка premium profile subscription аватар"
+        } else {
+            "профиль аккаунт плюс подписка profile plus subscription аватар"
+        };
+        let profile_sub = if is_yt_only {
+            "Аккаунт YouTube Music, статус и медиатека"
+        } else {
+            "Статус Яндекс Плюса, срок действия, опции и медиатека"
+        };
         let commands = [
             (true, None, "Главная", "Главная", "главная home main старт рекомендации витрина", "Рекомендации, чарты и новые релизы".into(), Icon::Home, PowerAction::Navigate(Page::Home)),
-            (true, Some(0), "Моя волна", "Запустить Мою волну", "моя волна wave поток запустить слушать без настроек чистая", "Сразу включить чистую Мою волну без фильтров".into(), Icon::Play, PowerAction::StartDefaultWave),
-            (true, None, "Настройки волны", "Настройки Моей волны", "моя волна настройки конструктор радио станции rotor", "Конструктор, пресеты и 700+ станций".into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
+            (true, Some(0), wave_title, wave_def_title, "моя волна youtube wave поток запустить слушать без настроек чистая", wave_sub.into(), Icon::Play, PowerAction::StartDefaultWave),
+            (true, None, "Настройки волны", wave_cfg_def_title, "моя волна youtube настройки конструктор радио станции rotor", wave_cfg_sub.into(), Icon::Wave, PowerAction::Navigate(Page::Wave)),
             (true, Some(3), "AI-плейлист", "AI-плейлист", "ai-плейлист ai playlist ии генерация плейлист студия", "Генерация плейлиста по текстовому описанию".into(), Icon::Sparkles, PowerAction::Navigate(Page::AiPlaylist)),
             (true, None, "Мне нравится", "Мне нравится", "мне нравится лайки любимые треки коллекция likes favorites heart", "Твои любимые треки".into(), Icon::HeartFilled, PowerAction::Navigate(Page::Collection(CollectionTab::Likes))),
             (true, None, "Плейлисты", "Плейлисты", "плейлисты playlists коллекция списки медиатека", "Свои и сохранённые плейлисты".into(), Icon::Playlist, PowerAction::Navigate(Page::Collection(CollectionTab::Playlists))),
@@ -179,7 +216,7 @@ impl NoctuneApp {
             (true, None, "Офлайн", "Офлайн", "офлайн скачанные загрузки offline downloads cache", "Треки, сохранённые на устройстве".into(), Icon::Offline, PowerAction::Navigate(Page::Collection(CollectionTab::Offline))),
             (true, Some(1), "Модули", "Модули", "модули modules плагины расширения spicetify", "Настройка расширений и функций Noctune".into(), Icon::Sliders, PowerAction::Navigate(Page::Modules)),
             (m.listening_stats, Some(2), "Статистика", "Статистика", "статистика stats аналитика история топ прослушивания", "История и аналитика прослушиваний".into(), Icon::ChartBar, PowerAction::Navigate(Page::Stats)),
-            (true, None, "Профиль", "Профиль и Яндекс Плюс", "профиль аккаунт плюс подписка profile plus subscription аватар", "Статус Яндекс Плюса, срок действия, опции и медиатека".into(), Icon::Artist, PowerAction::Navigate(Page::Profile)),
+            (true, None, "Профиль", profile_def_title, profile_kw, profile_sub.into(), Icon::Artist, PowerAction::Navigate(Page::Profile)),
             (true, Some(5), "Настройки", "Настройки", "настройки settings параметры тема кэш качество звук", "Звук, тема оформления, кэш и аккаунт".into(), Icon::Settings, PowerAction::Navigate(Page::Settings)),
             (true, Some(4), "Эквалайзер", "Эквалайзер", "эквалайзер eq equalizer звук частоты бас пресеты", "32-полосный эквалайзер и пресеты".into(), Icon::Eq, PowerAction::Navigate(Page::Eq)),
             (true, Some(6), play_title, play_title, "пауза воспроизвести играть стоп play pause toggle", play_sub, play_icon, PowerAction::TogglePlayPause),
@@ -273,8 +310,16 @@ impl NoctuneApp {
             }
             if best > 0 {
                 let count = if pl.track_count > 0 { pl.track_count as usize } else { pl.tracks.len() };
+                let sub = if owner == 0 && count == 0 {
+                    "YouTube Music".to_string()
+                } else {
+                    format!(
+                        "{count} {}",
+                        theme::plural_ru(count as i64, "трек", "трека", "треков")
+                    )
+                };
                 let act = PowerAction::Navigate(Page::Playlist { owner_uid: owner, kind: pl.kind });
-                matched_playlists.push((best, PowerBarItem::new(Icon::Playlist, display, format!("{count} треков"), "Плейлист", act)));
+                matched_playlists.push((best, PowerBarItem::new(Icon::Playlist, display, sub, "Плейлист", act)));
             }
         }
         push_top(&mut items, matched_playlists, 3);
@@ -345,9 +390,14 @@ impl NoctuneApp {
         push_top(&mut items, matched_stations, 3);
 
         items.truncate(13);
+        let search_scope = match self.provider_mode() {
+            noctune_core::MusicProviderMode::YoutubeOnly => "в YouTube Music",
+            noctune_core::MusicProviderMode::Hybrid => "в ЯМ + YT Music",
+            noctune_core::MusicProviderMode::YandexOnly => "в Яндекс Музыке",
+        };
         items.push(PowerBarItem::new(
             Icon::Search,
-            format!("Искать «{raw_query}» в Яндекс Музыке"),
+            format!("Искать «{raw_query}» {search_scope}"),
             "Открыть полный поиск по каталогу",
             "Поиск",
             PowerAction::OpenSearch(raw_query.to_string()),

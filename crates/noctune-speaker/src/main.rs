@@ -3,9 +3,9 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 use noctune_audio::list_output_devices;
 use noctune_speaker::{
     DEFAULT_YT_LAN_GATEWAY_PORT, LoginMethod, PairOptions, PairSource, ResolvedRunConfig,
-    RunCliOverrides, ShutdownListener, SpeakerDaemon, SpeakerDaemonOptions, SpeakerQuality,
-    SpeakerRelayMode, SpeakerTomlConfig, SpeakerUncensorMode, login, pair_speaker, speaker_status,
-    unpair_speaker,
+    RunCliOverrides, ShutdownListener, SpeakerDaemon, SpeakerDaemonOptions, SpeakerProviderMode,
+    SpeakerQuality, SpeakerRelayMode, SpeakerTomlConfig, SpeakerUncensorMode, login, pair_speaker,
+    speaker_status, unpair_speaker,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -183,6 +183,10 @@ struct RunArgs {
     /// TCP listen port for the Connect LAN YouTube Music gateway
     #[arg(long, value_name = "PORT", default_value_t = DEFAULT_YT_LAN_GATEWAY_PORT)]
     yt_lan_gateway_port: u16,
+
+    /// Music provider mode override: hybrid, yandex-only, or youtube-only (no Yandex login required)
+    #[arg(long, value_enum)]
+    provider_mode: Option<SpeakerProviderMode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -347,6 +351,7 @@ async fn main() -> Result<()> {
                     yt_proxy: args.yt_proxy,
                     yt_lan_gateway: args.yt_lan_gateway,
                     yt_lan_gateway_port: args.yt_lan_gateway_port,
+                    provider_mode: args.provider_mode,
                 },
             )?;
 
@@ -362,6 +367,7 @@ async fn main() -> Result<()> {
                 yt_proxy_configured = resolved.yt_proxy.is_some(),
                 yt_lan_gateway = resolved.yt_lan_gateway,
                 yt_lan_gateway_port = resolved.yt_lan_gateway_port,
+                provider_mode = ?resolved.provider_mode,
                 "Starting noctune-speaker daemon"
             );
 
@@ -424,6 +430,8 @@ mod tests {
             "--yt-lan-gateway",
             "--yt-lan-gateway-port",
             "47489",
+            "--provider-mode",
+            "youtube-only",
         ])
         .unwrap();
         assert_eq!(
@@ -458,6 +466,7 @@ mod tests {
                 assert_eq!(r.yt_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
                 assert!(r.yt_lan_gateway);
                 assert_eq!(r.yt_lan_gateway_port, 47489);
+                assert_eq!(r.provider_mode, Some(SpeakerProviderMode::YoutubeOnly));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -468,6 +477,7 @@ mod tests {
                 assert_eq!(r.yt_proxy, None);
                 assert!(!r.yt_lan_gateway);
                 assert_eq!(r.yt_lan_gateway_port, DEFAULT_YT_LAN_GATEWAY_PORT);
+                assert_eq!(r.provider_mode, None);
             }
             other => panic!("unexpected command: {other:?}"),
         }

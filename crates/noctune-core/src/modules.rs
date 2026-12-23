@@ -635,6 +635,33 @@ impl PlayerCore {
                         return (idx, None, None);
                     }
                     let Some(cli) = cli_opt else {
+                        if yt_enabled
+                            && need_id
+                            && let Ok(res) = yt
+                                .client()
+                                .search(&name, noctune_ytmusic::YtSearchFilter::Artists)
+                                .await
+                        {
+                            let needle = name.trim().to_lowercase();
+                            let picked = res
+                                .artists
+                                .iter()
+                                .find(|a| a.name.trim().to_lowercase() == needle)
+                                .or_else(|| res.artists.first());
+                            if let Some(artist) = picked
+                                && !artist.browse_id.trim().is_empty()
+                            {
+                                return (
+                                    idx,
+                                    Some(format!(
+                                        "{}{}",
+                                        noctune_api::YT_ID_PREFIX,
+                                        artist.browse_id.trim()
+                                    )),
+                                    artist.cover_url.clone(),
+                                );
+                            }
+                        }
                         return (idx, None, None);
                     };
                     if !need_id {
@@ -683,12 +710,66 @@ impl PlayerCore {
         });
     }
 
-    /// Resolve an artist by name and start Yandex Wave for that artist when no ID was cached yet.
+    /// Resolve an artist by name and start Yandex or YouTube Wave for that artist when no ID was cached yet.
     pub fn start_artist_wave_by_name(self: &Arc<Self>, artist_name: String) {
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            let Some(cli) = me.client() else { return };
             let needle = artist_name.trim().to_lowercase();
+            let Some(cli) = me.client() else {
+                if me.is_youtube_enabled() {
+                    if let Ok(res) = me
+                        .yt
+                        .client()
+                        .search(&artist_name, noctune_ytmusic::YtSearchFilter::Artists)
+                        .await
+                    {
+                        let picked = res
+                            .artists
+                            .iter()
+                            .find(|a| a.name.trim().to_lowercase() == needle)
+                            .or_else(|| res.artists.first());
+                        if let Some(art) = picked
+                            && !art.browse_id.trim().is_empty()
+                        {
+                            let cid = art
+                                .browse_id
+                                .trim()
+                                .strip_prefix(noctune_api::YT_ID_PREFIX)
+                                .unwrap_or(art.browse_id.trim());
+                            let name = if art.name.trim().is_empty() {
+                                artist_name.clone()
+                            } else {
+                                art.name.clone()
+                            };
+                            me.start_wave(
+                                vec![format!("artist:yt:{cid}")],
+                                format!("Похоже на {name}"),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                    if let Ok(sr) = me
+                        .yt
+                        .client()
+                        .search(&artist_name, noctune_ytmusic::YtSearchFilter::Songs)
+                        .await
+                        && let Some(first) = sr.tracks.first()
+                        && !first.video_id.trim().is_empty()
+                    {
+                        me.start_wave(
+                            vec![format!("track:yt:{}", first.video_id.trim())],
+                            format!("Похоже на {artist_name}"),
+                        )
+                        .await;
+                        return;
+                    }
+                    me.emit(CoreNotification::Toast(format!(
+                        "Не удалось найти исполнителя «{artist_name}»"
+                    )));
+                }
+                return;
+            };
             let resolved = cli.search(&artist_name, "artist", 0).await.ok().and_then(|r| {
                 let bucket = r.artists?;
                 bucket
@@ -1817,10 +1898,9 @@ impl PlayerCore {
             async move {
                 if owner == 0 {
                     return self
-                        .cache
-                        .get_hybrid_playlist_by_kind(kind)
-                        .map(|rec| rec.to_playlist())
-                        .ok_or_else(|| anyhow::anyhow!("Гибридный плейлист не найден"));
+                        .resolve_yt_or_hybrid_playlist_with_client(self.yt.client(), kind)
+                        .await
+                        .map_err(|e| anyhow::anyhow!(e));
                 }
                 let Some(cli) = cli_c else {
                     anyhow::bail!("Сначала войди в аккаунт");
@@ -1890,9 +1970,9 @@ impl PlayerCore {
                 match self.cache.save_hybrid_playlist(&rec) {
                     Ok(saved) => {
                         let pl = saved.to_playlist();
-                        let playlists = self.cache.load_playlists();
-                        self.state.write().playlists = playlists;
+                        self.upsert_hybrid_playlist_in_state(&pl);
                         self.mark_sync_dirty();
+                        self.sync_mobile_browse_tree();
                         self.emit(CoreNotification::PlaylistLoaded(pl));
                         self.emit(CoreNotification::LibraryUpdated);
                         self.emit(CoreNotification::Toast(format!(
@@ -1967,8 +2047,14 @@ impl PlayerCore {
                 st.track_ratings.clone(),
             )
         };
-        // Never write Home Assistant access tokens in plaintext to a portable Downloads backup.
+        // Never write secrets or session credentials in plaintext to a portable Downloads backup.
         settings.modules.ha_token.clear();
+        settings.yt_music.cookie_header.clear();
+        settings.yt_music.oauth_token.clear();
+        settings.yt_music.account_name.clear();
+        settings.yt_music.account_handle.clear();
+        settings.yt_music.account_avatar_url.clear();
+        settings.yt_music.account_is_premium = false;
         let backup = NoctuneBackup {
             version: 1,
             exported_at: Utc::now().timestamp(),
@@ -1996,7 +2082,8 @@ impl PlayerCore {
         Ok(path)
     }
 
-    pub fn import_backup_from_path(&self, path: PathBuf) -> Result<()> {
+    pub fn import_backup_from_path(self: &Arc<Self>, path: PathBuf) -> Result<()> {
+        let prev_mode = self.provider_mode();
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read backup file {}", path.display()))?;
         let mut backup: NoctuneBackup =
@@ -2102,6 +2189,23 @@ impl PlayerCore {
         self.discord.set_enabled(discord_enabled);
         self.clear_preload_sync();
         self.sync_audio_spectrum_needed();
+        self.sync_yt_service_from_settings();
+
+        let new_mode = self.provider_mode();
+        if new_mode != prev_mode {
+            let mode_gen = self
+                .provider_mode_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+            self.yt_search_continuations.write().clear();
+            self.filter_state_for_provider_mode(new_mode);
+            let me = Arc::clone(self);
+            self.rt_handle.spawn(async move {
+                me.set_provider_mode_transition(prev_mode, new_mode, mode_gen)
+                    .await;
+            });
+        }
 
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
@@ -2722,6 +2826,54 @@ mod tests {
             CombineMode::Union,
         );
         assert_eq!(combined.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn export_backup_to_downloads_redacts_youtube_cookies_and_oauth_secrets() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("backup-redact-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_backup_redact_test".into()),
+            enable_tray: false,
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        {
+            let mut st = core.state.write();
+            st.settings.modules.ha_token = "secret_ha_tok".into();
+            st.settings.yt_music.cookie_header = "SAPISID=supersecret; SID=abc".into();
+            st.settings.yt_music.oauth_token = "ya29.secret_oauth".into();
+            st.settings.yt_music.account_name = "Alice Secret".into();
+            st.settings.yt_music.account_handle = "@alicesecret".into();
+            st.settings.yt_music.account_avatar_url = "https://example.com/av.jpg".into();
+            st.settings.yt_music.account_is_premium = true;
+        }
+
+        let exported_path = core.export_backup_to_downloads().unwrap();
+        let raw = std::fs::read_to_string(&exported_path).unwrap();
+        let _ = std::fs::remove_file(&exported_path);
+
+        assert!(!raw.contains("supersecret"), "backup must not leak YT cookie_header");
+        assert!(!raw.contains("ya29.secret_oauth"), "backup must not leak YT oauth_token");
+        assert!(!raw.contains("Alice Secret"), "backup must not leak YT account_name");
+        assert!(!raw.contains("@alicesecret"), "backup must not leak YT account_handle");
+        assert!(!raw.contains("secret_ha_tok"), "backup must not leak HA token");
+
+        let parsed: NoctuneBackup = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.settings.yt_music.cookie_header.is_empty());
+        assert!(parsed.settings.yt_music.oauth_token.is_empty());
+        assert!(parsed.settings.yt_music.account_name.is_empty());
+        assert!(parsed.settings.yt_music.account_handle.is_empty());
+        assert!(parsed.settings.yt_music.account_avatar_url.is_empty());
+        assert!(!parsed.settings.yt_music.account_is_premium);
 
         let _ = std::fs::remove_dir_all(&iso);
     }

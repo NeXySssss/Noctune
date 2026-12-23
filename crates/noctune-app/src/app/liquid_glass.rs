@@ -1283,7 +1283,11 @@ impl NoctuneApp {
                     let key = playlist_key(owner, kind);
                     let pinned = self.ui.settings.is_pinned(&key);
                     let display_title = self.item_display_name(&key, &pl.title);
-                    let subtitle = format!("Плейлист • {}", pl.track_count);
+                    let subtitle = if owner == 0 && pl.track_count == 0 {
+                        "YouTube Music".to_string()
+                    } else {
+                        format!("Плейлист • {}", pl.track_count)
+                    };
                     let active = matches!(
                         self.page,
                         Page::Playlist { owner_uid, kind: k } if owner_uid == owner && k == kind
@@ -2083,13 +2087,7 @@ impl NoctuneApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.active_field = ActiveField::Search;
-                                    this.input_select_all = false;
-                                    this.search_query.clear();
-                                    this.search_result = None;
-                                    this.unified_search = None;
-                                    this.search_error = None;
-                                    cx.notify();
+                                    this.clear_search(cx);
                                 }))
                                 .child(icon(Icon::Close, self.s(12.5), fg_secondary)),
                         )
@@ -2508,11 +2506,7 @@ impl NoctuneApp {
         } else if let Some(tr) = cur {
             let first_alb = tr.albums.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
             let first_art = tr.artists.first().map(|a| a.id.clone()).filter(|s| !s.is_empty());
-            let origin_pill = origin_badge_for_track(
-                tr,
-                Some(tr.id.as_str()),
-                self.ui.current_playback_origin,
-            );
+            let origin_pill = self.track_origin_badge(tr, Some(tr.id.as_str()));
             let extra_badge = self
                 .ui
                 .current_track_uncensor_badge
@@ -2753,7 +2747,7 @@ impl NoctuneApp {
                                 .truncate()
                                 .text_xs()
                                 .text_color(fg_secondary)
-                                .child("Включи трек или Мою волну"),
+                                .child(format!("Включи трек или {}", self.wave_label_acc())),
                         ),
                 )
                 .into_any_element()

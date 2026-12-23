@@ -345,10 +345,12 @@ fn sync_state_locked(
     let played_count =
         MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, true).len();
     let guest = st.jam.role == JamRole::Guest;
+    let can_save_or_rec =
+        st.account.is_some() || st.settings.effective_provider_mode().is_youtube_only();
     let has_actions = state.queue_show_played
         || (has_current && st.queue_index > 0)
         || (!guest
-            && (st.account.is_some()
+            && (can_save_or_rec
                 || (has_current && st.queue_index + 1 < st.queue.len())));
 
     update_tab_labels(ui, cx, upcoming_count, played_count, state.queue_show_played);
@@ -615,15 +617,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 fn open_queue_menu(st: &PlayerUiState, show_played: bool) -> UiAction {
     let mut options = Vec::new();
     let has_current = MobileState::current_in_queue(st);
+    let can_save_or_rec =
+        st.account.is_some() || st.settings.effective_provider_mode().is_youtube_only();
     if st.jam.role != JamRole::Guest {
-        if st.account.is_some() && !st.queue.is_empty() {
+        if can_save_or_rec && !st.queue.is_empty() {
             options.push(ChoiceEntry::new(
                 ChoiceValue::Queue(QueueChoice::Save),
                 "Сохранить как плейлист",
                 false,
             ));
         }
-        if st.account.is_some() {
+        if can_save_or_rec {
             options.push(ChoiceEntry::new(
                 ChoiceValue::Queue(QueueChoice::AddRecommendations),
                 "Добавить рекомендации",
@@ -708,7 +712,7 @@ pub(crate) fn apply_queue_choice(
                 return Vec::new();
             }
             let hint = if wave {
-                "Текущий трек останется. Моя волна остановится после него."
+                "Текущий трек останется. Волна остановится после него."
             } else {
                 "Текущий трек и уже сыгранные останутся."
             };
@@ -795,14 +799,18 @@ pub(crate) fn handle_actions(
         return apply_queue_choice(ui, cx, state, QueueChoice::ReviewClear);
     }
     if tap!(btn_queue_add_rec) && core.state.read().jam.role != JamRole::Guest {
-        if core.state.read().account.is_none() {
+        let can_rec = {
+            let st = core.state.read();
+            st.account.is_some() || st.settings.effective_provider_mode().is_youtube_only()
+        };
+        if !can_rec {
             return vec![UiAction::ShowToast("Войдите в аккаунт для рекомендаций".into())];
         }
         return apply_queue_choice(ui, cx, state, QueueChoice::AddRecommendations);
     }
     if tap!(btn_queue_save) && core.state.read().jam.role != JamRole::Guest {
         let st = core.state.read();
-        if st.account.is_none() {
+        if st.account.is_none() && !st.settings.effective_provider_mode().is_youtube_only() {
             return vec![UiAction::ShowToast(
                 "Войдите в аккаунт, чтобы сохранить плейлист".into(),
             )];
