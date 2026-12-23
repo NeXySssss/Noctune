@@ -220,6 +220,18 @@ impl PlayerCore {
         }
     }
 
+    pub fn set_scrollbar(&self, enabled: bool) {
+        let mut st = self.state.write();
+        st.settings.show_scrollbar = enabled;
+        let _ = st.settings.save();
+    }
+
+    pub fn acknowledge_release(&self, version: &str) {
+        let mut st = self.state.write();
+        st.settings.last_seen_release = version.to_owned();
+        let _ = st.settings.save();
+    }
+
     pub fn set_ui_layout(&self, ui_scale: f32, sidebar_width: f32, right_panel_width: f32) {
         let mut st = self.state.write();
         st.settings.ui_scale = ui_scale.clamp(0.75, 1.50);

@@ -470,6 +470,16 @@ impl NoctuneApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
+                                .child(self.action_chip(
+                                    "show_scrollbar",
+                                    if self.ui.settings.show_scrollbar { "Боковая полоса прокрутки · Вкл" } else { "Боковая полоса прокрутки · Выкл" },
+                                    cx.listener(|this, _, _, cx| {
+                                        let enabled = !this.ui.settings.show_scrollbar;
+                                        this.ui.settings.show_scrollbar = enabled;
+                                        this.core.set_scrollbar(enabled);
+                                        cx.notify();
+                                    }),
+                                ))
                     .child(
                         div()
                             .flex()
@@ -489,7 +499,7 @@ impl NoctuneApp {
                                             .text_color(theme::text_primary())
                                             .child(format!(
                                                 "Масштаб интерфейса: {}%",
-                                                (self.ui_scale * 100.0).round() as u32
+                                                (self.scale_preview.unwrap_or(self.ui_scale) * 100.0).round() as u32
                                             )),
                                     )
                                     .child(
@@ -514,13 +524,15 @@ impl NoctuneApp {
                                     ))
                                     .child(bar_slider(
                                         "ui_scale_sl",
-                                        ((self.ui_scale - 0.75) / 0.75).clamp(0.0, 1.0),
+                                        ((self.scale_preview.unwrap_or(self.ui_scale) - 0.75) / 0.75).clamp(0.0, 1.0),
                                         18.0,
                                         theme::accent_gold(),
                                         theme::bg_chip(),
                                         Some(160.0),
                                         cx.listener(|this, &ratio: &f32, _, cx| {
-                                            this.set_ui_scale(0.75 + ratio * 0.75, cx);
+                                            this.center_scroll.active_y = false;
+                                            this.scale_preview = Some((15.0 + ratio * 15.0).round() / 20.0);
+                                            cx.notify();
                                         }),
                                     ))
                                     .child(self.action_chip(
@@ -3332,6 +3344,31 @@ impl NoctuneApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(self.action_chip(
+                        "diag_github",
+                        "Сообщить об ошибке на GitHub",
+                        cx.listener(|this, _, _, cx| {
+                            let url = format!(
+                                "https://github.com/{}/issues/new?title=%5BBug%5D%20&body=Noctune%20v{}%20%28{}%29%0A%0A%D0%A7%D1%82%D0%BE%20%D0%BF%D1%80%D0%BE%D0%B8%D0%B7%D0%BE%D1%88%D0%BB%D0%BE%0A%0A%0A%D0%9A%D0%B0%D0%BA%20%D0%BF%D0%BE%D0%B2%D1%82%D0%BE%D1%80%D0%B8%D1%82%D1%8C%0A1.%20%0A%0A%D0%9E%D0%B6%D0%B8%D0%B4%D0%B0%D0%B5%D0%BC%D1%8B%D0%B9%20%D1%80%D0%B5%D0%B7%D1%83%D0%BB%D1%8C%D1%82%D0%B0%D1%82%0A%0A%0A%D0%9E%D1%82%D1%87%D1%91%D1%82%0A%D0%9F%D0%B5%D1%80%D0%B5%D1%82%D0%B0%D1%89%D0%B8%D1%82%D0%B5%20%D0%BF%D1%80%D0%BE%D0%B2%D0%B5%D1%80%D0%B5%D0%BD%D0%BD%D1%8B%D0%B9%20%D1%84%D0%B0%D0%B9%D0%BB%20.txt%20%D1%81%D1%8E%D0%B4%D0%B0.",
+                                updater::GITHUB_REPO, updater::CURRENT_VERSION, std::env::consts::OS
+                            );
+                            cx.open_url(&url);
+                            match this.core.save_debug_report() {
+                                Ok(report) => {
+                                    #[cfg(windows)]
+                                    let _ = std::process::Command::new("explorer.exe")
+                                        .arg("/select,").arg(&report.path).spawn();
+                                    #[cfg(not(windows))]
+                                    if let Some(dir) = report.path.parent() {
+                                        let _ = open::that_detached(dir);
+                                    }
+                                    this.show_toast("Проверь отчёт и перетащи его из папки в описание ошибки");
+                                }
+                                Err(e) => this.show_toast(format!("Не удалось сохранить отчёт: {e}")),
+                            }
+                            cx.notify();
+                        }),
+                    ))
                     .child(self.action_chip(
                         "diag_copy_report",
                         "Скопировать дебаг-отчёт",

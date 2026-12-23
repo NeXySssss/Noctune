@@ -35,7 +35,13 @@ use crate::types::{TrackSource, UnifiedTrackGroup};
 
 const STREAM_CACHE_MAX_ENTRIES: usize = 128;
 const STREAM_CACHE_MAX_AGE: Duration = Duration::from_secs(1800);
+// Avoid reusing a signed URL whose lifetime would end during playback.
 const STREAM_EXPIRY_LEEWAY_SECS: i64 = 30;
+
+fn covers_playback(stream: &YtResolvedStream, expires: i64, now: i64) -> bool {
+    let duration = stream.duration_secs.unwrap_or(240).min(3600) as i64;
+    expires > now + duration + STREAM_EXPIRY_LEEWAY_SECS
+}
 
 #[derive(Debug, Clone)]
 struct CachedYtStream {
@@ -590,11 +596,11 @@ impl YtService {
 
         let selected = pick_playable_format(&resolved);
         let fmt = match selected {
-            Some(f) if f.expires_at_unix > now + STREAM_EXPIRY_LEEWAY_SECS => f,
+            Some(f) if covers_playback(&resolved, f.expires_at_unix, now) => f,
             _ => {
                 self.invalidate_stream(clean_id);
                 resolved = self.resolve_streams_priority(clean_id, foreground).await?;
-                pick_playable_format(&resolved).ok_or_else(|| {
+                pick_playable_format(&resolved).filter(|f| f.expires_at_unix > Utc::now().timestamp() + STREAM_EXPIRY_LEEWAY_SECS).ok_or_else(|| {
                     anyhow::anyhow!("no playable YT audio format for {clean_id}")
                 })?
             }
@@ -679,7 +685,7 @@ fn effective_yt_dlp_flag(settings: &YouTubeMusicSettings) -> bool {
 
 fn is_stream_unexpired(stream: &YtResolvedStream, now_unix: i64) -> bool {
     pick_playable_format(stream)
-        .is_some_and(|f| f.expires_at_unix > now_unix + STREAM_EXPIRY_LEEWAY_SECS)
+        .is_some_and(|f| covers_playback(stream, f.expires_at_unix, now_unix))
 }
 
 fn pick_playable_format(stream: &YtResolvedStream) -> Option<YtAudioFormat> {
@@ -1467,6 +1473,14 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn cached_url_must_last_through_the_song() {
+        let mock = MockResolver { calls: std::sync::atomic::AtomicUsize::new(0) };
+        let stream = mock.resolve_streams("test").await.unwrap();
+        assert!(!covers_playback(&stream, 1245, 1000));
+        assert!(covers_playback(&stream, 1246, 1000));
     }
 
     #[tokio::test]

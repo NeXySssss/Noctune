@@ -2907,11 +2907,16 @@ impl NoctuneApp {
                             .child(format!("{:+.1}", eq.preamp_db)),
                     );
 
-                // All 32 ISO 1/3-octave bands (16 Hz .. 20 kHz)
                 let mut bands = div().flex().flex_col().gap_1p5();
-                for i in 0..EQ_BANDS_HZ.len() {
-                    let label = EQ_BAND_LABELS[i];
-                    let db = gains_norm[i];
+                let expanded = self.eq_expanded;
+                let ranges: Vec<_> = if expanded {
+                    (0..EQ_BANDS_HZ.len()).map(|i| (i, i + 1, EQ_BAND_LABELS[i])).collect()
+                } else {
+                    vec![(0, 9, "63"), (9, 13, "160"), (13, 16, "400"),
+                         (16, 21, "1k"), (21, 26, "4k"), (26, 32, "12.5k")]
+                };
+                for (i, end, label) in ranges {
+                    let db = gains_norm[i..end].iter().sum::<f32>() / (end - i) as f32;
                     let norm = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
                     bands = bands.child(
                         div()
@@ -2942,7 +2947,10 @@ impl NoctuneApp {
                                     this.confirm_reset_eq = false;
                                     let mut next = this.ui.settings.eq.clone();
                                     let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                    next.set_gain(i, v);
+                                    let gains = next.normalized_gains();
+                                    for (band, gain) in gains.iter().enumerate().take(end).skip(i) {
+                                        next.set_gain(band, (*gain + v - db).clamp(-12., 12.));
+                                    }
                                     next.enabled = true;
                                     next.preset_name = "Свой".into();
                                     this.core.set_eq(next.clone());
@@ -2968,7 +2976,9 @@ impl NoctuneApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_reset_eq = false;
                                         let mut next = this.ui.settings.eq.clone();
-                                        next.set_gain(i, 0.0);
+                                        for band in i..end {
+                                            next.set_gain(band, 0.0);
+                                        }
                                         next.preset_name = "Свой".into();
                                         this.core.set_eq(next.clone());
                                         this.ui.settings.eq = next;
@@ -3086,6 +3096,14 @@ impl NoctuneApp {
                     .child(preamp_row)
                     .child(presets)
                     .child(bands)
+                    .child(self.action_chip(
+                        "eq_expand",
+                        if expanded { "Свернуть до 6 полос" } else { "Расширить до 32 полос" },
+                        cx.listener(|this, _, _, cx| {
+                            this.eq_expanded = !this.eq_expanded;
+                            cx.notify();
+                        }),
+                    ))
             }
         };
 

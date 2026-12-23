@@ -1349,41 +1349,7 @@ impl NoctuneApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .when_some(self.available_update.clone(), |d, upd| {
-                        let label = if let Some(p) = self.update_progress {
-                            format!("Обновление {:.0}%", p * 100.0)
-                        } else {
-                            format!("Обновить v{} ↑", upd.version)
-                        };
-                        d.child(
-                            div()
-                                .id("top_update_pill")
-                                .px_3()
-                                .h(self.spx(32.))
-                                .rounded_full()
-                                .bg(theme::accent_gold())
-                                .hover(|s| s.bg(theme::accent_gold_hover()))
-                                .active(|s| s.opacity(0.78))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::text_on_accent())
-                                .whitespace_nowrap()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let already = this.page == Page::Settings;
-                                    this.navigate(Page::Settings, cx);
-                                    if already {
-                                        this.center_scroll.scroll_to_smooth(0.0);
-                                    } else {
-                                        this.center_scroll.set_y(0.0);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(label),
-                        )
-                    })
+                    .child(self.release_bell(cx))
                     .when(!is_mobile_hub && self.is_yt_ui_enabled(), |d| {
                         let yt_status = match &self.ui.yt_transport_status {
                             noctune_core::YtTransportStatus::Socks5 { .. }

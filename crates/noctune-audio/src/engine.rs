@@ -103,6 +103,7 @@ pub struct AudioTelemetry {
     pub gapless_switched_track_id: Option<String>,
     pub last_error: Option<String>,
     pub last_error_http_status: Option<u16>,
+    pub expired_yt_open: Option<String>,
     pub dj_mixing: bool,
     pub dj_mix_progress: f32,
     pub dj_active_fx: String,
@@ -129,6 +130,7 @@ impl Default for AudioTelemetry {
             gapless_switched_track_id: None,
             last_error: None,
             last_error_http_status: None,
+            expired_yt_open: None,
             dj_mixing: false,
             dj_mix_progress: 0.0,
             dj_active_fx: String::new(),
@@ -825,6 +827,10 @@ impl AudioEngine {
             &self.shared,
             &self.active_stream_stalled,
         )
+    }
+
+    pub fn take_expired_yt_open(&self) -> Option<String> {
+        self.telemetry.lock().expired_yt_open.take()
     }
 
     pub fn take_gapless_switch(&self) -> Option<String> {
@@ -1542,6 +1548,12 @@ fn commit_opened_load_track(
             t.is_playing = false;
             t.last_error = Some(format!("Ошибка декодирования: {e:#}"));
             t.last_error_http_status = extract_http_fatal_status(&e);
+            if req.start_playing
+                && matches!(req.media, TrackMediaInput::YtStreamUrl { .. })
+                && matches!(t.last_error_http_status, Some(403 | 410))
+            {
+                t.expired_yt_open = Some(req.track_id.clone());
+            }
             false
         }
     }
@@ -1666,6 +1678,7 @@ fn decoder_loop(
                             t.stream_quality = None;
                             t.duration_secs = req.duration_ms as f64 / 1000.0;
                             t.is_buffering = req.start_playing;
+                            t.expired_yt_open = None;
                             t.last_error = None;
                             t.last_error_http_status = None;
                             t.dj_mixing = false;
@@ -2823,6 +2836,33 @@ mod tests {
     use super::{format_stream_quality, AudioTelemetry};
     use crate::dsp::OUTPUT_SAMPLE_RATE;
     use std::f32::consts::PI;
+
+    #[test]
+    fn repeated_expired_youtube_opens_produce_distinct_events() {
+        use ringbuf::traits::Split;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        let (prod, _consumer) = ringbuf::HeapRb::<f32>::new(64).split();
+        let telemetry = parking_lot::Mutex::new(AudioTelemetry::default());
+        let mut req = super::PlayTrackRequest {
+            track_id: "yt:test".into(),
+            media: super::TrackMediaInput::YtStreamUrl {
+                url: String::new(), head_url: None, codec_hint: None,
+                proxy_url: None, headers: vec![], content_length: None,
+            },
+            duration_ms: 90000, r128_lufs: None, r128_peak: None,
+            start_playing: true, start_position_secs: 0., dj_analysis: None,
+        };
+        let shared = crate::sink::OutputShared::new(1.0);
+        for (code, playing, expected) in [(403, true, true), (403, true, true),
+            (410, true, true), (403, false, false), (404, true, false)] {
+            req.start_playing = playing;
+            let error = crate::source::HttpFatalStatusError { status: code };
+            super::commit_opened_load_track(1, &req, Err(error.into()), &AtomicU64::new(1),
+                &AtomicBool::new(false), &AtomicU64::new(0), &AtomicU64::new(0),
+                &prod, &shared, &telemetry, &mut false, &mut 0, &mut None);
+            assert_eq!(telemetry.lock().expired_yt_open.take().is_some(), expected);
+        }
+    }
 
     #[cfg(feature = "stretch")]
     #[test]
