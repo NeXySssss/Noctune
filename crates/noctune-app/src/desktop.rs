@@ -125,7 +125,12 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
     // Install the veto only once there is a working way back into the app.
     window.on_window_should_close(cx, move |window, _| {
         let hide = core.state.read().settings.minimize_to_tray;
-        should_close(window, &tray, hide)
+        let close = should_close(window, &tray, hide);
+        if !close {
+            window.set_tray_hidden(true);
+            core.set_spectrum_ui_active(false);
+        }
+        close
     });
     window
         .spawn(cx, async move |cx| {
@@ -134,9 +139,11 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
                     Action::Open => {
                         if cx
                             .update(|window, _| {
-                                set_visible(window, true);
-                                window.activate_window();
-                                window.refresh();
+                                if set_visible(window, true) {
+                                    window.set_tray_hidden(false);
+                                    window.activate_window();
+                                    window.refresh();
+                                }
                             })
                             .is_err()
                         {

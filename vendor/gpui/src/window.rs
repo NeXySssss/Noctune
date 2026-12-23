@@ -1584,6 +1584,8 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    user_frame_interval: Rc<Cell<Option<Duration>>>,
+    drawing_suspended: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2036,6 +2038,8 @@ impl Window {
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
         let scene_animation_interval = Rc::new(Cell::new(None::<Duration>));
+        let user_frame_interval = Rc::new(Cell::new(None::<Duration>));
+        let drawing_suspended = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
 
@@ -2202,11 +2206,17 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let scene_animation_interval = scene_animation_interval.clone();
+            let user_frame_interval = user_frame_interval.clone();
+            let drawing_suspended = drawing_suspended.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
             let mut frame_pacer = FramePacer::default();
             move |request_frame_options| {
+                if drawing_suspended.get() {
+                    deferred_force_render |= request_frame_options.force_render;
+                    return;
+                }
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -2288,6 +2298,11 @@ impl Window {
                     .get()
                     .filter(|interval| !has_demand_besides_animation && !interval.is_zero());
                 let min_frame_interval = min_frame_interval.max(animation_frame_interval);
+                let min_frame_interval = if should_throttle {
+                    min_frame_interval.max(user_frame_interval.get())
+                } else {
+                    min_frame_interval
+                };
 
                 let now = Instant::now();
                 // Idle display-link ticks must neither consume a frame slot nor
@@ -2791,6 +2806,8 @@ impl Window {
             hovered,
             needs_present,
             scene_animation_interval,
+            user_frame_interval,
+            drawing_suspended,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -3383,6 +3400,21 @@ impl Window {
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
         self.invalidator.wake_platform();
+    }
+
+    /// Pause a hidden Win32 tray window without dropping pending callbacks.
+    #[cfg(target_os = "windows")]
+    pub fn set_tray_hidden(&mut self, hidden: bool) {
+        if self.drawing_suspended.replace(hidden) && !hidden {
+            self.refresh();
+            self.invalidator.wake_platform();
+        }
+    }
+
+    /// Pace all ordinary draws, including input and retained animations.
+    /// Mandatory platform presentations and system power limits take precedence.
+    pub fn set_user_frame_interval(&self, interval: Option<Duration>) {
+        self.user_frame_interval.set(interval);
     }
 
     /// Schedule a frame to be drawn on the next animation frame.

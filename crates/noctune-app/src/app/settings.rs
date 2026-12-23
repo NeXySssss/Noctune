@@ -470,6 +470,31 @@ impl NoctuneApp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_base().font_weight(FontWeight::BOLD).child("Интерфейс и масштаб"))
+                    .child(div().flex().flex_col().gap_2()
+                        .child(div().text_sm().child("Частота кадров интерфейса"))
+                        .child(div().flex().flex_wrap().gap_2().children(
+                            [(0u16, "Без ограничений"), (240, "240 FPS"), (120, "120 FPS"),
+                             (60, "60 FPS"), (30, "30 FPS")].into_iter().map(|(fps, label)| {
+                                let selected = self.ui.settings.desktop_fps == fps;
+                                div().id(("desktop-fps", fps as usize))
+                                    .px_3().py_2().rounded_full().cursor_pointer()
+                                    .text_xs().font_weight(FontWeight::MEDIUM)
+                                    .bg(if selected { theme::accent_gold() } else { theme::bg_chip() })
+                                    .text_color(if selected { theme::text_on_accent() } else { theme::text_primary() })
+                                    .when(!selected, |d| d.hover(|s| s.bg(theme::bg_chip_hover())))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if this.ui.settings.desktop_fps != fps {
+                                            this.ui.settings.desktop_fps = fps;
+                                            window.set_user_frame_interval(super::desktop_frame_interval(fps));
+                                            this.core.set_desktop_fps(fps);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(label)
+                            })
+                        ))
+                        .child(div().text_xs().text_color(theme::text_secondary())
+                            .child("Для прокрутки и всех анимаций. Чем выше частота, тем больше нагрузка.")))
                                 .child(self.action_chip(
                                     "show_scrollbar",
                                     if self.ui.settings.show_scrollbar { "Боковая полоса прокрутки · Вкл" } else { "Боковая полоса прокрутки · Выкл" },

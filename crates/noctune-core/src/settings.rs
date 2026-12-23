@@ -220,6 +220,12 @@ impl PlayerCore {
         }
     }
 
+    pub fn set_desktop_fps(&self, fps: u16) {
+        let mut st = self.state.write();
+        st.settings.desktop_fps = fps;
+        let _ = st.settings.save();
+    }
+
     pub fn set_scrollbar(&self, enabled: bool) {
         let mut st = self.state.write();
         st.settings.show_scrollbar = enabled;

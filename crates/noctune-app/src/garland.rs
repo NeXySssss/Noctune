@@ -1155,9 +1155,12 @@ impl Garland {
         self.bulb_visual(index, bulb, master, 0.0).0 * master
     }
 
+    pub(crate) fn has_audio_motion(&self) -> bool {
+        self.power > 0.001 && self.audio.has_active_energy()
+    }
+
     pub(crate) fn has_interactive_motion(&self) -> bool {
         (self.power > 0.001 && self.power < 0.999)
-            || (self.power > 0.001 && self.audio.has_active_energy())
             || !matches!(self.rage, CatRage::Calm)
             || self.bulbs.iter().enumerate().any(|(i, b)| {
                 let target_hover = if self.hovered == Some(i) { 1.0 } else { 0.0 };
@@ -1871,6 +1874,9 @@ mod tests {
         });
         assert!(lights.audio.kick_flash > 0.5, "kick should trigger instant punch");
         assert!(lights.audio.bass_hit > 0.5);
+        // A beat must not promote the entire window to continuous monitor-rate redraw.
+        assert!(lights.has_audio_motion());
+        assert!(!lights.has_interactive_motion());
         assert!(lights.audio.wire_bounce > 0.0 && lights.audio.wire_bounce <= 2.2);
         assert!(
             lights.audio.sparkles.iter().any(|&s| s > 0.4),

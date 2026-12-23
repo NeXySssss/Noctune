@@ -284,11 +284,10 @@ pub struct NoctuneApp {
     viewport_h: f32,
     dragging_resize: Option<ResizeDrag>,
 
-    // Native Monitor-Refresh-Rate VSync Animation & Karaoke Engine (ZERO FPS cap!)
+    // Animation clock shared by scrolling, karaoke and decorative motion.
     last_frame_at: Instant,
     anim_clock: f32,
     frame_pending: bool,
-    ambient_frame_task: Option<gpui::Task<()>>,
     cache_usage: Option<(u64, u64)>,
     cache_scan: Option<gpui::Task<()>>,
     garland: crate::garland::Garland,
@@ -653,7 +652,6 @@ impl NoctuneApp {
             last_frame_at: Instant::now(),
             anim_clock: 0.0,
             frame_pending: false,
-            ambient_frame_task: None,
             cache_usage: None,
             cache_scan: None,
             garland: Default::default(),
@@ -1183,11 +1181,10 @@ impl NoctuneApp {
                         this.handle_notification(n, cx);
                     }
 
-                    // Passive seekbar/clock tick when VSync animations are idle (~4 Hz while playing, ~12.5 Hz if lights, ~3 Hz on Home tree).
+                    // Active animations already update progress. Only wake an idle UI here.
                     if !this.frame_pending {
                         passive_tick_count = passive_tick_count.wrapping_add(1);
-                        if (this.ui.is_playing
-                            && ((this.lights_visible && !this.news.open) || passive_tick_count.is_multiple_of(3)))
+                        if (this.ui.is_playing && passive_tick_count.is_multiple_of(3))
                             || (this.tree_visible
                                 && this.page == Page::Home
                                 && passive_tick_count.is_multiple_of(4))
@@ -2334,9 +2331,9 @@ impl NoctuneApp {
             _ => theme::bg_card(),
         }
     }
-    /// Advance all smooth scrolls & UI animations locked 1:1 to the monitor's native VSync refresh rate
-    /// (60 / 120 / 144 / 165 / 240 / 360 Hz — zero artificial FPS cap, 0% CPU when idle!).
-    fn step_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Advance motion by elapsed time at the window's selected frame rate.
+    fn step_vsync_frame(&mut self, window: &mut Window) {
+        window.set_user_frame_interval(desktop_frame_interval(self.ui.settings.desktop_fps));
         let now = Instant::now();
         // Advance on native VSync frames and passive playback ticks.
         let dt = if self.frame_pending
@@ -2566,12 +2563,9 @@ impl NoctuneApp {
                     self.show_toast("Кот не выдержал и расцарапал приложение!");
                 }
             }
-            // Interactive bulb hover/pop/cat repair runs at full native monitor VSync;
-            // passive beat-glow alone is paced so Liquid Glass on 120Hz ProMotion doesn't
-            // rebuild the entire Settings/Library layout 120 times per second while idle.
             if self.garland.has_interactive_motion() {
                 animating = true;
-            } else if playing_lights {
+            } else if playing_lights || self.garland.has_audio_motion() {
                 ambient_animating = true;
             }
         }
@@ -2629,7 +2623,7 @@ impl NoctuneApp {
                 [0.0; 32]
             };
             self.visualizer_state.step(raw_spec, dt, playing_audio);
-            animating |= playing_audio || self.visualizer_state.is_settling();
+            ambient_animating |= playing_audio || self.visualizer_state.is_settling();
         } else if self.visualizer_state.is_settling() {
             self.visualizer_state.step([0.0; 32], dt, false);
         }
@@ -2657,28 +2651,27 @@ impl NoctuneApp {
             ambient_animating = false;
         }
         let visible = window.is_visible();
-        self.frame_pending = animating && visible;
+        self.frame_pending = (animating || ambient_animating) && visible;
         if self.frame_pending {
-            self.ambient_frame_task = None;
             window.request_animation_frame();
-        } else if ambient_animating && visible {
-            if self.ambient_frame_task.is_none() {
-                let interval = if self.is_liquid_glass() {
-                    Duration::from_millis(33)
-                } else {
-                    Duration::from_millis(16)
-                };
-                self.ambient_frame_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(interval).await;
-                    let _ = this.update(cx, |this, cx| {
-                        this.ambient_frame_task = None;
-                        cx.notify();
-                    });
-                }));
-            }
-        } else {
-            self.ambient_frame_task = None;
         }
+    }
+}
+
+fn desktop_frame_interval(fps: u16) -> Option<Duration> {
+    match fps {
+        30 | 60 | 120 | 240 => Some(Duration::from_secs_f64(1.0 / f64::from(fps))),
+        _ => None,
+    }
+}
+
+#[test]
+fn desktop_frame_presets() {
+    assert_eq!(desktop_frame_interval(0), None);
+    assert_eq!(desktop_frame_interval(1), None);
+    for fps in [30, 60, 120, 240] {
+        let period = desktop_frame_interval(fps).unwrap();
+        assert!((period.as_secs_f64() * f64::from(fps) - 1.0).abs() < 1e-6);
     }
 }
 
@@ -2689,7 +2682,7 @@ impl Render for NoctuneApp {
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
-        self.step_vsync_frame(window, cx);
+        self.step_vsync_frame(window);
         if (self.ui_scale - self.applied_rem_scale).abs() > 0.001 {
             window.set_rem_size(px(16.0 * self.ui_scale));
             self.applied_rem_scale = self.ui_scale;

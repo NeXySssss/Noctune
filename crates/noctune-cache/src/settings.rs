@@ -650,6 +650,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub show_scrollbar: bool,
     #[serde(default)]
+    pub desktop_fps: u16,
+    #[serde(default)]
     pub last_seen_release: String,
     pub ui_scale: f32,
     pub theme_accent: String,
@@ -812,6 +814,7 @@ impl Default for AppSettings {
             discord_show_cover: true,
             discord_show_time: true,
             show_scrollbar: false,
+            desktop_fps: 0,
             last_seen_release: String::new(),
             ui_scale: 1.0,
             theme_accent: "gold".to_owned(),

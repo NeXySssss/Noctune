@@ -113,7 +113,7 @@ pub(crate) fn render_snowfall(start: Instant, top: f32) -> impl IntoElement {
         .child(flakes)
         .with_animation(
             "snowfall",
-            Animation::new(Duration::from_secs(60)).repeat().with_max_fps(60.0),
+            Animation::new(Duration::from_secs(60)).repeat(),
             |layer, _| layer,
         )
 }
