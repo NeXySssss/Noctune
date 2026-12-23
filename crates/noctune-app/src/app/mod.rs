@@ -41,7 +41,6 @@ use gpui::{
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -357,6 +356,8 @@ pub struct NoctuneApp {
     sidebar_scroll: SmoothScroll,
     folder_scroll: SmoothScroll,
     modal_scroll: SmoothScroll,
+    settings_scroll: SmoothScroll,
+    settings_overlay_scroll: SmoothScroll,
     home_shelf_scrolls: Vec<SmoothScrollX>,
     eq_faders_scroll: SmoothScrollX,
     lyrics_user_cooldown: f32,
@@ -373,16 +374,11 @@ pub struct NoctuneApp {
     update_checking: bool,
     update_progress: Option<f32>,
     update_status_msg: Option<String>,
-    scroll_settings_to_updates_frames: u8,
-    settings_updates_y: Arc<AtomicU32>,
-    scroll_settings_to_connect_frames: u8,
-    settings_connect_y: Arc<AtomicU32>,
     // Noctune Connect v2
     connect_device_name_input: String,
     connect_relay_url_input: String,
     connect_spake_code_input: String,
     connect_pair_uri_input: String,
-    connect_show_qr: bool,
     // Zero-cost Cloud Sync (WebDAV / Yandex.Disk + Nostr NIP-78 E2EE)
     sync_backend: noctune_cache::CloudSyncBackend,
     sync_auto: bool,
@@ -442,9 +438,10 @@ pub struct NoctuneApp {
     confirm_import_backup: bool,
     confirm_logout: bool,
     confirm_yt_logout: bool,
-    settings_tab: SettingsTab,
+    settings_open: bool,
     settings_overlay: Option<SettingsOverlay>,
     settings_search: String,
+    settings_connect_sheet_tab: ConnectSheetTab,
     settings_connect_pair_tab: ConnectPairTab,
     input_select_all: bool,
     profile_refreshing: bool,
@@ -731,6 +728,8 @@ impl NoctuneApp {
             sidebar_scroll: SmoothScroll::new(),
             folder_scroll: SmoothScroll::new(),
             modal_scroll: SmoothScroll::new(),
+            settings_scroll: SmoothScroll::new(),
+            settings_overlay_scroll: SmoothScroll::new(),
             home_shelf_scrolls: Vec::new(),
             eq_faders_scroll: SmoothScrollX::new(),
             lyrics_user_cooldown: 0.0,
@@ -745,15 +744,10 @@ impl NoctuneApp {
             update_checking: false,
             update_progress: None,
             update_status_msg: None,
-            scroll_settings_to_updates_frames: 0,
-            settings_updates_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
-            scroll_settings_to_connect_frames: 0,
-            settings_connect_y: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             connect_device_name_input: init_connect_name,
             connect_relay_url_input: init_connect_url,
             connect_spake_code_input: String::new(),
             connect_pair_uri_input: String::new(),
-            connect_show_qr: false,
             sync_backend: init_sync.backend,
             sync_auto: init_sync.auto_sync,
             sync_profile: init_sync.sync_profile,
@@ -813,9 +807,10 @@ impl NoctuneApp {
             confirm_import_backup: false,
             confirm_logout: false,
             confirm_yt_logout: false,
-            settings_tab: SettingsTab::General,
+            settings_open: false,
             settings_overlay: None,
             settings_search: String::new(),
+            settings_connect_sheet_tab: ConnectSheetTab::Pair,
             settings_connect_pair_tab: ConnectPairTab::Qr,
             input_select_all: false,
             profile_refreshing: false,
@@ -1221,7 +1216,7 @@ impl NoctuneApp {
                     if now.duration_since(last_calendar_check) >= Duration::from_secs(1) {
                         last_calendar_check = now;
                         dirty |= this.refresh_holiday_event();
-                        if this.page == Page::Settings && this.ui.connect.spake2_code.is_some() {
+                        if this.settings_open && this.ui.connect.spake2_code.is_some() {
                             dirty = true;
                         }
                     }
@@ -1899,8 +1894,10 @@ impl NoctuneApp {
                             this.active_field = field;
                             this.input_select_all = false;
                             this.active_text_mut().clear();
-                            if matches!(field, ActiveField::LikesFilter | ActiveField::SettingsSearch) {
+                            if field == ActiveField::LikesFilter {
                                 this.center_scroll.reset();
+                            } else if field == ActiveField::SettingsSearch {
+                                this.settings_scroll.reset();
                             }
                             cx.notify();
                         }))
@@ -2443,54 +2440,6 @@ impl NoctuneApp {
             self.anim_clock = (self.anim_clock + dt) % 628.3185;
         }
 
-        if self.scroll_settings_to_updates_frames > 0 {
-            if self.page != Page::Settings {
-                self.scroll_settings_to_updates_frames = 0;
-            } else {
-                let anchor_y = f32::from_bits(self.settings_updates_y.load(Ordering::Relaxed));
-                let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
-                if anchor_y.is_finite() && max_y > 0.5 {
-                    let vp_top = f32::from(self.center_scroll.bounds().top());
-                    let cur_y = f32::from(self.center_scroll.offset().y);
-                    let target =
-                        compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
-                    self.center_scroll.scroll_to_smooth(target);
-                    self.scroll_settings_to_updates_frames = 0;
-                    animating = true;
-                } else {
-                    self.scroll_settings_to_updates_frames =
-                        self.scroll_settings_to_updates_frames.saturating_sub(1);
-                    if self.scroll_settings_to_updates_frames > 0 {
-                        animating = true;
-                    }
-                }
-            }
-        }
-
-        if self.scroll_settings_to_connect_frames > 0 {
-            if self.page != Page::Settings {
-                self.scroll_settings_to_connect_frames = 0;
-            } else {
-                let anchor_y = f32::from_bits(self.settings_connect_y.load(Ordering::Relaxed));
-                let max_y = f32::from(self.center_scroll.max_offset().y).max(0.0);
-                if anchor_y.is_finite() && max_y > 0.5 {
-                    let vp_top = f32::from(self.center_scroll.bounds().top());
-                    let cur_y = f32::from(self.center_scroll.offset().y);
-                    let target =
-                        compute_scroll_target_for_anchor(cur_y, vp_top, anchor_y, max_y, 24.0);
-                    self.center_scroll.scroll_to_smooth(target);
-                    self.scroll_settings_to_connect_frames = 0;
-                    animating = true;
-                } else {
-                    self.scroll_settings_to_connect_frames =
-                        self.scroll_settings_to_connect_frames.saturating_sub(1);
-                    if self.scroll_settings_to_connect_frames > 0 {
-                        animating = true;
-                    }
-                }
-            }
-        }
-
         // 2. Smooth inertial VSync scrolling across ALL scrollable panels, shelves & popovers
         let mut scrolled = self.center_scroll.tick(dt)
             | self.sidebar_scroll.tick(dt)
@@ -2499,6 +2448,8 @@ impl NoctuneApp {
             | self.fs_lyrics_scroll.tick(dt)
             | self.folder_scroll.tick(dt)
             | self.modal_scroll.tick(dt)
+            | self.settings_scroll.tick(dt)
+            | self.settings_overlay_scroll.tick(dt)
             | self.eq_faders_scroll.tick(dt);
         for shelf in &mut self.home_shelf_scrolls {
             scrolled |= shelf.tick(dt);
@@ -2521,8 +2472,7 @@ impl NoctuneApp {
             || self.playlist_picker_track.is_some()
             || self.input_modal.is_some()
             || self.yt_versions_modal.is_some()
-            || self.yt_import_modal_open
-            || (self.page == Page::Settings && self.settings_overlay.is_some());
+            || self.yt_import_modal_open;
         if has_overlay && !self.had_overlay {
             self.overlay_anim = 0.0;
         }
@@ -2941,7 +2891,7 @@ impl Render for NoctuneApp {
                     || this.folder_context_menu.is_some()
                     || this.folder_popover.is_some()
                     || this.connect_popover.is_some()
-                    || (this.page == Page::Settings && this.settings_overlay.is_some())
+                    || this.settings_open
                 {
                     this.trackpad_nav.reset();
                     return;
@@ -3136,7 +3086,7 @@ impl Render for NoctuneApp {
                 Page::Stats => self.render_stats_page(cx).into_any_element(),
                 Page::Eq => self.render_eq_studio(cx).into_any_element(),
                 Page::Profile => self.render_profile(cx).into_any_element(),
-                Page::Settings => self.render_settings(cx).into_any_element(),
+                Page::Settings => self.render_home(cx).into_any_element(),
             };
 
             if layout_mode == noctune_cache::LayoutMode::LiquidGlass {
@@ -3402,6 +3352,10 @@ impl Render for NoctuneApp {
             cx,
         )
             .when_some(self.side_scrollbar(cx), |d, bar| d.child(bar))
+            // Layer-1 + Layer-2 Settings modal BELOW input/import modals, context menus, and news/update overlays.
+            .when(self.settings_open, |d| {
+                d.child(self.render_settings_modal(window, cx))
+            })
             .when_some(self.folder_popover.clone(), |d, pop| {
                 d.child(
                     div()
@@ -3492,20 +3446,6 @@ impl Render for NoctuneApp {
                         .child(self.render_yt_import_modal(cx)),
                 )
             })
-            .when_some(
-                (self.page == Page::Settings)
-                    .then_some(self.settings_overlay)
-                    .flatten(),
-                |d, ov| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .opacity(overlay_fade)
-                            .child(self.render_settings_overlay(ov, cx)),
-                    )
-                },
-            )
             .when(self.power_bar_open, |d| {
                 d.child(self.render_power_bar(cx))
             })
@@ -3587,6 +3527,7 @@ fn update_release_url(tag: &str) -> String {
     format!("https://github.com/{}/releases/tag/{tag}", updater::GITHUB_REPO)
 }
 
+#[cfg(test)]
 fn compute_scroll_target_for_anchor(
     cur_y: f32,
     vp_top: f32,

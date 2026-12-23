@@ -2226,7 +2226,7 @@ impl NoctuneApp {
         // 3. Right Action & Account Glass Capsule
         let login = self.active_profile_display_label();
         let profile_active = self.page == Page::Profile;
-        let settings_active = self.page == Page::Settings;
+        let settings_active = self.settings_open;
         let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
         let yt_enabled = self.is_yt_ui_enabled();
         let yt_status_pill = if yt_enabled {

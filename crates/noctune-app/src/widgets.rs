@@ -304,8 +304,13 @@ fn spring_toggle(
             window.paint_quad(fill(bounds, color).corner_radii(px(radius)));
             let origin = bounds.origin + point(px(inset + travel * t), px(inset));
             let knob = Bounds::new(origin, size(px(knob_d), px(knob_d)));
-            // Keep knob contrast crisp on bright accent presets (Mono / Gold / Cyber).
-            let knob_col = theme::lerp_hsla(theme::white(), theme::text_on_accent(), t);
+            // Keep knob crisp white on all normal accents; darken only on very bright accents (e.g. Mono).
+            let on_knob = if theme::accent_gold().l > 0.72 {
+                theme::text_dark()
+            } else {
+                theme::white()
+            };
+            let knob_col = theme::lerp_hsla(theme::white(), on_knob, t);
             window.paint_quad(
                 fill(knob, knob_col)
                     .corner_radii(px(knob_d * 0.5))

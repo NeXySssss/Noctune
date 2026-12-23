@@ -32,22 +32,23 @@ pub(super) enum ModulesTab {
     Sync,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SettingsTab {
-    #[default]
-    General,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SettingsOverlay {
     YouTube,
-    ConnectSync,
+    YouTubeTransport,
+    Connect,
+    CloudSync,
     Integrations,
+    Seasonal,
+    Storage,
     System,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SettingsOverlay {
-    ConnectPair,
-    YouTubeTransport,
-    ObsWidget,
-    Seasonal,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ConnectSheetTab {
+    #[default]
+    Pair,
+    Devices,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1403,7 +1403,7 @@ impl NoctuneApp {
                     .when(!is_mobile_hub, |d| {
                         let login = self.active_profile_display_label();
                         let profile_active = self.page == Page::Profile;
-                        let settings_active = self.page == Page::Settings;
+                        let settings_active = self.settings_open;
                         d.child(
                             div()
                                 .flex()

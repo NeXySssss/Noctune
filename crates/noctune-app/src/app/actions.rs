@@ -1617,7 +1617,7 @@ impl NoctuneApp {
         if !preserve_tag_filter {
             self.track_tag_filter = None;
         }
-        if self.page != Page::Settings {
+        if !self.settings_open {
             self.cache_scan = None;
             self.settings_overlay = None;
         }
@@ -1821,7 +1821,83 @@ impl NoctuneApp {
         self.activate_page(true, true, cx);
     }
 
+    pub(super) fn open_settings(
+        &mut self,
+        overlay: Option<SettingsOverlay>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_all_popovers();
+        self.fullscreen = false;
+        self.settings_open = true;
+        self.settings_overlay = overlay;
+        self.settings_scroll.reset();
+        self.settings_overlay_scroll.reset();
+        if self.cache_scan.is_none() {
+            self.scan_cache_usage(cx);
+        }
+        self.sync_connect_inputs_from_snapshot();
+        let sync_cfg = self.core.cloud_sync_config();
+        if !matches!(
+            self.active_field,
+            ActiveField::SyncWebDavUrl
+                | ActiveField::SyncWebDavUser
+                | ActiveField::SyncWebDavPass
+                | ActiveField::SyncWebDavDir
+                | ActiveField::SyncNostrKey
+        ) {
+            self.sync_backend = sync_cfg.backend;
+            self.sync_auto = sync_cfg.auto_sync;
+            self.sync_profile = sync_cfg.sync_profile;
+            self.sync_yt_auth = sync_cfg.sync_yt_auth;
+            self.sync_webdav_url = sync_cfg.webdav_url;
+            self.sync_webdav_user = sync_cfg.webdav_username;
+            self.sync_webdav_pass = sync_cfg.webdav_password;
+            self.sync_webdav_dir = sync_cfg.webdav_remote_dir;
+            self.sync_nostr_key = sync_cfg.nostr_sync_key;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_overlay = None;
+        self.settings_search.clear();
+        self.cache_scan = None;
+        self.confirm_clear_offline = false;
+        self.confirm_logout = false;
+        self.confirm_yt_logout = false;
+        if matches!(
+            self.active_field,
+            ActiveField::SettingsSearch
+                | ActiveField::YtProxyUrl
+                | ActiveField::YtGatewayPort
+                | ActiveField::YtCookieImport
+                | ActiveField::ConnectDeviceName
+                | ActiveField::ConnectRelayUrl
+                | ActiveField::ConnectSpakeCode
+                | ActiveField::ConnectPairUri
+                | ActiveField::SyncWebDavUrl
+                | ActiveField::SyncWebDavUser
+                | ActiveField::SyncWebDavPass
+                | ActiveField::SyncWebDavDir
+                | ActiveField::SyncNostrKey
+        ) {
+            self.active_field = ActiveField::None;
+        }
+        cx.notify();
+    }
+
     pub(super) fn navigate(&mut self, target: Page, cx: &mut Context<Self>) {
+        if target == Page::Settings {
+            self.open_settings(None, cx);
+            return;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_overlay = None;
+            self.settings_search.clear();
+            self.cache_scan = None;
+        }
         let changed = self.page != target;
         if changed {
             let entry = self.snapshot_history_entry();
@@ -1844,6 +1920,10 @@ impl NoctuneApp {
     }
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(cx);
+            return;
+        }
         if let Some(prev) = self.back_stack.pop() {
             let cur = self.snapshot_history_entry();
             self.forward_stack.push(cur);
@@ -1857,6 +1937,11 @@ impl NoctuneApp {
     }
 
     pub(super) fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_overlay = None;
+            self.cache_scan = None;
+        }
         if let Some(next) = self.forward_stack.pop() {
             let cur = self.snapshot_history_entry();
             self.back_stack.push(cur);
@@ -3204,7 +3289,7 @@ impl NoctuneApp {
             self.playlist_picker_track = None;
             self.close_all_popovers();
             self.fullscreen = false;
-            if self.page == Page::Settings && self.settings_overlay.is_none() {
+            if self.settings_open && self.settings_overlay.is_none() {
                 self.active_field = ActiveField::SettingsSearch;
                 self.input_select_all = !self.settings_search.is_empty();
             } else {
@@ -3234,6 +3319,7 @@ impl NoctuneApp {
         }
         // Alt+Left / Alt+Right and macOS Cmd+[ / Cmd+] browser-style history navigation
         let can_nav_keys = !self.auth_required
+            && !self.settings_open
             && self.active_field == ActiveField::None
             && self.input_modal.is_none()
             && self.playlist_picker_track.is_none();
@@ -3254,19 +3340,6 @@ impl NoctuneApp {
         // Layered Escape: dismiss topmost surface only, never nuke Fullscreen from behind a modal.
         if key == "escape" {
             self.input_select_all = false;
-            if self.page == Page::Settings && self.settings_overlay.take().is_some() {
-                if matches!(
-                    self.active_field,
-                    ActiveField::YtProxyUrl
-                        | ActiveField::YtGatewayPort
-                        | ActiveField::ConnectSpakeCode
-                        | ActiveField::ConnectPairUri
-                ) {
-                    self.active_field = ActiveField::None;
-                }
-                cx.notify();
-                return;
-            }
             if self.news.open {
                 self.close_news();
             } else if self.power_bar_open {
@@ -3302,6 +3375,31 @@ impl NoctuneApp {
                 self.folder_popover = None;
             } else if self.connect_popover.is_some() {
                 self.connect_popover = None;
+            } else if self.settings_open {
+                if self.settings_overlay.take().is_some() {
+                    if matches!(
+                        self.active_field,
+                        ActiveField::YtProxyUrl
+                            | ActiveField::YtGatewayPort
+                            | ActiveField::YtCookieImport
+                            | ActiveField::ConnectDeviceName
+                            | ActiveField::ConnectRelayUrl
+                            | ActiveField::ConnectSpakeCode
+                            | ActiveField::ConnectPairUri
+                            | ActiveField::SyncWebDavUrl
+                            | ActiveField::SyncWebDavUser
+                            | ActiveField::SyncWebDavPass
+                            | ActiveField::SyncWebDavDir
+                            | ActiveField::SyncNostrKey
+                    ) {
+                        self.active_field = ActiveField::None;
+                    }
+                } else if self.active_field != ActiveField::None {
+                    self.active_field = ActiveField::None;
+                } else {
+                    self.close_settings(cx);
+                    return;
+                }
             } else if self.creating_playlist {
                 self.creating_playlist = false;
                 self.new_playlist_name.clear();
@@ -3319,7 +3417,7 @@ impl NoctuneApp {
             && self.input_modal.is_none()
             && self.yt_versions_modal.is_none()
             && !self.yt_import_modal_open
-            && !(self.page == Page::Settings && self.settings_overlay.is_some())
+            && !self.settings_open
         {
             self.fullscreen = !self.fullscreen;
             if self.fullscreen {
@@ -3590,9 +3688,10 @@ impl NoctuneApp {
                             ActiveField::LikesFilter
                                 | ActiveField::PlaylistFilter
                                 | ActiveField::OfflineFilter
-                                | ActiveField::SettingsSearch
                         ) {
                             self.center_scroll.reset();
+                        } else if self.active_field == ActiveField::SettingsSearch {
+                            self.settings_scroll.reset();
                         }
                         cx.notify();
                     }
@@ -3612,7 +3711,7 @@ impl NoctuneApp {
             || self.folder_context_menu.is_some()
             || self.folder_popover.is_some()
             || self.connect_popover.is_some()
-            || (self.page == Page::Settings && self.settings_overlay.is_some());
+            || self.settings_open;
         if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
                 "space" => {
@@ -3680,6 +3779,44 @@ impl NoctuneApp {
                 ActiveField::ConnectPairUri,
             ];
         }
+        if self.settings_open {
+            if let Some(ov) = self.settings_overlay {
+                return match ov {
+                    SettingsOverlay::YouTube => {
+                        if self.is_yt_ui_enabled() {
+                            vec![ActiveField::YtCookieImport, ActiveField::None]
+                        } else {
+                            vec![ActiveField::None]
+                        }
+                    }
+                    SettingsOverlay::YouTubeTransport => vec![
+                        ActiveField::YtProxyUrl,
+                        ActiveField::YtGatewayPort,
+                        ActiveField::None,
+                    ],
+                    SettingsOverlay::Connect => vec![
+                        ActiveField::ConnectDeviceName,
+                        ActiveField::ConnectRelayUrl,
+                        ActiveField::ConnectSpakeCode,
+                        ActiveField::ConnectPairUri,
+                        ActiveField::None,
+                    ],
+                    SettingsOverlay::CloudSync => vec![
+                        ActiveField::SyncWebDavUrl,
+                        ActiveField::SyncWebDavDir,
+                        ActiveField::SyncWebDavUser,
+                        ActiveField::SyncWebDavPass,
+                        ActiveField::SyncNostrKey,
+                        ActiveField::None,
+                    ],
+                    SettingsOverlay::Integrations
+                    | SettingsOverlay::Seasonal
+                    | SettingsOverlay::Storage
+                    | SettingsOverlay::System => vec![ActiveField::None],
+                };
+            }
+            return vec![ActiveField::SettingsSearch, ActiveField::None];
+        }
         let mut fields = vec![ActiveField::Search];
         match self.page {
             Page::Collection(CollectionTab::Likes) => fields.push(ActiveField::LikesFilter),
@@ -3711,45 +3848,6 @@ impl NoctuneApp {
                 ]);
                 if !self.is_youtube_only() {
                     fields.push(ActiveField::ModuleUncensorManifest);
-                }
-            }
-            Page::Settings => {
-                if let Some(ov) = self.settings_overlay {
-                    return match ov {
-                        SettingsOverlay::YouTubeTransport => vec![
-                            ActiveField::YtProxyUrl,
-                            ActiveField::YtGatewayPort,
-                            ActiveField::None,
-                        ],
-                        SettingsOverlay::ConnectPair => vec![
-                            ActiveField::ConnectSpakeCode,
-                            ActiveField::ConnectPairUri,
-                            ActiveField::None,
-                        ],
-                        SettingsOverlay::ObsWidget | SettingsOverlay::Seasonal => {
-                            vec![ActiveField::None]
-                        }
-                    };
-                }
-                fields.push(ActiveField::SettingsSearch);
-                match self.settings_tab {
-                    SettingsTab::YouTube if self.is_yt_ui_enabled() => {
-                        fields.push(ActiveField::YtCookieImport);
-                    }
-                    SettingsTab::ConnectSync => {
-                        fields.extend_from_slice(&[
-                            ActiveField::ConnectDeviceName,
-                            ActiveField::ConnectRelayUrl,
-                            ActiveField::ConnectSpakeCode,
-                            ActiveField::ConnectPairUri,
-                            ActiveField::SyncWebDavUrl,
-                            ActiveField::SyncWebDavDir,
-                            ActiveField::SyncWebDavUser,
-                            ActiveField::SyncWebDavPass,
-                            ActiveField::SyncNostrKey,
-                        ]);
-                    }
-                    _ => {}
                 }
             }
             _ => {}
@@ -3802,9 +3900,11 @@ impl NoctuneApp {
             }
             ActiveField::LikesFilter
             | ActiveField::PlaylistFilter
-            | ActiveField::OfflineFilter
-            | ActiveField::SettingsSearch => {
+            | ActiveField::OfflineFilter => {
                 self.center_scroll.reset();
+            }
+            ActiveField::SettingsSearch => {
+                self.settings_scroll.reset();
             }
             ActiveField::AiPlaylistTitle => {
                 self.ai_pl_title_dirty = true;

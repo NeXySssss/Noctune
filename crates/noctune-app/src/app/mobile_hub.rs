@@ -1893,7 +1893,7 @@ impl NoctuneApp {
                         sq_btn(HubSqBtn {
                             id: "mh_menu_settings",
                             ic: Icon::Settings,
-                            ic_col: if self.page == Page::Settings {
+                            ic_col: if self.settings_open {
                                 accent
                             } else {
                                 theme::text_secondary()
@@ -1901,13 +1901,13 @@ impl NoctuneApp {
                             sz: 30.0,
                             ic_sz: 14.5,
                             radius: 8.0,
-                            bg: if self.page == Page::Settings {
+                            bg: if self.settings_open {
                                 theme::with_alpha(accent, 0.16)
                             } else {
                                 theme::bg_chip()
                             },
                             hover_bg: theme::bg_chip_hover(),
-                            border: Some(if self.page == Page::Settings {
+                            border: Some(if self.settings_open {
                                 theme::with_alpha(accent, 0.36)
                             } else {
                                 theme::hairline()

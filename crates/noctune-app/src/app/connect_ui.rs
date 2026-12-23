@@ -4,12 +4,10 @@ use crate::icons::{icon, Icon};
 use crate::theme;
 use crate::widgets::{bar_slider, macos_toggle, soft_card_shadow};
 use gpui::{
-    canvas, div, prelude::*, px, rgb, rgba, Context, FontWeight, MouseButton, Pixels, SharedString,
+    div, prelude::*, px, rgba, Context, FontWeight, MouseButton, Pixels, SharedString,
 };
 use noctune_cache::CloudSyncBackend;
 use noctune_core::{ConnectDeviceUi, ConnectRelayMode, DeviceKind, PlaybackTarget};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 pub(super) const CONNECT_POPOVER_WIDTH: f32 = 340.0;
 
@@ -265,15 +263,8 @@ impl NoctuneApp {
     }
 
     pub(super) fn open_connect_settings(&mut self, cx: &mut Context<Self>) {
-        self.close_all_popovers();
-        self.fullscreen = false;
-        self.settings_tab = SettingsTab::ConnectSync;
-        self.settings_overlay = None;
-        self.settings_connect_y
-            .store(f32::NAN.to_bits(), Ordering::Relaxed);
-        self.navigate(Page::Settings, cx);
-        self.scroll_settings_to_connect_frames = 12;
-        cx.notify();
+        self.settings_connect_sheet_tab = ConnectSheetTab::Devices;
+        self.open_settings(Some(SettingsOverlay::Connect), cx);
     }
 
     pub(super) fn sync_connect_inputs_from_snapshot(&mut self) {
@@ -1212,21 +1203,6 @@ impl NoctuneApp {
     pub(super) fn render_connect_settings_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &self.ui.connect;
         let accent = theme::accent_gold();
-        let connect_y = self.settings_connect_y.clone();
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let spake_countdown = format_spake2_countdown(c.spake2_expires_at_ms, now_ms);
-        let spake_pretty = c
-            .spake2_code
-            .as_deref()
-            .map(format_spake2_code_pretty)
-            .filter(|s| !s.is_empty());
-
-        let pairing_qr_uri = c.pairing_qr_uri.as_deref();
-        let connect_qr = if self.connect_show_qr {
-            pairing_qr_uri.and_then(noctune_api::auth::encode_qr_matrix)
-        } else {
-            None
-        };
 
         let relay_modes: [(&'static str, ConnectRelayMode); 3] = [
             ("connect_mode_official", ConnectRelayMode::Official),
@@ -1248,38 +1224,11 @@ impl NoctuneApp {
             theme::text_secondary()
         };
 
-        let is_lg = self.is_liquid_glass();
         let card = div()
             .id("settings_connect_section")
-            .relative()
-            .p_5()
-            .rounded(px(14.))
-            .bg(if is_lg {
-                theme::with_alpha(theme::bg_card(), 0.72)
-            } else {
-                theme::bg_card()
-            })
-            .border_1()
-            .border_color(if is_lg {
-                rgba(0xffffff1a).into()
-            } else {
-                theme::hairline()
-            })
             .flex()
             .flex_col()
             .gap_3p5()
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        connect_y.store(f32::from(bounds.origin.y).to_bits(), Ordering::Relaxed);
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size(px(1.0)),
-            )
             .child(
                 div()
                     .id("set_connect_toggle")
@@ -1476,268 +1425,51 @@ impl NoctuneApp {
                     ),
             )
             .child(
-                // Pairing controls
+                // Quick pairing actions (QR / 8-digit code / URI live on the sibling «Подключить» tab)
                 div()
                     .pt_2()
                     .border_t_1()
                     .border_color(theme::hairline())
                     .flex()
-                    .flex_col()
-                    .gap_2p5()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::white())
-                            .child("Сопряжение устройств"),
-                    )
-                    .child(
-                        div()
+                            .id("connect_open_pair_overlay_btn")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(accent)
+                            .hover(|s| s.bg(theme::accent_gold_hover()))
+                            .active(|s| s.opacity(0.78))
+                            .cursor_pointer()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("connect_open_pair_overlay_btn")
-                                    .px_4()
-                                    .py_1p5()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .hover(|s| s.bg(theme::accent_gold_hover()))
-                                    .active(|s| s.opacity(0.78))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(theme::text_on_accent())
-                                    .whitespace_nowrap()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_connect_pair_overlay(cx);
-                                    }))
-                                    .child(icon(Icon::Devices, 13.0, theme::text_on_accent()))
-                                    .child("Подключить устройство"),
-                            )
-                            .child(self.action_chip(
-                                "connect_toggle_qr",
-                                if self.connect_show_qr {
-                                    "Скрыть QR"
-                                } else {
-                                    "Показать QR для телефона"
-                                },
-                                cx.listener(|this, _, _, cx| {
-                                    this.connect_show_qr = !this.connect_show_qr;
-                                    if this.connect_show_qr {
-                                        this.core.connect_refresh_qr();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.action_chip(
-                                "connect_create_spake_btn",
-                                "Создать 8-значный код",
-                                cx.listener(|this, _, _, cx| {
-                                    this.core.connect_create_spake2_code();
-                                    this.show_toast("Создаю одноразовый 8-значный код…");
-                                    cx.notify();
-                                }),
-                            ))
-                            .when(cloud_sync_avail, |d| {
-                                d.child(self.action_chip(
-                                    "connect_sync_derive_btn",
-                                    "Синхронизировать с Cloud Sync",
-                                    cx.listener(|this, _, _, cx| {
-                                        this.core.connect_derive_from_sync();
-                                        this.show_toast(
-                                            "Связываю Noctune Connect с ключом Cloud Sync…",
-                                        );
-                                        cx.notify();
-                                    }),
-                                ))
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_on_accent())
+                            .whitespace_nowrap()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_connect_pair_overlay(cx);
+                            }))
+                            .child(icon(Icon::Devices, 13.0, theme::text_on_accent()))
+                            .child("Подключить устройство"),
+                    )
+                    .when(cloud_sync_avail, |d| {
+                        d.child(self.action_chip(
+                            "connect_sync_derive_btn",
+                            "Синхронизировать с Cloud Sync",
+                            cx.listener(|this, _, _, cx| {
+                                this.core.connect_derive_from_sync();
+                                this.show_toast(
+                                    "Связываю Noctune Connect с ключом Cloud Sync…",
+                                );
+                                cx.notify();
                             }),
-                    )
-                    .when_some(spake_pretty, |d, code_str| {
-                        let copy_code = code_str.clone();
-                        let ttl_lbl = spake_countdown
-                            .map(|t| format!("Действует ещё {t}"))
-                            .unwrap_or_else(|| "Код истёк — создай новый".into());
-                        d.child(
-                            div()
-                                .p_3()
-                                .rounded(px(9.))
-                                .bg(theme::bg_recessed())
-                                .border_1()
-                                .border_color(theme::with_alpha(accent, 0.36))
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_lg()
-                                                .font_weight(FontWeight::EXTRA_BOLD)
-                                                .text_color(accent)
-                                                .child(code_str),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme::text_secondary())
-                                                .child(format!(
-                                                    "{ttl_lbl} · Введи на другом устройстве (1 попытка)"
-                                                )),
-                                        ),
-                                )
-                                .child(self.action_chip(
-                                    "connect_copy_spake_code",
-                                    "Копировать код",
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            copy_code.clone(),
-                                        ));
-                                        this.show_toast("8-значный код скопирован");
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                    })
-                    .when(self.connect_show_qr, |d| {
-                        let qr_uri_opt = c.pairing_qr_uri.clone();
-                        if let Some((side, modules)) = connect_qr {
-                            let uri_copy = qr_uri_opt.unwrap_or_default();
-                            d.child(
-                                div()
-                                    .p_3()
-                                    .rounded(px(10.))
-                                    .bg(theme::bg_recessed())
-                                    .border_1()
-                                    .border_color(theme::hairline())
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        div()
-                                            .w(px(184.))
-                                            .h(px(184.))
-                                            .p(px(10.))
-                                            .rounded(px(10.))
-                                            .bg(rgb(0xffffff))
-                                            .flex_shrink_0()
-                                            .child(super::auth::render_qr_canvas(
-                                                side,
-                                                Arc::new(modules),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(180.))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(theme::white())
-                                                    .child("QR-код для подключения телефона"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child("Открой на телефоне Noctune → Настройки → Устройства → «Сканировать QR»."),
-                                            )
-                                            .child(self.action_chip(
-                                                "connect_copy_qr_uri",
-                                                "Копировать ссылку",
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if !uri_copy.is_empty() {
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(
-                                                                uri_copy.clone(),
-                                                            ),
-                                                        );
-                                                        this.show_toast("Ссылка сопряжения скопирована");
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )),
-                                    ),
-                            )
-                        } else {
-                            d.child(
-                                div()
-                                    .p_3()
-                                    .rounded(px(9.))
-                                    .bg(theme::bg_recessed())
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(if c.enabled {
-                                        "Генерирую QR-код для сопряжения…"
-                                    } else {
-                                        "Включи Noctune Connect выше, чтобы сгенерировать QR-код комнаты."
-                                    }),
-                            )
-                        }
-                    })
-                    .child(
-                        // Join by 8-char code
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div().flex_1().min_w(px(180.)).child(self.render_input_box(
-                                    "connect_spake_join_in",
-                                    ActiveField::ConnectSpakeCode,
-                                    &self.connect_spake_code_input,
-                                    "8-значный код (XXXX-XXXX)",
-                                    cx,
-                                )),
-                            )
-                            .child(self.action_chip(
-                                "connect_spake_join_btn",
-                                "Подключиться",
-                                cx.listener(|this, _, _, cx| {
-                                    this.submit_connect_spake_code(cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        // Join by URI
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div().flex_1().min_w(px(220.)).child(self.render_input_box(
-                                    "connect_pair_uri_in",
-                                    ActiveField::ConnectPairUri,
-                                    &self.connect_pair_uri_input,
-                                    "noctune-connect://v2/pair?...",
-                                    cx,
-                                )),
-                            )
-                            .child(self.action_chip(
-                                "connect_pair_uri_btn",
-                                "Подключить по ссылке",
-                                cx.listener(|this, _, _, cx| {
-                                    this.submit_connect_pair_uri(cx);
-                                }),
-                            )),
-                    ),
+                        ))
+                    }),
             );
 
         // Trusted devices list
