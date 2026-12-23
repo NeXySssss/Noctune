@@ -27,7 +27,7 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
      "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
     (ModulesTab::Visual, "debug_hud", "mod_sw_debug_hud", Icon::ChartBar,
-     "Панель отладки (F8)", "Нажми F8, чтобы показать или скрыть FPS, время кадра и нагрузку", false),
+     "Режим отладки (Debug · F8)", "Показывает FPS, время кадра и нагрузку. F8 скрывает и возвращает панель", false),
     (ModulesTab::Visual, "visualizer", "mod_sw_visualizer", Icon::Visualizer,
      "Аудио-визуализатор", "32-полосный спектр в реальном времени", true),
     (ModulesTab::Visual, "pip_lyrics", "mod_sw_pip_lyrics", Icon::Lyrics,
@@ -333,6 +333,13 @@ impl NoctuneApp {
         cx.notify();
     }
 
+    fn toggle_module_switch(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_mod(key, cx);
+        if key == "debug_hud" && self.ui.settings.modules.debug_hud != self.debug_hud.is_some() {
+            self.toggle_debug_hud(window, cx);
+        }
+    }
+
     fn toggle_mod(&mut self, k: &'static str, cx: &mut Context<Self>) {
         let Some(f) = mod_flag(&mut self.ui.settings.modules, k) else { return; };
         let next = !*f;
@@ -352,7 +359,6 @@ impl NoctuneApp {
                 self.expanded_module = Some(k);
             } else {
                 match k {
-                    "debug_hud" => self.show_toast("F8 — показать или скрыть панель отладки"),
                     "tagify" => {
                         self.show_toast("Теги и ★ появились в меню ⋯ треков и в Лайках");
                     }
@@ -740,6 +746,10 @@ impl NoctuneApp {
                 cx.notify();
             });
             left = left.cursor_pointer().on_click(clk);
+        } else if key == "debug_hud" {
+            left = left.cursor_pointer().on_click(cx.listener(move |t, _, window, cx| {
+                t.toggle_module_switch(key, window, cx);
+            }));
         }
 
         let mut right = row(12.).flex_shrink_0();
@@ -768,7 +778,7 @@ impl NoctuneApp {
             );
         }
         if !sw_id.is_empty() {
-            let clk = cx.listener(move |t, _, _, cx| t.toggle_mod(key, cx));
+            let clk = cx.listener(move |t, _, window, cx| t.toggle_module_switch(key, window, cx));
             right = right.child(
                 div().id(SharedString::from(format!("mod_tog_{key}"))).cursor_pointer().on_click(clk)
                     .child(compact_toggle(sw_id, on)),
