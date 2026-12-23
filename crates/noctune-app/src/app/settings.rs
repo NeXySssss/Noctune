@@ -2811,10 +2811,11 @@ impl NoctuneApp {
                 "set_yt_dlp_fallback_tog",
                 "Резервный yt-dlp",
                 "Использовать установленный в системе yt-dlp, если встроенный InnerTube не смог извлечь поток",
-                yt.yt_dlp_fallback,
+                yt.effective_yt_dlp_fallback(),
                 Box::new(cx.listener(|this, _, _, cx| {
-                    let next = !this.ui.settings.yt_music.yt_dlp_fallback;
+                    let next = !this.ui.settings.yt_music.effective_yt_dlp_fallback();
                     this.ui.settings.yt_music.yt_dlp_fallback = next;
+                    this.ui.settings.yt_music.yt_dlp_fallback_explicit = true;
                     this.core.set_yt_dlp_fallback(next);
                     cx.notify();
                 })),

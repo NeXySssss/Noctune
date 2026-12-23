@@ -240,6 +240,20 @@ pub enum CoreNotification {
         mood_level: u8,
         energy_level: u8,
     },
+    YtWaveHubLoaded {
+        sections: Vec<noctune_ytmusic::YtMoodGenreSection>,
+        mixes: Vec<Playlist>,
+    },
+    YtMoodGenreCategoryLoaded {
+        title: String,
+        browse_id: String,
+        params: String,
+        shelves: Vec<noctune_ytmusic::YtHomeShelf>,
+    },
+    YtMoodGenreCategoryFailed {
+        title: String,
+        error: String,
+    },
     LastWaveUpdated(Option<RotorLastWave>),
     MultivibeRoomsLoaded(Vec<MultivibeRoom>),
     MultivibeRoomCreated(MultivibeRoom),

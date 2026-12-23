@@ -387,8 +387,12 @@ impl StreamCache {
             let range = format!("bytes={offset}-{end}");
             let mut chunk_ok = None;
             let mut last_err = None;
+            let allow_yt_403_warmup = offset == 0 && noctune_cache::is_youtube_media_host(url);
+            const YT_403_WARMUP_MS: [u64; 5] = [250, 350, 450, 600, 800];
+            let mut transient_idx = 0usize;
+            let mut yt_403_idx = 0usize;
 
-            for delay_ms in BACKOFF_MS.iter().copied().map(Some).chain([None]) {
+            loop {
                 if cancel() {
                     anyhow::bail!("prefetch cancelled");
                 }
@@ -404,7 +408,9 @@ impl StreamCache {
                     Err(e) => {
                         noctune_audio::source::record_network_issue();
                         last_err = Some(format!("request failed: {e}"));
-                        if let Some(ms) = delay_ms {
+                        if transient_idx < BACKOFF_MS.len() {
+                            let ms = BACKOFF_MS[transient_idx];
+                            transient_idx += 1;
                             if sleep_cancel_aware(ms, cancel).await {
                                 anyhow::bail!("prefetch cancelled");
                             }
@@ -416,12 +422,22 @@ impl StreamCache {
                 let status = resp.status();
                 let code = status.as_u16();
                 if !status.is_success() && code != 206 {
+                    if code == 403 && allow_yt_403_warmup && yt_403_idx < YT_403_WARMUP_MS.len() {
+                        let ms = YT_403_WARMUP_MS[yt_403_idx];
+                        yt_403_idx += 1;
+                        if sleep_cancel_aware(ms, cancel).await {
+                            anyhow::bail!("prefetch cancelled");
+                        }
+                        continue;
+                    }
                     if is_fatal_status(code) {
                         anyhow::bail!("prefetch fatal HTTP {code}");
                     }
                     noctune_audio::source::record_network_issue();
                     last_err = Some(format!("HTTP {status}"));
-                    if let Some(ms) = delay_ms {
+                    if transient_idx < BACKOFF_MS.len() {
+                        let ms = BACKOFF_MS[transient_idx];
+                        transient_idx += 1;
                         if sleep_cancel_aware(ms, cancel).await {
                             anyhow::bail!("prefetch cancelled");
                         }
@@ -436,7 +452,9 @@ impl StreamCache {
                     Err(e) => {
                         noctune_audio::source::record_network_issue();
                         last_err = Some(format!("body failed: {e}"));
-                        if let Some(ms) = delay_ms {
+                        if transient_idx < BACKOFF_MS.len() {
+                            let ms = BACKOFF_MS[transient_idx];
+                            transient_idx += 1;
                             if sleep_cancel_aware(ms, cancel).await {
                                 anyhow::bail!("prefetch cancelled");
                             }

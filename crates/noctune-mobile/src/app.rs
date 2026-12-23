@@ -1308,6 +1308,11 @@ impl App {
                 self.state.landing_failed = false;
                 self.state.landing_fetched_at = None;
                 self.state.landing_last_attempt = None;
+                self.state.studio.stations.clear();
+                self.state.studio.selected.clear();
+                self.state.studio.last_wave = None;
+                self.state.studio.loading = false;
+                self.state.studio.page = 0;
             }
             self.state.unified_search = None;
             self.state.search_resp = None;

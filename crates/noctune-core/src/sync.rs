@@ -2746,9 +2746,11 @@ mod tests {
         assert_eq!(res5.expect("relogin").cookie_header, "SAPISID=mac_new_token_2");
 
         // 7. Compaction strips non-auth tracking cookies before sync.
-        let mut yt_settings = noctune_cache::YouTubeMusicSettings::default();
-        yt_settings.cookie_header = "_ga=GA1.2.junk; NID=511=junk_nid; AEC=junk_aec; SAPISID=real_sap; __Secure-3PAPISID=real_3p; SID=real_sid".into();
-        yt_settings.auth_updated_at = 3000;
+        let yt_settings = noctune_cache::YouTubeMusicSettings {
+            cookie_header: "_ga=GA1.2.junk; NID=511=junk_nid; AEC=junk_aec; SAPISID=real_sap; __Secure-3PAPISID=real_3p; SID=real_sid".into(),
+            auth_updated_at: 3000,
+            ..Default::default()
+        };
         let compacted = SyncedYtAuth::from_local(&yt_settings);
         assert!(compacted.cookie_header.contains("SAPISID=real_sap"));
         assert!(!compacted.cookie_header.contains("_ga="));

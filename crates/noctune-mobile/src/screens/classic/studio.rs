@@ -295,8 +295,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     }
 
     ui.view(cx, ids!(ai_options)).set_visible(cx, s.ai);
-    ui.view(cx, ids!(mix_options)).set_visible(cx, !s.ai);
-    ui.view(cx, ids!(wave_extras)).set_visible(cx, !s.ai);
+    ui.view(cx, ids!(mix_options))
+        .set_visible(cx, !s.ai && uses_yandex);
+    ui.view(cx, ids!(wave_extras))
+        .set_visible(cx, !s.ai && uses_yandex);
     ui.view(cx, ids!(ai_result))
         .set_visible(cx, s.ai && s.result.is_some());
 
@@ -304,10 +306,22 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         studio_title,
         if s.ai {
             "AI-плейлист"
-        } else {
+        } else if uses_yandex {
             "Микшер волны"
+        } else {
+            "YouTube-волна"
         }
     );
+    text_at!(
+        genres_title,
+        if uses_yandex {
+            "Жанры и станции"
+        } else {
+            "Настроения и жанры YT"
+        }
+    );
+    ui.widget(cx, ids!(reduce_ai))
+        .set_visible(cx, s.ai || uses_yandex);
     caption!(
         studio_switch,
         if s.ai {
@@ -477,7 +491,11 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     caption!(
         studio_start,
         if !s.ai {
-            "Запустить микс"
+            if uses_yandex {
+                "Запустить микс"
+            } else {
+                "Запустить радио"
+            }
         } else if s.busy {
             "Собираем…"
         } else {

@@ -812,11 +812,24 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 
     set_seg_active(ui, cx, ids!(tab_studio_wave), !s.ai);
     set_seg_active(ui, cx, ids!(tab_studio_ai), s.ai);
+    let wave_tab_lbl = if uses_yandex {
+        "Микшер волны"
+    } else {
+        "YouTube-волна"
+    };
+    ui.label(cx, ids!(tab_studio_wave.idle.lbl))
+        .set_text(cx, wave_tab_lbl);
+    ui.label(cx, ids!(tab_studio_wave.active.lbl))
+        .set_text(cx, wave_tab_lbl);
 
     ui.view(cx, ids!(ai_options)).set_visible(cx, s.ai);
-    ui.view(cx, ids!(mix_options)).set_visible(cx, !s.ai);
-    ui.view(cx, ids!(wave_extras)).set_visible(cx, !s.ai);
-    ui.view(cx, ids!(wave_bottom_links)).set_visible(cx, !s.ai);
+    // Yandex Rotor 4-axis mixer (Характер / Настроение / Энергия / Язык) exists ONLY in Yandex Music.
+    ui.view(cx, ids!(mix_options))
+        .set_visible(cx, !s.ai && uses_yandex);
+    ui.view(cx, ids!(wave_extras))
+        .set_visible(cx, !s.ai && uses_yandex);
+    ui.view(cx, ids!(wave_bottom_links))
+        .set_visible(cx, !s.ai && uses_yandex);
     ui.view(cx, ids!(ai_result))
         .set_visible(cx, s.ai && s.result.is_some());
 
@@ -951,16 +964,31 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         set_switch_visual(ui, cx, id, enabled);
     }
 
-    let clean_open = !s.ai && CLEAN_OPEN.load(Ordering::Relaxed);
-    let genres_open = !s.ai && GENRES_OPEN.load(Ordering::Relaxed);
-    let room_manage_open = !s.ai && ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
-    let preset_open = !s.ai && PRESET_OPEN.load(Ordering::Relaxed);
+    let clean_open = !s.ai && uses_yandex && CLEAN_OPEN.load(Ordering::Relaxed);
+    let genres_open = !s.ai && (!uses_yandex || GENRES_OPEN.load(Ordering::Relaxed));
+    let room_manage_open = !s.ai && uses_yandex && ROOM_MANAGE_OPEN.load(Ordering::Relaxed);
+    let preset_open = !s.ai && uses_yandex && PRESET_OPEN.load(Ordering::Relaxed);
 
-    ui.widget(cx, ids!(mix_private)).set_visible(cx, !s.ai);
-    ui.widget(cx, ids!(btn_studio_clean)).set_visible(cx, !s.ai);
-    ui.widget(cx, ids!(clean)).set_visible(cx, s.ai || clean_open);
-    ui.widget(cx, ids!(mix_child)).set_visible(cx, clean_open);
+    ui.widget(cx, ids!(mix_private))
+        .set_visible(cx, !s.ai && uses_yandex);
+    ui.widget(cx, ids!(reduce_ai))
+        .set_visible(cx, s.ai || uses_yandex);
+    ui.widget(cx, ids!(btn_studio_clean))
+        .set_visible(cx, !s.ai && uses_yandex);
+    ui.widget(cx, ids!(clean))
+        .set_visible(cx, s.ai || clean_open || !uses_yandex);
+    ui.widget(cx, ids!(mix_child))
+        .set_visible(cx, clean_open && uses_yandex);
     ui.widget(cx, ids!(btn_studio_genres)).set_visible(cx, !s.ai);
+    ui.label(cx, ids!(btn_studio_genres.pref_col.row.title_col.name))
+        .set_text(
+            cx,
+            if uses_yandex {
+                "Жанры и станции"
+            } else {
+                "Настроения и жанры YT"
+            },
+        );
     ui.view(cx, ids!(genres_drawer)).set_visible(cx, genres_open);
     ui.widget(cx, ids!(anchor))
         .set_visible(cx, s.ai && st.current_track.is_some());
@@ -1085,7 +1113,11 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(studio_start.content.start_lbl)).set_text(
         cx,
         if !s.ai {
-            "Запустить микс"
+            if uses_yandex {
+                "Запустить микс"
+            } else {
+                "Запустить радио"
+            }
         } else if s.busy {
             "Собираем…"
         } else {
@@ -1910,32 +1942,46 @@ pub(crate) fn handle_actions(
                 out.push(UiAction::ShowToast("Сейчас играет Jam ведущего".into()));
                 return out;
             }
+            let uses_yandex = core
+                .as_ref()
+                .map(|c| c.state.read().settings.effective_provider_mode().uses_yandex())
+                .unwrap_or_else(|| state.provider_mode.uses_yandex());
+            let wave_title = if uses_yandex {
+                "Мой микс".to_owned()
+            } else {
+                s.selected
+                    .first()
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| "YouTube-волна".to_owned())
+            };
             if seeds.is_empty() {
                 seeds.push("user:onyourwave".into());
             }
-            for filter in [
-                [
-                    "",
-                    "settingDiversity:favorite",
-                    "settingDiversity:discover",
-                    "settingDiversity:popular",
-                ][s.diversity],
-                [
-                    "",
-                    "settingLanguage:russian",
-                    "settingLanguage:not-russian",
-                    "settingLanguage:without-words",
-                ][s.language],
-                ["", "settingMoodEnergy:sad", "settingMoodEnergy:fun"][s.mood],
-                ["", "settingMoodEnergy:calm", "settingMoodEnergy:active"][s.energy],
-            ] {
-                if !filter.is_empty() {
-                    seeds.push(filter.to_owned());
+            if uses_yandex {
+                for filter in [
+                    [
+                        "",
+                        "settingDiversity:favorite",
+                        "settingDiversity:discover",
+                        "settingDiversity:popular",
+                    ][s.diversity],
+                    [
+                        "",
+                        "settingLanguage:russian",
+                        "settingLanguage:not-russian",
+                        "settingLanguage:without-words",
+                    ][s.language],
+                    ["", "settingMoodEnergy:sad", "settingMoodEnergy:fun"][s.mood],
+                    ["", "settingMoodEnergy:calm", "settingMoodEnergy:active"][s.energy],
+                ] {
+                    if !filter.is_empty() {
+                        seeds.push(filter.to_owned());
+                    }
                 }
             }
             if let Some(core) = core {
                 runtime::spawn(async move {
-                    core.start_wave(seeds, "Мой микс".into()).await;
+                    core.start_wave(seeds, wave_title).await;
                 });
                 out.push(UiAction::Navigate(NavRoute::Home));
             }

@@ -3189,4 +3189,109 @@ async fn live_innertube_full_youtube_only_smoke() {
         lyr.timed_lines.len()
     );
     assert!(lyr.text.contains("strangers to love"));
+
+    // 7. Live Moods & Genres + Category drill-down (`FEmusic_moods_and_genres`)
+    let mg_sections = client
+        .get_moods_and_genres()
+        .await
+        .expect("live get_moods_and_genres");
+    eprintln!(
+        "[LIVE MOODS&GENRES] sections={} counts={:?}",
+        mg_sections.len(),
+        mg_sections
+            .iter()
+            .map(|s| (&s.title, s.items.len()))
+            .collect::<Vec<_>>()
+    );
+    assert!(mg_sections.len() >= 2, "expected Moods and Genres sections");
+    let first_cat = &mg_sections[0].items[0];
+    let cat_shelves = client
+        .get_mood_genre_category(&first_cat.browse_id, &first_cat.params)
+        .await
+        .expect("live get_mood_genre_category");
+    eprintln!(
+        "[LIVE CATEGORY] title={:?} shelves={} first_shelf_items={}",
+        first_cat.title,
+        cat_shelves.len(),
+        cat_shelves.first().map_or(0, |s| s.items.len())
+    );
+    assert!(!cat_shelves.is_empty(), "category must return real shelves");
+}
+
+#[test]
+fn parse_moods_and_genres_extracts_sections_params_and_hex_colors() {
+    let payload = json!({
+        "contents": {
+            "singleColumnBrowseResultsRenderer": {
+                "tabs": [{
+                    "tabRenderer": {
+                        "content": {
+                            "sectionListRenderer": {
+                                "contents": [
+                                    {
+                                        "gridRenderer": {
+                                            "header": {
+                                                "gridHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Настроения и события" }] }
+                                                }
+                                            },
+                                            "items": [
+                                                {
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "В дороге" }] },
+                                                        "solid": { "leftStripeColor": 4294951424u64 },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX044"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    {
+                                        "gridRenderer": {
+                                            "header": {
+                                                "gridHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Жанры" }] }
+                                                }
+                                            },
+                                            "items": [
+                                                {
+                                                    "musicNavigationButtonRenderer": {
+                                                        "buttonText": { "runs": [{ "text": "Рок" }] },
+                                                        "solid": { "leftStripeColor": 4291611852u64 },
+                                                        "clickCommand": {
+                                                            "browseEndpoint": {
+                                                                "browseId": "FEmusic_moods_and_genres_category",
+                                                                "params": "ggMPOg1uX3JvY2s"
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        }
+    });
+
+    let sections = noctune_ytmusic::parse_moods_and_genres(&payload);
+    assert_eq!(sections.len(), 2);
+    assert_eq!(sections[0].title, "Настроения и события");
+    assert_eq!(sections[0].items.len(), 1);
+    assert_eq!(sections[0].items[0].title, "В дороге");
+    assert_eq!(sections[0].items[0].browse_id, "FEmusic_moods_and_genres_category");
+    assert_eq!(sections[0].items[0].params, "ggMPOg1uX044");
+    assert_eq!(sections[0].items[0].color_hex.as_deref(), Some("#FFC200"));
+    assert_eq!(sections[1].title, "Жанры");
+    assert_eq!(sections[1].items[0].title, "Рок");
+    assert_eq!(sections[1].items[0].color_hex.as_deref(), Some("#CCCCCC"));
 }

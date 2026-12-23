@@ -215,6 +215,7 @@ impl YtService {
 
     pub fn bump_network_generation(&self) {
         self.router.bump_network_generation();
+        self.chained_resolver.reset_native_cooldown();
     }
 
     pub fn apply_settings(
@@ -528,11 +529,7 @@ fn resolve_effective_proxy(
 }
 
 fn effective_yt_dlp_flag(settings: &YouTubeMusicSettings) -> bool {
-    if cfg!(any(target_os = "android", target_os = "ios")) {
-        false
-    } else {
-        settings.yt_dlp_fallback
-    }
+    settings.effective_yt_dlp_fallback()
 }
 
 fn is_stream_unexpired(stream: &YtResolvedStream, now_unix: i64) -> bool {
@@ -1583,5 +1580,84 @@ mod tests {
         assert_eq!(lyr_synced.lines[0].text, "Line one");
         assert!((lyr_synced.lines[1].time_secs - 25.0).abs() < 1e-6);
         assert_eq!(lyr_synced.writers, vec!["Musixmatch".to_string()]);
+    }
+
+    #[tokio::test]
+    #[ignore = "live network test against real YouTube Music + Symphonia AAC decode"]
+    async fn live_yt_wave_stream_resolves_and_decodes_real_audio() {
+        let mut yt_cfg = noctune_cache::AppSettings::load().yt_music;
+        yt_cfg.enabled = true;
+        let svc = YtService::new(&yt_cfg, None);
+
+        // 1. Real YT Radio page (exact Wave seed path)
+        let (tracks, cont) = svc
+            .client()
+            .get_next_radio_page(Some("5qZQEq_C3vc"), None, None, None)
+            .await
+            .expect("get_next_radio_page must succeed");
+        eprintln!(
+            "[LIVE WAVE] radio tracks={} cont={} first={:?}",
+            tracks.len(),
+            cont.is_some(),
+            tracks.first().map(|t| (&t.video_id, &t.title))
+        );
+        assert!(!tracks.is_empty(), "YT Radio must return tracks");
+
+        // 2. Resolve Track #0 & actually open + decode PCM with Symphonia!
+        let t0 = std::time::Instant::now();
+        let resolved0 = svc
+            .resolve_playable_m4a_or_opus(&tracks[0].video_id)
+            .await
+            .expect("Track #0 stream resolution must succeed");
+        eprintln!(
+            "[LIVE WAVE] track[0] resolved in {}ms: itag={} codec={} container={} dur_ms={}",
+            t0.elapsed().as_millis(),
+            resolved0.format.itag,
+            resolved0.format.codec,
+            resolved0.format.container,
+            resolved0.duration_ms
+        );
+        assert!(resolved0.format.is_aac_m4a(), "Must resolve Symphonia-playable M4A/AAC");
+
+        let media0 = resolved0.media.clone();
+        let dur0 = resolved0.duration_ms.max(180_000);
+        let t_open = std::time::Instant::now();
+        let (read_bytes, dj) = tokio::task::spawn_blocking(move || -> anyhow::Result<(usize, noctune_audio::TrackDjAnalysis)> {
+            let mut src = noctune_audio::source::open_media_source(&media0)?;
+            let mut head = [0u8; 4096];
+            let n = std::io::Read::read(&mut src, &mut head)?;
+            drop(src);
+            let analysis = noctune_audio::dj::analyze_track_media(&media0, dur0)?;
+            Ok((n, analysis))
+        })
+        .await
+        .expect("blocking join")
+        .expect("Symphonia open + AAC decode must succeed");
+        eprintln!(
+            "[LIVE WAVE] Symphonia decoded track[0] in {}ms! head={}B bpm={:.1} key={} energy={:.2}",
+            t_open.elapsed().as_millis(),
+            read_bytes,
+            dj.bpm,
+            dj.key_name,
+            dj.energy
+        );
+        assert!(read_bytes >= 512);
+        assert!(dj.bpm > 40.0);
+
+        // 3. Resolve Track #1 to verify native cooldown fast-path
+        if let Some(second) = tracks.get(1) {
+            let t1 = std::time::Instant::now();
+            let resolved1 = svc
+                .resolve_playable_m4a_or_opus(&second.video_id)
+                .await
+                .expect("Track #1 stream resolution must succeed");
+            eprintln!(
+                "[LIVE WAVE] track[1] resolved in {}ms: itag={} codec={}",
+                t1.elapsed().as_millis(),
+                resolved1.format.itag,
+                resolved1.format.codec
+            );
+            assert!(resolved1.format.is_aac_m4a());
+        }
     }
 }

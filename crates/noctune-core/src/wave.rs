@@ -12,6 +12,85 @@ use noctune_cache::{WavePreset, is_canonical_track_match};
 use noctune_connect_proto::RemotePlaybackCmd;
 use noctune_ytmusic::YtSearchFilter;
 
+fn yt_moods_to_rotor_stations(
+    sections: &[noctune_ytmusic::YtMoodGenreSection],
+) -> Vec<noctune_api::RotorStationItem> {
+    let mut out = Vec::new();
+    for sec in sections {
+        for item in &sec.items {
+            out.push(noctune_api::RotorStationItem {
+                station: noctune_api::RotorStation {
+                    id: noctune_api::WaveSettingId {
+                        item_type: "yt_mood_genre".to_string(),
+                        tag: format!("{}|{}", item.browse_id, item.params),
+                    },
+                    name: item.title.clone(),
+                    icon: Some(noctune_api::RotorStationIcon {
+                        background_color: item.color_hex.clone(),
+                        image_url: None,
+                    }),
+                    id_for_from: Some(format!("yt-mg-{}", item.params)),
+                },
+                settings: None,
+                settings2: None,
+                rup_title: Some(item.title.clone()),
+                rup_description: Some(sec.title.clone()),
+            });
+        }
+    }
+    out
+}
+
+fn is_yt_mix_shelf_title(title: &str) -> bool {
+    let low = title.to_lowercase();
+    low.contains("микс")
+        || low.contains("mix")
+        || low.contains("радио")
+        || low.contains("radio")
+        || low.contains("boost")
+        || low.contains("для вас")
+        || low.contains("for you")
+        || low.contains("хиты")
+        || low.contains("hits")
+        || low.contains("подборк")
+        || low.contains("listen again")
+        || low.contains("послушайте")
+}
+
+fn extract_yt_wave_mixes(
+    shelves: &[noctune_ytmusic::YtHomeShelf],
+) -> Vec<noctune_api::Playlist> {
+    let mut seen = HashSet::new();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+
+    for shelf in shelves {
+        let preferred = is_yt_mix_shelf_title(&shelf.title);
+        for item in &shelf.items {
+            let noctune_ytmusic::YtHomeItem::Playlist(yt_pl) = item else {
+                continue;
+            };
+            let clean_pid = yt_pl.playlist_id.trim();
+            if clean_pid.is_empty() || !seen.insert(clean_pid.to_string()) {
+                continue;
+            }
+            let mut pl = crate::ytmusic::yt_playlist_to_model(yt_pl);
+            if pl.description.as_deref().is_none_or(|d| d.trim().is_empty()) {
+                pl.description = Some(shelf.title.clone());
+            }
+            if preferred {
+                primary.push(pl);
+            } else {
+                secondary.push(pl);
+            }
+        }
+    }
+
+    primary.extend(secondary);
+    primary.truncate(16);
+    primary
+}
+
 fn build_yt_wave_stations() -> Vec<noctune_api::RotorStationItem> {
     let presets: &[(&str, &str, &str, &str)] = &[
         ("mood", "energy", "Заряд энергии", "#FF6B2C"),
@@ -605,7 +684,7 @@ impl PlayerCore {
     ) -> Option<String> {
         let search_first_vid = |query: String| async move {
             if let Ok(Ok(res)) = tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(8),
                 yt.search(&query, YtSearchFilter::Songs),
             )
             .await
@@ -874,10 +953,20 @@ impl PlayerCore {
                 .iter()
                 .rev()
                 .chain(st.history_tracks.iter())
-                .chain(st.liked_tracks.iter())
                 .find_map(|t| t.youtube_video_id().map(str::to_string))
             {
                 return Some(vid);
+            }
+            let liked_yt_vids: Vec<String> = st
+                .liked_tracks
+                .iter()
+                .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                .take(24)
+                .collect();
+            if !liked_yt_vids.is_empty() {
+                let pick = (Utc::now().timestamp_millis().unsigned_abs() as usize)
+                    % liked_yt_vids.len();
+                return Some(liked_yt_vids[pick].clone());
             }
             if let Some(linked_vid) = st
                 .history_tracks
@@ -920,7 +1009,7 @@ impl PlayerCore {
             return Vec::new();
         };
         let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(10),
             self.yt
                 .client()
                 .get_next_radio_page(Some(&vid), None, None, None),
@@ -993,7 +1082,7 @@ impl PlayerCore {
         let cont_opt = self.yt_wave_state.write().continuation.take();
         if let Some(cont) = cont_opt
             && let Ok(Ok((yt_tracks, next_cont))) = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(10),
                 self.yt
                     .client()
                     .get_next_radio_page(None, None, None, Some(&cont)),
@@ -1345,6 +1434,34 @@ impl PlayerCore {
 
     pub(crate) async fn start_wave_local(self: &Arc<Self>, seeds: Vec<String>, title: String) {
         *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+
+        // Native YouTube Music Mood/Genre category seed (`yt_mood_genre:{browse_id}|{params}`)
+        if let Some(raw_mg) = seeds
+            .iter()
+            .find_map(|s| s.trim().strip_prefix("yt_mood_genre:"))
+        {
+            let (browse_id, params) = raw_mg
+                .split_once('|')
+                .map(|(b, p)| (b.trim().to_string(), p.trim().to_string()))
+                .unwrap_or_else(|| (raw_mg.trim().to_string(), String::new()));
+            if !browse_id.is_empty() {
+                self.start_yt_mood_genre_wave(title, browse_id, params)
+                    .await;
+                return;
+            }
+        }
+        // Native YouTube Music Mix/Playlist radio seed (`yt_playlist:{playlist_id}`)
+        if let Some(raw_pid) = seeds
+            .iter()
+            .find_map(|s| s.trim().strip_prefix("yt_playlist:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.start_yt_playlist_radio(raw_pid.to_string(), title)
+                .await;
+            return;
+        }
+
         let (yt_only, yt_enabled, yt_percent, recent_ids, incog, ai_red, allow_exp, child_safe, cur_track) = {
             let st = self.state.read();
             let mode = st.settings.effective_provider_mode();
@@ -2521,6 +2638,331 @@ impl PlayerCore {
         });
     }
 
+    /// Load native YouTube Music Wave Hub: official `FEmusic_moods_and_genres` (Moods & Genres)
+    /// and personalized Mixes / Radio playlists from `FEmusic_home`.
+    pub async fn load_yt_wave_hub(self: &Arc<Self>) {
+        if !self.is_youtube_enabled() {
+            return;
+        }
+        let (mg_res, home_res) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                self.yt.client().get_moods_and_genres(),
+            ),
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                self.yt.client().get_home_shelves(),
+            ),
+        );
+        let sections = mg_res.ok().and_then(Result::ok).unwrap_or_default();
+        let shelves = home_res.ok().and_then(Result::ok).unwrap_or_default();
+        let mixes = extract_yt_wave_mixes(&shelves);
+        if !mixes.is_empty() {
+            let mut map = self.yt_discovered_playlists.write();
+            for pl in &mixes {
+                map.insert(pl.kind, pl.clone());
+            }
+        }
+        for pl in &mixes {
+            if let Some(url) = pl.cover_url(300) {
+                self.request_cover(url);
+            }
+        }
+        self.emit(CoreNotification::YtWaveHubLoaded { sections, mixes });
+    }
+
+    /// Drill into a specific YouTube Music Mood or Genre category (`FEmusic_moods_and_genres_category`)
+    /// to display its real curated playlists, mixes, tracks, and albums.
+    pub async fn load_yt_mood_genre_category(
+        self: &Arc<Self>,
+        title: String,
+        browse_id: String,
+        params: String,
+    ) {
+        if !self.is_youtube_enabled() {
+            return;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.yt
+                .client()
+                .get_mood_genre_category(&browse_id, &params),
+        )
+        .await
+        {
+            Ok(Ok(shelves)) => {
+                let mut discovered_pls = Vec::new();
+                for shelf in &shelves {
+                    for item in shelf.items.iter().take(24) {
+                        match item {
+                            noctune_ytmusic::YtHomeItem::Playlist(pl) => {
+                                discovered_pls.push(crate::ytmusic::yt_playlist_to_model(pl));
+                                if let Some(ref c) = pl.cover_url {
+                                    self.request_cover(c.clone());
+                                }
+                            }
+                            noctune_ytmusic::YtHomeItem::Track(t) => {
+                                if let Some(ref c) = t.cover_url {
+                                    self.request_cover(c.clone());
+                                }
+                            }
+                            noctune_ytmusic::YtHomeItem::Album(a) => {
+                                if let Some(ref c) = a.cover_url {
+                                    self.request_cover(c.clone());
+                                }
+                            }
+                            noctune_ytmusic::YtHomeItem::Artist(ar) => {
+                                if let Some(ref c) = ar.cover_url {
+                                    self.request_cover(c.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !discovered_pls.is_empty() {
+                    let mut map = self.yt_discovered_playlists.write();
+                    for pl in discovered_pls {
+                        map.insert(pl.kind, pl);
+                    }
+                }
+                self.emit(CoreNotification::YtMoodGenreCategoryLoaded {
+                    title,
+                    browse_id,
+                    params,
+                    shelves,
+                });
+            }
+            Ok(Err(e)) => {
+                self.emit(CoreNotification::YtMoodGenreCategoryFailed {
+                    title,
+                    error: e.to_string(),
+                });
+            }
+            Err(_) => {
+                self.emit(CoreNotification::YtMoodGenreCategoryFailed {
+                    title,
+                    error: "Превышено время ожидания YouTube Music".to_string(),
+                });
+            }
+        }
+    }
+
+    /// Launch a YouTube Music Mix / Radio playlist directly as an endless YouTube Wave.
+    pub async fn start_yt_playlist_radio(self: &Arc<Self>, playlist_id: String, title: String) {
+        self.record_user_action();
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+        let clean_pid = playlist_id
+            .trim()
+            .strip_prefix("VL")
+            .unwrap_or(playlist_id.trim())
+            .to_string();
+        if clean_pid.is_empty() {
+            return;
+        }
+        let (incog, ai_red, allow_exp, child_safe) = {
+            let st = self.state.read();
+            (
+                st.settings.wave_incognito,
+                st.settings.wave_ai_reduced,
+                st.settings.wave_allow_explicit,
+                st.settings.wave_child_safe,
+            )
+        };
+        let block_filter = self.snapshot_wave_block_filter();
+
+        let mut raw_tracks = Vec::new();
+        let mut next_cont = None;
+        if let Ok(Ok(pl)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.yt.client().get_playlist(&clean_pid),
+        )
+        .await
+            && !pl.tracks.is_empty()
+        {
+            raw_tracks = pl.tracks;
+        }
+        if raw_tracks.is_empty()
+            && let Ok(Ok((radio_tracks, cont))) = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.yt
+                    .client()
+                    .get_next_radio_page(None, Some(&clean_pid), None, None),
+            )
+            .await
+        {
+            raw_tracks = radio_tracks;
+            next_cont = cont;
+        }
+        let models: Vec<Track> = raw_tracks
+            .iter()
+            .map(crate::ytmusic::yt_track_to_model)
+            .collect();
+        if !models.is_empty() {
+            let _ = self.cache.upsert_tracks(&models);
+        }
+        {
+            let mut ws = self.yt_wave_state.write();
+            ws.seed_query = Some(title.clone());
+            ws.continuation = next_cont;
+            if let Some(first) = raw_tracks.first() {
+                ws.used_seeds.insert(first.video_id.clone());
+            }
+        }
+        let filtered = blend_hybrid_wave_tracks(
+            Vec::new(),
+            models,
+            100,
+            &[],
+            allow_exp,
+            child_safe,
+            |t| block_filter.is_blocked(t),
+        );
+        self.activate_yt_only_wave(
+            filtered,
+            vec![format!("yt_playlist:{clean_pid}")],
+            title,
+            incog,
+            ai_red,
+        )
+        .await;
+    }
+
+    /// Launch an endless YouTube Wave seeded from a native YouTube Mood/Genre category
+    /// (`FEmusic_moods_and_genres_category` -> first curated playlist/tracks + radio continuation).
+    pub async fn start_yt_mood_genre_wave(
+        self: &Arc<Self>,
+        title: String,
+        browse_id: String,
+        params: String,
+    ) {
+        self.record_user_action();
+        *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+        let (incog, ai_red, allow_exp, child_safe) = {
+            let st = self.state.read();
+            (
+                st.settings.wave_incognito,
+                st.settings.wave_ai_reduced,
+                st.settings.wave_allow_explicit,
+                st.settings.wave_child_safe,
+            )
+        };
+        let block_filter = self.snapshot_wave_block_filter();
+
+        let mut models: Vec<Track> = Vec::new();
+        let mut next_cont = None;
+
+        if let Ok(Ok(shelves)) = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.yt
+                .client()
+                .get_mood_genre_category(&browse_id, &params),
+        )
+        .await
+        {
+            // Collect direct tracks if the category includes a Tracks shelf
+            for shelf in &shelves {
+                for item in &shelf.items {
+                    if let noctune_ytmusic::YtHomeItem::Track(t) = item {
+                        models.push(crate::ytmusic::yt_track_to_model(t));
+                    }
+                }
+            }
+            // Also pull tracks from the top curated playlist in this mood/genre
+            let first_pid = shelves.iter().find_map(|shelf| {
+                shelf.items.iter().find_map(|item| match item {
+                    noctune_ytmusic::YtHomeItem::Playlist(pl)
+                        if !pl.playlist_id.trim().is_empty() =>
+                    {
+                        Some(pl.playlist_id.clone())
+                    }
+                    _ => None,
+                })
+            });
+            if let Some(pid) = first_pid {
+                if let Ok(Ok(pl)) = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.yt.client().get_playlist(&pid),
+                )
+                .await
+                    && !pl.tracks.is_empty()
+                {
+                    let pl_models: Vec<Track> = pl
+                        .tracks
+                        .iter()
+                        .map(crate::ytmusic::yt_track_to_model)
+                        .collect();
+                    if models.is_empty() {
+                        models = pl_models;
+                    } else {
+                        models.extend(pl_models);
+                    }
+                } else if models.is_empty()
+                    && let Ok(Ok((radio, cont))) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        self.yt
+                            .client()
+                            .get_next_radio_page(None, Some(&pid), None, None),
+                    )
+                    .await
+                {
+                    models = radio
+                        .iter()
+                        .map(crate::ytmusic::yt_track_to_model)
+                        .collect();
+                    next_cont = cont;
+                }
+            }
+        }
+
+        // Resilient fallback: if category returned no directly playable tracks, seed radio by title
+        if models.is_empty()
+            && !title.trim().is_empty()
+            && let Ok(Ok(res)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                self.yt.client().search(&title, YtSearchFilter::Songs),
+            )
+            .await
+            && let Some(first) = res.tracks.first().or_else(|| res.videos.first())
+            && let Ok(Ok((radio, cont))) = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.yt
+                    .client()
+                    .get_next_radio_page(Some(&first.video_id), None, None, None),
+            )
+            .await
+        {
+            models = radio
+                .iter()
+                .map(crate::ytmusic::yt_track_to_model)
+                .collect();
+            next_cont = cont;
+        }
+
+        if !models.is_empty() {
+            let _ = self.cache.upsert_tracks(&models);
+        }
+        {
+            let mut ws = self.yt_wave_state.write();
+            ws.seed_query = Some(title.clone());
+            ws.continuation = next_cont;
+            if let Some(vid) = models.first().and_then(Track::youtube_video_id) {
+                ws.used_seeds.insert(vid.to_string());
+            }
+        }
+        let filtered = blend_hybrid_wave_tracks(
+            Vec::new(),
+            models,
+            100,
+            &[],
+            allow_exp,
+            child_safe,
+            |t| block_filter.is_blocked(t),
+        );
+        let seed_tag = format!("yt_mood_genre:{browse_id}|{params}");
+        self.activate_yt_only_wave(filtered, vec![seed_tag], title, incog, ai_red)
+            .await;
+    }
+
     /// Load all 700 official Rotor stations, personal dashboard, cross-device last wave,
     /// current 2D Mood/Energy (1..4) levels for `user:onyourwave`, and "My Wave for Two" rooms.
     pub async fn load_rotor_catalog(self: &Arc<Self>) {
@@ -2530,7 +2972,19 @@ impl PlayerCore {
                     let st = self.state.read();
                     (st.settings.wave_mood_level, st.settings.wave_energy_level)
                 };
-                let stations = build_yt_wave_stations();
+                let live_sections = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    self.yt.client().get_moods_and_genres(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let stations = if !live_sections.is_empty() {
+                    yt_moods_to_rotor_stations(&live_sections)
+                } else {
+                    build_yt_wave_stations()
+                };
                 let dashboard = stations.iter().take(6).cloned().collect();
                 self.emit(CoreNotification::RotorCatalogLoaded {
                     stations,

@@ -3,8 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -451,7 +450,7 @@ impl Default for YtDlpStreamResolver {
             proxy_url: None,
             cookies_file: None,
             cookie_header: None,
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(20),
         }
     }
 }
@@ -468,7 +467,7 @@ impl YtDlpStreamResolver {
             proxy_url: normalized_proxy,
             cookies_file,
             cookie_header: None,
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(20),
         })
     }
 
@@ -538,11 +537,49 @@ fn write_temp_netscape_cookies(raw_cookie: &str) -> Option<TempCookieFileGuard> 
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn resolve_yt_dlp_binary(configured: &str) -> String {
+    let trimmed = configured.trim();
+    let candidate = if trimmed.is_empty() { "yt-dlp" } else { trimmed };
+    if candidate != "yt-dlp" {
+        return candidate.to_string();
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let p = dir.join(if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" });
+            if p.is_file() {
+                return p.to_string_lossy().to_string();
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for fallback in [
+            "/opt/homebrew/bin/yt-dlp",
+            "/usr/local/bin/yt-dlp",
+            "/usr/bin/yt-dlp",
+        ] {
+            if std::path::Path::new(fallback).is_file() {
+                return fallback.to_string();
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let user_bin = PathBuf::from(home).join(".local/bin/yt-dlp");
+            if user_bin.is_file() {
+                return user_bin.to_string_lossy().to_string();
+            }
+        }
+    }
+    candidate.to_string()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl YtStreamResolver for YtDlpStreamResolver {
     fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a> {
         Box::pin(async move {
             validate_video_id(video_id)?;
-            let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
+            // Use `www.youtube.com/watch?v=...` instead of `music.youtube.com` so yt-dlp
+            // avoids PO-Token-gated `web_music` formats that return permanent HTTP 403.
+            let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
 
             let temp_cookies = if self.cookies_file.is_none() {
                 self.cookie_header
@@ -552,15 +589,25 @@ impl YtStreamResolver for YtDlpStreamResolver {
                 None
             };
 
-            let mut cmd = tokio::process::Command::new(&self.binary_path);
+            let binary = resolve_yt_dlp_binary(&self.binary_path);
+            let mut cmd = tokio::process::Command::new(&binary);
             cmd.args(["-j", "--no-playlist", "--no-warnings"]);
             if let Some(ref proxy) = self.proxy_url {
                 cmd.args(["--proxy", proxy]);
             }
+            let has_cookies = self.cookies_file.is_some() || temp_cookies.is_some();
             if let Some(ref cookies) = self.cookies_file {
                 cmd.arg("--cookies").arg(cookies);
             } else if let Some(ref temp) = temp_cookies {
                 cmd.arg("--cookies").arg(&temp.0);
+            }
+            if has_cookies {
+                // `tv_downgraded` & `tv_samsung` do not require GVS PO Tokens and return
+                // direct Symphonia-playable M4A (`itag 140`) audio even over VPN/datacenter IPs.
+                cmd.args([
+                    "--extractor-args",
+                    "youtube:player_client=tv_downgraded,tv_samsung,android_vr,ios",
+                ]);
             }
             cmd.arg(&watch_url);
             cmd.kill_on_drop(true);
@@ -691,11 +738,14 @@ fn parse_yt_dlp_json(video_id: &str, val: &Value) -> Result<YtResolvedStream> {
     })
 }
 
+const NATIVE_BOT_COOLDOWN: Duration = Duration::from_secs(300);
+
 pub struct ChainedYtStreamResolver {
     native: NativeYtStreamResolver,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     yt_dlp: RwLock<Option<YtDlpStreamResolver>>,
     yt_dlp_enabled: RwLock<bool>,
+    native_bot_blocked_until: RwLock<Option<Instant>>,
 }
 
 impl std::fmt::Debug for ChainedYtStreamResolver {
@@ -713,6 +763,7 @@ impl ChainedYtStreamResolver {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             yt_dlp: RwLock::new(Some(YtDlpStreamResolver::default())),
             yt_dlp_enabled: RwLock::new(yt_dlp_enabled),
+            native_bot_blocked_until: RwLock::new(None),
         }
     }
 
@@ -720,19 +771,56 @@ impl ChainedYtStreamResolver {
         &self.native
     }
 
+    pub fn reset_native_cooldown(&self) {
+        *self.native_bot_blocked_until.write() = None;
+    }
+
     pub fn set_yt_dlp_enabled(&self, enabled: bool) {
         *self.yt_dlp_enabled.write() = enabled;
+        self.reset_native_cooldown();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set_yt_dlp_resolver(&self, resolver: Option<YtDlpStreamResolver>) {
         *self.yt_dlp.write() = resolver;
+        self.reset_native_cooldown();
     }
 }
 
 impl YtStreamResolver for ChainedYtStreamResolver {
     fn resolve_streams<'a>(&'a self, video_id: &'a str) -> YtResolverFuture<'a> {
         Box::pin(async move {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let yt_dlp_opt = if *self.yt_dlp_enabled.read() {
+                self.yt_dlp.read().clone()
+            } else {
+                None
+            };
+
+            // If native anonymous InnerTube recently hit bot-check (`LOGIN_REQUIRED`) on this IP
+            // and yt-dlp succeeded, go straight to yt-dlp to save ~1.5s of dead probes per track.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let skip_native = yt_dlp_opt.is_some()
+                && self
+                    .native_bot_blocked_until
+                    .read()
+                    .is_some_and(|until| Instant::now() < until);
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if skip_native
+                && let Some(ref yt_dlp) = yt_dlp_opt
+            {
+                match yt_dlp.resolve_streams(video_id).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        tracing::debug!(
+                            "yt-dlp fast-path failed for {video_id} ({e}); retrying native InnerTube"
+                        );
+                        self.reset_native_cooldown();
+                    }
+                }
+            }
+
             let native_res = self.native.resolve_streams(video_id).await;
             let needs_fallback = match &native_res {
                 Ok(stream) => stream.preferred_m4a.is_none(),
@@ -745,14 +833,15 @@ impl YtStreamResolver for ChainedYtStreamResolver {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                let yt_dlp_opt = if *self.yt_dlp_enabled.read() {
-                    self.yt_dlp.read().clone()
-                } else {
-                    None
-                };
                 if let Some(yt_dlp) = yt_dlp_opt
                     && let Ok(mut fallback_stream) = yt_dlp.resolve_streams(video_id).await
                 {
+                    if let Err(ref native_err) = native_res
+                        && native_err.to_string().contains("LOGIN_REQUIRED")
+                    {
+                        *self.native_bot_blocked_until.write() =
+                            Some(Instant::now() + NATIVE_BOT_COOLDOWN);
+                    }
                     if let Ok(ref native_stream) = native_res {
                         if fallback_stream.preferred_opus.is_none() {
                             fallback_stream.preferred_opus = native_stream.preferred_opus.clone();

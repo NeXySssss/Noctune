@@ -268,6 +268,11 @@ pub struct YouTubeMusicSettings {
     pub unified_search: bool,
     pub super_wave_yt_percent: u8,
     pub yt_dlp_fallback: bool,
+    /// Tracks whether the user explicitly toggled `yt_dlp_fallback`.
+    /// Legacy desktop configs saved with the old `false` default auto-upgrade to `true`
+    /// unless explicitly turned off by the user.
+    #[serde(default)]
+    pub yt_dlp_fallback_explicit: bool,
     pub cookie_header: String,
     pub oauth_token: String,
     pub account_name: String,
@@ -334,7 +339,8 @@ impl Default for YouTubeMusicSettings {
             auto_uncensor: true,
             unified_search: true,
             super_wave_yt_percent: 25,
-            yt_dlp_fallback: false,
+            yt_dlp_fallback: !cfg!(any(target_os = "android", target_os = "ios")),
+            yt_dlp_fallback_explicit: false,
             cookie_header: String::new(),
             oauth_token: String::new(),
             account_name: String::new(),
@@ -342,6 +348,20 @@ impl Default for YouTubeMusicSettings {
             account_avatar_url: String::new(),
             account_is_premium: false,
             auth_updated_at: 0,
+        }
+    }
+}
+
+impl YouTubeMusicSettings {
+    /// Effective desktop yt-dlp fallback flag: always disabled on mobile; enabled on desktop
+    /// by default (and for legacy configs that never explicitly turned it off).
+    pub fn effective_yt_dlp_fallback(&self) -> bool {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            false
+        } else if self.yt_dlp_fallback_explicit {
+            self.yt_dlp_fallback
+        } else {
+            true
         }
     }
 }
@@ -2085,7 +2105,14 @@ mod tests {
         assert!(legacy.yt_music.auto_uncensor);
         assert!(legacy.yt_music.unified_search);
         assert_eq!(legacy.yt_music.super_wave_yt_percent, 25);
-        assert!(!legacy.yt_music.yt_dlp_fallback);
+        assert_eq!(
+            legacy.yt_music.yt_dlp_fallback,
+            !cfg!(any(target_os = "android", target_os = "ios"))
+        );
+        assert_eq!(
+            legacy.yt_music.effective_yt_dlp_fallback(),
+            !cfg!(any(target_os = "android", target_os = "ios"))
+        );
         assert!(legacy.yt_music.cookie_header.is_empty());
         assert!(legacy.yt_music.oauth_token.is_empty());
 

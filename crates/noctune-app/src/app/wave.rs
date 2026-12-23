@@ -10,6 +10,14 @@ use gpui::{
 };
 use noctune_api::RotorStationItem;
 
+fn parse_hex_color(hex: &str) -> Option<Hsla> {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(clean, 16).ok().map(|v| gpui::rgb(v).into())
+}
+
 fn station_category_label(item_type: &str) -> &'static str {
     match item_type {
         "micro-genre" => "Микрожанр",
@@ -134,6 +142,9 @@ impl NoctuneApp {
     // ─────────────────────────── Wave Studio (Clean Editorial Hi-Fi) ───────────────────────────
 
     pub(super) fn render_wave(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_youtube_only() {
+            return self.render_youtube_wave(cx).into_any_element();
+        }
         let accent = theme::accent_gold();
         let accent_hover = theme::accent_gold_hover();
         let ink = theme::text_on_accent();
@@ -767,6 +778,1115 @@ impl NoctuneApp {
                     .child(presets_block)
                     .child(catalog_block),
             )
+            .into_any_element()
+    }
+
+    // ─────────────────────────── Native YouTube Music Wave / Radio Hub ───────────────────────────
+
+    fn render_youtube_wave(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let accent_hover = theme::accent_gold_hover();
+        let ink = theme::text_on_accent();
+        let surface = theme::bg_card();
+        let surface_2 = theme::bg_chip();
+        let yt_red: Hsla = gpui::rgb(0xFF3B30).into();
+        let center_w = self.center_w();
+
+        let wave_playing = self.ui.wave_active && self.ui.is_playing;
+        let has_cur_track = self.ui.current_track.is_some();
+        let no_explicit = !self.ui.settings.wave_allow_explicit;
+
+        let title_str = if self.ui.wave_active && !self.ui.wave_title.trim().is_empty() {
+            self.ui.wave_title.clone()
+        } else {
+            "YouTube-волна".to_string()
+        };
+        let subtitle = if let Some(ref cur) = self.ui.current_track {
+            if self.ui.wave_active {
+                format!("Сейчас в эфире «{}» — {}", cur.title, cur.artist_names())
+            } else {
+                format!("Играет «{}» — {}", cur.title, cur.artist_names())
+            }
+        } else {
+            "Бесконечное радио YouTube Music по вашим лайкам, миксам и настроениям".to_string()
+        };
+
+        let disc_phase = if wave_playing {
+            self.anim_clock * 0.45
+        } else {
+            0.0
+        };
+        let hero_disc = self.render_noctune_wave_disc(yt_red, disc_phase);
+
+        let primary_btn = div()
+            .id("yt_wave_big_go")
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_5()
+            .h(px(38.))
+            .rounded(px(8.))
+            .bg(accent)
+            .hover(move |s| s.bg(accent_hover))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.ui.wave_active && this.ui.current_track.is_some() {
+                    this.core.toggle_play_pause();
+                    cx.notify();
+                } else {
+                    this.start_default_wave(cx);
+                }
+            }))
+            .child(icon(
+                if wave_playing {
+                    Icon::Pause
+                } else {
+                    Icon::Play
+                },
+                13.0,
+                ink,
+            ))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .child(if wave_playing {
+                        "Пауза"
+                    } else if self.ui.wave_active {
+                        "Продолжить"
+                    } else {
+                        "Запустить радио"
+                    }),
+            );
+
+        let mut hero_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(primary_btn);
+
+        if self.ui.wave_active {
+            hero_actions = hero_actions.child(
+                div()
+                    .id("yt_wave_refresh_stream")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3p5()
+                    .h(px(38.))
+                    .rounded(px(8.))
+                    .bg(surface_2)
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.selected_wave_seeds.clear();
+                        this.wave_base_seed = None;
+                        this.start_wave_full(
+                            vec!["user:onyourwave".into()],
+                            "YouTube-волна".into(),
+                            Some("Новый поток".into()),
+                            None,
+                            cx,
+                        );
+                    }))
+                    .child(icon(Icon::Repeat, 13.5, theme::text_secondary()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Новый поток"),
+                    ),
+            );
+        }
+
+        if has_cur_track {
+            hero_actions = hero_actions.child(
+                div()
+                    .id("yt_wave_from_current")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_3p5()
+                    .h(px(38.))
+                    .rounded(px(8.))
+                    .bg(surface_2)
+                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let c = this.core.clone();
+                        this.rt.spawn(async move {
+                            c.continue_wave_from_current_track().await;
+                        });
+                        cx.notify();
+                    }))
+                    .child(icon(Icon::Wave, 13.5, yt_red))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::white())
+                            .child("Радио по треку"),
+                    ),
+            );
+        }
+
+        let explicit_toggle = div()
+            .id("yt_wt_no_explicit")
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let ai = this.ui.settings.wave_ai_reduced;
+                let inc = this.ui.settings.wave_incognito;
+                let next_allow = !this.ui.settings.wave_allow_explicit;
+                let ch = this.ui.settings.wave_child_safe;
+                this.ui.settings.wave_allow_explicit = next_allow;
+                this.ui.wave_allow_explicit = next_allow;
+                this.core.set_wave_options(ai, inc, next_allow, ch);
+                this.show_toast(if !next_allow {
+                    "Фильтр «Без мата» включён"
+                } else {
+                    "Explicit-треки разрешены"
+                });
+                cx.notify();
+            }))
+            .child(compact_toggle("yt_wt_sw_exp", no_explicit))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if no_explicit {
+                        theme::white()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child("Без мата"),
+            );
+
+        let refresh_hub_btn = div()
+            .id("yt_wave_hub_reload")
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded(px(7.))
+            .bg(surface_2)
+            .hover(|s| s.bg(theme::bg_chip_hover()))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.yt_wave_hub_loading = true;
+                let c = this.core.clone();
+                this.rt.spawn(async move { c.load_yt_wave_hub().await });
+                cx.notify();
+            }))
+            .child(icon(Icon::Repeat, 12.0, theme::text_muted()))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(if self.yt_wave_hub_loading {
+                        "Обновляю..."
+                    } else {
+                        "Обновить"
+                    }),
+            );
+
+        let hero_zone = div()
+            .w_full()
+            .px_7()
+            .pt_6()
+            .pb_4()
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(theme::with_alpha(yt_red, 0.14), 0.0),
+                linear_color_stop(rgba(0x00000000), 1.0),
+            ))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .flex_1()
+                            .min_w_0()
+                            .child(hero_disc)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_2xl()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .truncate()
+                                                    .child(title_str),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(theme::with_alpha(yt_red, 0.16))
+                                                    .border_1()
+                                                    .border_color(theme::with_alpha(yt_red, 0.36))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(yt_red)
+                                                    .child("YouTube Music"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(if self.is_liquid_glass() {
+                                                lg_secondary_ink()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .truncate()
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(hero_actions),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .child(explicit_toggle)
+                    .child(refresh_hub_btn),
+            );
+
+        // ── Inline Category Drill-Down View (curated playlists & tracks for chosen Mood/Genre) ──
+        if let Some((ref cat_title, ref cat_bid, ref cat_params)) = self.yt_wave_active_category {
+            let cat_title_play = cat_title.clone();
+            let cat_bid_play = cat_bid.clone();
+            let cat_params_play = cat_params.clone();
+            let cat_title_retry = cat_title.clone();
+            let cat_bid_retry = cat_bid.clone();
+            let cat_params_retry = cat_params.clone();
+
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .px_7()
+                .pt_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .id("yt_cat_back")
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_3()
+                                        .h(px(34.))
+                                        .rounded(px(8.))
+                                        .bg(surface_2)
+                                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.yt_wave_active_category = None;
+                                            this.yt_wave_category_shelves.clear();
+                                            this.yt_wave_category_loading = false;
+                                            this.yt_wave_category_error = None;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Back, 13.0, theme::text_secondary()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::white())
+                                                .child("Настроения и жанры"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(cat_title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("yt_cat_play_wave")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_4()
+                                .h(px(34.))
+                                .rounded(px(8.))
+                                .bg(accent)
+                                .hover(move |s| s.bg(accent_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let t = cat_title_play.clone();
+                                    let b = cat_bid_play.clone();
+                                    let p = cat_params_play.clone();
+                                    this.show_toast(format!("Запускаю волну «{t}»..."));
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.start_yt_mood_genre_wave(t, b, p).await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(icon(Icon::Play, 12.0, ink))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ink)
+                                        .child("Запустить волну категории"),
+                                ),
+                        ),
+                );
+
+            if self.yt_wave_category_loading {
+                body = body.child(
+                    div()
+                        .py_8()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child(format!("Загружаю подборки YouTube Music для «{cat_title}»...")),
+                );
+            } else if let Some(ref err) = self.yt_wave_category_error {
+                body = body.child(
+                    div()
+                        .p_4()
+                        .rounded(px(12.))
+                        .bg(surface)
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme::text_secondary())
+                                .child(format!("Не удалось загрузить подборки: {err}")),
+                        )
+                        .child(
+                            div()
+                                .id("yt_cat_retry")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(surface_2)
+                                .hover(|s| s.bg(theme::bg_chip_hover()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.yt_wave_category_loading = true;
+                                    this.yt_wave_category_error = None;
+                                    let c = this.core.clone();
+                                    let t = cat_title_retry.clone();
+                                    let b = cat_bid_retry.clone();
+                                    let p = cat_params_retry.clone();
+                                    this.rt.spawn(async move {
+                                        c.load_yt_mood_genre_category(t, b, p).await;
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::white())
+                                        .child("Повторить"),
+                                ),
+                        ),
+                );
+            } else if self.yt_wave_category_shelves.is_empty() {
+                body = body.child(
+                    div()
+                        .py_6()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("YouTube Music не вернул подборки для этой категории."),
+                );
+            } else {
+                let cols = if center_w >= 1120.0 {
+                    5usize
+                } else if center_w >= 860.0 {
+                    4
+                } else if center_w >= 620.0 {
+                    3
+                } else {
+                    2
+                };
+                let card_cover = ((center_w - 96.0) / cols as f32 - 28.0).clamp(112.0, 176.0);
+
+                for (s_idx, shelf) in self.yt_wave_category_shelves.iter().enumerate() {
+                    let mut playlists: Vec<&noctune_core::YtPlaylist> = Vec::new();
+                    let mut tracks: Vec<&noctune_core::YtTrack> = Vec::new();
+                    let mut albums: Vec<&noctune_core::YtAlbum> = Vec::new();
+
+                    for item in &shelf.items {
+                        match item {
+                            noctune_core::YtHomeItem::Playlist(pl) => playlists.push(pl),
+                            noctune_core::YtHomeItem::Track(tr) => tracks.push(tr),
+                            noctune_core::YtHomeItem::Album(alb) => albums.push(alb),
+                            noctune_core::YtHomeItem::Artist(_) => {}
+                        }
+                    }
+
+                    if !playlists.is_empty() {
+                        let mut grid = div().flex().flex_wrap().gap_3p5();
+                        for (i_idx, yt_pl) in playlists.iter().take(12).enumerate() {
+                            let pl_model = noctune_core::yt_playlist_to_model(yt_pl);
+                            let pl_kind = pl_model.kind;
+                            let pid_radio = yt_pl.playlist_id.clone();
+                            let title_radio = yt_pl.title.clone();
+                            let author = yt_pl
+                                .author
+                                .clone()
+                                .unwrap_or_else(|| "Плейлист YouTube Music".to_string());
+                            let cover_url = yt_pl.cover_url.clone();
+
+                            grid = grid.child(
+                                div()
+                                    .id(SharedString::from(format!("yt_cat_pl_{s_idx}_{i_idx}")))
+                                    .w(px(card_cover + 20.0))
+                                    .p_2p5()
+                                    .rounded(px(12.))
+                                    .bg(surface)
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(
+                                            Page::Playlist {
+                                                owner_uid: 0,
+                                                kind: pl_kind,
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(self.cover_img(cover_url, card_cover, 8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme::white())
+                                                    .truncate()
+                                                    .child(yt_pl.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .truncate()
+                                                    .child(author),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "yt_cat_pl_play_{s_idx}_{i_idx}"
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap_1p5()
+                                            .h(px(28.))
+                                            .rounded(px(7.))
+                                            .bg(surface_2)
+                                            .hover(move |s| s.bg(accent))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let pid = pid_radio.clone();
+                                                let title = title_radio.clone();
+                                                this.show_toast(format!("Запускаю «{title}»..."));
+                                                let c = this.core.clone();
+                                                this.rt.spawn(async move {
+                                                    c.start_yt_playlist_radio(pid, title).await;
+                                                });
+                                                cx.notify();
+                                            }))
+                                            .child(icon(Icon::Play, 10.5, theme::white()))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white())
+                                                    .child("Радио"),
+                                            ),
+                                    ),
+                            );
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child(shelf.title.clone()),
+                                )
+                                .child(grid),
+                        );
+                    } else if !tracks.is_empty() {
+                        let queue_models: Vec<noctune_api::Track> = tracks
+                            .iter()
+                            .take(20)
+                            .map(|t| noctune_core::yt_track_to_model(t))
+                            .collect();
+                        let mut list = div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded(px(12.))
+                            .bg(surface)
+                            .border_1()
+                            .border_color(theme::hairline());
+                        for (t_idx, tr) in queue_models.iter().take(10).enumerate() {
+                            let all_tracks = queue_models.clone();
+                            let tr_cover = tr.cover_url(100);
+                            list = list.child(
+                                div()
+                                    .id(SharedString::from(format!("yt_cat_tr_{s_idx}_{t_idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.))
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let q = all_tracks.clone();
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move {
+                                            c.play_queue(q, t_idx, true).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(self.cover_img(tr_cover, 40.0, 6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme::white())
+                                                    .truncate()
+                                                    .child(tr.display_title()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme::text_muted())
+                                                    .truncate()
+                                                    .child(tr.artist_names()),
+                                            ),
+                                    )
+                                    .child(icon(Icon::Play, 12.0, theme::text_muted())),
+                            );
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child(shelf.title.clone()),
+                                )
+                                .child(list),
+                        );
+                    } else if !albums.is_empty() {
+                        let mut grid = div().flex().flex_wrap().gap_3p5();
+                        for (a_idx, alb) in albums.iter().take(10).enumerate() {
+                            let alb_id = format!("{}{}", noctune_api::YT_ID_PREFIX, alb.browse_id);
+                            let artist_str = alb
+                                .artists
+                                .iter()
+                                .map(|a| a.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            grid = grid.child(
+                                div()
+                                    .id(SharedString::from(format!("yt_cat_alb_{s_idx}_{a_idx}")))
+                                    .w(px(card_cover + 20.0))
+                                    .p_2p5()
+                                    .rounded(px(12.))
+                                    .bg(surface)
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .hover(|s| s.bg(theme::bg_card_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.navigate(Page::Album(alb_id.clone()), cx);
+                                    }))
+                                    .child(self.cover_img(alb.cover_url.clone(), card_cover, 8.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::white())
+                                            .truncate()
+                                            .child(alb.title.clone()),
+                                    )
+                                    .when(!artist_str.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme::text_muted())
+                                                .truncate()
+                                                .child(artist_str),
+                                        )
+                                    }),
+                            );
+                        }
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .child(shelf.title.clone()),
+                                )
+                                .child(grid),
+                        );
+                    }
+                }
+            }
+
+            return div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .pb_8()
+                .child(hero_zone)
+                .child(body);
+        }
+
+        // ── Main YouTube Music Hub: Personal Mixes + Native Moods & Genres ──
+        let mut hub_body = div().flex().flex_col().gap_6().px_7().pt_2();
+
+        // 1. Personal Mixes & Curated Playlists from `FEmusic_home`
+        if !self.yt_wave_mixes.is_empty() {
+            let mix_cols = if center_w >= 1120.0 {
+                5usize
+            } else if center_w >= 860.0 {
+                4
+            } else if center_w >= 620.0 {
+                3
+            } else {
+                2
+            };
+            let card_cover = ((center_w - 96.0) / mix_cols as f32 - 28.0).clamp(112.0, 176.0);
+            let mut mix_grid = div().flex().flex_wrap().gap_3p5();
+
+            for (idx, pl) in self.yt_wave_mixes.iter().take(10).enumerate() {
+                let pl_kind = pl.kind;
+                let pid_opt = pl
+                    .description
+                    .as_deref()
+                    .and_then(noctune_core::parse_yt_playlist_id);
+                let pl_title = pl.title.clone();
+                let pl_sub = pl
+                    .owner
+                    .as_ref()
+                    .and_then(|o| o.name.clone())
+                    .unwrap_or_else(|| "Микс YouTube Music".to_string());
+                let cover = pl.cover_url(300);
+
+                mix_grid = mix_grid.child(
+                    div()
+                        .id(SharedString::from(format!("yt_mix_card_{idx}")))
+                        .w(px(card_cover + 20.0))
+                        .p_2p5()
+                        .rounded(px(12.))
+                        .bg(surface)
+                        .border_1()
+                        .border_color(theme::hairline())
+                        .hover(|s| s.bg(theme::bg_card_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.navigate(
+                                Page::Playlist {
+                                    owner_uid: 0,
+                                    kind: pl_kind,
+                                },
+                                cx,
+                            );
+                        }))
+                        .child(self.cover_img(cover, card_cover, 8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .truncate()
+                                        .child(pl.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .truncate()
+                                        .child(pl_sub),
+                                ),
+                        )
+                        .when_some(pid_opt, |card, pid| {
+                            let t_play = pl_title.clone();
+                            card.child(
+                                div()
+                                    .id(SharedString::from(format!("yt_mix_play_{idx}")))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1p5()
+                                    .h(px(28.))
+                                    .rounded(px(7.))
+                                    .bg(surface_2)
+                                    .hover(move |s| s.bg(accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let pid = pid.clone();
+                                        let title = t_play.clone();
+                                        this.show_toast(format!("Запускаю микс «{title}»..."));
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move {
+                                            c.start_yt_playlist_radio(pid, title).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Play, 10.5, theme::white()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::white())
+                                            .child("Запустить"),
+                                    ),
+                            )
+                        }),
+                );
+            }
+
+            hub_body = hub_body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::white())
+                                    .child("Миксы и подборки YouTube Music"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child("Из вашей ленты YouTube Music"),
+                            ),
+                    )
+                    .child(mix_grid),
+            );
+        }
+
+        // 2. Native YouTube Music Moods & Genres (`FEmusic_moods_and_genres`)
+        if self.yt_wave_hub_loading && self.yt_wave_sections.is_empty() {
+            hub_body = hub_body.child(
+                div()
+                    .py_8()
+                    .text_sm()
+                    .text_color(theme::text_muted())
+                    .child("Загружаю настроения и жанры YouTube Music..."),
+            );
+        } else if self.yt_wave_sections.is_empty() {
+            hub_body = hub_body.child(
+                div()
+                    .p_5()
+                    .rounded(px(12.))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(theme::hairline())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_secondary())
+                            .child("Не удалось загрузить каталог настроений и жанров YouTube Music"),
+                    )
+                    .child(
+                        div()
+                            .id("yt_wave_empty_retry")
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(8.))
+                            .bg(surface_2)
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.yt_wave_hub_loading = true;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move { c.load_yt_wave_hub().await });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::white())
+                                    .child("Повторить"),
+                            ),
+                    ),
+            );
+        } else {
+            let chip_cols = if center_w >= 1060.0 {
+                4usize
+            } else if center_w >= 780.0 {
+                3
+            } else {
+                2
+            };
+            let tile_w = ((center_w - 80.0 - (chip_cols as f32 - 1.0) * 10.0) / chip_cols as f32)
+                .clamp(165.0, 290.0);
+
+            for (sec_idx, section) in self.yt_wave_sections.iter().enumerate() {
+                let mut grid = div().flex().flex_wrap().gap_2p5();
+                for (item_idx, item) in section.items.iter().enumerate() {
+                    let stripe = item
+                        .color_hex
+                        .as_deref()
+                        .and_then(parse_hex_color)
+                        .unwrap_or(accent);
+                    let title_open = item.title.clone();
+                    let bid_open = item.browse_id.clone();
+                    let params_open = item.params.clone();
+                    let title_play = item.title.clone();
+                    let bid_play = item.browse_id.clone();
+                    let params_play = item.params.clone();
+
+                    let is_active_cat = self.ui.wave_active
+                        && self.ui.wave_title.eq_ignore_ascii_case(&item.title);
+
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("yt_mg_{sec_idx}_{item_idx}")))
+                            .w(px(tile_w))
+                            .h(px(50.))
+                            .rounded(px(10.))
+                            .overflow_hidden()
+                            .bg(if is_active_cat {
+                                theme::with_alpha(stripe, 0.18)
+                            } else {
+                                surface
+                            })
+                            .border_1()
+                            .border_color(if is_active_cat {
+                                theme::with_alpha(stripe, 0.55)
+                            } else {
+                                theme::hairline()
+                            })
+                            .hover(|s| s.bg(theme::bg_card_hover()))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pr_2()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let t = title_open.clone();
+                                let b = bid_open.clone();
+                                let p = params_open.clone();
+                                this.yt_wave_active_category =
+                                    Some((t.clone(), b.clone(), p.clone()));
+                                this.yt_wave_category_shelves.clear();
+                                this.yt_wave_category_loading = true;
+                                this.yt_wave_category_error = None;
+                                let c = this.core.clone();
+                                this.rt.spawn(async move {
+                                    c.load_yt_mood_genre_category(t, b, p).await;
+                                });
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .h_full()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        // Authentic YouTube Music left color stripe
+                                        div()
+                                            .w(px(5.))
+                                            .h_full()
+                                            .flex_shrink_0()
+                                            .bg(stripe),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::white())
+                                            .truncate()
+                                            .child(item.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "yt_mg_play_{sec_idx}_{item_idx}"
+                                    )))
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(surface_2)
+                                    .hover(move |s| s.bg(accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let t = title_play.clone();
+                                        let b = bid_play.clone();
+                                        let p = params_play.clone();
+                                        this.show_toast(format!("Запускаю волну «{t}»..."));
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move {
+                                            c.start_yt_mood_genre_wave(t, b, p).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::Play, 10.5, theme::white())),
+                            ),
+                    );
+                }
+
+                hub_body = hub_body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::white())
+                                        .child(section.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Клик — подборки · ▶ — запустить волну"),
+                                ),
+                        )
+                        .child(grid),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .pb_8()
+            .child(hero_zone)
+            .child(hub_body)
     }
 
     fn render_noctune_wave_disc(&self, accent: Hsla, phase: f32) -> impl IntoElement {

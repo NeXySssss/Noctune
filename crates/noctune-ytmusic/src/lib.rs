@@ -24,12 +24,12 @@ pub use innertube::{
     YtCookieAuth, YtEndpointConfig, YtMusicClient, YtSearchFilter, compute_sapisid_authorization,
     compute_sapisidhash, extract_lyrics_browse_id, extract_named_cookie,
     extract_sapisid_from_cookie, parse_account_menu, parse_home_shelves, parse_lyrics_response,
-    parse_playlist_id, sha1_hex,
+    parse_moods_and_genres, parse_playlist_id, sha1_hex,
 };
 pub use models::{
     InnerTubeClientKind, YtAccountInfo, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef,
-    YtAudioFormat, YtHomeItem, YtHomeShelf, YtLikeStatus, YtLyrics, YtPlaylist, YtResolvedStream,
-    YtSearchResults, YtTrack, YtTrackCategory,
+    YtAudioFormat, YtHomeItem, YtHomeShelf, YtLikeStatus, YtLyrics, YtMoodGenreItem,
+    YtMoodGenreSection, YtPlaylist, YtResolvedStream, YtSearchResults, YtTrack, YtTrackCategory,
 };
 pub use resolver::{
     ChainedYtStreamResolver, NativeYtStreamResolver, YtResolverFuture, YtStreamResolver,

@@ -717,6 +717,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             st.settings.yt_music.yt_dlp_fallback = effective;
+            st.settings.yt_music.yt_dlp_fallback_explicit = true;
             self.save_settings_if_persistent(&st.settings);
         }
         self.sync_yt_service_from_settings();

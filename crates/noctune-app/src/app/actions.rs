@@ -722,6 +722,37 @@ impl NoctuneApp {
                 self.ui.settings.wave_mood_level = mood_level;
                 self.ui.settings.wave_energy_level = energy_level;
             }
+            CoreNotification::YtWaveHubLoaded { sections, mixes } => {
+                self.yt_wave_sections = sections;
+                self.yt_wave_mixes = mixes;
+                self.yt_wave_hub_loaded = true;
+                self.yt_wave_hub_loading = false;
+            }
+            CoreNotification::YtMoodGenreCategoryLoaded {
+                title,
+                browse_id,
+                params,
+                shelves,
+            } => {
+                let matches_active = self.yt_wave_active_category.as_ref().is_some_and(
+                    |(t, b, p)| t == &title && b == &browse_id && p == &params,
+                );
+                if matches_active {
+                    self.yt_wave_category_shelves = shelves;
+                    self.yt_wave_category_loading = false;
+                    self.yt_wave_category_error = None;
+                }
+            }
+            CoreNotification::YtMoodGenreCategoryFailed { title, error } => {
+                if self
+                    .yt_wave_active_category
+                    .as_ref()
+                    .is_some_and(|(t, _, _)| t == &title)
+                {
+                    self.yt_wave_category_loading = false;
+                    self.yt_wave_category_error = Some(error);
+                }
+            }
             CoreNotification::LastWaveUpdated(last) => {
                 self.rotor_last_wave = last;
             }
@@ -1465,6 +1496,14 @@ impl NoctuneApp {
                 self.rotor_stations.clear();
                 self.rotor_dashboard.clear();
                 self.rotor_last_wave = None;
+                self.yt_wave_sections.clear();
+                self.yt_wave_mixes.clear();
+                self.yt_wave_hub_loaded = false;
+                self.yt_wave_hub_loading = false;
+                self.yt_wave_active_category = None;
+                self.yt_wave_category_shelves.clear();
+                self.yt_wave_category_loading = false;
+                self.yt_wave_category_error = None;
                 self.search_result = None;
                 self.unified_search = None;
                 self.ui.unified_search = None;
@@ -1665,12 +1704,19 @@ impl NoctuneApp {
                 }
             }
             Page::Wave | Page::AiPlaylist => {
-                if self.wave_settings.is_none() {
-                    let c1 = c.clone();
-                    self.rt.spawn(async move { c1.load_wave_settings().await });
-                }
-                if !self.rotor_catalog_loaded {
-                    self.rt.spawn(async move { c.load_rotor_catalog().await });
+                if self.is_youtube_only() {
+                    if !self.yt_wave_hub_loading && (force_reload || !self.yt_wave_hub_loaded) {
+                        self.yt_wave_hub_loading = true;
+                        self.rt.spawn(async move { c.load_yt_wave_hub().await });
+                    }
+                } else {
+                    if self.wave_settings.is_none() {
+                        let c1 = c.clone();
+                        self.rt.spawn(async move { c1.load_wave_settings().await });
+                    }
+                    if !self.rotor_catalog_loaded {
+                        self.rt.spawn(async move { c.load_rotor_catalog().await });
+                    }
                 }
             }
             Page::Settings => {

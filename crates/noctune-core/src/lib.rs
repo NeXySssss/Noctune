@@ -35,10 +35,10 @@ pub use noctune_cache::{ConnectConfig, ConnectRelayMode, ConnectSecretsBlob, Mus
 pub use noctune_connect_proto::{ConnectUncensorPolicy, DeviceKind, PubKey32, YtGatewayInfo};
 pub use noctune_ytmusic::{
     BrowserKind, DetectedBrowser, YT_AUTH_QR_PREFIX, YtAccountInfo, YtAlbum, YtArtistDetail,
-    YtCookieAuth, YtHomeItem, YtHomeShelf, YtLanPeer, YtLikeStatus, YtLyrics, YtPeerKind,
-    YtPlaylist, YtSearchFilter, YtSearchResults, YtTrack, YtTrackCategory, YtTransportStatus,
-    decode_yt_auth_qr_uri, detect_installed_browsers, encode_yt_auth_qr_uri,
-    parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
+    YtCookieAuth, YtHomeItem, YtHomeShelf, YtLanPeer, YtLikeStatus, YtLyrics, YtMoodGenreItem,
+    YtMoodGenreSection, YtPeerKind, YtPlaylist, YtSearchFilter, YtSearchResults, YtTrack,
+    YtTrackCategory, YtTransportStatus, decode_yt_auth_qr_uri, detect_installed_browsers,
+    encode_yt_auth_qr_uri, parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
 };
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{

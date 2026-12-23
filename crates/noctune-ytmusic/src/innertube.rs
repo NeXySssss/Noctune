@@ -11,8 +11,8 @@ use url::Url;
 use crate::error::{Result, YtMusicError};
 use crate::models::{
     InnerTubeClientKind, YtAccountInfo, YtAlbum, YtAlbumRef, YtArtistDetail, YtArtistRef,
-    YtHomeItem, YtHomeShelf, YtLikeStatus, YtLyrics, YtPlaylist, YtSearchResults, YtTrack,
-    YtTrackCategory,
+    YtHomeItem, YtHomeShelf, YtLikeStatus, YtLyrics, YtMoodGenreItem, YtMoodGenreSection,
+    YtPlaylist, YtSearchResults, YtTrack, YtTrackCategory,
 };
 use crate::transport::YtGatewayRouter;
 
@@ -916,6 +916,39 @@ impl YtMusicClient {
             (Err(_), Ok(explore_val)) => Ok(parse_home_shelves(&explore_val)),
             (Err(home_err), Err(_)) => Err(home_err),
         }
+    }
+
+    /// Fetch YouTube Music native Moods & Genres (`FEmusic_moods_and_genres`).
+    pub async fn get_moods_and_genres(&self) -> Result<Vec<YtMoodGenreSection>> {
+        let val = self
+            .post_innertube(
+                "browse",
+                json!({ "browseId": "FEmusic_moods_and_genres" }),
+                None,
+            )
+            .await?;
+        Ok(parse_moods_and_genres(&val))
+    }
+
+    /// Fetch curated shelves (playlists, mixes, tracks, albums) for a specific YouTube Music
+    /// mood or genre category (`FEmusic_moods_and_genres_category` + `params`).
+    pub async fn get_mood_genre_category(
+        &self,
+        browse_id: &str,
+        params: &str,
+    ) -> Result<Vec<YtHomeShelf>> {
+        let bid = browse_id.trim();
+        let prm = params.trim();
+        if bid.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = if prm.is_empty() {
+            json!({ "browseId": bid })
+        } else {
+            json!({ "browseId": bid, "params": prm })
+        };
+        let val = self.post_innertube("browse", body, None).await?;
+        Ok(parse_home_shelves(&val))
     }
 
     /// Fetch native YouTube Music lyrics via `next` (lyrics tab `MPLYt_...`) -> `browse`.
@@ -3107,6 +3140,95 @@ pub fn parse_home_shelves(val: &Value) -> Vec<YtHomeShelf> {
             });
         }
     }
+    out
+}
+
+pub fn parse_moods_and_genres(val: &Value) -> Vec<YtMoodGenreSection> {
+    let mut out = Vec::new();
+    let mut seen_sections = HashSet::new();
+
+    fn walk(node: &Value, out: &mut Vec<YtMoodGenreSection>, seen: &mut HashSet<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(grid) = map.get("gridRenderer") {
+                    let title = grid
+                        .pointer("/header/gridHeaderRenderer/title")
+                        .map(join_runs_text)
+                        .unwrap_or_default();
+                    let items_arr = grid
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut items = Vec::new();
+                    let mut seen_params = HashSet::new();
+                    for entry in &items_arr {
+                        let Some(btn) = entry.get("musicNavigationButtonRenderer") else {
+                            continue;
+                        };
+                        let label = btn
+                            .get("buttonText")
+                            .map(join_runs_text)
+                            .unwrap_or_default();
+                        let ep = btn.pointer("/clickCommand/browseEndpoint");
+                        let browse_id = ep
+                            .and_then(|e| e.get("browseId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let params = ep
+                            .and_then(|e| e.get("params"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if label.is_empty() || browse_id.is_empty() {
+                            continue;
+                        }
+                        let dedup_key = format!("{browse_id}|{params}|{label}");
+                        if !seen_params.insert(dedup_key) {
+                            continue;
+                        }
+                        let color_hex = btn
+                            .pointer("/solid/leftStripeColor")
+                            .and_then(Value::as_u64)
+                            .map(|argb| format!("#{:06X}", argb & 0x00FF_FFFF));
+                        items.push(YtMoodGenreItem {
+                            title: label,
+                            browse_id,
+                            params,
+                            color_hex,
+                        });
+                    }
+                    if !items.is_empty() {
+                        let sec_title = if title.trim().is_empty() {
+                            "Настроения и жанры".to_string()
+                        } else {
+                            title
+                        };
+                        if seen.insert(sec_title.to_lowercase()) {
+                            out.push(YtMoodGenreSection {
+                                title: sec_title,
+                                items,
+                            });
+                        }
+                    }
+                }
+                for child in map.values() {
+                    walk(child, out, seen);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, out, seen);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    walk(val, &mut out, &mut seen_sections);
     out
 }
 

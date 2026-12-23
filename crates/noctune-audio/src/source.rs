@@ -778,6 +778,7 @@ impl StreamingHttpSource {
             Vec::new(),
             None,
             stalled,
+            false,
         )
     }
 
@@ -790,7 +791,10 @@ impl StreamingHttpSource {
         stalled: Option<Arc<AtomicBool>>,
     ) -> Result<Self> {
         let client = yt_http_client(proxy_url.as_deref())?;
-        Self::open_with_client(client, url, key_hex, headers, known_total_len, stalled)
+        // YouTube `googlevideo.com` URLs from authenticated `TVHTML5` sessions frequently return
+        // 2-3 transient HTTP 403 responses in the first ~1s during GVS session warmup before
+        // serving HTTP 206 cleanly for the entire track.
+        Self::open_with_client(client, url, key_hex, headers, known_total_len, stalled, true)
     }
 
     fn open_with_client(
@@ -800,23 +804,39 @@ impl StreamingHttpSource {
         headers: Vec<(String, String)>,
         known_total_len: Option<u64>,
         stalled: Option<Arc<AtomicBool>>,
+        retry_initial_403: bool,
     ) -> Result<Self> {
         let key = match key_hex {
             Some(ref h) if !h.trim().is_empty() => Some(decode_hex_key(h)?),
             _ => None,
         };
 
-        // Fetch first chunk (0..CHUNK_SIZE-1) with retry on transient cellular errors.
+        // Fetch first chunk (0..CHUNK_SIZE-1) with retry on transient cellular errors
+        // (and short warmup retry on initial HTTP 403 for YouTube `googlevideo.com` URLs).
         let end = CHUNK_SIZE - 1;
         let range = format!("bytes=0-{end}");
         const OPEN_BACKOFF_MS: [u64; 3] = [300, 800, 1500];
+        const YT_403_WARMUP_MS: [u64; 5] = [250, 350, 450, 600, 800];
         let mut initial = None;
         let mut last_err = None;
-        for delay_ms in OPEN_BACKOFF_MS.iter().copied().map(Some).chain([None]) {
+        let mut transient_idx = 0usize;
+        let mut yt_403_idx = 0usize;
+        loop {
             match http_get_range_bytes(&client, &url, &range, &headers, known_total_len) {
                 Ok(triple) => {
                     initial = Some(triple);
                     break;
+                }
+                Err(ChunkFetchError::FatalStatus(403))
+                    if retry_initial_403 && yt_403_idx < YT_403_WARMUP_MS.len() =>
+                {
+                    let ms = YT_403_WARMUP_MS[yt_403_idx];
+                    yt_403_idx += 1;
+                    tracing::debug!(
+                        "YT initial chunk HTTP 403 warmup retry {yt_403_idx}/{} in {ms}ms",
+                        YT_403_WARMUP_MS.len()
+                    );
+                    std::thread::sleep(Duration::from_millis(ms));
                 }
                 Err(ChunkFetchError::FatalStatus(code)) => {
                     return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
@@ -824,8 +844,12 @@ impl StreamingHttpSource {
                 }
                 Err(ChunkFetchError::Transient(msg)) => {
                     last_err = Some(msg);
-                    if let Some(ms) = delay_ms {
+                    if transient_idx < OPEN_BACKOFF_MS.len() {
+                        let ms = OPEN_BACKOFF_MS[transient_idx];
+                        transient_idx += 1;
                         std::thread::sleep(Duration::from_millis(ms));
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1616,6 +1640,71 @@ mod tests {
         assert_eq!(io_err.kind(), io::ErrorKind::PermissionDenied);
         let anyhow_wrapped = anyhow::Error::new(io_err);
         assert_eq!(extract_http_fatal_status(&anyhow_wrapped), Some(403));
+
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn yt_stream_url_retries_transient_initial_403_warmup() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"yt-m4a-warmup-payload-0123456789abcdef".to_vec();
+        let payload_srv = payload.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        listener.set_nonblocking(true).unwrap();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut req_buf = [0u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        let attempt = hits_srv.fetch_add(1, Ordering::AcqRel);
+                        if attempt < 3 {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let total = payload_srv.len();
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+                                total - 1
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&payload_srv);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let input = TrackMediaInput::YtStreamUrl {
+            url: format!("http://{addr}/videoplayback"),
+            codec_hint: Some("m4a".into()),
+            proxy_url: None,
+            headers: Vec::new(),
+            content_length: Some(payload.len() as u64),
+        };
+        let mut src = open_media_source(&input).unwrap();
+        let mut out = Vec::new();
+        src.read_to_end(&mut out).unwrap();
+        assert_eq!(out, payload);
+        assert_eq!(hits.load(Ordering::Acquire), 4);
+        drop(src);
 
         stop.store(true, Ordering::Release);
         let _ = server.join();

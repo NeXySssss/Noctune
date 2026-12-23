@@ -1863,10 +1863,17 @@ impl PlayerCore {
                     )
                 } else if is_yt_login_err {
                     if yt_logged_in {
-                        format!(
-                            "«{}»: YouTube запросил повторный вход в аккаунт (Настройки → YouTube Music)",
-                            track.title
-                        )
+                        if cfg!(any(target_os = "android", target_os = "ios")) {
+                            format!(
+                                "«{}»: YouTube ограничил поток с этого IP — проверь аккаунт или VPN в Настройках → YouTube Music",
+                                track.title
+                            )
+                        } else {
+                            format!(
+                                "«{}»: YouTube ограничил поток с этого IP — включи резервный yt-dlp в Настройках → YouTube Music или смени VPN/прокси",
+                                track.title
+                            )
+                        }
                     } else {
                         format!(
                             "«{}»: YouTube требует вход в аккаунт (Настройки → YouTube Music)",
