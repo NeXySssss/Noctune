@@ -1024,6 +1024,28 @@ script_mod! {
                 dock_bg := RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
             }
 
+            preview_liquid_glass := RoundedView{
+                visible: false
+                width: 46 height: 62
+                padding: Inset{left: 5 right: 5 top: 7 bottom: 5}
+                flow: Down spacing: 4
+                draw_bg.color: #x13151c
+                draw_bg.border_radius: 5.5
+                draw_bg.border_size: 1.0
+                draw_bg.border_color: #xffffff2a
+                title_bar := RoundedView{ width: 20 height: 3 draw_bg.color: #xf5f3ee draw_bg.border_radius: 0.75 }
+                accent_bar := RoundedView{ width: Fill height: 3 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.75 }
+                card_bg := RoundedView{ width: Fill height: 13 draw_bg.color: #x202430 draw_bg.border_radius: 2.5 }
+                Filler{}
+                dock_bg := RoundedView{
+                    width: Fill height: 12
+                    draw_bg.color: #xffffff22
+                    draw_bg.border_radius: 5.5
+                    draw_bg.border_size: 0.5
+                    draw_bg.border_color: #xffffff38
+                }
+            }
+
             View{
                 width: Fill height: Fit flow: Down spacing: 3
                 View{

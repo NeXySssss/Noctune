@@ -1,6 +1,7 @@
 //! Reusable Makepad primitives and custom widgets for Noctune mobile.
 
 pub mod charts;
+pub mod glass;
 pub mod lists;
 pub mod primitives;
 pub mod qr_code;
@@ -11,6 +12,13 @@ pub mod wave_orb;
 pub mod winter;
 
 pub use charts::{DrawHourBar, HourChart};
+pub use glass::{
+    blend_srgb_rgb, concentric_half_radius, effective_scrim_alpha, gauss_env_disabled,
+    min_scrim_alpha_for_contrast, visual_to_half_radius, worst_case_glass_contrast,
+    GlassMaterialRole, GlassOpticalParams, NoctuneGlassPane, NoctuneGlassPaneRef,
+    NoctuneGlassPaneWidgetRefExt, NoctuneOverlayHost, NoctuneOverlayHostRef,
+    NoctuneOverlayHostWidgetRefExt,
+};
 pub use lists::{
     ArtistReleasesCarousel, ChartTracksCarousel, ChoiceList, EditorialCarousel, LibraryList,
     LyricsList, NewReleasesCarousel, PlaylistsCarousel, QueueList, SearchList,
@@ -44,6 +52,7 @@ fn outside_vertical_clip(y: f64, height: f64, top: f64, bottom: f64) -> bool {
 
 pub fn script_mod(vm: &mut makepad_widgets::ScriptVm) {
     crate::theme::script_mod(vm);
+    glass::script_mod(vm);
     touch_pad::script_mod(vm);
     route_stage::script_mod(vm);
     seek_bar::script_mod(vm);
@@ -82,6 +91,12 @@ mod tests {
             SeekBar{}
             SeekBar{ waveform: true }
             RouteStage{}
+            NoctuneGlassPane{}
+            LiquidGlassDockPane{}
+            LiquidGlassSheetPane{}
+            LiquidGlassClearPill{}
+            LiquidGlassRailPane{}
+            NoctuneOverlayHost{}
             MiniProgressBar{}
             IvoryBtn{ content.label.text: "Ivory" }
             MatteBtn{ content.label.text: "Matte" }

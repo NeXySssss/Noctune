@@ -44,6 +44,7 @@ script_mod! {
                         width: Fill height: Fill
                         classic_layout := mod.widgets.ClassicAppShellRoot{}
                         monolith_layout := mod.widgets.AppShellRoot{}
+                        liquid_glass_layout := mod.widgets.LiquidGlassAppShellRoot{}
                     }
                 }
             }
@@ -1846,8 +1847,7 @@ impl App {
         match value {
             ChoiceValue::Interface(interface) => {
                 let already_showing = self.state.interface == interface
-                    && screens::is_classic(&self.ui, cx)
-                        == (interface == crate::state::MobileInterface::Classic);
+                    && screens::active_interface(&self.ui, cx) == Some(interface);
                 if already_showing {
                     return;
                 }
@@ -5095,8 +5095,9 @@ impl App {
 
     // The window, audio engine and asynchronous work outlive an interface change.
     fn show_interface(&mut self, cx: &mut Cx, interface: crate::state::MobileInterface) -> bool {
-        let want_classic = interface == crate::state::MobileInterface::Classic;
-        if self.state.interface == interface && screens::is_classic(&self.ui, cx) == want_classic {
+        if self.state.interface == interface
+            && screens::active_interface(&self.ui, cx) == Some(interface)
+        {
             return true;
         }
         self.ui
@@ -5142,6 +5143,15 @@ impl App {
         self.ui
             .view(cx, ids!(now_playing_overlay))
             .set_visible(cx, self.state.now_playing_open);
+        if interface == crate::state::MobileInterface::LiquidGlass {
+            let reduce_transparency = runtime::get_core()
+                .is_some_and(|c| c.state.read().settings.mobile_reduce_transparency);
+            screens::sync_liquid_glass_runtime(
+                &self.ui,
+                cx,
+                reduce_transparency || self.state.suspended,
+            );
+        }
         true
     }
 
@@ -5178,7 +5188,17 @@ impl App {
         let date = chrono::Local::now().date_naive();
         self.state.local_date = Some(date);
 
-        let (owner, cover_url, lyrics_id, accent_id, bg_id, wants_service, lights, snow) = {
+        let (
+            owner,
+            cover_url,
+            lyrics_id,
+            accent_id,
+            bg_id,
+            wants_service,
+            lights,
+            snow,
+            reduce_transparency,
+        ) = {
             let mut st = core.state.read();
             let missing_pl =
                 render_snapshot().read().playlist_cards.is_empty() && !st.playlists.is_empty();
@@ -5250,6 +5270,7 @@ impl App {
                 wants_service,
                 lights,
                 snow,
+                st.settings.mobile_reduce_transparency,
             )
         };
 
@@ -5265,6 +5286,11 @@ impl App {
 
         self.ui.view(cx, ids!(light_strip)).set_visible(cx, lights);
         self.ui.view(cx, ids!(snow_layer)).set_visible(cx, snow);
+        screens::sync_liquid_glass_runtime(
+            &self.ui,
+            cx,
+            reduce_transparency || self.state.suspended,
+        );
 
         if self.state.wave_owner != owner {
             self.state.wave_owner = owner;
@@ -5632,6 +5658,10 @@ impl AppMain for App {
             );
         }
 
+        if matches!(event, Event::WindowGeomChange(_)) {
+            screens::clear_liquid_glass_held_snapshots(&self.ui, cx);
+        }
+
         if matches!(event, Event::LiveEdit | Event::ScriptReapply) {
             self.ui
                 .route_stage(cx, ids!(content_area))
@@ -5649,8 +5679,10 @@ impl AppMain for App {
             }
             self.state.palette_key = None;
             self.state.playback_stamp = None;
+            screens::clear_liquid_glass_held_snapshots(&self.ui, cx);
             if runtime::get_core().is_none() {
                 screens::apply_palette_all(&self.ui, cx, &self.state.palette);
+                screens::sync_liquid_glass_runtime(&self.ui, cx, self.state.suspended);
             }
             self.sync_ui(cx);
             if self.state.choice_open {
@@ -5685,6 +5717,9 @@ impl AppMain for App {
         if matches!(event, Event::Resume | Event::Foreground) {
             self.state.suspended = false;
             render_snapshot().write().foreground = true;
+            let reduce_transparency = runtime::get_core()
+                .is_some_and(|c| c.state.read().settings.mobile_reduce_transparency);
+            screens::sync_liquid_glass_runtime(&self.ui, cx, reduce_transparency);
             let prev_perms = (self.state.notif_granted, self.state.camera_granted);
             self.refresh_platform_permissions();
             let perms_changed =
@@ -5745,6 +5780,7 @@ impl AppMain for App {
             );
             self.state.suspended = true;
             render_snapshot().write().foreground = false;
+            screens::sync_liquid_glass_runtime(&self.ui, cx, true);
             if !self.search_timer.is_empty() {
                 cx.stop_timer(self.search_timer);
                 self.search_timer = Timer::empty();
@@ -5946,17 +5982,40 @@ mod tests {
         let window = app.ui.widget(&mut cx, ids!(main_window)).widget_uid();
         for interface in [
             crate::state::MobileInterface::Monolith,
+            crate::state::MobileInterface::LiquidGlass,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
             crate::state::MobileInterface::Monolith,
         ] {
             assert!(app.show_interface(&mut cx, interface));
             app.navigate(&mut cx, NavRoute::Settings);
             let classic = interface == crate::state::MobileInterface::Classic;
+            assert_eq!(screens::active_interface(&app.ui, &mut cx), Some(interface));
             assert_eq!(screens::is_classic(&app.ui, &mut cx), classic);
+            assert_eq!(
+                screens::is_liquid_glass(&app.ui, &mut cx),
+                interface == crate::state::MobileInterface::LiquidGlass
+            );
             assert_eq!(app.ui.widget(&mut cx, ids!(main_window)).widget_uid(), window);
             assert_ne!(app.ui.widget(&mut cx, ids!(pref_interface.press_pad)).widget_uid(), WidgetUid(0));
+            assert_ne!(app.ui.widget(&mut cx, ids!(pref_reduce_transparency.press_pad)).widget_uid(), WidgetUid(0));
             assert_eq!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid() != WidgetUid(0), classic);
             assert_eq!(app.ui.widget(&mut cx, ids!(nav_search)).widget_uid() != WidgetUid(0), !classic);
+            if interface == crate::state::MobileInterface::LiquidGlass {
+                assert_ne!(
+                    app.ui.widget(&mut cx, ids!(liquid_glass_deck)).widget_uid(),
+                    WidgetUid(0)
+                );
+                assert_ne!(
+                    app.ui.widget(&mut cx, ids!(modals_host)).widget_uid(),
+                    WidgetUid(0)
+                );
+                use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+                screens::sync_liquid_glass_runtime(&app.ui, &mut cx, true);
+                assert!(app.ui.noctune_glass_pane(&cx, ids!(liquid_glass_deck)).is_solid_mode());
+                screens::sync_liquid_glass_runtime(&app.ui, &mut cx, false);
+                assert!(!app.ui.noctune_glass_pane(&cx, ids!(liquid_glass_deck)).is_solid_mode());
+            }
         }
         app.navigate(&mut cx, NavRoute::Home);
         for id in [
@@ -6583,6 +6642,7 @@ mod tests {
         for interface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, interface));
             cx.display_context.screen_size = dvec2(412.0, 915.0);
@@ -6945,6 +7005,139 @@ mod tests {
     }
 
     #[test]
+    fn liquid_glass_shell_rebake_solid_mode_and_overlay_visibility() {
+        let _guard = crate::state::snapshot_test_guard();
+        let mut cx = Cx::new(Box::new(|_, _| {}));
+        cx.init_cx_os();
+        cx.freeze_font_set();
+        let mut app = cx.with_vm(|vm| {
+            let value = <App as AppMain>::script_mod(vm);
+            App::script_from_value(vm, value)
+        });
+
+        assert!(app.show_interface(&mut cx, crate::state::MobileInterface::LiquidGlass));
+        assert_eq!(
+            screens::active_interface(&app.ui, &mut cx),
+            Some(crate::state::MobileInterface::LiquidGlass)
+        );
+        assert!(screens::is_liquid_glass(&app.ui, &mut cx));
+        assert!(!screens::is_classic(&app.ui, &mut cx));
+
+        // 1. Safe-area inset Rebake preserves LiquidGlass AND propagates SAFE_INSET_PAD_TOP.
+        let insets = SafeAreaInsets {
+            top: 44.0,
+            right: 0.0,
+            bottom: 22.0,
+            left: 0.0,
+        };
+        cx.display_context.safe_area_insets = insets;
+        cx.update_safe_inset_script_values(insets);
+        cx.reload_generation += 1;
+        cx.with_vm(|vm| {
+            let value = vm.with_reload(|vm| <App as AppMain>::script_mod(vm));
+            <App as ScriptApply>::script_apply(
+                &mut app,
+                vm,
+                &Apply::Rebake,
+                &mut Scope::empty(),
+                value,
+            );
+        });
+        app.handle_event(&mut cx, &Event::LiveEdit);
+        assert_eq!(
+            screens::active_interface(&app.ui, &mut cx),
+            Some(crate::state::MobileInterface::LiquidGlass),
+            "Apply::Rebake clobbered LiquidGlass"
+        );
+        let top_pad = app
+            .ui
+            .view(&mut cx, ids!(shell_view))
+            .borrow()
+            .unwrap()
+            .layout
+            .padding
+            .top;
+        assert!((top_pad - 44.0).abs() < 0.01, "got top_pad={top_pad}");
+
+        // 2. Floating dock hides on full-screen player / auth / non-deck routes.
+        app.state.route = NavRoute::Home;
+        app.state.now_playing_open = false;
+        app.state.auth_visible = false;
+        screens::apply_route_visibility(&app.ui, &mut cx, &app.state);
+        assert!(app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible());
+        assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+
+        app.state.now_playing_open = true;
+        screens::apply_route_visibility(&app.ui, &mut cx, &app.state);
+        assert!(!app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible());
+        assert!(!screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+
+        app.state.now_playing_open = false;
+        app.state.auth_visible = true;
+        screens::apply_route_visibility(&app.ui, &mut cx, &app.state);
+        assert!(!app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible());
+
+        app.state.auth_visible = false;
+        app.state.route = NavRoute::Queue;
+        screens::apply_route_visibility(&app.ui, &mut cx, &app.state);
+        assert!(!app.ui.view(&mut cx, ids!(liquid_glass_deck_wrap)).visible());
+
+        // 3. No hidden child visible inside NoctuneOverlayHost at rest.
+        use crate::widgets::{NoctuneGlassPaneWidgetRefExt, NoctuneOverlayHostWidgetRefExt};
+        assert!(!app.ui.noctune_overlay_host(&cx, ids!(modals_host)).has_visible_child());
+
+        // 4. Toast toggles toast_layer so NoctuneOverlayHost opens ONLY while toast is visible.
+        app.show_toast(&mut cx, "Проверка стекла");
+        assert!(app.ui.view(&mut cx, ids!(toast_layer)).visible());
+        assert!(app.ui.noctune_overlay_host(&cx, ids!(modals_host)).has_visible_child());
+        screens::overlays::clear_toast(&app.ui, &mut cx, &mut app.state);
+        assert!(!app.ui.view(&mut cx, ids!(toast_layer)).visible());
+        assert!(!app.ui.noctune_overlay_host(&cx, ids!(modals_host)).has_visible_child());
+
+        // 5. Reduce transparency switches ALL 9 Liquid Glass panes into Solid mode.
+        screens::sync_liquid_glass_runtime(&app.ui, &mut cx, true);
+        for pane_id in screens::LIQUID_GLASS_PANES {
+            assert!(
+                app.ui.noctune_glass_pane(&cx, pane_id).is_solid_mode(),
+                "pane {pane_id:?} did not enter solid mode"
+            );
+        }
+        screens::sync_liquid_glass_runtime(&app.ui, &mut cx, false);
+        for pane_id in screens::LIQUID_GLASS_PANES {
+            assert!(
+                !app.ui.noctune_glass_pane(&cx, pane_id).is_solid_mode(),
+                "pane {pane_id:?} did not leave solid mode"
+            );
+        }
+
+        // 6. Background/Pause forces Solid mode so zero GPU captures run while suspended.
+        app.handle_event(&mut cx, &Event::Pause);
+        assert!(app.state.suspended);
+        assert!(app.ui.noctune_glass_pane(&cx, ids!(liquid_glass_deck)).is_solid_mode());
+        app.handle_event(&mut cx, &Event::Resume);
+        assert!(!app.state.suspended);
+        assert!(!app.ui.noctune_glass_pane(&cx, ids!(liquid_glass_deck)).is_solid_mode());
+
+        // 7. show_auth_overlay hides and restores the floating dock immediately.
+        app.state.route = NavRoute::Home;
+        app.state.now_playing_open = false;
+        screens::overlays::show_auth_overlay(&app.ui, &mut cx, &mut app.state, true, true);
+        assert!(!screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+        screens::overlays::show_auth_overlay(&app.ui, &mut cx, &mut app.state, false, false);
+        assert!(screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+
+        // 8. pref_nav_labels exists on LiquidGlass settings.
+        assert_ne!(
+            app.ui.widget(&mut cx, ids!(pref_nav_labels.press_pad)).widget_uid(),
+            WidgetUid(0)
+        );
+
+        // 9. No shader errors anywhere in LiquidGlass shell/player/overlays.
+        let err = makepad_platform::shader_error::take();
+        assert!(err.is_none(), "shader error in LiquidGlass: {err:?}");
+    }
+
+    #[test]
     fn route_stage_full_app_draw_and_touch_e2e() {
         use makepad_widgets::event::{TouchPoint, TouchState, TouchUpdateEvent};
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
@@ -7175,6 +7368,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, iface));
             for route in [
@@ -7299,8 +7493,10 @@ mod tests {
                     .expect("btn_np_play.press_pad must be TouchPad")
                     .radius;
                 let expected_radius = match (iface, lyrics_open) {
-                    (crate::state::MobileInterface::Monolith, false) => 14.0,
-                    (crate::state::MobileInterface::Monolith, true) => 12.0,
+                    (crate::state::MobileInterface::Monolith, false)
+                    | (crate::state::MobileInterface::LiquidGlass, false) => 14.0,
+                    (crate::state::MobileInterface::Monolith, true)
+                    | (crate::state::MobileInterface::LiquidGlass, true) => 12.0,
                     (crate::state::MobileInterface::Classic, _) => 10.0,
                 };
                 assert!(
@@ -7446,6 +7642,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, iface));
             app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
@@ -7530,7 +7727,7 @@ mod tests {
                 let panel = app.ui.widget(&cx, ids!(track_actions_panel));
                 let mut walk = panel.walk(&mut cx);
                 walk.height = Size::Fixed((vp.y - 24.0).min(560.0));
-                panel.as_view().set_walk(&mut cx, walk);
+                screens::set_panel_walk(&app.ui, &mut cx, ids!(track_actions_panel), walk);
                 draw_frame(&mut cx, &app, &pass, &mut draw_list, vp);
                 let panel_rect = app.ui.widget(&cx, ids!(track_actions_panel)).area().rect(&cx);
                 let back_rect = app.ui.widget(&cx, ids!(btn_actions_back)).area().rect(&cx);
@@ -7751,6 +7948,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, iface));
             app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
@@ -7781,6 +7979,21 @@ mod tests {
                 assert_eq!(
                     app.ui.view(&mut cx, ids!(page_stats)).borrow().unwrap().layout.padding.bottom,
                     51.0
+                );
+            } else if iface == crate::state::MobileInterface::LiquidGlass {
+                app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
+                assert!(!screens::panel_visible(&app.ui, &mut cx, ids!(liquid_glass_deck)));
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_queue)).borrow().unwrap().layout.padding.bottom,
+                    0.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_home)).borrow().unwrap().layout.padding.bottom,
+                    133.0
+                );
+                assert_eq!(
+                    app.ui.view(&mut cx, ids!(page_stats)).borrow().unwrap().layout.padding.bottom,
+                    74.0
                 );
             } else {
                 app.navigate_with(&mut cx, NavRoute::Queue, NavTransition::Instant);
@@ -7985,6 +8198,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, iface));
             app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
@@ -8140,6 +8354,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             assert!(app.show_interface(&mut cx, iface));
             app.navigate_with(&mut cx, NavRoute::Settings, NavTransition::Instant);
@@ -8385,6 +8600,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             let is_classic = iface == crate::state::MobileInterface::Classic;
             assert!(app.show_interface(&mut cx, iface));
@@ -8954,6 +9170,7 @@ mod tests {
         for iface in [
             crate::state::MobileInterface::Monolith,
             crate::state::MobileInterface::Classic,
+            crate::state::MobileInterface::LiquidGlass,
         ] {
             let is_classic = iface == crate::state::MobileInterface::Classic;
             assert!(app.show_interface(&mut cx, iface));

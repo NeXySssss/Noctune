@@ -1,6 +1,6 @@
 use super::*;
 
-const SWITCH_IDS: [&[LiveId]; 22] = [
+const SWITCH_IDS: [&[LiveId]; 23] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
@@ -11,6 +11,7 @@ const SWITCH_IDS: [&[LiveId]; 22] = [
     ids!(pref_yt_uncensor),
     ids!(pref_yt_unified_search),
     ids!(pref_motion),
+    ids!(pref_reduce_transparency),
     ids!(pref_ios_live_activity),
     ids!(pref_nav_labels),
     ids!(pref_follow),
@@ -342,6 +343,7 @@ script_mod! {
                     settings_div_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_nav_labels := ClassicTogglePreference{ row.name.text: "Подписи внизу" press_pad.a11y_name: "Подписи нижней панели" }
                     pref_motion := ClassicTogglePreference{ row.name.text: "Меньше движения" press_pad.a11y_name: "Меньше движения" }
+                    pref_reduce_transparency := ClassicTogglePreference{ row.name.text: "Снизить прозрачность" press_pad.a11y_name: "Снизить прозрачность" }
                     pref_ios_live_activity := ClassicTogglePreference{ visible: false row.name.text: "Dynamic Island и Live Activity" press_pad.a11y_name: "Dynamic Island и Live Activity" }
                 }
                 motion_hint := ClassicNote{visible: false text: "Снег и анимация кота приостановлены."}
@@ -449,6 +451,7 @@ pub(crate) fn sync_preferences(
         (ids!(pref_lights), s.holiday_lights),
         (ids!(pref_cat), s.holiday_cat_repairs),
         (ids!(pref_motion), s.mobile_reduce_motion),
+        (ids!(pref_reduce_transparency), s.mobile_reduce_transparency),
         (ids!(pref_ios_live_activity), s.ios_live_activity),
         (ids!(pref_nav_labels), s.mobile_nav_labels),
         (ids!(pref_follow), s.mobile_follow_lyrics),

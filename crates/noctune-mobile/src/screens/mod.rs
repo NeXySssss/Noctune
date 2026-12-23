@@ -2,6 +2,8 @@
 
 #[path = "classic/shell.rs"]
 pub(crate) mod classic;
+#[path = "liquid_glass/shell.rs"]
+pub(crate) mod liquid_glass;
 
 pub mod dj;
 pub mod equalizer;
@@ -362,6 +364,7 @@ pub(crate) fn script_mod(vm: &mut ScriptVm) {
     player::classic::script_mod(vm);
     overlays::classic::script_mod(vm);
     classic::script_mod(vm);
+    liquid_glass::script_mod(vm);
 }
 
 #[derive(Script, WidgetRef, WidgetRegister)]
@@ -492,6 +495,60 @@ pub(crate) fn is_classic(ui: &WidgetRef, cx: &mut Cx) -> bool {
     ui.widget(cx, ids!(classic_layout)).widget_uid() != WidgetUid(0)
 }
 
+pub(crate) fn is_liquid_glass(ui: &WidgetRef, cx: &mut Cx) -> bool {
+    ui.widget(cx, ids!(liquid_glass_layout)).widget_uid() != WidgetUid(0)
+}
+
+pub(crate) fn active_interface(ui: &WidgetRef, cx: &mut Cx) -> Option<MobileInterface> {
+    if is_liquid_glass(ui, cx) {
+        Some(MobileInterface::LiquidGlass)
+    } else if is_classic(ui, cx) {
+        Some(MobileInterface::Classic)
+    } else if ui.widget(cx, ids!(monolith_layout)).widget_uid() != WidgetUid(0) {
+        Some(MobileInterface::Monolith)
+    } else {
+        None
+    }
+}
+
+pub(crate) const LIQUID_GLASS_PANES: [&[LiveId]; 9] = [
+    ids!(liquid_glass_deck),
+    ids!(np_pill_close),
+    ids!(np_pill_quality),
+    ids!(np_pill_more),
+    ids!(np_rail),
+    ids!(track_actions_panel),
+    ids!(choice_panel),
+    ids!(connect_panel),
+    ids!(toast_bar),
+];
+
+pub(crate) fn sync_liquid_glass_runtime(ui: &WidgetRef, cx: &mut Cx, solid_mode: bool) {
+    if !is_liquid_glass(ui, cx) {
+        return;
+    }
+    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+    for pane_id in LIQUID_GLASS_PANES {
+        let pane = ui.noctune_glass_pane(cx, pane_id);
+        pane.set_solid_mode(cx, solid_mode);
+    }
+}
+
+pub(crate) fn clear_liquid_glass_held_snapshots(ui: &WidgetRef, cx: &mut Cx) {
+    if !is_liquid_glass(ui, cx) {
+        return;
+    }
+    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+    for pane_id in [
+        ids!(track_actions_panel) as &[LiveId],
+        ids!(choice_panel),
+        ids!(connect_panel),
+        ids!(toast_bar),
+    ] {
+        ui.noctune_glass_pane(cx, pane_id).clear_held_snapshot();
+    }
+}
+
 pub(crate) fn replace_layout(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -507,6 +564,7 @@ pub(crate) fn replace_layout(
     let name = match interface {
         MobileInterface::Classic => id!(classic_layout),
         MobileInterface::Monolith => id!(monolith_layout),
+        MobileInterface::LiquidGlass => id!(liquid_glass_layout),
     };
     let template_obj = host
         .borrow::<InterfaceHost>()
@@ -520,6 +578,9 @@ pub(crate) fn replace_layout(
                 }
                 MobileInterface::Monolith => {
                     script_eval!(vm, { mod.widgets.AppShellRoot{} })
+                }
+                MobileInterface::LiquidGlass => {
+                    script_eval!(vm, { mod.widgets.LiquidGlassAppShellRoot{} })
                 }
             },
         };
@@ -631,18 +692,37 @@ pub fn classic_deck_height(
     nav_h + mini_h
 }
 
+pub fn liquid_glass_deck_height(route: NavRoute, has_current_track: bool) -> f64 {
+    let (show_mini, show_nav, _, show_nav_div) = deck_visibility(route, has_current_track);
+    if !show_mini && !show_nav {
+        return 0.0;
+    }
+    let mut h = 8.0 + 12.0; // bottom float (8dp) + scroll breathing clearance (12dp)
+    if show_mini {
+        h += 58.0;
+    }
+    if show_nav_div {
+        h += 1.0;
+    }
+    if show_nav {
+        h += 54.0;
+    }
+    h
+}
+
 pub(crate) fn apply_page_deck_insets(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     has_current_track: bool,
 ) {
-    let classic = state.interface == MobileInterface::Classic;
     for (page_id, route) in ALL_PAGE_ROUTES {
-        let target = if classic {
-            classic_deck_height(route, has_current_track, state.queue_show_played)
-        } else {
-            monolith_deck_height(route, has_current_track)
+        let target = match state.interface {
+            MobileInterface::Classic => {
+                classic_deck_height(route, has_current_track, state.queue_show_played)
+            }
+            MobileInterface::Monolith => monolith_deck_height(route, has_current_track),
+            MobileInterface::LiquidGlass => liquid_glass_deck_height(route, has_current_track),
         };
         if let Some(mut v) = ui.view(cx, page_id).borrow_mut() {
             if (v.layout.padding.bottom - target).abs() > 0.5 {
@@ -700,6 +780,121 @@ pub(crate) fn apply_monolith_deck_palette(ui: &WidgetRef, cx: &mut Cx, palette: 
     }
 }
 
+pub(crate) fn set_panel_visible(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], visible: bool) {
+    use crate::widgets::NoctuneGlassPane;
+    let w = ui.widget(cx, id);
+    if let Some(mut pane) = w.borrow_mut::<NoctuneGlassPane>() {
+        pane.set_visible(cx, visible);
+    } else {
+        w.as_view().set_visible(cx, visible);
+    }
+}
+
+pub(crate) fn sync_liquid_glass_sheet_sampling(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    now_playing_open: bool,
+) {
+    if !is_liquid_glass(ui, cx) {
+        return;
+    }
+    use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+    let sample = !now_playing_open;
+    for pane_id in [
+        ids!(track_actions_panel) as &[LiveId],
+        ids!(choice_panel),
+        ids!(connect_panel),
+        ids!(toast_bar),
+    ] {
+        ui.noctune_glass_pane(cx, pane_id)
+            .set_sample_backdrop(cx, sample);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn panel_visible(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId]) -> bool {
+    use crate::widgets::NoctuneGlassPane;
+    let w = ui.widget(cx, id);
+    if let Some(pane) = w.borrow::<NoctuneGlassPane>() {
+        pane.view.visible
+    } else {
+        w.as_view().visible()
+    }
+}
+
+pub(crate) fn set_panel_walk(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], walk: Walk) {
+    use crate::widgets::NoctuneGlassPane;
+    let w = ui.widget(cx, id);
+    if let Some(mut pane) = w.borrow_mut::<NoctuneGlassPane>() {
+        pane.view.walk = walk;
+        pane.view.redraw(cx);
+    } else {
+        w.as_view().set_walk(cx, walk);
+    }
+}
+
+pub(crate) fn panel_bottom_padding(ui: &WidgetRef, cx: &Cx, id: &[LiveId]) -> Option<f64> {
+    use crate::widgets::NoctuneGlassPane;
+    let w = ui.widget(cx, id);
+    if let Some(pane) = w.borrow::<NoctuneGlassPane>() {
+        Some(pane.view.layout.padding.bottom)
+    } else {
+        w.as_view().borrow().map(|v| v.layout.padding.bottom)
+    }
+}
+
+pub(crate) fn apply_liquid_glass_deck_visibility(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    route: NavRoute,
+    has_current_track: bool,
+    hidden_by_overlay: bool,
+) {
+    let (show_mini, show_nav, show_any, show_nav_div) =
+        deck_visibility(route, has_current_track);
+    let deck_visible = show_any && !hidden_by_overlay;
+    ui.view(cx, ids!(liquid_glass_deck_wrap))
+        .set_visible(cx, deck_visible);
+    set_panel_visible(ui, cx, ids!(liquid_glass_deck), deck_visible);
+    ui.view(cx, ids!(mini_player))
+        .set_visible(cx, show_mini && !hidden_by_overlay);
+    ui.view(cx, ids!(bottom_nav_divider))
+        .set_visible(cx, show_nav_div && !hidden_by_overlay);
+    ui.view(cx, ids!(bottom_nav))
+        .set_visible(cx, show_nav && !hidden_by_overlay);
+}
+
+pub(crate) fn apply_liquid_glass_deck_palette(
+    ui: &WidgetRef,
+    cx: &mut Cx,
+    palette: &ThemePalette,
+) {
+    use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
+    let glass = palette.glass_palette();
+    tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
+    ui.noctune_glass_pane(cx, ids!(liquid_glass_deck))
+        .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+    tint(
+        cx,
+        ui.widget(cx, ids!(bottom_nav_divider)),
+        glass.divider_hairline,
+    );
+    for id in NAV_ITEMS {
+        let item = ui.widget(cx, id);
+        tint_with_border(
+            cx,
+            item.widget(cx, ids!(selected.pill)),
+            glass.active_pill_bg,
+            Vec4f::default(),
+        );
+        item.label(cx, ids!(selected.pill.caption))
+            .set_text_color(cx, palette.text_primary);
+        item.label(cx, ids!(idle.caption))
+            .set_text_color(cx, palette.text_muted);
+    }
+    clear_liquid_glass_held_snapshots(ui, cx);
+}
+
 pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
     home::apply_palette(ui, cx, palette);
     search::apply_palette(ui, cx, palette);
@@ -714,7 +909,9 @@ pub(crate) fn apply_palette_all(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePale
     dj::apply_palette(ui, cx, palette);
     player::apply_palette(ui, cx, palette);
     overlays::apply_palette(ui, cx, palette);
-    if is_classic(ui, cx) {
+    if is_liquid_glass(ui, cx) {
+        apply_liquid_glass_deck_palette(ui, cx, palette);
+    } else if is_classic(ui, cx) {
         tint(cx, ui.widget(cx, ids!(shell_view)), palette.bg_outer);
         tint(cx, ui.widget(cx, ids!(classic_deck)), palette.bg_outer);
         for id in NAV_ITEMS {
@@ -958,11 +1155,18 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         .map(|c| c.state.read().current_track.is_some())
         .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
     if !transitioning {
-        if classic {
-            let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
-            ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
-        } else {
-            apply_monolith_deck_visibility(ui, cx, route, has_track);
+        match state.interface {
+            MobileInterface::Classic => {
+                let show_mini = classic_show_mini(route, has_track, state.queue_show_played);
+                ui.view(cx, ids!(mini_player)).set_visible(cx, show_mini);
+            }
+            MobileInterface::Monolith => {
+                apply_monolith_deck_visibility(ui, cx, route, has_track);
+            }
+            MobileInterface::LiquidGlass => {
+                let hidden_by_overlay = state.now_playing_open || state.auth_visible;
+                apply_liquid_glass_deck_visibility(ui, cx, route, has_track, hidden_by_overlay);
+            }
         }
     }
     apply_page_deck_insets(ui, cx, state, has_track);
@@ -988,11 +1192,11 @@ pub(crate) fn apply_toast_placement(ui: &WidgetRef, cx: &mut Cx, now_playing_ope
         if (walk.margin.top - 8.0).abs() > 0.5 || walk.margin.bottom.abs() > 0.5 {
             walk.margin.top = 8.0;
             walk.margin.bottom = 0.0;
-            toast.as_view().set_walk(cx, walk);
+            set_panel_walk(ui, cx, ids!(toast_bar), walk);
         }
     } else if walk.margin.top.abs() > 0.5 {
         walk.margin.top = 0.0;
-        toast.as_view().set_walk(cx, walk);
+        set_panel_walk(ui, cx, ids!(toast_bar), walk);
     }
 }
 
@@ -1023,12 +1227,17 @@ pub(crate) fn sync_all(
         NavRoute::DjMix => dj::sync(ui, cx, state, core),
     }
     player::sync(ui, cx, state, core);
-    if state.interface == crate::state::MobileInterface::Classic {
+    if matches!(
+        state.interface,
+        MobileInterface::Classic | MobileInterface::LiquidGlass
+    ) {
         let captions = core.is_some_and(|c| c.state.read().settings.mobile_nav_labels);
         for id in NAV_ITEMS {
             let tab = ui.widget(cx, id);
             tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
             tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+            tab.widget(cx, ids!(selected.pill.caption))
+                .set_visible(cx, captions);
         }
     }
     overlays::sync(ui, cx, state, core);
@@ -1106,6 +1315,28 @@ mod tests {
         assert_eq!(classic_deck_height(NavRoute::Home, true, false), 118.0);
         assert_eq!(classic_deck_height(NavRoute::Queue, true, false), 56.0);
         assert_eq!(classic_deck_height(NavRoute::Queue, true, true), 118.0);
+
+        // LiquidGlass floating dock: 54 nav + 58 mini + 1 divider + 8 float + 12 breathing
+        assert_eq!(liquid_glass_deck_height(NavRoute::Home, false), 74.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Home, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Search, false), 74.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Search, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Library, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Jam, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Settings, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Tree, true), 133.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Stats, false), 74.0);
+        assert_eq!(liquid_glass_deck_height(NavRoute::Stats, true), 74.0);
+        for hidden in [
+            NavRoute::Studio,
+            NavRoute::Queue,
+            NavRoute::DjMix,
+            NavRoute::Equalizer,
+            NavRoute::Profile,
+        ] {
+            assert_eq!(liquid_glass_deck_height(hidden, false), 0.0);
+            assert_eq!(liquid_glass_deck_height(hidden, true), 0.0);
+        }
 
         #[cfg(target_os = "ios")]
         assert_eq!(NP_STAGE_EDGE_ZONE_DP, 56.0);

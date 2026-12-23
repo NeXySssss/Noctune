@@ -527,12 +527,12 @@ script_mod! {
             View{
                 width: Fill height: Fit
                 padding: Inset{
-                    left: mod.widgets.SAFE_INSET_PAD_LEFT + 22.0
-                    right: mod.widgets.SAFE_INSET_PAD_RIGHT + 22.0
-                    top: mod.widgets.SAFE_INSET_PAD_TOP + 10.0
-                    bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 24.0
+                    left: mod.widgets.SAFE_INSET_PAD_LEFT + 18.0
+                    right: mod.widgets.SAFE_INSET_PAD_RIGHT + 18.0
+                    top: mod.widgets.SAFE_INSET_PAD_TOP + 2.0
+                    bottom: mod.widgets.SAFE_INSET_PAD_BOTTOM + 10.0
                 }
-                flow: Down spacing: 12
+                flow: Down spacing: 4
                 align: Align{x: 0.5}
 
                 View{
@@ -568,12 +568,12 @@ script_mod! {
                 auth_welcome_step := View{
                     visible: false
                     width: Fill height: Fit
-                    flow: Down spacing: 12
+                    flow: Down spacing: 6
                     align: Align{x: 0.5}
 
                     welcome_emblem := View{
-                        width: 68 height: 68
-                        margin: Inset{top: 2 bottom: 2}
+                        width: 48 height: 48
+                        margin: Inset{top: 0 bottom: 0}
                         show_bg: true
                         draw_bg +: {
                             ring: #x111114
@@ -582,7 +582,7 @@ script_mod! {
                             pixel: fn() {
                                 let p = (self.pos - vec2(0.5, 0.5)) * 2.0
                                 let r = length(p)
-                                let px = 2.0 / 68.0
+                                let px = 2.0 / 48.0
                                 let outer = 1.0 - smoothstep(0.98 - px, 1.0, r)
                                 let stroke = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.97))) * 0.12
                                 let groove = (1.0 - smoothstep(0.0, px * 1.4, abs(r - 0.68))) * 0.08
@@ -601,19 +601,20 @@ script_mod! {
                         align: Align{x: 0.5}
                         text: "Выберите стиль Noctune"
                         draw_text.color: #xf3efe8
-                        draw_text.text_style: theme.font_bold{font_size: 18.0}
+                        draw_text.text_style: theme.font_bold{font_size: 15.0}
                     }
 
                     welcome_desc := Label{
-                        width: Fill padding: Inset{left: 6 right: 6 bottom: 4}
+                        width: Fill padding: Inset{left: 4 right: 4 bottom: 2}
                         align: Align{x: 0.5}
+                        max_lines: 2 text_overflow: Ellipsis
                         text: "Интерфейс и акцент всегда можно переключить позже в настройках."
                         draw_text.color: #x9c9891
-                        draw_text.text_style: theme.font_regular{font_size: 9.75}
+                        draw_text.text_style: theme.font_regular{font_size: 8.5}
                     }
 
                     btn_pick_monolith := RoundedView{
-                        width: Fill height: 84
+                        width: Fill height: 60
                         flow: Overlay cursor: MouseCursor.Hand
                         draw_bg.color: #x111114
                         draw_bg.border_radius: 7.0
@@ -621,36 +622,37 @@ script_mod! {
                         draw_bg.border_color: #xff6b2c
                         body := View{
                             width: Fill height: Fill
-                            padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
-                            flow: Right spacing: 14 align: Align{y: 0.5}
+                            padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                            flow: Right spacing: 12 align: Align{y: 0.5}
 
                             // Mini Monolith OLED preview swatch
                             preview_monolith := RoundedView{
-                                width: 46 height: 60
-                                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
-                                flow: Down spacing: 5
+                                width: 40 height: 52
+                                padding: Inset{left: 5 right: 5 top: 6 bottom: 6}
+                                flow: Down spacing: 4
                                 draw_bg.color: #x08080a
                                 draw_bg.border_radius: 4.0
                                 draw_bg.border_size: 1.0
                                 draw_bg.border_color: #xffffff1c
-                                title_bar := RoundedView{ width: 20 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
+                                title_bar := RoundedView{ width: 18 height: 3 draw_bg.color: #xf3efe8 draw_bg.border_radius: 0.75 }
                                 accent_bar := RoundedView{ width: Fill height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
-                                card_bg := RoundedView{ width: Fill height: 14 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
+                                card_bg := RoundedView{ width: Fill height: 12 draw_bg.color: #x141418 draw_bg.border_radius: 2.0 }
                                 Filler{}
-                                dock_bg := RoundedView{ width: Fill height: 8 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
+                                dock_bg := RoundedView{ width: Fill height: 7 draw_bg.color: #xf3efe8 draw_bg.border_radius: 2.0 }
                             }
 
                             View{
-                                width: Fill height: Fit flow: Down spacing: 3
+                                width: Fill height: Fit flow: Down spacing: 2
                                 View{
                                     width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
                                     title := Label{
                                         width: Fit padding: 0
                                         text: "Monolith"
                                         draw_text.color: #xf3efe8
-                                        draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                        draw_text.text_style: theme.font_bold{font_size: 11.25}
                                     }
                                     badge := Label{
+                                        visible: false
                                         width: Fit padding: 0
                                         text: "НОВЫЙ"
                                         draw_text.color: #xff6b2c
@@ -661,7 +663,7 @@ script_mod! {
                                     width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
                                     text: "Чистый OLED, аналоговый янтарь, минимум шума и рамок"
                                     draw_text.color: #x9c9891
-                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                    draw_text.text_style: theme.font_regular{font_size: 8.75}
                                 }
                             }
 
@@ -673,8 +675,75 @@ script_mod! {
                         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 a11y_name: "Выбрать стиль Monolith" }
                     }
 
+                    btn_pick_liquid_glass := RoundedView{
+                        width: Fill height: 60
+                        flow: Overlay cursor: MouseCursor.Hand
+                        draw_bg.color: #x13151c
+                        draw_bg.border_radius: 7.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #xffffff26
+                        body := View{
+                            width: Fill height: Fill
+                            padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                            flow: Right spacing: 12 align: Align{y: 0.5}
+
+                            // Mini Liquid Glass preview swatch
+                            preview_liquid_glass := RoundedView{
+                                width: 40 height: 52
+                                padding: Inset{left: 4 right: 4 top: 6 bottom: 4}
+                                flow: Down spacing: 4
+                                draw_bg.color: #x13151c
+                                draw_bg.border_radius: 5.0
+                                draw_bg.border_size: 1.0
+                                draw_bg.border_color: #xffffff2a
+                                title_bar := RoundedView{ width: 18 height: 3 draw_bg.color: #xf5f3ee draw_bg.border_radius: 0.75 }
+                                accent_bar := RoundedView{ width: Fill height: 2.5 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
+                                card_bg := RoundedView{ width: Fill height: 11 draw_bg.color: #x202430 draw_bg.border_radius: 2.5 }
+                                Filler{}
+                                dock_bg := RoundedView{
+                                    width: Fill height: 10
+                                    draw_bg.color: #xffffff24
+                                    draw_bg.border_radius: 4.5
+                                    draw_bg.border_size: 0.5
+                                    draw_bg.border_color: #xffffff36
+                                }
+                            }
+
+                            View{
+                                width: Fill height: Fit flow: Down spacing: 2
+                                View{
+                                    width: Fill height: Fit flow: Right spacing: 8 align: Align{y: 0.5}
+                                    title := Label{
+                                        width: Fit padding: 0
+                                        text: "Жидкое стекло"
+                                        draw_text.color: #xf5f3ee
+                                        draw_text.text_style: theme.font_bold{font_size: 11.25}
+                                    }
+                                    badge := Label{
+                                        width: Fit padding: 0
+                                        text: "НОВЫЙ"
+                                        draw_text.color: #xff6b2c
+                                        draw_text.text_style: theme.font_code{font_size: 8.25}
+                                    }
+                                }
+                                desc := Label{
+                                    width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
+                                    text: "Плавающий стеклянный док и мягкие скруглённые панели"
+                                    draw_text.color: #xc4c0ba
+                                    draw_text.text_style: theme.font_regular{font_size: 8.75}
+                                }
+                            }
+
+                            check := View{
+                                visible: false width: 20 height: 20 align: Center
+                                mod.widgets.IconCheck{}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 7.0 a11y_name: "Выбрать стиль Жидкое стекло" }
+                    }
+
                     btn_pick_classic := RoundedView{
-                        width: Fill height: 84
+                        width: Fill height: 60
                         flow: Overlay cursor: MouseCursor.Hand
                         draw_bg.color: #x111114
                         draw_bg.border_radius: 7.0
@@ -682,38 +751,38 @@ script_mod! {
                         draw_bg.border_color: #xffffff1c
                         body := View{
                             width: Fill height: Fill
-                            padding: Inset{left: 14 right: 14 top: 10 bottom: 10}
-                            flow: Right spacing: 14 align: Align{y: 0.5}
+                            padding: Inset{left: 12 right: 12 top: 8 bottom: 8}
+                            flow: Right spacing: 12 align: Align{y: 0.5}
 
                             // Mini Classic preview swatch
                             preview_classic := RoundedView{
-                                width: 46 height: 60
-                                padding: Inset{left: 6 right: 6 top: 8 bottom: 8}
-                                flow: Down spacing: 5
+                                width: 40 height: 52
+                                padding: Inset{left: 5 right: 5 top: 6 bottom: 6}
+                                flow: Down spacing: 4
                                 draw_bg.color: #x0b0c10
                                 draw_bg.border_radius: 4.0
                                 draw_bg.border_size: 1.0
                                 draw_bg.border_color: #x2c2c38
-                                title_bar := RoundedView{ width: 22 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
-                                accent_bar := RoundedView{ width: Fill height: 12 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
-                                card_bg := RoundedView{ width: Fill height: 12 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
+                                title_bar := RoundedView{ width: 20 height: 3 draw_bg.color: #xffffff draw_bg.border_radius: 0.75 }
+                                accent_bar := RoundedView{ width: Fill height: 10 draw_bg.color: #xffcc00 draw_bg.border_radius: 3.0 }
+                                card_bg := RoundedView{ width: Fill height: 10 draw_bg.color: #x1e212b draw_bg.border_radius: 2.5 }
                                 Filler{}
                                 dock_bg := RoundedView{ width: Fill height: 6 draw_bg.color: #x232328 draw_bg.border_radius: 2.0 }
                             }
 
                             View{
-                                width: Fill height: Fit flow: Down spacing: 3
+                                width: Fill height: Fit flow: Down spacing: 2
                                 title := Label{
                                     width: Fill padding: 0
                                     text: "Классический"
                                     draw_text.color: #xf3efe8
-                                    draw_text.text_style: theme.font_bold{font_size: 12.0}
+                                    draw_text.text_style: theme.font_bold{font_size: 11.25}
                                 }
                                 desc := Label{
                                     width: Fill padding: 0 max_lines: 2 text_overflow: Ellipsis
                                     text: "Привычный Noctune с контрастными карточками и золотым акцентом"
                                     draw_text.color: #x9c9891
-                                    draw_text.text_style: theme.font_regular{font_size: 9.25}
+                                    draw_text.text_style: theme.font_regular{font_size: 8.75}
                                 }
                             }
 
@@ -745,8 +814,8 @@ script_mod! {
                     }
 
                     btn_welcome_continue := IvoryBtn{
-                        width: Fill height: 50
-                        margin: Inset{top: 6}
+                        width: Fill height: 48
+                        margin: Inset{top: 2}
                         content.label.text: "Продолжить"
                         press_pad.a11y_name: "Продолжить к входу"
                     }
@@ -1376,7 +1445,7 @@ fn update_toast_placement(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
     let mut walk = toast.walk(cx);
     if (walk.margin.bottom - bottom).abs() > 0.5 {
         walk.margin.bottom = bottom;
-        toast.as_view().set_walk(cx, walk);
+        crate::screens::set_panel_walk(ui, cx, ids!(toast_bar), walk);
     }
 }
 
@@ -1385,7 +1454,14 @@ pub(crate) fn show_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, m
     state.toast_message = Some(msg.to_owned());
     update_toast_placement(ui, cx, state);
     ui.label(cx, ids!(toast_label)).set_text(cx, msg);
-    ui.view(cx, ids!(toast_bar)).set_visible(cx, true);
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(toast_bar))
+            .clear_held_snapshot();
+        ui.view(cx, ids!(toast_layer)).set_visible(cx, true);
+    }
+    crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), true);
     ui.redraw(cx);
 }
 
@@ -1399,7 +1475,10 @@ pub(crate) fn clear_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) 
     state.toast_ticks = 0;
     state.toast_message = None;
     state.pending_detail_load = None;
-    ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
+    crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), false);
+    if crate::screens::is_liquid_glass(ui, cx) {
+        ui.view(cx, ids!(toast_layer)).set_visible(cx, false);
+    }
     ui.redraw(cx);
 }
 
@@ -1409,7 +1488,10 @@ pub(crate) fn tick_toast(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
         if state.toast_ticks == 0 {
             state.toast_message = None;
             state.pending_detail_load = None;
-            ui.view(cx, ids!(toast_bar)).set_visible(cx, false);
+            crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), false);
+            if crate::screens::is_liquid_glass(ui, cx) {
+                ui.view(cx, ids!(toast_layer)).set_visible(cx, false);
+            }
             ui.redraw(cx);
         }
     }
@@ -1423,6 +1505,21 @@ fn apply_welcome_preview_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePal
     tint(cx, mono.widget(cx, ids!(card_bg)), palette.bg_card);
     tint(cx, mono.widget(cx, ids!(dock_bg)), palette.cta_bg);
     ui.label(cx, ids!(btn_pick_monolith.body.badge))
+        .set_text_color(cx, palette.accent_primary);
+
+    let lg = ui.widget(cx, ids!(btn_pick_liquid_glass.body.preview_liquid_glass));
+    let lg_glass = palette.glass_palette();
+    tint_with_border(cx, lg.clone(), palette.bg_island, palette.border_strong);
+    tint(cx, lg.widget(cx, ids!(title_bar)), palette.text_primary);
+    tint(cx, lg.widget(cx, ids!(accent_bar)), palette.accent_primary);
+    tint(cx, lg.widget(cx, ids!(card_bg)), palette.bg_hover);
+    tint_with_border(
+        cx,
+        lg.widget(cx, ids!(dock_bg)),
+        lg_glass.active_pill_bg,
+        lg_glass.rim_top,
+    );
+    ui.label(cx, ids!(btn_pick_liquid_glass.body.badge))
         .set_text_color(cx, palette.accent_primary);
 
     let classic = ui.widget(cx, ids!(btn_pick_classic.body.preview_classic));
@@ -1447,11 +1544,15 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
         .set_visible(cx, state.auth_dismissible || state.local_access);
 
     let is_mono = state.interface == MobileInterface::Monolith;
+    let is_lg = state.interface == MobileInterface::LiquidGlass;
+    let is_classic = state.interface == MobileInterface::Classic;
     let p = state.palette;
     ui.view(cx, ids!(btn_pick_monolith.body.check))
         .set_visible(cx, is_mono);
+    ui.view(cx, ids!(btn_pick_liquid_glass.body.check))
+        .set_visible(cx, is_lg);
     ui.view(cx, ids!(btn_pick_classic.body.check))
-        .set_visible(cx, !is_mono);
+        .set_visible(cx, is_classic);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_pick_monolith)),
@@ -1464,9 +1565,19 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
     );
     tint_with_border(
         cx,
+        ui.widget(cx, ids!(btn_pick_liquid_glass)),
+        p.bg_card,
+        if is_lg {
+            p.accent_primary
+        } else {
+            p.hairline_hi
+        },
+    );
+    tint_with_border(
+        cx,
         ui.widget(cx, ids!(btn_pick_classic)),
         p.bg_card,
-        if !is_mono {
+        if is_classic {
             p.accent_primary
         } else {
             p.hairline_hi
@@ -1527,7 +1638,7 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
         cx,
         ui.widget(cx, ids!(btn_auth_yt_only)),
         p.bg_card,
-        if is_mono {
+        if !is_classic {
             p.hairline_hi
         } else {
             p.border_subtle
@@ -1535,7 +1646,7 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
     );
     ui.label(cx, ids!(btn_auth_yt_only.label)).set_text_color(
         cx,
-        if is_mono { p.ivory } else { p.text_primary },
+        if !is_classic { p.ivory } else { p.text_primary },
     );
     ui.label(cx, ids!(auth_error))
         .set_text(cx, &state.auth_error);
@@ -1555,6 +1666,18 @@ pub(crate) fn show_auth_overlay(
     state.auth_visible = visible;
     state.auth_dismissible = dismissible;
     sync_auth_overlay(ui, cx, state);
+    if state.interface == MobileInterface::LiquidGlass {
+        let has_track = runtime::get_core()
+            .map(|c| c.state.read().current_track.is_some())
+            .unwrap_or_else(|| render_snapshot().read().current_track_id.is_some());
+        crate::screens::apply_liquid_glass_deck_visibility(
+            ui,
+            cx,
+            state.route,
+            has_track,
+            state.now_playing_open || state.auth_visible,
+        );
+    }
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
 }
@@ -1886,6 +2009,12 @@ pub(crate) fn open_track_actions(
     apply_track_actions_view_data(ui, cx, state, &data);
 
     state.pending_track = Some((track, slot));
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(track_actions_panel))
+            .clear_held_snapshot();
+    }
     ui.view(cx, ids!(track_actions)).set_visible(cx, true);
     crate::screens::sync_route_stage_config(ui, cx, state);
     ui.redraw(cx);
@@ -1948,10 +2077,8 @@ fn apply_track_actions_geometry(
 ) {
     let available = available_overlay_height(ui, cx, state);
     let panel = ui.widget(cx, ids!(track_actions_panel));
-    let bottom_pad = panel
-        .as_view()
-        .borrow()
-        .map_or(10.0, |v| v.layout.padding.bottom);
+    let bottom_pad = crate::screens::panel_bottom_padding(ui, cx, ids!(track_actions_panel))
+        .unwrap_or(10.0);
     let is_classic = crate::screens::is_classic(ui, cx);
     let height = compute_track_actions_height(
         is_classic,
@@ -1964,7 +2091,7 @@ fn apply_track_actions_geometry(
     );
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(track_actions_panel), walk);
 }
 
 pub(crate) fn close_track_actions(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
@@ -1980,7 +2107,7 @@ fn place_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f32) {
     let mut walk = panel.walk(cx);
     walk.margin.top = offset;
     walk.margin.bottom = -offset;
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
     tint(
         cx,
@@ -2015,11 +2142,8 @@ fn choice_sheet_height(
     let panel_width = if screen_w > 1.0 { screen_w } else { 360.0 };
     // The system navigation inset belongs below the cancel button. Excluding
     // it from the list budget keeps the last option fully tappable.
-    let panel = ui.widget(cx, ids!(choice_panel));
-    let inset = panel
-        .as_view()
-        .borrow()
-        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
+    let inset = crate::screens::panel_bottom_padding(ui, cx, ids!(choice_panel))
+        .map_or(0.0, |b| (b - 12.0).max(0.0));
     let item_height = if render_snapshot()
         .read()
         .choice_entries
@@ -2049,7 +2173,7 @@ fn apply_open_choice_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, 
     let panel = ui.widget(cx, ids!(choice_panel));
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
     let (offset, scrim_alpha) = match state.sheet_motion.as_ref() {
         Some(motion) => (motion.offset(), motion.scrim_alpha()),
@@ -2072,6 +2196,12 @@ pub(crate) fn resync_open_choice(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobile
         motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
     }
     ui.label(cx, ids!(choice_hint)).set_visible(cx, has_hint);
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(choice_panel))
+            .clear_held_snapshot();
+    }
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
     apply_open_choice_geometry(ui, cx, state, height);
 }
@@ -2110,8 +2240,14 @@ pub(crate) fn open_choices(
     let panel = ui.widget(cx, ids!(choice_panel));
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(choice_panel), walk);
 
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(choice_panel))
+            .clear_held_snapshot();
+    }
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
     let list = ui.portal_list(cx, ids!(choice_list.list));
     list.stop_scrolling();
@@ -2199,6 +2335,12 @@ pub(crate) fn open_yt_input_sheet(
     let height = choice_sheet_height(ui, cx, state, 0, hint);
     state.choice_height = height;
     apply_open_choice_geometry(ui, cx, state, height);
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(choice_panel))
+            .clear_held_snapshot();
+    }
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
 
     let reduce_motion = render_snapshot().read().reduce_motion;
@@ -2379,7 +2521,7 @@ fn place_connect_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f3
     let mut walk = panel.walk(cx);
     walk.margin.top = offset;
     walk.margin.bottom = -offset;
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(connect_panel), walk);
 
     tint(
         cx,
@@ -2391,16 +2533,13 @@ fn place_connect_sheet(ui: &WidgetRef, cx: &mut Cx, offset: f64, scrim_alpha: f3
 
 fn connect_sheet_height(ui: &WidgetRef, cx: &Cx, state: &MobileState) -> f64 {
     let available = available_overlay_height(ui, cx, state);
-    let panel = ui.widget(cx, ids!(connect_panel));
-    let inset = panel
-        .as_view()
-        .borrow()
-        .map_or(0.0, |v| (v.layout.padding.bottom - 12.0).max(0.0));
+    let inset = crate::screens::panel_bottom_padding(ui, cx, ids!(connect_panel))
+        .map_or(0.0, |b| (b - 12.0).max(0.0));
     let wanted = match state.connect.sheet_mode {
         ConnectSheetMode::Devices => {
             let dev_rows = state.connect.devices.len().clamp(1, 6) as f64;
             let remote_extra = if state.connect.is_remote { 58.0 } else { 0.0 };
-            360.0 + remote_extra + dev_rows * 52.0
+            408.0 + remote_extra + dev_rows * 52.0
         }
         ConnectSheetMode::ShowQr | ConnectSheetMode::CreateCode => 490.0,
         ConnectSheetMode::JoinInput
@@ -2415,7 +2554,7 @@ fn apply_open_connect_geometry(ui: &WidgetRef, cx: &mut Cx, state: &MobileState,
     let panel = ui.widget(cx, ids!(connect_panel));
     let mut walk = panel.walk(cx);
     walk.height = Size::Fixed(height);
-    panel.as_view().set_walk(cx, walk);
+    crate::screens::set_panel_walk(ui, cx, ids!(connect_panel), walk);
 
     let (offset, scrim_alpha) = match state.connect.sheet_motion.as_ref() {
         Some(motion) => (motion.offset(), motion.scrim_alpha()),
@@ -2474,6 +2613,12 @@ pub(crate) fn open_connect_sheet(
     sync_connect_sheet(ui, cx, state, core);
 
     if !already_open {
+        if crate::screens::is_liquid_glass(ui, cx) {
+            use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+            crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+            ui.noctune_glass_pane(cx, ids!(connect_panel))
+                .clear_held_snapshot();
+        }
         cx.set_key_focus(Area::Empty);
         cx.hide_text_ime();
         let reduce_motion = render_snapshot().read().reduce_motion;
@@ -2501,6 +2646,12 @@ pub(crate) fn resync_open_connect(ui: &WidgetRef, cx: &mut Cx, state: &mut Mobil
     if let Some(motion) = state.connect.sheet_motion.as_mut() {
         motion.height = height.max(0.0);
         motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
+    }
+    if crate::screens::is_liquid_glass(ui, cx) {
+        use crate::widgets::NoctuneGlassPaneWidgetRefExt;
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.noctune_glass_pane(cx, ids!(connect_panel))
+            .clear_held_snapshot();
     }
     ui.view(cx, ids!(connect_sheet)).set_visible(cx, true);
     apply_open_connect_geometry(ui, cx, state, height);
@@ -3045,7 +3196,11 @@ pub(crate) fn sync(
     core: Option<&PlayerCore>,
 ) {
     let has_toast = state.toast_ticks > 0 && state.toast_message.is_some();
-    ui.view(cx, ids!(toast_bar)).set_visible(cx, has_toast);
+    if crate::screens::is_liquid_glass(ui, cx) {
+        crate::screens::sync_liquid_glass_sheet_sampling(ui, cx, state.now_playing_open);
+        ui.view(cx, ids!(toast_layer)).set_visible(cx, has_toast);
+    }
+    crate::screens::set_panel_visible(ui, cx, ids!(toast_bar), has_toast);
     if let Some(msg) = state.toast_message.as_deref().filter(|_| has_toast) {
         ui.label(cx, ids!(toast_label)).set_text(cx, msg);
     }
@@ -3084,21 +3239,47 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         classic::apply_palette(ui, cx, palette);
         return;
     }
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(toast_bar)),
-        palette.bg_hover,
-        palette.hairline_hi,
-    );
+    let is_lg = crate::screens::is_liquid_glass(ui, cx);
+    if is_lg {
+        use crate::widgets::{GlassMaterialRole, NoctuneGlassPaneWidgetRefExt};
+        let glass = palette.glass_palette();
+        ui.noctune_glass_pane(cx, ids!(toast_bar))
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+        ui.noctune_glass_pane(cx, ids!(choice_panel))
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+        ui.noctune_glass_pane(cx, ids!(track_actions_panel))
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+        ui.noctune_glass_pane(cx, ids!(connect_panel))
+            .apply_glass_palette(cx, &glass, GlassMaterialRole::Regular);
+    } else {
+        tint_with_border(
+            cx,
+            ui.widget(cx, ids!(toast_bar)),
+            palette.bg_hover,
+            palette.hairline_hi,
+        );
+        tint_with_border(
+            cx,
+            ui.widget(cx, ids!(choice_panel)),
+            palette.bg_card,
+            Vec4f::default(),
+        );
+        tint_with_border(
+            cx,
+            ui.widget(cx, ids!(track_actions_panel)),
+            palette.bg_card,
+            Vec4f::default(),
+        );
+        tint_with_border(
+            cx,
+            ui.widget(cx, ids!(connect_panel)),
+            palette.bg_card,
+            Vec4f::default(),
+        );
+    }
     ui.label(cx, ids!(toast_label))
         .set_text_color(cx, palette.ivory);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(choice_panel)),
-        palette.bg_card,
-        Vec4f::default(),
-    );
     ui.label(cx, ids!(choice_title))
         .set_text_color(cx, palette.ivory);
     tint_with_border(
@@ -3113,12 +3294,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     let mut scrim_bg = palette.bg_outer;
     scrim_bg.w = 0.85;
     tint(cx, ui.widget(cx, ids!(track_actions)), scrim_bg);
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(track_actions_panel)),
-        palette.bg_card,
-        Vec4f::default(),
-    );
     ui.label(cx, ids!(action_title))
         .set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(action_artist))
@@ -3153,12 +3328,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_remove_entry.label))
         .set_text_color(cx, palette.danger_fg);
 
-    tint_with_border(
-        cx,
-        ui.widget(cx, ids!(connect_panel)),
-        palette.bg_card,
-        Vec4f::default(),
-    );
     ui.label(cx, ids!(connect_title))
         .set_text_color(cx, palette.ivory);
     tint_with_border(
@@ -3313,7 +3482,11 @@ pub(crate) fn apply_auth_overlay_palette(
         .set_text_color(cx, palette.text_secondary);
     ui.label(cx, ids!(welcome_accent_kicker))
         .set_text_color(cx, palette.text_muted);
-    for card_id in [ids!(btn_pick_monolith) as &[LiveId], ids!(btn_pick_classic)] {
+    for card_id in [
+        ids!(btn_pick_monolith) as &[LiveId],
+        ids!(btn_pick_liquid_glass),
+        ids!(btn_pick_classic),
+    ] {
         let card = ui.widget(cx, card_id);
         card.label(cx, ids!(body.title))
             .set_text_color(cx, primary_fg);
@@ -3551,6 +3724,10 @@ pub(crate) fn handle_actions(
                 out.push(UiAction::PickAuthInterface(MobileInterface::Monolith));
                 return out;
             }
+            if tapped(ui.widget(cx, ids!(btn_pick_liquid_glass)), actions, cx) {
+                out.push(UiAction::PickAuthInterface(MobileInterface::LiquidGlass));
+                return out;
+            }
             if tapped(ui.widget(cx, ids!(btn_pick_classic)), actions, cx) {
                 out.push(UiAction::PickAuthInterface(MobileInterface::Classic));
                 return out;
@@ -3642,6 +3819,7 @@ mod tests {
             let expected = state.palette.accent_primary;
             for path in [
                 ids!(btn_pick_monolith.body.preview_monolith.accent_bar) as &[LiveId],
+                ids!(btn_pick_liquid_glass.body.preview_liquid_glass.accent_bar),
                 ids!(btn_pick_classic.body.preview_classic.accent_bar),
             ] {
                 let bar = ui.view(&cx, path);
@@ -3666,6 +3844,8 @@ mod tests {
             for path in [
                 ids!(btn_pick_monolith.body.preview_monolith) as &[LiveId],
                 ids!(btn_pick_monolith.body.preview_monolith.card_bg),
+                ids!(btn_pick_liquid_glass.body.preview_liquid_glass),
+                ids!(btn_pick_liquid_glass.body.preview_liquid_glass.card_bg),
                 ids!(btn_pick_classic.body.preview_classic),
                 ids!(btn_pick_classic.body.preview_classic.card_bg),
             ] {

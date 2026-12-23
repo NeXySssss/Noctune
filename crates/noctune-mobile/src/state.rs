@@ -1372,6 +1372,7 @@ impl MobileState {
         let resolved = match self.interface {
             MobileInterface::Classic => ThemePalette::classic(accent_id, bg_id),
             MobileInterface::Monolith => ThemePalette::resolve(accent_id, bg_id),
+            MobileInterface::LiquidGlass => ThemePalette::liquid_glass(accent_id, bg_id),
         };
         let key = resolved.key();
         if self.palette_key == Some(key) {

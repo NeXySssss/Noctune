@@ -592,6 +592,7 @@ pub enum MobileInterface {
     #[default]
     Classic,
     Monolith,
+    LiquidGlass,
 }
 
 impl MobileInterface {
@@ -599,6 +600,15 @@ impl MobileInterface {
         match self {
             Self::Classic => ("gold", "obsidian"),
             Self::Monolith => AppSettings::mobile_theme_defaults(),
+            Self::LiquidGlass => ("amber", "graphite"),
+        }
+    }
+
+    pub const fn storage_key(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Monolith => "monolith",
+            Self::LiquidGlass => "liquid_glass",
         }
     }
 }
@@ -650,6 +660,8 @@ pub struct AppSettings {
     pub holiday_tree: bool,
     pub snow_effect: bool,
     pub mobile_reduce_motion: bool,
+    #[serde(default)]
+    pub mobile_reduce_transparency: bool,
     pub mobile_nav_labels: bool,
     pub mobile_interface: MobileInterface,
     #[serde(default)]
@@ -658,6 +670,8 @@ pub struct AppSettings {
     pub mobile_notif_prompted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mobile_alternate_theme: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub mobile_interface_bgs: HashMap<String, String>,
     pub mobile_follow_lyrics: bool,
     pub mobile_lyrics_offset_ms: i32,
     #[serde(default)]
@@ -708,14 +722,28 @@ impl AppSettings {
         if self.mobile_interface == next {
             return;
         }
-        // Preserve the user's chosen accent across Classic <-> Monolith swaps;
-        // only swap the layout-specific background preset.
-        let bg = self
-            .mobile_alternate_theme
-            .take()
-            .map(|(_, bg)| bg)
+        // Preserve the user's chosen accent across Classic <-> Monolith <-> LiquidGlass swaps;
+        // store and restore each interface's background preset independently.
+        let prev = self.mobile_interface;
+        let prev_bg = self.theme_bg.clone();
+        self.mobile_interface_bgs
+            .insert(prev.storage_key().to_owned(), prev_bg.clone());
+
+        let legacy_alt_bg = if matches!(next, MobileInterface::Classic | MobileInterface::Monolith)
+            && matches!(prev, MobileInterface::Classic | MobileInterface::Monolith)
+        {
+            self.mobile_alternate_theme.take().map(|(_, bg)| bg)
+        } else {
+            None
+        };
+        let next_bg = self
+            .mobile_interface_bgs
+            .get(next.storage_key())
+            .cloned()
+            .or(legacy_alt_bg)
             .unwrap_or_else(|| next.default_colors().1.to_owned());
-        let prev_bg = std::mem::replace(&mut self.theme_bg, bg);
+
+        self.theme_bg = next_bg;
         self.mobile_alternate_theme = Some((self.theme_accent.clone(), prev_bg));
         self.mobile_interface = next;
     }
@@ -788,11 +816,13 @@ impl Default for AppSettings {
             holiday_tree: true,
             snow_effect: true,
             mobile_reduce_motion: false,
+            mobile_reduce_transparency: false,
             mobile_nav_labels: false,
             mobile_interface: MobileInterface::default(),
             mobile_onboarding_done: false,
             mobile_notif_prompted: false,
             mobile_alternate_theme: None,
+            mobile_interface_bgs: HashMap::new(),
             mobile_follow_lyrics: true,
             mobile_lyrics_offset_ms: 0,
             mobile_audio_profile: if cfg!(any(target_os = "android", target_os = "ios")) { 1 } else { 0 },
@@ -1966,6 +1996,61 @@ mod tests {
         let defaults = AppSettings::default();
         assert_eq!(defaults.theme_accent, "gold");
         assert_eq!(defaults.theme_bg, "obsidian");
+    }
+
+    #[test]
+    fn mobile_liquid_glass_serde_and_three_way_interface_swap() {
+        use super::MobileInterface;
+
+        let encoded = serde_json::to_string(&MobileInterface::LiquidGlass).unwrap();
+        assert_eq!(encoded, r#""liquid_glass""#);
+        let decoded: MobileInterface = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, MobileInterface::LiquidGlass);
+        assert_eq!(MobileInterface::LiquidGlass.default_colors(), ("amber", "graphite"));
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"theme_accent":"cyber"}"#).unwrap();
+        assert!(!legacy.mobile_reduce_transparency);
+        assert_eq!(legacy.mobile_interface, MobileInterface::Classic);
+
+        let mut s = AppSettings {
+            theme_accent: "cyber".into(),
+            theme_bg: "midnight".into(),
+            mobile_reduce_transparency: true,
+            ..Default::default()
+        };
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(roundtrip.mobile_reduce_transparency);
+
+        // 3-way swap preserves accent and restores each interface's own background.
+        s.switch_mobile_interface(MobileInterface::Monolith);
+        assert_eq!(s.theme_accent, "cyber");
+        assert_eq!(s.theme_bg, "monolith");
+
+        s.switch_mobile_interface(MobileInterface::LiquidGlass);
+        assert_eq!(s.theme_accent, "cyber");
+        assert_eq!(s.theme_bg, "graphite");
+
+        s.theme_accent = "crimson".into();
+        s.theme_bg = "plum".into();
+
+        // Reload from disk and cycle back through all three interfaces.
+        let mut reloaded: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(reloaded.mobile_interface, MobileInterface::LiquidGlass);
+
+        reloaded.switch_mobile_interface(MobileInterface::Classic);
+        assert_eq!(reloaded.theme_accent, "crimson");
+        assert_eq!(reloaded.theme_bg, "midnight");
+
+        reloaded.switch_mobile_interface(MobileInterface::Monolith);
+        assert_eq!(reloaded.theme_accent, "crimson");
+        assert_eq!(reloaded.theme_bg, "monolith");
+
+        reloaded.switch_mobile_interface(MobileInterface::LiquidGlass);
+        assert_eq!(reloaded.theme_accent, "crimson");
+        assert_eq!(reloaded.theme_bg, "plum");
+        assert!(reloaded.mobile_reduce_transparency);
     }
 
     #[test]

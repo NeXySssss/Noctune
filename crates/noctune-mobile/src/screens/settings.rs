@@ -33,7 +33,7 @@ pub const QUALITIES: [(AudioQuality, &str); 3] = [
     (AudioQuality::Standard, "192 кбит/с"),
 ];
 
-const SWITCH_IDS: [&[LiveId]; 21] = [
+const SWITCH_IDS: [&[LiveId]; 23] = [
     ids!(pref_connect_enabled),
     ids!(pref_adaptive_quality),
     ids!(btn_norm_toggle),
@@ -44,6 +44,8 @@ const SWITCH_IDS: [&[LiveId]; 21] = [
     ids!(pref_yt_uncensor),
     ids!(pref_yt_unified_search),
     ids!(pref_motion),
+    ids!(pref_reduce_transparency),
+    ids!(pref_nav_labels),
     ids!(pref_ios_live_activity),
     ids!(pref_follow),
     ids!(pref_sync_auto),
@@ -69,7 +71,7 @@ const HEADING_IDS: [&[LiveId]; 9] = [
     ids!(settings_heading_winter),
 ];
 
-const PREF_IDS: [&[LiveId]; 50] = [
+const PREF_IDS: [&[LiveId]; 52] = [
     ids!(pref_provider_mode),
     ids!(pref_connect_enabled),
     ids!(pref_connect_name),
@@ -103,6 +105,8 @@ const PREF_IDS: [&[LiveId]; 50] = [
     ids!(pref_bg),
     ids!(pref_reset_colors),
     ids!(pref_motion),
+    ids!(pref_reduce_transparency),
+    ids!(pref_nav_labels),
     ids!(pref_ios_live_activity),
     ids!(pref_follow),
     ids!(pref_offset),
@@ -522,6 +526,15 @@ script_mod! {
                 pref_col.row.title_col.name.text: "Меньше движения"
                 press_pad.a11y_name: "Меньше движения"
             }
+            pref_reduce_transparency := TogglePreference{
+                pref_col.row.title_col.name.text: "Снизить прозрачность"
+                press_pad.a11y_name: "Снизить прозрачность"
+            }
+            pref_nav_labels := TogglePreference{
+                visible: false
+                pref_col.row.title_col.name.text: "Подписи нижней панели"
+                press_pad.a11y_name: "Подписи нижней панели"
+            }
             pref_ios_live_activity := TogglePreference{
                 visible: false
                 pref_col.row.title_col.name.text: "Dynamic Island и Live Activity"
@@ -713,6 +726,8 @@ pub(crate) fn sync_preferences(
         (ids!(pref_lights), s.holiday_lights),
         (ids!(pref_cat), s.holiday_cat_repairs),
         (ids!(pref_motion), s.mobile_reduce_motion),
+        (ids!(pref_reduce_transparency), s.mobile_reduce_transparency),
+        (ids!(pref_nav_labels), s.mobile_nav_labels),
         (ids!(pref_ios_live_activity), s.ios_live_activity),
         (ids!(pref_follow), s.mobile_follow_lyrics),
         (ids!(pref_stats), s.modules.listening_stats),
@@ -801,6 +816,8 @@ pub(crate) fn sync_preferences(
         .set_visible(cx, yt_hybrid);
     ui.view(cx, ids!(pref_yt_wave_mix))
         .set_visible(cx, yt_hybrid);
+    ui.view(cx, ids!(pref_nav_labels))
+        .set_visible(cx, s.mobile_interface == crate::state::MobileInterface::LiquidGlass);
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -816,7 +833,13 @@ pub(crate) fn sync_preferences(
         );
     }
 
+    let interface_label = match s.mobile_interface {
+        crate::state::MobileInterface::Classic => "Классический",
+        crate::state::MobileInterface::Monolith => "Monolith",
+        crate::state::MobileInterface::LiquidGlass => "Жидкое стекло",
+    };
     for (id, value) in [
+        (ids!(pref_interface.value), interface_label),
         (ids!(pref_accent.value), accent.label),
         (ids!(pref_bg.value), bg.label),
         (ids!(pref_coat.value), coat_label),
@@ -1670,16 +1693,20 @@ pub(crate) fn handle_actions(
         }];
     }
     if tap!(pref_interface) {
-        use crate::state::MobileInterface::{Classic, Monolith};
+        use crate::state::MobileInterface::{Classic, LiquidGlass, Monolith};
         return vec![UiAction::OpenChoices {
             title: "Интерфейс".into(),
             hint: "Акцент сохраняется при переключении".into(),
-            options: [(Classic, "Классический"), (Monolith, "Monolith")]
-                .into_iter()
-                .map(|(value, title)| {
-                    ChoiceEntry::new(ChoiceValue::Interface(value), title, state.interface == value)
-                })
-                .collect(),
+            options: [
+                (Classic, "Классический"),
+                (Monolith, "Monolith"),
+                (LiquidGlass, "Жидкое стекло"),
+            ]
+            .into_iter()
+            .map(|(value, title)| {
+                ChoiceEntry::new(ChoiceValue::Interface(value), title, state.interface == value)
+            })
+            .collect(),
         }];
     }
     if tap!(pref_nav_labels) {
@@ -1780,6 +1807,10 @@ pub(crate) fn handle_actions(
     }
     if tap!(pref_motion) {
         core.mutate_settings(|s| s.mobile_reduce_motion = !s.mobile_reduce_motion);
+        return vec![UiAction::SyncUi];
+    }
+    if tap!(pref_reduce_transparency) {
+        core.mutate_settings(|s| s.mobile_reduce_transparency = !s.mobile_reduce_transparency);
         return vec![UiAction::SyncUi];
     }
     if tap!(pref_ios_live_activity) {

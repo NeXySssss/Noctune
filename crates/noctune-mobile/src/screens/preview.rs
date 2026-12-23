@@ -4,9 +4,11 @@
 use crate::runtime;
 use crate::screens::{
     apply_palette_all, apply_route_visibility, dj, equalizer, home, jam, library, overlays,
-    player, queue, settings, stats, studio,
+    player, queue, replace_layout, stats, studio, settings, sync_liquid_glass_runtime,
 };
-use crate::state::{fmt_time, render_snapshot, EntryAction, ListEntry, MobileState, NavRoute};
+use crate::state::{
+    fmt_time, render_snapshot, EntryAction, ListEntry, MobileInterface, MobileState, NavRoute,
+};
 use crate::theme::ThemePalette;
 use crate::widgets::primitives::set_seg_active;
 use makepad_widgets::*;
@@ -129,6 +131,30 @@ fn sample_stats_report() -> ListeningStatsReport {
     }
 }
 
+fn parse_preview_interface() -> MobileInterface {
+    match std::env::var("NOCTUNE_TEST_INTERFACE")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("liquid_glass") | Some("liquid-glass") | Some("glass") => MobileInterface::LiquidGlass,
+        Some("classic") => MobileInterface::Classic,
+        _ => MobileInterface::Monolith,
+    }
+}
+
+fn parse_reduce_transparency() -> bool {
+    matches!(
+        std::env::var("NOCTUNE_TEST_REDUCE_TRANSPARENCY")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1") | Some("true") | Some("TRUE")
+    )
+}
+
 pub(crate) fn apply_queue_preview_fixture(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -138,6 +164,11 @@ pub(crate) fn apply_queue_preview_fixture(
     let Ok(scene) = std::env::var("NOCTUNE_TEST_QUEUE_SCENE") else {
         return false;
     };
+    let preview_interface = parse_preview_interface();
+    let reduce_transparency = parse_reduce_transparency();
+    let _ = replace_layout(ui, cx, preview_interface);
+    state.interface = preview_interface;
+
     let tracks = sample_queue();
     let st = PlayerUiState {
         current_track: tracks.first().cloned(),
@@ -190,19 +221,26 @@ pub(crate) fn apply_queue_preview_fixture(
     dj::sync_state(ui, cx, state, &st);
 
     let (default_accent, default_bg) = AppSettings::mobile_theme_defaults();
-    let palette = ThemePalette::resolve(default_accent, default_bg);
+    let palette = match preview_interface {
+        MobileInterface::Classic => ThemePalette::classic(default_accent, default_bg),
+        MobileInterface::Monolith => ThemePalette::resolve(default_accent, default_bg),
+        MobileInterface::LiquidGlass => ThemePalette::liquid_glass(default_accent, "graphite"),
+    };
     state.palette = palette;
     state.palette_key = Some(palette.key());
     render_snapshot().write().palette = palette;
     apply_palette_all(ui, cx, &palette);
+    sync_liquid_glass_runtime(ui, cx, reduce_transparency);
 
     match scene.as_str() {
         "studio" | "ai" => {
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
-                core_st.settings.theme_accent = default_accent.into();
-                core_st.settings.theme_bg = default_bg.into();
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
             }
             state.studio.ai = scene == "ai";
             state.route = NavRoute::Studio;
@@ -214,8 +252,10 @@ pub(crate) fn apply_queue_preview_fixture(
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
-                core_st.settings.theme_accent = default_accent.into();
-                core_st.settings.theme_bg = default_bg.into();
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
             }
             state.route = NavRoute::Settings;
             apply_route_visibility(ui, cx, state);
@@ -224,8 +264,10 @@ pub(crate) fn apply_queue_preview_fixture(
         }
         "settings" | "eq" | "colors" | "quality" | "reduced" => {
             let mut app_settings = AppSettings::default();
-            app_settings.theme_accent = default_accent.into();
-            app_settings.theme_bg = default_bg.into();
+            app_settings.mobile_interface = preview_interface;
+            app_settings.mobile_reduce_transparency = reduce_transparency;
+            app_settings.theme_accent = palette.accent_id.into();
+            app_settings.theme_bg = palette.bg_id.into();
             app_settings.mobile_reduce_motion = scene == "reduced";
             state.route = if scene == "eq" {
                 NavRoute::Equalizer
@@ -235,6 +277,19 @@ pub(crate) fn apply_queue_preview_fixture(
             apply_route_visibility(ui, cx, state);
             settings::sync_preferences(ui, cx, &app_settings, false, None);
             equalizer::sync_eq(ui, cx, state.eq_group, &app_settings.eq);
+            if matches!(
+                preview_interface,
+                MobileInterface::Classic | MobileInterface::LiquidGlass
+            ) {
+                let captions = app_settings.mobile_nav_labels;
+                for id in crate::screens::NAV_ITEMS {
+                    let tab = ui.widget(cx, id);
+                    tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
+                    tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
+                    tab.widget(cx, ids!(selected.pill.caption))
+                        .set_visible(cx, captions);
+                }
+            }
             if scene == "colors" || scene == "reduced" {
                 if let crate::state::UiAction::OpenChoices {
                     title,
@@ -265,8 +320,10 @@ pub(crate) fn apply_queue_preview_fixture(
                 core_st.duration_secs = 218.0;
                 core_st.position_secs = if is_lyrics { 35.0 } else { 83.0 };
                 core_st.is_playing = true;
-                core_st.settings.theme_accent = default_accent.into();
-                core_st.settings.theme_bg = default_bg.into();
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
             }
             {
                 let mut snap = render_snapshot().write();
@@ -348,8 +405,10 @@ pub(crate) fn apply_queue_preview_fixture(
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
-                core_st.settings.theme_accent = default_accent.into();
-                core_st.settings.theme_bg = default_bg.into();
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
                 core_st.settings.modules.jam_enabled = true;
                 core_st.jam = JamSnapshot {
                     role: JamRole::Host,
@@ -379,10 +438,194 @@ pub(crate) fn apply_queue_preview_fixture(
             ui.view(cx, ids!(btn_local)).set_visible(cx, true);
             overlays::show_auth_overlay(ui, cx, state, true, true);
         }
+        "onboarding" => {
+            state.route = NavRoute::Home;
+            state.auth_pick_style = true;
+            apply_route_visibility(ui, cx, state);
+            overlays::show_auth_overlay(ui, cx, state, true, true);
+        }
+        "connect" => {
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.current_track = Some(tracks[0].clone());
+                core_st.is_playing = true;
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+            }
+            state.route = NavRoute::Home;
+            render_snapshot().write().current_track_id = Some(tracks[0].id.clone());
+            apply_route_visibility(ui, cx, state);
+            home::sync(ui, cx, state, runtime::get_core().as_deref());
+            player::sync(ui, cx, state, runtime::get_core().as_deref());
+            overlays::open_connect_sheet(
+                ui,
+                cx,
+                state,
+                sheet_driver,
+                crate::state::ConnectSheetMode::Devices,
+                runtime::get_core().as_deref(),
+            );
+        }
+        "actions" => {
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.current_track = Some(tracks[0].clone());
+                core_st.liked_tracks = tracks.clone();
+                core_st.is_playing = true;
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
+            }
+            state.route = NavRoute::Library;
+            if let Some(core) = runtime::get_core() {
+                let core_st = core.state.read();
+                state.rebuild_lists(&core_st);
+                render_snapshot().write().current_track_id = Some(tracks[0].id.clone());
+            }
+            apply_route_visibility(ui, cx, state);
+            library::sync(ui, cx, state, runtime::get_core().as_deref());
+            player::sync(ui, cx, state, runtime::get_core().as_deref());
+            overlays::open_track_actions(ui, cx, state, tracks[0].clone(), Some((0, 1)));
+        }
+        "glass_contrast" => {
+            // Synthesize pure-white (#FFFFFF), pure-black (#000000), and vibrant cover rows
+            // so the floating LiquidGlassDockPane refracts extreme backdrops for AA audits.
+            let swatches: [(u8, u8, u8, &str); 6] = [
+                (255, 255, 255, "Белый тест #FFFFFF"),
+                (255, 255, 255, "Яркий дневной альбом #FFFFFF"),
+                (0, 0, 0, "Чёрный тест #000000"),
+                (255, 64, 129, "Неон маджента #FF4081"),
+                (0, 229, 255, "Циан студия #00E5FF"),
+                (255, 234, 0, "Лимонный пик #FFEA00"),
+            ];
+            let mut cover_map = std::collections::HashMap::new();
+            let mut synthetic_tracks = Vec::with_capacity(14);
+            let dir = std::env::temp_dir().join("noctune-glass-contrast");
+            let _ = std::fs::create_dir_all(&dir);
+            for i in 0..14usize {
+                let (r, g, b, label) = swatches[i % swatches.len()];
+                let raw_uri = format!("synthetic.local/contrast/{i}");
+                let url = noctune_api::format_cover_url(&raw_uri, 200);
+                let path = dir.join(format!("swatch_{i}.png"));
+                let _ = write_solid_png(&path, 64, 64, r, g, b);
+                cover_map.insert(url, path);
+                synthetic_tracks.push(Track {
+                    id: format!("contrast-{i}"),
+                    title: format!("{label} · #{i}"),
+                    artists: vec![Artist {
+                        name: "Проверка контраста стекла (WCAG AA)".into(),
+                        ..Default::default()
+                    }],
+                    cover_uri: Some(raw_uri),
+                    duration_ms: 222_000,
+                    ..Default::default()
+                });
+            }
+            runtime::isolated_preview_core();
+            if let Some(core) = runtime::get_core() {
+                let mut core_st = core.state.write();
+                core_st.current_track = Some(synthetic_tracks[0].clone());
+                core_st.liked_tracks = synthetic_tracks.clone();
+                core_st.is_playing = true;
+                core_st.settings.mobile_interface = preview_interface;
+                core_st.settings.mobile_reduce_transparency = reduce_transparency;
+                core_st.settings.mobile_nav_labels = true;
+                core_st.settings.theme_accent = palette.accent_id.into();
+                core_st.settings.theme_bg = palette.bg_id.into();
+            }
+            {
+                let mut snap = render_snapshot().write();
+                snap.current_track_id = Some(synthetic_tracks[0].id.clone());
+                snap.cover_paths.extend(cover_map);
+            }
+            if let Some(core) = runtime::get_core() {
+                let core_st = core.state.read();
+                state.rebuild_lists(&core_st);
+            }
+            state.route = NavRoute::Library;
+            apply_route_visibility(ui, cx, state);
+            library::sync(ui, cx, state, runtime::get_core().as_deref());
+            player::sync(ui, cx, state, runtime::get_core().as_deref());
+            for id in crate::screens::NAV_ITEMS {
+                let tab = ui.widget(cx, id);
+                tab.widget(cx, ids!(idle.caption)).set_visible(cx, true);
+                tab.widget(cx, ids!(selected.caption)).set_visible(cx, true);
+                tab.widget(cx, ids!(selected.pill.caption))
+                    .set_visible(cx, true);
+            }
+            ui.portal_list(cx, ids!(library_list.list))
+                .set_first_id_and_scroll(0, 0.0);
+        }
         _ => {}
     }
+    sync_liquid_glass_runtime(ui, cx, reduce_transparency);
     ui.redraw(cx);
     true
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn write_solid_png(path: &std::path::Path, w: u32, h: u32, r: u8, g: u8, b: u8) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for _ in 0..h {
+        raw.push(0); // filter type None
+        for _ in 0..w {
+            raw.extend_from_slice(&[r, g, b]);
+        }
+    }
+    // Uncompressed zlib stream (stored DEFLATE blocks <= 65535 bytes).
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        zlib.push(u8::from(is_last));
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in &raw {
+        s1 = (s1 + u32::from(byte)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+    let mut png = Vec::from([137u8, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
 }
 
 pub fn run_queue_preview() {

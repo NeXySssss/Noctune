@@ -1072,10 +1072,13 @@ impl Widget for ChoiceList {
                     };
                     let item = list.item(cx, index, template);
                     if template == id!(Interface) {
-                        let is_monolith = matches!(
-                            option.value,
-                            ChoiceValue::Interface(crate::state::MobileInterface::Monolith)
-                        );
+                        let iface = match option.value {
+                            ChoiceValue::Interface(v) => v,
+                            _ => crate::state::MobileInterface::Monolith,
+                        };
+                        let is_monolith = iface == crate::state::MobileInterface::Monolith;
+                        let is_classic = iface == crate::state::MobileInterface::Classic;
+                        let is_lg = iface == crate::state::MobileInterface::LiquidGlass;
                         tint_with_border(
                             cx,
                             item.clone(),
@@ -1089,7 +1092,9 @@ impl Widget for ChoiceList {
                         item.view(cx, ids!(body.preview_monolith))
                             .set_visible(cx, is_monolith);
                         item.view(cx, ids!(body.preview_classic))
-                            .set_visible(cx, !is_monolith);
+                            .set_visible(cx, is_classic);
+                        item.view(cx, ids!(body.preview_liquid_glass))
+                            .set_visible(cx, is_lg);
                         let mono_preview = item.widget(cx, ids!(body.preview_monolith));
                         tint_with_border(
                             cx,
@@ -1121,19 +1126,48 @@ impl Widget for ChoiceList {
                         tint(cx, classic_card, palette.bg_card);
                         let classic_dock = classic_preview.widget(cx, ids!(dock_bg));
                         tint(cx, classic_dock, palette.bg_hover);
+
+                        let lg_preview = item.widget(cx, ids!(body.preview_liquid_glass));
+                        let lg_glass = palette.glass_palette();
+                        tint_with_border(
+                            cx,
+                            lg_preview.clone(),
+                            palette.bg_island,
+                            palette.border_strong,
+                        );
+                        let lg_title = lg_preview.widget(cx, ids!(title_bar));
+                        tint(cx, lg_title, palette.text_primary);
+                        let lg_accent = lg_preview.widget(cx, ids!(accent_bar));
+                        tint(cx, lg_accent, palette.accent_primary);
+                        let lg_card = lg_preview.widget(cx, ids!(card_bg));
+                        tint(cx, lg_card, palette.bg_hover);
+                        let lg_dock = lg_preview.widget(cx, ids!(dock_bg));
+                        tint_with_border(
+                            cx,
+                            lg_dock,
+                            lg_glass.active_pill_bg,
+                            lg_glass.rim_top,
+                        );
+
                         let title = item.label(cx, ids!(body.title));
                         title.set_text(cx, &option.label);
                         title.set_text_color(cx, palette.ivory);
                         let badge = item.label(cx, ids!(body.badge));
-                        badge.set_visible(cx, is_monolith);
+                        badge.set_visible(cx, is_lg);
                         badge.set_text_color(cx, palette.accent_primary);
                         let desc = item.label(cx, ids!(body.desc));
                         desc.set_text(
                             cx,
-                            if is_monolith {
-                                "Чистый OLED, минимум рамок и компактные строки"
-                            } else {
-                                "Классические карточки и привычная нижняя панель"
+                            match iface {
+                                crate::state::MobileInterface::Monolith => {
+                                    "Чистый OLED, минимум рамок и компактные строки"
+                                }
+                                crate::state::MobileInterface::Classic => {
+                                    "Классические карточки и привычная нижняя панель"
+                                }
+                                crate::state::MobileInterface::LiquidGlass => {
+                                    "Плавающий стеклянный док и мягкие скруглённые панели"
+                                }
                             },
                         );
                         desc.set_text_color(cx, palette.text_muted);
