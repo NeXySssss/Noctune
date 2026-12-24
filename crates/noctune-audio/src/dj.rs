@@ -4,13 +4,12 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use stratum_dsp::{analyze_audio, AnalysisConfig, Key};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 /// Clean, musical Club DJ transition styles (zero harsh cuts, zero vocal-stutter glitches!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -162,32 +161,35 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe().format(
+    let mut format = symphonia::default::get_probe().probe(
         &hint,
         mss,
-        &FormatOptions {
-            enable_gapless: true,
-            ..Default::default()
-        },
-        &MetadataOptions::default(),
+        FormatOptions::default(),
+        MetadataOptions::default(),
     )?;
 
-    let mut format = probed.format;
     let track = format
-        .default_track()
+        .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow::anyhow!("No audio track for DJ analysis"))?;
     let track_id = track.id;
-    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-    let mut decoder =
-        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|cp| cp.audio())
+        .ok_or_else(|| anyhow::anyhow!("No audio codec parameters for DJ analysis"))?;
+    let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
     // Decode up to 44 seconds of mono PCM (lean RAM + fast ~120ms analysis)
     let max_samples = (sample_rate as usize).saturating_mul(44);
     let mut mono = Vec::with_capacity(max_samples.min(44_100 * 44));
+    let mut interleaved = Vec::<f32>::new();
 
     while mono.len() < max_samples {
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
@@ -197,7 +199,7 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
             }
             Err(_) => break,
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -205,13 +207,10 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
         };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count().max(1);
-        let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sbuf.copy_interleaved_ref(decoded);
-        let samples = sbuf.samples();
+        let channels = decoded.spec().channels().count().max(1);
+        decoded.copy_to_vec_interleaved(&mut interleaved);
         let inv_ch = 1.0 / channels as f32;
-        for frame in samples.chunks_exact(channels) {
+        for frame in interleaved.chunks_exact(channels) {
             let sum: f32 = frame.iter().copied().sum();
             mono.push(sum * inv_ch);
             if mono.len() >= max_samples {

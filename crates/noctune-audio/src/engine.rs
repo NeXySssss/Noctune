@@ -14,19 +14,20 @@ use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::HeapRb;
-use rubato::{FftFixedInOut, Resampler};
+use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
+use rubato::{Fft, FixedSync, Resampler};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::audio::{AudioSpec, GenericAudioBufferRef};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::units::{Duration as SymphoniaDuration, Time, TimeBase, Timestamp};
 
 /// Ring buffer holds 1.0s on `lite` (384 KiB) or 2.0s on full/mobile (768 KiB) of 48 kHz stereo f32.
 const RINGBUF_SAMPLES: usize = if cfg!(feature = "lite") {
@@ -897,38 +898,39 @@ fn commit_gapless_seqlock(
 }
 
 fn format_stream_quality(
-    cp: &symphonia::core::codecs::CodecParameters,
+    cp: &AudioCodecParameters,
+    num_frames: Option<u64>,
     byte_len: Option<u64>,
     req_duration_ms: u64,
 ) -> Option<String> {
-    use symphonia::core::codecs::{
-        CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS,
-        CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE,
-        CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE,
-        CODEC_TYPE_PCM_S8, CODEC_TYPE_PCM_U16LE, CODEC_TYPE_PCM_U24LE, CODEC_TYPE_PCM_U32LE,
-        CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
+    use symphonia::core::codecs::audio::well_known::{
+        CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS,
+        CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE,
+        CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32BE, CODEC_ID_PCM_S32LE,
+        CODEC_ID_PCM_S8, CODEC_ID_PCM_U16LE, CODEC_ID_PCM_U24LE, CODEC_ID_PCM_U32LE,
+        CODEC_ID_PCM_U8, CODEC_ID_VORBIS,
     };
 
     let (codec_label, is_lossless) = match cp.codec {
-        CODEC_TYPE_FLAC => ("FLAC", true),
-        CODEC_TYPE_ALAC => ("ALAC", true),
-        CODEC_TYPE_PCM_S16LE
-        | CODEC_TYPE_PCM_S24LE
-        | CODEC_TYPE_PCM_S32LE
-        | CODEC_TYPE_PCM_F32LE
-        | CODEC_TYPE_PCM_F64LE
-        | CODEC_TYPE_PCM_U8
-        | CODEC_TYPE_PCM_S16BE
-        | CODEC_TYPE_PCM_S24BE
-        | CODEC_TYPE_PCM_S32BE
-        | CODEC_TYPE_PCM_S8
-        | CODEC_TYPE_PCM_U16LE
-        | CODEC_TYPE_PCM_U24LE
-        | CODEC_TYPE_PCM_U32LE => ("PCM", true),
-        CODEC_TYPE_MP3 => ("MP3", false),
-        CODEC_TYPE_AAC => ("AAC", false),
-        CODEC_TYPE_VORBIS => ("OGG", false),
-        CODEC_TYPE_OPUS => ("OPUS", false),
+        CODEC_ID_FLAC => ("FLAC", true),
+        CODEC_ID_ALAC => ("ALAC", true),
+        CODEC_ID_PCM_S16LE
+        | CODEC_ID_PCM_S24LE
+        | CODEC_ID_PCM_S32LE
+        | CODEC_ID_PCM_F32LE
+        | CODEC_ID_PCM_F64LE
+        | CODEC_ID_PCM_U8
+        | CODEC_ID_PCM_S16BE
+        | CODEC_ID_PCM_S24BE
+        | CODEC_ID_PCM_S32BE
+        | CODEC_ID_PCM_S8
+        | CODEC_ID_PCM_U16LE
+        | CODEC_ID_PCM_U24LE
+        | CODEC_ID_PCM_U32LE => ("PCM", true),
+        CODEC_ID_MP3 => ("MP3", false),
+        CODEC_ID_AAC => ("AAC", false),
+        CODEC_ID_VORBIS => ("OGG", false),
+        CODEC_ID_OPUS => ("OPUS", false),
         _ => return None,
     };
 
@@ -948,7 +950,7 @@ fn format_stream_quality(
         });
     }
 
-    let dur_secs = match (cp.n_frames, cp.sample_rate) {
+    let dur_secs = match (num_frames, cp.sample_rate) {
         (Some(frames), Some(rate)) if frames > 0 && rate > 0 => frames as f64 / rate as f64,
         _ => req_duration_ms as f64 / 1000.0,
     };
@@ -975,12 +977,13 @@ struct ActiveDecoder {
     req: PlayTrackRequest,
     stream_quality: Option<String>,
     format: Box<dyn FormatReader>,
-    decoder: Box<dyn symphonia::core::codecs::Decoder>,
+    decoder: Box<dyn AudioDecoder>,
     track_id_num: u32,
     src_rate: u32,
     time_base: Option<TimeBase>,
-    sample_buf: Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
-    resampler: Option<FftFixedInOut<f32>>,
+    sample_spec: Option<AudioSpec>,
+    sample_buf: Vec<f32>,
+    resampler: Option<Fft<f32>>,
     resamp_trim_delay: usize,
     resamp_in_l: Vec<f32>,
     resamp_in_r: Vec<f32>,
@@ -1010,34 +1013,37 @@ impl ActiveDecoder {
             hint.with_extension(ext);
         }
 
-        let probed = symphonia::default::get_probe().format(
+        let format = symphonia::default::get_probe().probe(
             &hint,
             mss,
-            &FormatOptions {
-                enable_gapless: true,
-                ..Default::default()
-            },
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )?;
 
-        let format = probed.format;
         let track = format
-            .default_track()
+            .default_track(TrackType::Audio)
             .ok_or_else(|| anyhow::anyhow!("No audio track found in stream"))?;
         let track_id_num = track.id;
-        let src_rate = track.codec_params.sample_rate.unwrap_or(44_100);
-        let time_base = track.codec_params.time_base;
-        let stream_quality = format_stream_quality(&track.codec_params, byte_len, req.duration_ms);
+        let audio_params = track
+            .codec_params
+            .as_ref()
+            .and_then(|cp| cp.audio())
+            .ok_or_else(|| anyhow::anyhow!("No audio codec parameters found in stream"))?;
+        let src_rate = audio_params.sample_rate.unwrap_or(44_100);
+        let time_base = track.time_base;
+        let stream_quality =
+            format_stream_quality(audio_params, track.num_frames, byte_len, req.duration_ms);
 
-        let decoder =
-            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
         let (resampler, resamp_trim_delay, resamp_out_cap) = if src_rate != OUTPUT_SAMPLE_RATE {
-            let rs = FftFixedInOut::<f32>::new(
+            let rs = Fft::<f32>::new(
                 src_rate as usize,
                 OUTPUT_SAMPLE_RATE as usize,
                 1024,
                 2,
+                FixedSync::Both,
             )?;
             let delay = rs.output_delay();
             let out_cap = rs.output_frames_max();
@@ -1054,7 +1060,8 @@ impl ActiveDecoder {
             track_id_num,
             src_rate,
             time_base,
-            sample_buf: None,
+            sample_spec: None,
+            sample_buf: Vec::new(),
             resampler,
             resamp_trim_delay,
             resamp_in_l: Vec::with_capacity(4096),
@@ -1072,7 +1079,7 @@ impl ActiveDecoder {
         self.decoded_frames as f64 / OUTPUT_SAMPLE_RATE as f64
     }
 
-    fn ts_to_secs(&self, ts: u64) -> f64 {
+    fn ts_to_secs(&self, ts: Timestamp) -> f64 {
         ts_to_secs_raw(self.time_base, self.src_rate, ts)
     }
 
@@ -1090,11 +1097,12 @@ impl ActiveDecoder {
         self.resamp_in_l.clear();
         self.resamp_in_r.clear();
         if self.src_rate != OUTPUT_SAMPLE_RATE {
-            let rs = FftFixedInOut::<f32>::new(
+            let rs = Fft::<f32>::new(
                 self.src_rate as usize,
                 OUTPUT_SAMPLE_RATE as usize,
                 1024,
                 2,
+                FixedSync::Both,
             )?;
             let out_cap = rs.output_frames_max();
             self.resamp_trim_delay = rs.output_delay();
@@ -1109,17 +1117,13 @@ impl ActiveDecoder {
     }
 
     fn emit_sample_buf(&mut self, skip_src_frames: usize) -> Result<()> {
-        let Some((_, spec, _)) = self.sample_buf.as_ref() else {
+        let Some(spec) = self.sample_spec.clone() else {
             return Ok(());
         };
-        let spec = *spec;
-        let channels = spec.channels.count().max(1);
-        self.ensure_src_rate(spec.rate)?;
+        let channels = spec.channels().count().max(1);
+        self.ensure_src_rate(spec.rate())?;
 
-        let Some((_, _, ref sbuf)) = self.sample_buf else {
-            return Ok(());
-        };
-        let samples = sbuf.samples();
+        let samples = self.sample_buf.as_slice();
         let skip_samples = skip_src_frames.saturating_mul(channels).min(samples.len());
         let trimmed = &samples[skip_samples..];
 
@@ -1134,16 +1138,16 @@ impl ActiveDecoder {
                 self.resamp_in_r.push(r);
             }
             let needed = rs.input_frames_next();
+            let out_cap = rs.output_frames_max();
             while self.resamp_in_l.len() >= needed {
                 self.resamp_scratch[0].clear();
                 self.resamp_scratch[1].clear();
                 self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
                 self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
-                let (_, out_n) = rs.process_into_buffer(
-                    &self.resamp_scratch,
-                    &mut self.resamp_out_scratch,
-                    None,
-                )?;
+                let in_buf = SequentialSliceOfVecs::new(&self.resamp_scratch, 2, needed)?;
+                let mut out_buf =
+                    SequentialSliceOfVecs::new_mut(&mut self.resamp_out_scratch, 2, out_cap)?;
+                let (_, out_n) = rs.process_into_buffer(&in_buf, &mut out_buf, None)?;
                 let skip = self.resamp_trim_delay.min(out_n);
                 self.resamp_trim_delay -= skip;
                 let emit = out_n.saturating_sub(skip);
@@ -1168,12 +1172,11 @@ impl ActiveDecoder {
 
     fn seek(&mut self, secs: f64) -> Result<u64> {
         let secs = secs.max(0.0);
-        let whole = secs.floor() as u64;
-        let frac = secs - whole as f64;
+        let time = Time::try_from_secs_f64(secs).unwrap_or(Time::ZERO);
         let seeked = self.format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
-                time: Time::new(whole, frac),
+                time,
                 track_id: Some(self.track_id_num),
             },
         )?;
@@ -1200,7 +1203,11 @@ impl ActiveDecoder {
         if seeked.required_ts > seeked.actual_ts && (required_secs - actual_secs) <= 15.0 {
             for _ in 0..600 {
                 let packet = match self.format.next_packet() {
-                    Ok(p) => p,
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        self.eof = true;
+                        break;
+                    }
                     Err(SymphoniaError::ResetRequired) => {
                         self.decoder.reset();
                         continue;
@@ -1213,11 +1220,11 @@ impl ActiveDecoder {
                     }
                     Err(_) => break,
                 };
-                if packet.track_id() != self.track_id_num {
+                if packet.track_id != self.track_id_num {
                     continue;
                 }
-                let pkt_ts = packet.ts();
-                let pkt_dur = packet.dur();
+                let pkt_ts = packet.pts;
+                let pkt_dur = packet.dur;
                 let time_base = self.time_base;
                 let src_rate = self.src_rate;
                 let decoded_info = {
@@ -1226,28 +1233,28 @@ impl ActiveDecoder {
                         Err(SymphoniaError::DecodeError(_)) => continue,
                         Err(_) => break,
                     };
-                    let pkt_rate = decoded.spec().rate.max(1);
+                    let pkt_rate = decoded.spec().rate().max(1);
                     let pkt_frames = decoded.frames();
                     let pkt_secs = ts_to_secs_raw(time_base, src_rate, pkt_ts);
-                    let pkt_end_ts = if pkt_dur > 0 {
+                    let pkt_end_ts = if !pkt_dur.is_zero() {
                         pkt_ts.saturating_add(pkt_dur)
                     } else {
                         let dur_secs = pkt_frames as f64 / f64::from(pkt_rate);
                         if pkt_secs + dur_secs > required_secs {
-                            seeked.required_ts.saturating_add(1)
+                            seeked.required_ts.saturating_add(SymphoniaDuration::new(1))
                         } else {
                             pkt_ts
                         }
                     };
                     if pkt_ts >= seeked.required_ts {
-                        copy_into_sample_buf(&mut self.sample_buf, decoded);
+                        copy_into_sample_buf(&mut self.sample_spec, &mut self.sample_buf, decoded);
                         Some((0usize, pkt_secs))
                     } else if pkt_end_ts > seeked.required_ts {
                         let skip_frames = ((required_secs - pkt_secs).max(0.0)
                             * f64::from(pkt_rate))
                         .round() as usize;
                         let clamped_skip = skip_frames.min(pkt_frames);
-                        copy_into_sample_buf(&mut self.sample_buf, decoded);
+                        copy_into_sample_buf(&mut self.sample_spec, &mut self.sample_buf, decoded);
                         Some((
                             clamped_skip,
                             pkt_secs + (clamped_skip as f64 / f64::from(pkt_rate)),
@@ -1270,6 +1277,69 @@ impl ActiveDecoder {
         Ok(fpos)
     }
 
+    /// Flush both buffered partial input and Fft's internal overlap-add delay on EOF
+    /// so gapless 44.1 kHz tracks never clip their final ~11.7 ms tail.
+    fn flush_resampler_tail(&mut self) -> bool {
+        let Some(ref mut rs) = self.resampler else {
+            return false;
+        };
+        let remaining = self.resamp_in_l.len();
+        let delay_out = rs.output_delay();
+        let expected_tail = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE))
+            / f64::from(self.src_rate.max(1)))
+        .round() as usize;
+        let mut need_out = expected_tail + delay_out.saturating_sub(self.resamp_trim_delay);
+        if need_out == 0 {
+            return false;
+        }
+        let needed = rs.input_frames_next();
+        let out_cap = rs.output_frames_max();
+        self.pending_out.clear();
+        self.pending_offset = 0;
+        self.pending_out.reserve(need_out * 2);
+        let mut first_block = true;
+        for _ in 0..3 {
+            if need_out == 0 {
+                break;
+            }
+            self.resamp_scratch[0].clear();
+            self.resamp_scratch[1].clear();
+            if first_block {
+                self.resamp_scratch[0].append(&mut self.resamp_in_l);
+                self.resamp_scratch[1].append(&mut self.resamp_in_r);
+                first_block = false;
+            }
+            self.resamp_scratch[0].resize(needed, 0.0);
+            self.resamp_scratch[1].resize(needed, 0.0);
+            let Ok(in_buf) = SequentialSliceOfVecs::new(&self.resamp_scratch, 2, needed) else {
+                break;
+            };
+            let Ok(mut out_buf) =
+                SequentialSliceOfVecs::new_mut(&mut self.resamp_out_scratch, 2, out_cap)
+            else {
+                break;
+            };
+            let Ok((_, out_n)) = rs.process_into_buffer(&in_buf, &mut out_buf, None) else {
+                break;
+            };
+            let skip = self.resamp_trim_delay.min(out_n);
+            self.resamp_trim_delay -= skip;
+            let avail = out_n.saturating_sub(skip);
+            let take = avail.min(need_out);
+            for i in skip..(skip + take) {
+                self.pending_out.push(self.resamp_out_scratch[0][i]);
+                self.pending_out.push(self.resamp_out_scratch[1][i]);
+            }
+            need_out -= take;
+        }
+        if !self.pending_out.is_empty() {
+            self.decoded_frames += (self.pending_out.len() / 2) as u64;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Decode next chunk into `self.pending_out` (48 kHz interleaved stereo `f32`).
     fn decode_next_packet(&mut self) -> Result<bool> {
         if self.eof {
@@ -1277,64 +1347,16 @@ impl ActiveDecoder {
         }
         loop {
             let packet = match self.format.next_packet() {
-                Ok(p) => p,
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    self.eof = true;
+                    return Ok(self.flush_resampler_tail());
+                }
                 Err(SymphoniaError::IoError(e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
                     self.eof = true;
-                    // Flush both buffered partial input and FftFixedInOut's internal overlap-add
-                    // delay so gapless 44.1 kHz tracks never clip their final ~11.7 ms tail.
-                    if let Some(ref mut rs) = self.resampler {
-                        let remaining = self.resamp_in_l.len();
-                        let delay_out = rs.output_delay();
-                        let expected_tail = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE))
-                            / f64::from(self.src_rate.max(1)))
-                        .round() as usize;
-                        let mut need_out =
-                            expected_tail + delay_out.saturating_sub(self.resamp_trim_delay);
-                        if need_out > 0 {
-                            let needed = rs.input_frames_next();
-                            self.pending_out.clear();
-                            self.pending_offset = 0;
-                            self.pending_out.reserve(need_out * 2);
-                            let mut first_block = true;
-                            for _ in 0..3 {
-                                if need_out == 0 {
-                                    break;
-                                }
-                                self.resamp_scratch[0].clear();
-                                self.resamp_scratch[1].clear();
-                                if first_block {
-                                    self.resamp_scratch[0].append(&mut self.resamp_in_l);
-                                    self.resamp_scratch[1].append(&mut self.resamp_in_r);
-                                    first_block = false;
-                                }
-                                self.resamp_scratch[0].resize(needed, 0.0);
-                                self.resamp_scratch[1].resize(needed, 0.0);
-                                let Ok((_, out_n)) = rs.process_into_buffer(
-                                    &self.resamp_scratch,
-                                    &mut self.resamp_out_scratch,
-                                    None,
-                                ) else {
-                                    break;
-                                };
-                                let skip = self.resamp_trim_delay.min(out_n);
-                                self.resamp_trim_delay -= skip;
-                                let avail = out_n.saturating_sub(skip);
-                                let take = avail.min(need_out);
-                                for i in skip..(skip + take) {
-                                    self.pending_out.push(self.resamp_out_scratch[0][i]);
-                                    self.pending_out.push(self.resamp_out_scratch[1][i]);
-                                }
-                                need_out -= take;
-                            }
-                            if !self.pending_out.is_empty() {
-                                self.decoded_frames += (self.pending_out.len() / 2) as u64;
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    return Ok(false);
+                    return Ok(self.flush_resampler_tail());
                 }
                 Err(SymphoniaError::ResetRequired) => {
                     self.decoder.reset();
@@ -1345,7 +1367,7 @@ impl ActiveDecoder {
                     return Err(e.into());
                 }
             };
-            if packet.track_id() != self.track_id_num {
+            if packet.track_id != self.track_id_num {
                 continue;
             }
             {
@@ -1354,7 +1376,7 @@ impl ActiveDecoder {
                     Err(SymphoniaError::DecodeError(_)) => continue,
                     Err(e) => return Err(e.into()),
                 };
-                copy_into_sample_buf(&mut self.sample_buf, decoded);
+                copy_into_sample_buf(&mut self.sample_spec, &mut self.sample_buf, decoded);
             }
             self.emit_sample_buf(0)?;
             if !self.pending_out.is_empty() {
@@ -1366,30 +1388,21 @@ impl ActiveDecoder {
 }
 
 #[inline]
-fn ts_to_secs_raw(time_base: Option<TimeBase>, src_rate: u32, ts: u64) -> f64 {
+fn ts_to_secs_raw(time_base: Option<TimeBase>, src_rate: u32, ts: Timestamp) -> f64 {
     if let Some(tb) = time_base {
-        let t = tb.calc_time(ts);
-        t.seconds as f64 + t.frac
+        tb.calc_time_saturating(ts).as_secs_f64()
     } else {
-        ts as f64 / f64::from(src_rate.max(1))
+        ts.get() as f64 / f64::from(src_rate.max(1))
     }
 }
 
 fn copy_into_sample_buf(
-    slot: &mut Option<(u64, symphonia::core::audio::SignalSpec, SampleBuffer<f32>)>,
-    decoded: symphonia::core::audio::AudioBufferRef<'_>,
+    spec_slot: &mut Option<AudioSpec>,
+    buf: &mut Vec<f32>,
+    decoded: GenericAudioBufferRef<'_>,
 ) {
-    let spec = *decoded.spec();
-    let cap = decoded.capacity() as u64;
-    let reuse_ok = slot
-        .as_ref()
-        .is_some_and(|(buf_cap, buf_spec, _)| *buf_cap >= cap && *buf_spec == spec);
-    if !reuse_ok {
-        *slot = Some((cap, spec, SampleBuffer::<f32>::new(cap, spec)));
-    }
-    if let Some((_, _, sbuf)) = slot.as_mut() {
-        sbuf.copy_interleaved_ref(decoded);
-    }
+    *spec_slot = Some(decoded.spec().clone());
+    decoded.copy_to_vec_interleaved(buf);
 }
 
 struct ActiveNeuralPlayback {
@@ -2945,54 +2958,58 @@ mod tests {
 
     #[test]
     fn test_format_stream_quality_variants() {
-        use symphonia::core::codecs::{
-            CodecParameters, CODEC_TYPE_AAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_OPUS,
+        use symphonia::core::codecs::audio::well_known::{
+            CODEC_ID_AAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS,
         };
+        use symphonia::core::codecs::audio::AudioCodecParameters;
 
-        let mut cp_flac24 = CodecParameters::new();
+        let mut cp_flac24 = AudioCodecParameters::new();
         cp_flac24
-            .for_codec(CODEC_TYPE_FLAC)
+            .for_codec(CODEC_ID_FLAC)
             .with_sample_rate(96_000)
             .with_bits_per_sample(24);
         assert_eq!(
-            format_stream_quality(&cp_flac24, None, 180_000).as_deref(),
+            format_stream_quality(&cp_flac24, None, None, 180_000).as_deref(),
             Some("FLAC 24/96k")
         );
 
-        let mut cp_flac16 = CodecParameters::new();
+        let mut cp_flac16 = AudioCodecParameters::new();
         cp_flac16
-            .for_codec(CODEC_TYPE_FLAC)
+            .for_codec(CODEC_ID_FLAC)
             .with_sample_rate(44_100)
             .with_bits_per_sample(16);
         assert_eq!(
-            format_stream_quality(&cp_flac16, None, 180_000).as_deref(),
+            format_stream_quality(&cp_flac16, None, None, 180_000).as_deref(),
             Some("FLAC 16/44.1k")
         );
 
         // MP3 320 kbps with ~220 KiB ID3v2 cover art tag
-        let mut cp_mp3 = CodecParameters::new();
-        cp_mp3
-            .for_codec(CODEC_TYPE_MP3)
-            .with_sample_rate(44_100)
-            .with_n_frames(225 * 44_100);
+        let mut cp_mp3 = AudioCodecParameters::new();
+        cp_mp3.for_codec(CODEC_ID_MP3).with_sample_rate(44_100);
         let bytes_mp3_with_art = (225 * 320 * 1000 / 8) + 220_000;
         assert_eq!(
-            format_stream_quality(&cp_mp3, Some(bytes_mp3_with_art as u64), 225_000).as_deref(),
+            format_stream_quality(
+                &cp_mp3,
+                Some(225 * 44_100),
+                Some(bytes_mp3_with_art as u64),
+                225_000
+            )
+            .as_deref(),
             Some("MP3 320")
         );
 
-        let mut cp_aac = CodecParameters::new();
-        cp_aac.for_codec(CODEC_TYPE_AAC).with_sample_rate(44_100);
+        let mut cp_aac = AudioCodecParameters::new();
+        cp_aac.for_codec(CODEC_ID_AAC).with_sample_rate(44_100);
         let bytes_aac = 180 * 256 * 1000 / 8;
         assert_eq!(
-            format_stream_quality(&cp_aac, Some(bytes_aac as u64), 180_000).as_deref(),
+            format_stream_quality(&cp_aac, None, Some(bytes_aac as u64), 180_000).as_deref(),
             Some("AAC 256")
         );
 
-        let mut cp_opus = CodecParameters::new();
-        cp_opus.for_codec(CODEC_TYPE_OPUS).with_sample_rate(48_000);
+        let mut cp_opus = AudioCodecParameters::new();
+        cp_opus.for_codec(CODEC_ID_OPUS).with_sample_rate(48_000);
         assert_eq!(
-            format_stream_quality(&cp_opus, None, 180_000).as_deref(),
+            format_stream_quality(&cp_opus, None, None, 180_000).as_deref(),
             Some("OPUS")
         );
     }

@@ -4,18 +4,18 @@ use crate::engine::PreRenderedTransition;
 use crate::source::{open_media_source, TrackMediaInput};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
-use rubato::{FftFixedInOut, Resampler};
+use rubato::audioadapter_buffers::direct::{InterleavedSlice, SequentialSliceOfVecs};
+use rubato::{Fft, FixedSync, Resampler};
 #[cfg(feature = "stretch")]
 use signalsmith_stretch::Stretch;
 use std::f32::consts::PI;
 use std::sync::Arc;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 const DEMUCS_SR: u32 = 44_100;
@@ -345,32 +345,32 @@ fn decode_stereo_window_44100(
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe().format(
+    let mut format = symphonia::default::get_probe().probe(
         &hint,
         mss,
-        &FormatOptions {
-            enable_gapless: true,
-            ..Default::default()
-        },
-        &MetadataOptions::default(),
+        FormatOptions::default(),
+        MetadataOptions::default(),
     )?;
 
-    let mut format = probed.format;
     let track = format
-        .default_track()
+        .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow::anyhow!("No audio track in stream"))?;
     let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(DEMUCS_SR);
-    let mut decoder =
-        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|cp| cp.audio())
+        .ok_or_else(|| anyhow::anyhow!("No audio codec parameters in stream"))?;
+    let src_rate = audio_params.sample_rate.unwrap_or(DEMUCS_SR);
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
     if start_secs > 0.05 {
-        let whole = start_secs.floor() as u64;
-        let frac = start_secs - whole as f64;
+        let time = Time::try_from_secs_f64(start_secs).unwrap_or(Time::ZERO);
         let _ = format.seek(
             SeekMode::Accurate,
             SeekTo::Time {
-                time: Time::new(whole, frac),
+                time,
                 track_id: Some(track_id),
             },
         );
@@ -378,11 +378,12 @@ fn decode_stereo_window_44100(
     }
 
     let mut resampler = if src_rate != DEMUCS_SR {
-        Some(FftFixedInOut::<f32>::new(
+        Some(Fft::<f32>::new(
             src_rate as usize,
             DEMUCS_SR as usize,
             1024,
             2,
+            FixedSync::Both,
         )?)
     } else {
         None
@@ -390,11 +391,13 @@ fn decode_stereo_window_44100(
 
     let mut in_l: Vec<f32> = Vec::with_capacity(4096);
     let mut in_r: Vec<f32> = Vec::with_capacity(4096);
+    let mut interleaved = Vec::<f32>::new();
     let mut out: Vec<f32> = Vec::with_capacity(target_frames * 2 + 4096);
 
     while out.len() / 2 < target_frames {
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 break;
             }
@@ -404,7 +407,7 @@ fn decode_stereo_window_44100(
             }
             Err(_) => break,
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -412,14 +415,11 @@ fn decode_stereo_window_44100(
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
         };
-        let spec = *decoded.spec();
-        let channels = spec.channels.count().max(1);
-        let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sbuf.copy_interleaved_ref(decoded);
-        let samples = sbuf.samples();
+        let channels = decoded.spec().channels().count().max(1);
+        decoded.copy_to_vec_interleaved(&mut interleaved);
 
         if let Some(ref mut rs) = resampler {
-            for frame in samples.chunks_exact(channels) {
+            for frame in interleaved.chunks_exact(channels) {
                 let l = frame[0] * gain;
                 let r = if channels >= 2 { frame[1] * gain } else { l };
                 in_l.push(l);
@@ -429,16 +429,13 @@ fn decode_stereo_window_44100(
             while in_l.len() >= needed && out.len() / 2 < target_frames {
                 let cl: Vec<f32> = in_l.drain(..needed).collect();
                 let cr: Vec<f32> = in_r.drain(..needed).collect();
-                let res = rs.process(&[cl, cr], None)?;
-                if res.len() == 2 {
-                    for i in 0..res[0].len() {
-                        out.push(res[0][i]);
-                        out.push(res[1][i]);
-                    }
-                }
+                let chunk_vecs = [cl, cr];
+                let in_buf = SequentialSliceOfVecs::new(&chunk_vecs, 2, needed)?;
+                let res = rs.process(&in_buf, None)?;
+                out.extend_from_slice(&res.take_data());
             }
         } else {
-            for frame in samples.chunks_exact(channels) {
+            for frame in interleaved.chunks_exact(channels) {
                 let l = frame[0] * gain;
                 let r = if channels >= 2 { frame[1] * gain } else { l };
                 out.push(l);
@@ -998,35 +995,37 @@ fn resample_44100_to_48000(pcm_44k: &[f32]) -> Result<Vec<f32>> {
         return Ok(pcm_44k.to_vec());
     }
     let frames = pcm_44k.len() / 2;
-    let mut rs = FftFixedInOut::<f32>::new(DEMUCS_SR as usize, OUTPUT_SAMPLE_RATE as usize, 1024, 2)?;
-    let mut out = Vec::with_capacity(((frames as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64) as usize + 2048) * 2);
+    let mut rs = Fft::<f32>::new(
+        DEMUCS_SR as usize,
+        OUTPUT_SAMPLE_RATE as usize,
+        1024,
+        2,
+        FixedSync::Both,
+    )?;
+    let mut out = Vec::with_capacity(
+        ((frames as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64) as usize + 2048) * 2,
+    );
 
     let mut pos = 0usize;
     let chunk = rs.input_frames_next();
-    let mut in_l = vec![0.0f32; chunk];
-    let mut in_r = vec![0.0f32; chunk];
+    let mut in_chunk = vec![0.0f32; chunk * 2];
 
     while pos < frames {
         let take = chunk.min(frames - pos);
-        for i in 0..take {
-            in_l[i] = pcm_44k[(pos + i) * 2];
-            in_r[i] = pcm_44k[(pos + i) * 2 + 1];
-        }
-        for i in take..chunk {
-            in_l[i] = 0.0;
-            in_r[i] = 0.0;
-        }
-        let res = rs.process(&[in_l.as_slice(), in_r.as_slice()], None)?;
+        let take_samples = take * 2;
+        in_chunk[..take_samples].copy_from_slice(&pcm_44k[pos * 2..pos * 2 + take_samples]);
+        in_chunk[take_samples..].fill(0.0);
+        let in_buf = InterleavedSlice::new(&in_chunk, 2, chunk)?;
+        let res = rs.process(&in_buf, None)?;
+        let res_samples = res.take_data();
+        let res_frames = res_samples.len() / 2;
         let out_n = if take < chunk {
             ((take as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64).round() as usize)
-                .min(res[0].len())
+                .min(res_frames)
         } else {
-            res[0].len()
+            res_frames
         };
-        for i in 0..out_n {
-            out.push(res[0][i]);
-            out.push(res[1][i]);
-        }
+        out.extend_from_slice(&res_samples[..out_n * 2]);
         pos += take;
     }
 

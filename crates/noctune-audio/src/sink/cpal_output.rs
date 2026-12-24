@@ -6,8 +6,10 @@ use super::OutputShared;
 use crate::dsp::OUTPUT_SAMPLE_RATE;
 use anyhow::Result;
 use ringbuf::HeapCons;
+use rubato::audioadapter_buffers::direct::{InterleavedSlice, SequentialSliceOfVecs};
 use rubato::{
-    Resampler, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+    Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters, SincInterpolationType,
+    WindowFunction,
 };
 use std::sync::atomic::Ordering;
 
@@ -20,9 +22,8 @@ pub(super) struct CpalOutput {
 }
 
 struct DeviceRate {
-    filter: SincFixedOut<f32>,
+    filter: Async<f32>,
     stereo: Vec<f32>,
-    input: [Vec<f32>; 2],
     output: [Vec<f32>; 2],
 }
 
@@ -32,24 +33,25 @@ impl CpalOutput {
         let converter = if rate == OUTPUT_SAMPLE_RATE {
             None
         } else {
-            let filter = SincFixedOut::new(
+            let params = SincInterpolationParameters {
+                sinc_len: 128,
+                f_cutoff: Some(0.94),
+                interpolation: SincInterpolationType::Linear,
+                oversampling_factor: 128,
+                window: WindowFunction::BlackmanHarris2,
+            };
+            let filter = Async::new_sinc(
                 f64::from(rate) / f64::from(OUTPUT_SAMPLE_RATE),
                 1.0,
-                SincInterpolationParameters {
-                    sinc_len: 128,
-                    f_cutoff: 0.94,
-                    interpolation: SincInterpolationType::Linear,
-                    oversampling_factor: 128,
-                    window: WindowFunction::BlackmanHarris2,
-                },
+                &params,
                 BLOCK,
                 2,
+                FixedAsync::Output,
             )?;
             let capacity = filter.input_frames_max();
             Some(DeviceRate {
                 filter,
                 stereo: vec![0.0; capacity * 2],
-                input: std::array::from_fn(|_| vec![0.0; capacity]),
                 output: std::array::from_fn(|_| vec![0.0; BLOCK]),
             })
         };
@@ -202,22 +204,25 @@ impl DeviceRate {
         self.filter.set_chunk_size(frames)?;
         // The filter carries fractional phase across callbacks. Count source frames
         // and run DSP in the engine's 48 kHz clock, never in the device clock.
-        let stereo = &mut self.stereo[..2 * self.filter.input_frames_next()];
+        let in_frames = self.filter.input_frames_next();
+        let stereo = &mut self.stereo[..2 * in_frames];
         if !stereo.is_empty() || flushed {
             render_frames(cons, shared, stereo, flushed, blocking);
         }
-        let [left, right] = &mut self.input;
-        for (&[l, r], (a, b)) in stereo
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .zip(left.iter_mut().zip(right))
-        {
-            *a = l;
-            *b = r;
-        }
+        let in_buf = InterleavedSlice::new(&self.stereo[..2 * in_frames], 2, in_frames).map_err(
+            |_| rubato::ResampleError::InsufficientInputBufferSize {
+                expected: in_frames,
+                actual: self.stereo.len() / 2,
+            },
+        )?;
+        let mut out_buf = SequentialSliceOfVecs::new_mut(&mut self.output, 2, frames).map_err(
+            |_| rubato::ResampleError::InsufficientOutputBufferSize {
+                expected: frames,
+                actual: BLOCK,
+            },
+        )?;
         self.filter
-            .process_into_buffer(&self.input, &mut self.output, None)?;
+            .process_into_buffer(&in_buf, &mut out_buf, None)?;
         Ok(())
     }
 }
