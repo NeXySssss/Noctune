@@ -41,6 +41,13 @@ ndarray = { version = "0.15", optional = true }
 pipewire = { version = "0.9", features = ["v0_3_49"], optional = true }
 libspa = { version = "0.9", optional = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+] }
+
 [build-dependencies]
 cc = "1"
 

@@ -12,6 +12,10 @@ mod android_output;
 mod cpal_output;
 #[cfg(target_os = "ios")]
 pub mod ios_output;
+#[cfg(target_os = "macos")]
+mod macos_device_watch;
+#[cfg(target_os = "windows")]
+mod windows_device_watch;
 
 pub const SPECTRUM_BANDS: usize = 32;
 pub static OUTPUT_SHORT_BLOCKS: AtomicU64 = AtomicU64::new(0);
@@ -1054,7 +1058,7 @@ pub enum AudioSinkHandle {
     },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Cpal {
-        stop_tx: std::sync::mpsc::Sender<()>,
+        ctrl_tx: std::sync::mpsc::Sender<CpalControl>,
         shared: Arc<OutputShared>,
         cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
         thread: Option<std::thread::JoinHandle<()>>,
@@ -1091,9 +1095,9 @@ impl AudioSinkHandle {
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Self::Cpal {
-                stop_tx, shared, ..
+                ctrl_tx, shared, ..
             } => {
-                let _ = stop_tx.send(());
+                let _ = ctrl_tx.send(CpalControl::Stop);
                 shared.wake_sink();
             }
             Self::Null { stop, shared, .. } => {
@@ -1583,16 +1587,227 @@ fn select_low_latency_cpal_buffer_size(
     }
 }
 
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpalControl {
+    Stop,
+    DefaultDeviceChanged,
+    StreamError,
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+const CPAL_SWITCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(80);
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+const CPAL_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+const CPAL_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoalesceOutcome {
+    Stop,
+    Rebuild { force: bool },
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn should_rebuild_cpal_stream(
+    has_explicit_selector: bool,
+    stream_active: bool,
+    force_rebuild: bool,
+    active_device_id: Option<&str>,
+    latest_default_id: Option<&str>,
+) -> bool {
+    if !stream_active || force_rebuild {
+        return true;
+    }
+    if has_explicit_selector {
+        return false;
+    }
+    !(latest_default_id.is_some() && latest_default_id == active_device_id)
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn next_cpal_retry_backoff(prev: Option<std::time::Duration>) -> std::time::Duration {
+    match prev {
+        None => CPAL_RETRY_INITIAL,
+        Some(d) => d.saturating_mul(2).min(CPAL_RETRY_MAX),
+    }
+}
+
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+fn coalesce_cpal_events(
+    first: CpalControl,
+    rx: &std::sync::mpsc::Receiver<CpalControl>,
+    debounce: std::time::Duration,
+) -> CoalesceOutcome {
+    if first == CpalControl::Stop {
+        return CoalesceOutcome::Stop;
+    }
+    let mut force = matches!(first, CpalControl::StreamError);
+    let deadline = std::time::Instant::now() + debounce;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(CpalControl::Stop) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return CoalesceOutcome::Stop;
+            }
+            Ok(CpalControl::StreamError) => {
+                force = true;
+            }
+            Ok(CpalControl::DefaultDeviceChanged) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+        }
+    }
+    CoalesceOutcome::Rebuild { force }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn current_cpal_default_device_id(
+    host: &cpal::Host,
+    #[cfg(target_os = "windows")] watcher: Option<&windows_device_watch::WindowsDeviceWatcher>,
+) -> Option<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    #[cfg(target_os = "windows")]
+    if let Some(id) = watcher
+        .and_then(|w| w.default_output_endpoint_id())
+        .or_else(windows_device_watch::query_default_output_endpoint_id)
+    {
+        return Some(id);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(id) = macos_device_watch::default_output_device_id() {
+        return Some(id);
+    }
+    host.default_output_device().and_then(|d| d.name().ok())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn open_cpal_stream(
+    host: &cpal::Host,
+    selector: Option<&str>,
+    cons_thread: &Arc<Mutex<Option<HeapCons<f32>>>>,
+    shared: &Arc<OutputShared>,
+    ctrl_tx: &std::sync::mpsc::Sender<CpalControl>,
+    active_stream_gen: &Arc<AtomicU64>,
+) -> Result<(cpal::Stream, String, u32)> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+    let device = match selector {
+        Some(sel) => resolve_cpal_device(host, sel)?,
+        None => host
+            .default_output_device()
+            .ok_or_else(|| anyhow::anyhow!("No default audio output device found"))?,
+    };
+    let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
+
+    let (mut config, out_channels) = match device.supported_output_configs() {
+        Ok(ranges) => {
+            let all_ranges: Vec<_> = ranges.collect();
+            let best_48k = all_ranges.iter().find(|r| {
+                r.channels() == 2
+                    && r.min_sample_rate().0 <= OUTPUT_SAMPLE_RATE
+                    && r.max_sample_rate().0 >= OUTPUT_SAMPLE_RATE
+            });
+            if let Some(range) = best_48k {
+                let buffer_size =
+                    select_low_latency_cpal_buffer_size(range.buffer_size(), OUTPUT_SAMPLE_RATE);
+                (
+                    cpal::StreamConfig {
+                        channels: 2,
+                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                        buffer_size,
+                    },
+                    2usize,
+                )
+            } else if let Ok(def) = device.default_output_config() {
+                let mut cfg = def.config();
+                cfg.buffer_size =
+                    select_low_latency_cpal_buffer_size(def.buffer_size(), cfg.sample_rate.0);
+                let ch = cfg.channels.max(1) as usize;
+                (cfg, ch)
+            } else {
+                (
+                    cpal::StreamConfig {
+                        channels: 2,
+                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                        buffer_size: cpal::BufferSize::Default,
+                    },
+                    2usize,
+                )
+            }
+        }
+        Err(_) => (
+            cpal::StreamConfig {
+                channels: 2,
+                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                buffer_size: cpal::BufferSize::Default,
+            },
+            2usize,
+        ),
+    };
+
+    let my_gen = active_stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let try_open = |cfg: &cpal::StreamConfig| -> Result<cpal::Stream> {
+        let mut output = cpal_output::CpalOutput::new(cfg.sample_rate.0, out_channels)?;
+        let taken = cons_thread.lock().take();
+        let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread.clone()));
+        let sh = shared.clone();
+        let err_tx = ctrl_tx.clone();
+        let err_gen = active_stream_gen.clone();
+        // Zero locks, zero allocations, zero syscalls inside the CPAL real-time audio callback.
+        // If `build_output_stream` fails, the closure drops and `ConsReturnGuard` returns `cons`.
+        device
+            .build_output_stream(
+                cfg,
+                move |data: &mut [f32], _| {
+                    if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
+                        output.render(c, &sh, data);
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                move |err| {
+                    if err_gen.load(Ordering::Acquire) == my_gen {
+                        tracing::warn!("cpal audio output error ({err}); scheduling stream rebuild");
+                        let _ = err_tx.send(CpalControl::StreamError);
+                    } else {
+                        tracing::debug!("ignoring stale cpal error from retired stream: {err}");
+                    }
+                },
+                None,
+            )
+            .map_err(Into::into)
+    };
+
+    let stream = match try_open(&config) {
+        Ok(s) => s,
+        Err(first_err) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+            tracing::debug!(
+                error = %first_err,
+                requested = ?config.buffer_size,
+                "Low-latency CPAL buffer rejected; retrying with BufferSize::Default"
+            );
+            config.buffer_size = cpal::BufferSize::Default;
+            try_open(&config)?
+        }
+        Err(e) => return Err(e),
+    };
+    stream.play()?;
+    Ok((stream, device_name, config.sample_rate.0))
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn start_cpal_sink_for_device(
     cons: HeapCons<f32>,
     shared: Arc<OutputShared>,
     device_selector: Option<&str>,
 ) -> std::result::Result<AudioSinkHandle, (anyhow::Error, HeapCons<f32>)> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<CpalControl>();
+    let ctrl_tx_thread = ctrl_tx.clone();
     let shared_handle = shared.clone();
     let cons_slot = Arc::new(Mutex::new(Some(cons)));
     let cons_thread = cons_slot.clone();
@@ -1601,130 +1816,146 @@ fn start_cpal_sink_for_device(
     let thread = match std::thread::Builder::new()
         .name("noctune-cpal".into())
         .spawn(move || {
+            #[cfg(target_os = "windows")]
+            let _com_guard = windows_device_watch::ComMtaGuard::new();
+
             let host = cpal::default_host();
-            let device = match selector_owned {
-                Some(ref sel) => match resolve_cpal_device(&host, sel) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                        return;
-                    }
-                },
-                None => match host.default_output_device() {
-                    Some(d) => d,
-                    None => {
-                        let _ = ready_tx.send(Err(anyhow::anyhow!(
-                            "No default audio output device found"
-                        )));
-                        return;
-                    }
-                },
+            let has_explicit_selector = selector_owned.is_some();
+
+            #[cfg(target_os = "windows")]
+            let watcher = if !has_explicit_selector {
+                windows_device_watch::WindowsDeviceWatcher::start(ctrl_tx_thread.clone())
+                    .map_err(|e| tracing::warn!("Windows audio device watcher unavailable: {e:#}"))
+                    .ok()
+            } else {
+                None
+            };
+            #[cfg(target_os = "macos")]
+            let watcher = if !has_explicit_selector {
+                macos_device_watch::MacosDeviceWatcher::start(ctrl_tx_thread.clone())
+                    .map_err(|e| tracing::warn!("macOS audio device watcher unavailable: {e:#}"))
+                    .ok()
+            } else {
+                None
             };
 
-            let (mut config, out_channels) = match device.supported_output_configs() {
-                Ok(ranges) => {
-                    let all_ranges: Vec<_> = ranges.collect();
-                    let best_48k = all_ranges.iter().find(|r| {
-                        r.channels() == 2
-                            && r.min_sample_rate().0 <= OUTPUT_SAMPLE_RATE
-                            && r.max_sample_rate().0 >= OUTPUT_SAMPLE_RATE
-                    });
-                    if let Some(range) = best_48k {
-                        let buffer_size = select_low_latency_cpal_buffer_size(
-                            range.buffer_size(),
-                            OUTPUT_SAMPLE_RATE,
-                        );
-                        (
-                            cpal::StreamConfig {
-                                channels: 2,
-                                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                                buffer_size,
-                            },
-                            2usize,
-                        )
-                    } else if let Ok(def) = device.default_output_config() {
-                        let mut cfg = def.config();
-                        cfg.buffer_size = select_low_latency_cpal_buffer_size(
-                            def.buffer_size(),
-                            cfg.sample_rate.0,
-                        );
-                        let ch = cfg.channels.max(1) as usize;
-                        (cfg, ch)
-                    } else {
-                        (
-                            cpal::StreamConfig {
-                                channels: 2,
-                                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                                buffer_size: cpal::BufferSize::Default,
-                            },
-                            2usize,
-                        )
-                    }
-                }
-                Err(_) => (
-                    cpal::StreamConfig {
-                        channels: 2,
-                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
-                        buffer_size: cpal::BufferSize::Default,
-                    },
-                    2usize,
-                ),
-            };
-            let shared_cb = shared.clone();
-            let try_open = |cfg: &cpal::StreamConfig| -> std::result::Result<cpal::Stream, anyhow::Error> {
-                let mut output = cpal_output::CpalOutput::new(cfg.sample_rate.0, out_channels)?;
-                let taken = cons_thread.lock().take();
-                let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread.clone()));
-                let sh = shared_cb.clone();
-                // Zero locks, zero allocations, zero syscalls inside the CPAL real-time audio callback.
-                // If `build_output_stream` fails, the closure drops and `ConsReturnGuard` returns `cons`.
-                device
-                    .build_output_stream(
-                        cfg,
-                        move |data: &mut [f32], _| {
-                            if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
-                                output.render(c, &sh, data);
-                            } else {
-                                data.fill(0.0);
-                            }
-                        },
-                        |err| tracing::error!("cpal audio output error: {err}"),
-                        None,
-                    )
-                    .map_err(Into::into)
-            };
-            let stream = match try_open(&config) {
-                Ok(s) => s,
-                Err(first_err) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
-                    tracing::debug!(
-                        error = %first_err,
-                        requested = ?config.buffer_size,
-                        "Low-latency CPAL buffer rejected; retrying with BufferSize::Default"
-                    );
-                    config.buffer_size = cpal::BufferSize::Default;
-                    match try_open(&config) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                            return;
-                        }
-                    }
-                }
+            let active_stream_gen = Arc::new(AtomicU64::new(0));
+
+            let (initial_stream, initial_name, initial_rate) = match open_cpal_stream(
+                &host,
+                selector_owned.as_deref(),
+                &cons_thread,
+                &shared,
+                &ctrl_tx_thread,
+                &active_stream_gen,
+            ) {
+                Ok(opened) => opened,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
+                    #[cfg(any(target_os = "windows", target_os = "macos"))]
+                    drop(watcher);
                     return;
                 }
             };
-            if let Err(e) = stream.play() {
-                drop(stream);
-                let _ = ready_tx.send(Err(e.into()));
-                return;
-            }
+
+            let mut active_device_id = current_cpal_default_device_id(
+                &host,
+                #[cfg(target_os = "windows")]
+                watcher.as_ref(),
+            );
+            let mut stream_slot: Option<cpal::Stream> = Some(initial_stream);
             shared.stream_playing.store(true, Ordering::Release);
+            tracing::debug!("Started CPAL audio output on '{initial_name}' ({initial_rate} Hz)");
             let _ = ready_tx.send(Ok(()));
-            let _ = stop_rx.recv();
+
+            let mut retry_delay: Option<std::time::Duration> = None;
+            loop {
+                let first_ev = match retry_delay {
+                    None => match ctrl_rx.recv() {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    },
+                    Some(delay) => match ctrl_rx.recv_timeout(delay) {
+                        Ok(ev) => ev,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            CpalControl::DefaultDeviceChanged
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                };
+
+                let force = match coalesce_cpal_events(first_ev, &ctrl_rx, CPAL_SWITCH_DEBOUNCE) {
+                    CoalesceOutcome::Stop => break,
+                    CoalesceOutcome::Rebuild { force } => force,
+                };
+
+                let latest_default_id = if !has_explicit_selector {
+                    current_cpal_default_device_id(
+                        &host,
+                        #[cfg(target_os = "windows")]
+                        watcher.as_ref(),
+                    )
+                } else {
+                    None
+                };
+
+                if !should_rebuild_cpal_stream(
+                    has_explicit_selector,
+                    stream_slot.is_some(),
+                    force,
+                    active_device_id.as_deref(),
+                    latest_default_id.as_deref(),
+                ) {
+                    continue;
+                }
+
+                // Retire old stream before opening the new one so `ConsReturnGuard` returns `cons`.
+                active_stream_gen.fetch_add(1, Ordering::AcqRel);
+                shared.stream_playing.store(false, Ordering::Release);
+                drop(stream_slot.take());
+
+                match open_cpal_stream(
+                    &host,
+                    selector_owned.as_deref(),
+                    &cons_thread,
+                    &shared,
+                    &ctrl_tx_thread,
+                    &active_stream_gen,
+                ) {
+                    Ok((new_stream, dev_name, rate)) => {
+                        stream_slot = Some(new_stream);
+                        active_device_id = if !has_explicit_selector {
+                            current_cpal_default_device_id(
+                                &host,
+                                #[cfg(target_os = "windows")]
+                                watcher.as_ref(),
+                            )
+                        } else {
+                            None
+                        };
+                        shared.stream_playing.store(true, Ordering::Release);
+                        retry_delay = None;
+                        tracing::info!(
+                            "Switched CPAL audio output to '{dev_name}' ({rate} Hz)"
+                        );
+                    }
+                    Err(e) => {
+                        active_device_id = None;
+                        let next_delay = next_cpal_retry_backoff(retry_delay);
+                        retry_delay = Some(next_delay);
+                        tracing::warn!(
+                            "CPAL audio output rebuild failed ({e:#}); retrying in {next_delay:?}"
+                        );
+                    }
+                }
+            }
+
+            active_stream_gen.fetch_add(1, Ordering::AcqRel);
             shared.stream_playing.store(false, Ordering::Release);
-            drop(stream);
+            drop(stream_slot);
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            drop(watcher);
+            // `_com_guard` drops last on Windows.
         }) {
         Ok(t) => t,
         Err(e) => {
@@ -1737,13 +1968,13 @@ fn start_cpal_sink_for_device(
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(AudioSinkHandle::Cpal {
-            stop_tx,
+            ctrl_tx,
             shared: shared_handle,
             cons_slot,
             thread: Some(thread),
         }),
         Ok(Err(e)) => {
-            let _ = stop_tx.send(());
+            let _ = ctrl_tx.send(CpalControl::Stop);
             let _ = thread.join();
             let recovered = cons_slot
                 .lock()
@@ -2148,6 +2379,154 @@ mod tests {
             "stop_and_take_consumer must return HeapCons<f32>"
         );
         assert!(!shared.stream_playing.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cpal_should_rebuild_matrix() {
+        use super::should_rebuild_cpal_stream;
+
+        // Default device changed -> rebuild
+        assert!(should_rebuild_cpal_stream(
+            false,
+            true,
+            false,
+            Some("dev-a"),
+            Some("dev-b")
+        ));
+        // Duplicate same-ID notification (e.g. eConsole + eMultimedia burst) -> skip
+        assert!(!should_rebuild_cpal_stream(
+            false,
+            true,
+            false,
+            Some("dev-a"),
+            Some("dev-a")
+        ));
+        // Stream error even with same default device ID -> rebuild
+        assert!(should_rebuild_cpal_stream(
+            false,
+            true,
+            true,
+            Some("dev-a"),
+            Some("dev-a")
+        ));
+        // Missing/inactive stream -> rebuild
+        assert!(should_rebuild_cpal_stream(
+            false,
+            false,
+            false,
+            Some("dev-a"),
+            Some("dev-a")
+        ));
+        // Unknown latest default ID -> rebuild defensively
+        assert!(should_rebuild_cpal_stream(
+            false,
+            true,
+            false,
+            Some("dev-a"),
+            None
+        ));
+        // Explicit selector ignores default-device change, honors StreamError and inactive stream
+        assert!(!should_rebuild_cpal_stream(
+            true,
+            true,
+            false,
+            Some("dev-a"),
+            Some("dev-b")
+        ));
+        assert!(should_rebuild_cpal_stream(
+            true,
+            true,
+            true,
+            Some("dev-a"),
+            Some("dev-a")
+        ));
+        assert!(should_rebuild_cpal_stream(
+            true,
+            false,
+            false,
+            Some("dev-a"),
+            Some("dev-b")
+        ));
+    }
+
+    #[test]
+    fn cpal_retry_backoff_doubles_and_caps_at_2s() {
+        use super::next_cpal_retry_backoff;
+        use std::time::Duration;
+
+        let d1 = next_cpal_retry_backoff(None);
+        let d2 = next_cpal_retry_backoff(Some(d1));
+        let d3 = next_cpal_retry_backoff(Some(d2));
+        let d4 = next_cpal_retry_backoff(Some(d3));
+        let d5 = next_cpal_retry_backoff(Some(d4));
+        assert_eq!(d1, Duration::from_millis(250));
+        assert_eq!(d2, Duration::from_millis(500));
+        assert_eq!(d3, Duration::from_millis(1000));
+        assert_eq!(d4, Duration::from_millis(2000));
+        assert_eq!(d5, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn cpal_coalesce_events_merges_bursts_upgrades_force_and_stops_immediately() {
+        use super::{coalesce_cpal_events, CoalesceOutcome, CpalControl};
+        use std::time::{Duration, Instant};
+
+        let debounce = Duration::from_millis(80);
+
+        // Multiple DefaultDeviceChanged coalesce into one non-forced Rebuild
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(CpalControl::DefaultDeviceChanged).unwrap();
+        tx.send(CpalControl::DefaultDeviceChanged).unwrap();
+        assert_eq!(
+            coalesce_cpal_events(CpalControl::DefaultDeviceChanged, &rx, debounce),
+            CoalesceOutcome::Rebuild { force: false }
+        );
+
+        // DefaultDeviceChanged followed by StreamError upgrades to force=true
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(CpalControl::StreamError).unwrap();
+        assert_eq!(
+            coalesce_cpal_events(CpalControl::DefaultDeviceChanged, &rx, debounce),
+            CoalesceOutcome::Rebuild { force: true }
+        );
+
+        // Stop during debounce exits immediately without waiting full 80 ms
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = tx.send(CpalControl::Stop);
+        });
+        assert_eq!(
+            coalesce_cpal_events(CpalControl::DefaultDeviceChanged, &rx, debounce),
+            CoalesceOutcome::Stop
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(45),
+            "expected prompt stop during debounce, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn cons_return_guard_returns_consumer_across_simulated_reopen() {
+        use super::ConsReturnGuard;
+        use parking_lot::Mutex;
+        use ringbuf::traits::Split;
+        use std::sync::Arc;
+
+        let (_prod, cons) = ringbuf::HeapRb::<f32>::new(16).split();
+        let slot = Arc::new(Mutex::new(Some(cons)));
+
+        // Simulate two consecutive open -> drop cycles
+        for _ in 0..2 {
+            let taken = slot.lock().take();
+            assert!(taken.is_some());
+            let guard = taken.map(|c| ConsReturnGuard::new(c, slot.clone()));
+            assert!(slot.lock().is_none());
+            drop(guard);
+            assert!(slot.lock().is_some());
+        }
     }
 
     #[cfg(target_os = "linux")]
