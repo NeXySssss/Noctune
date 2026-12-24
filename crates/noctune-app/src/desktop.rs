@@ -47,8 +47,10 @@ impl DisplayClock {
         self.mode_checked = Some(now);
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        let mut mode = DEVMODEW::default();
-        mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
         // SAFETY: both structures are initialized with their respective sizes.
         // GetMonitorInfoW supplies the terminated device name for the second call.
         let valid = !monitor.is_null() && unsafe {
