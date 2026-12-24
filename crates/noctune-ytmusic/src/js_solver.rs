@@ -159,28 +159,20 @@ fn trim_process_heap() {}
 /// Detect low-memory embedded devices (e.g. 32-bit ARM speakers with <= 512 MiB RAM)
 /// so the QuickJS worker uses conservative stack and heap ceilings instead of desktop 192 MiB.
 fn is_constrained_ram_device() -> bool {
-    if cfg!(target_pointer_width = "32") {
-        return true;
-    }
     #[cfg(target_os = "linux")]
-    {
-        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
-            for line in meminfo.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    let kb = rest
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    if kb > 0 && kb <= 512 * 1024 {
-                        return true;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    false
+    let linux_low_ram = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|meminfo| {
+            meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemTotal:")?;
+                let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                Some(kb > 0 && kb <= 512 * 1024)
+            })
+        })
+        .unwrap_or(false);
+    #[cfg(not(target_os = "linux"))]
+    let linux_low_ram = false;
+    cfg!(target_pointer_width = "32") || linux_low_ram
 }
 
 fn quickjs_memory_limits() -> (usize, usize, usize) {
