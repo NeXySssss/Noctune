@@ -3196,19 +3196,6 @@ impl NoctuneApp {
     }
 
     pub(super) fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ui.settings.modules.debug_hud
-            && ev.keystroke.key.eq_ignore_ascii_case("f8")
-            && !ev.keystroke.modifiers.control
-            && !ev.keystroke.modifiers.alt
-            && !ev.keystroke.modifiers.platform
-            && !ev.keystroke.modifiers.shift
-        {
-            if !ev.is_held {
-                self.toggle_debug_hud(window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
         let ks = &ev.keystroke;
         let key_lower = ks.key.to_lowercase();
         let key = key_lower.as_str();

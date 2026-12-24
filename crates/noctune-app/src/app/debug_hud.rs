@@ -1,5 +1,14 @@
 use super::*;
 
+pub(super) fn is_debug_hud_shortcut(ks: &gpui::Keystroke) -> bool {
+    if !ks.key.eq_ignore_ascii_case("f8") || ks.modifiers.alt {
+        return false;
+    }
+    let bare_or_fn = !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.shift;
+    let cmd_shift = (ks.modifiers.platform || ks.modifiers.control) && ks.modifiers.shift;
+    bare_or_fn || cmd_shift
+}
+
 impl NoctuneApp {
     pub(super) fn toggle_debug_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = self.debug_hud.is_none();
@@ -303,6 +312,31 @@ impl Render for DebugHud {
                     .child(line.clone())
             }))
     }
+}
+
+#[test]
+fn debug_hud_shortcut_matches_f8_fn_f8_and_cmd_shift_f8() {
+    let ks = |key: &str, control: bool, platform: bool, shift: bool, alt: bool, function: bool| {
+        gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control,
+                platform,
+                shift,
+                alt,
+                function,
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    };
+    assert!(is_debug_hud_shortcut(&ks("f8", false, false, false, false, false)));
+    assert!(is_debug_hud_shortcut(&ks("F8", false, false, false, false, true)));
+    assert!(is_debug_hud_shortcut(&ks("f8", false, true, true, false, false)));
+    assert!(is_debug_hud_shortcut(&ks("f8", true, false, true, false, false)));
+    assert!(!is_debug_hud_shortcut(&ks("f8", false, false, false, true, false)));
+    assert!(!is_debug_hud_shortcut(&ks("f8", false, true, false, false, false)));
+    assert!(!is_debug_hud_shortcut(&ks("f8", false, false, true, false, false)));
+    assert!(!is_debug_hud_shortcut(&ks("f7", false, false, false, false, false)));
 }
 
 #[test]
