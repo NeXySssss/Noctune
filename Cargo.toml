@@ -11,9 +11,9 @@ members = [
     "crates/noctune-core",
     "crates/noctune-glass",
     "crates/noctune-app",
-    "crates/noctune-mobile",
     "crates/noctune-speaker",
 ]
+exclude = ["crates/noctune-mobile"]
 
 [workspace.package]
 version = "0.9.3"

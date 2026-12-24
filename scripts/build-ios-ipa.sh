@@ -221,7 +221,7 @@ PY
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target/apple}"
-CARGO_FLAGS=(build -p noctune-mobile --bin "$BIN_NAME" --target "$TARGET_TRIPLE" --target-dir "$TARGET_DIR")
+CARGO_FLAGS=(build --manifest-path "$ROOT/crates/noctune-mobile/Cargo.toml" -p noctune-mobile --bin "$BIN_NAME" --target "$TARGET_TRIPLE" --target-dir "$TARGET_DIR")
 if [[ "$PROFILE" == "release" ]]; then
     CARGO_FLAGS+=(--release)
 fi
@@ -300,7 +300,16 @@ if not allowed_fonts:
 
 # 2. Discover noctune-mobile + transitive dependency package directories via cargo metadata
 meta_raw = subprocess.check_output(
-    ["cargo", "metadata", "--format-version", "1", "--filter-platform", target_triple],
+    [
+        "cargo",
+        "metadata",
+        "--manifest-path",
+        str(root / "crates/noctune-mobile/Cargo.toml"),
+        "--format-version",
+        "1",
+        "--filter-platform",
+        target_triple,
+    ],
     cwd=str(root),
 )
 meta = json.loads(meta_raw)

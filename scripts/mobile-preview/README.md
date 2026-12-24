@@ -1,6 +1,6 @@
 # Mobile layout checks on Linux
 
-Run `cargo test -p noctune-mobile --lib --no-run` and use the emitted test executable as TEST_BIN.
+Run `cargo test --manifest-path crates/noctune-mobile/Cargo.toml --lib --no-run` and use the emitted test executable as TEST_BIN.
 Run from the root with a working Makepad GL backend. The ignored fixture uses sample tracks and skips authentication.
 
 ```bash

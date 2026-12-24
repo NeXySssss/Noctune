@@ -269,6 +269,8 @@ jobs:
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/noctune-mobile
       - name: Install build utilities
         run: |
           sudo apt-get update
@@ -309,9 +311,11 @@ jobs:
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/noctune-mobile
       - name: Check iOS aarch64-apple-ios library build
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot $(xcrun --sdk iphoneos --show-sdk-path)"
-          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release --target aarch64-apple-ios -p noctune-mobile --lib
+          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release --manifest-path crates/noctune-mobile/Cargo.toml --target-dir target --target aarch64-apple-ios -p noctune-mobile --lib
           ls -lh target/aarch64-apple-ios/release/libnoctune_mobile.rlib

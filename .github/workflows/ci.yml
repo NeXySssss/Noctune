@@ -1,4 +1,4 @@
-name: CI (Linux + Windows + macOS)
+name: CI (Linux + Windows + macOS + Mobile)
 
 on:
   push:
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   linux:
-    name: Linux (clippy + tests + mobile check)
+    name: Linux (clippy + tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -43,12 +43,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libfontconfig1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
-      - name: Clippy (workspace excluding mobile)
-        run: cargo clippy --workspace --exclude noctune-mobile --all-targets -- -D warnings
-      - name: Test (workspace excluding mobile)
-        run: cargo test --workspace --exclude noctune-mobile
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (workspace)
+        run: cargo test --workspace
+
+  mobile:
+    name: Mobile (noctune-mobile check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/noctune-mobile
+          key: ci-mobile
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev pkg-config libasound2-dev
       - name: Check noctune-mobile lib
-        run: cargo check -p noctune-mobile --lib
+        run: cargo check --manifest-path crates/noctune-mobile/Cargo.toml --lib
 
   windows:
     name: Windows (clippy + audio/os-media/cache tests)
@@ -62,8 +78,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-windows
-      - name: Clippy (workspace excluding mobile)
-        run: cargo clippy --workspace --exclude noctune-mobile --all-targets -- -D warnings
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test core platform crates
         run: cargo test -p noctune-audio -p noctune-os-media -p noctune-cache
 

@@ -63,18 +63,23 @@ fi
 echo "==> [1/4] Building Makepad Rust APK for $ABI (no Gradle, no JVM UI)..."
 # cargo-makepad injects `-Z allow-features=` with `rustup run stable`, expecting RUSTC_BOOTSTRAP=1
 export RUSTC_BOOTSTRAP=1
-cargo makepad android \
-  --abi="$ABI" \
-  --package-name="ru.nexys.ymrust" \
-  --app-label="Noctune" \
-  build \
-  -p noctune-mobile \
-  --release
+(
+  cd "$ROOT_DIR/crates/noctune-mobile"
+  CARGO_TARGET_DIR="$ROOT_DIR/target" cargo makepad android \
+    --abi="$ABI" \
+    --package-name="ru.nexys.ymrust" \
+    --app-label="Noctune" \
+    build \
+    -p noctune-mobile \
+    --release
+)
 
 APK_DIR=""
 for cand in \
   "$ROOT_DIR/target/android/makepad-android-apk/noctune_mobile/apk" \
-  "$ROOT_DIR/target/makepad-android-apk/noctune_mobile/apk"; do
+  "$ROOT_DIR/target/makepad-android-apk/noctune_mobile/apk" \
+  "$ROOT_DIR/crates/noctune-mobile/target/android/makepad-android-apk/noctune_mobile/apk" \
+  "$ROOT_DIR/crates/noctune-mobile/target/makepad-android-apk/noctune_mobile/apk"; do
   if [[ -d "$cand" ]]; then
     APK_DIR="$cand"
     break

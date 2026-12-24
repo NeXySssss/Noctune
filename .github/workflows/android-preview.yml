@@ -20,6 +20,8 @@ jobs:
           rustc --edition 2024 --test crates/noctune-mobile/src/gestures.rs -o "$RUNNER_TEMP/gesture-tests"
           "$RUNNER_TEMP/gesture-tests"
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/noctune-mobile
       - name: Install build utilities
         run: |
           sudo apt-get update
