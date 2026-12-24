@@ -5407,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-api"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -5433,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-app"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5465,7 +5465,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-audio"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "cc",
@@ -5495,7 +5495,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-cache"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5520,7 +5520,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-connect-proto"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-glass"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "gpui",
  "noctune-cache",
@@ -5590,7 +5590,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-os-media"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "cc",
@@ -5608,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-relay"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5633,7 +5633,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-speaker"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5657,7 +5657,7 @@ dependencies = [
 
 [[package]]
 name = "noctune-ytmusic"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "base64 0.22.1",
  "bytes",

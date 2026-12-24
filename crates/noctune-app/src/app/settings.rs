@@ -1,4 +1,5 @@
 use super::NoctuneApp;
+use super::settings_selection_motion::{SelectionRect, SelectionSlide};
 use super::connect_ui::{
     format_spake2_code_pretty, format_spake2_countdown, is_cloud_sync_available,
 };
@@ -7,13 +8,17 @@ use crate::icons::{Icon, icon};
 use crate::theme::{self};
 use crate::widgets::{bar_slider, compact_toggle, macos_toggle, soft_card_shadow};
 use gpui::{
-    Bounds, Context, FontWeight, Hsla, MouseButton, Pixels, SharedString, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
+    AnimationExt as _, Bounds, Context, FontWeight, Hsla, MouseButton, Pixels, SharedString,
+    SpringAnimation, SpringConfig, Window, canvas, div, fill, linear_color_stop, linear_gradient,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 use noctune_api::AudioQuality;
 use noctune_cache::CloudSyncBackend;
 use noctune_core::{MusicProviderMode, YtTransportStatus, updater};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct SettingsSurface {
@@ -23,6 +28,111 @@ struct SettingsSurface {
     track_bg: Hsla,
     track_border: Hsla,
     accent: Hsla,
+}
+
+/// Each choice group owns one non-interactive highlight. The selected button's
+/// bounds are measured during prepaint, so the highlight can slide even across
+/// unequal segment widths, resized windows, or the background preset grid.
+struct SelectionTrack {
+    id: &'static str,
+    selected: Rc<RefCell<Option<(SharedString, Bounds<Pixels>)>>>,
+}
+
+impl SelectionTrack {
+    fn new(id: &'static str) -> Self {
+        Self {
+            id,
+            selected: Default::default(),
+        }
+    }
+
+    fn marker(&self, key: SharedString) -> impl IntoElement {
+        let selected = self.selected.clone();
+        canvas(
+            move |bounds, _, _| *selected.borrow_mut() = Some((key, bounds)),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn indicator(
+        &self,
+        fill_color: Hsla,
+        border_color: Hsla,
+        border: f32,
+        radius: f32,
+    ) -> impl IntoElement {
+        let id = self.id;
+        let selected = self.selected.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let Some((key, target)) = selected.borrow().clone() else {
+                    return;
+                };
+                // Track-local coordinates prevent scrolling from being mistaken for
+                // a selection change.
+                let target = SelectionRect {
+                    x: f32::from(target.origin.x - bounds.origin.x),
+                    y: f32::from(target.origin.y - bounds.origin.y),
+                    width: f32::from(target.size.width),
+                    height: f32::from(target.size.height),
+                };
+                if target.width <= 0.0 || target.height <= 0.0 {
+                    return;
+                }
+                let now = Instant::now();
+                let reduced = cx.reduce_motion();
+                let (rect, moving) = window.with_global_id(id.into(), |gid, window| {
+                    window.with_element_state(gid, |state: Option<SelectionSlide>, _| {
+                        let mut state = state.unwrap_or_else(|| {
+                            SelectionSlide::new(key.as_ref(), target, now)
+                        });
+                        let result = state.update(key.as_ref(), target, now, reduced);
+                        (result, state)
+                    })
+                });
+                if moving && window.is_visible() {
+                    window.request_animation_frame();
+                }
+                let rect_bounds = Bounds::new(
+                    bounds.origin + point(px(rect.x), px(rect.y)),
+                    size(px(rect.width), px(rect.height)),
+                );
+                let corner = radius.min(rect.width.min(rect.height) * 0.5);
+                window.paint_quad(
+                    fill(rect_bounds, fill_color)
+                        .corner_radii(px(corner))
+                        .border_widths(px(border))
+                        .border_color(border_color),
+                );
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn segment_indicator(&self) -> impl IntoElement {
+        // A translucent track keeps every label legible while the pill passes
+        // over it, including intermediate choices in a multi-column grid.
+        self.indicator(
+            theme::with_alpha(theme::text_primary(), 0.18),
+            theme::with_alpha(theme::text_primary(), 0.36),
+            1.0,
+            7.5,
+        )
+    }
+}
+
+fn selection_ink_motion(active: bool) -> SpringAnimation<f32> {
+    SpringAnimation::new(SpringConfig::new(900.0, 60.0, 1.0))
+        .to(if active { 1.0 } else { 0.0 })
+        .with_epsilon(0.01)
 }
 
 struct OverlayTile {
@@ -74,8 +184,9 @@ impl SettingsSurface {
             .gap_3()
     }
 
-    fn seg_track(&self) -> gpui::Div {
+    fn seg_track(&self, motion: &SelectionTrack) -> gpui::Div {
         div()
+            .relative()
             .p(px(3.))
             .rounded(px(10.))
             .bg(self.track_bg)
@@ -84,6 +195,7 @@ impl SettingsSurface {
             .flex()
             .items_center()
             .gap_1()
+            .child(motion.segment_indicator())
     }
 
     fn overlay_tile(&self, tile: OverlayTile, on_click: SettingsClickFn) -> gpui::Stateful<gpui::Div> {
@@ -649,14 +761,18 @@ impl NoctuneApp {
 
     fn render_seg_btn(
         &self,
+        motion: &SelectionTrack,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
         active: bool,
         flex_fill: bool,
         on_click: SettingsClickFn,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> impl IntoElement {
+        let key = id.into();
+        let ink_id = SharedString::from(format!("{key}_selection_ink"));
         let mut el = div()
-            .id(id.into())
+            .id(key.clone())
+            .relative()
             .px_2p5()
             .py_1p5()
             .rounded(px(7.5))
@@ -665,35 +781,29 @@ impl NoctuneApp {
             .items_center()
             .justify_center()
             .text_xs()
-            .font_weight(if active {
-                FontWeight::BOLD
-            } else {
-                FontWeight::MEDIUM
-            })
+            // Constant metrics: the segment's width cannot jump when selected.
+            .font_weight(FontWeight::SEMIBOLD)
             .whitespace_nowrap()
-            .bg(if active {
-                theme::text_primary()
-            } else {
-                rgba(0x00000000).into()
-            })
-            .text_color(if active {
-                theme::bg_outer()
-            } else {
-                theme::text_secondary()
-            })
             .hover(move |s| {
                 if active {
-                    s.bg(theme::text_primary())
+                    s
                 } else {
                     s.bg(theme::bg_row_hover()).text_color(theme::text_primary())
                 }
             })
             .on_click(move |ev, win, app| on_click(ev, win, app))
+            .when(active, |el| el.child(motion.marker(key)))
             .child(label.into());
         if flex_fill {
             el = el.flex_1().min_w_0();
         }
-        el
+        el.with_spring(ink_id, selection_ink_motion(active), |el, progress| {
+            el.text_color(theme::lerp_hsla(
+                theme::text_secondary(),
+                theme::text_primary(),
+                progress,
+            ))
+        })
     }
 
     fn render_toggle_row(
@@ -1373,7 +1483,8 @@ impl NoctuneApp {
             }
         };
 
-        let mut provider_seg = surf.seg_track();
+        let provider_seg_motion = SelectionTrack::new("settings_provider_motion");
+        let mut provider_seg = surf.seg_track(&provider_seg_motion);
         for (mode, id, label) in [
             (
                 MusicProviderMode::Hybrid,
@@ -1393,6 +1504,7 @@ impl NoctuneApp {
         ] {
             let active = provider_mode == mode;
             provider_seg = provider_seg.child(self.render_seg_btn(
+                &provider_seg_motion,
                 id,
                 label,
                 active,
@@ -1403,7 +1515,8 @@ impl NoctuneApp {
             ));
         }
 
-        let mut quality_seg = surf.seg_track().flex_1().min_w(px(210.));
+        let quality_seg_motion = SelectionTrack::new("settings_quality_motion");
+        let mut quality_seg = surf.seg_track(&quality_seg_motion).flex_1().min_w(px(210.));
         for (q, id, label) in [
             (AudioQuality::Lossless, "q_lossless", "FLAC Lossless"),
             (AudioQuality::High, "q_high", "AAC 320"),
@@ -1411,6 +1524,7 @@ impl NoctuneApp {
         ] {
             let active = s.quality == q;
             quality_seg = quality_seg.child(self.render_seg_btn(
+                &quality_seg_motion,
                 id,
                 label,
                 active,
@@ -1733,7 +1847,18 @@ impl NoctuneApp {
             )
         };
 
-        let mut layout_row = div().grid().grid_cols(4).gap_2();
+        let layout_motion = SelectionTrack::new("settings_layout_motion");
+        let mut layout_row = div()
+            .relative()
+            .grid()
+            .grid_cols(4)
+            .gap_2()
+            .child(layout_motion.indicator(
+                theme::with_alpha(surf.accent, 0.14),
+                surf.accent,
+                1.0,
+                10.0,
+            ));
         for (id, mode, title) in [
             (
                 "layout_mode_classic",
@@ -1757,146 +1882,137 @@ impl NoctuneApp {
             ),
         ] {
             let active = cur_mode == mode;
-            let hi = if active {
-                surf.accent
-            } else {
-                theme::text_muted()
-            };
-            let hi_soft = if active {
-                theme::with_alpha(surf.accent, 0.24)
-            } else {
-                rgba(0xffffff16).into()
-            };
-            let wireframe = match mode {
-                noctune_cache::LayoutMode::Classic => div()
-                    .w_full()
-                    .h(px(36.))
-                    .p(px(3.))
-                    .rounded(px(6.))
-                    .bg(surf.track_bg)
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .gap(px(2.))
-                            .child(div().w(px(14.)).h_full().rounded(px(2.)).bg(hi_soft))
-                            .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
-                            .child(div().w(px(14.)).h_full().rounded(px(2.)).bg(rgba(0xffffff14))),
-                    )
-                    .child(div().w_full().h(px(6.)).rounded(px(2.)).bg(hi)),
-                noctune_cache::LayoutMode::RightPlayer => div()
-                    .w_full()
-                    .h(px(36.))
-                    .p(px(3.))
-                    .rounded(px(6.))
-                    .bg(surf.track_bg)
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().w(px(12.)).h_full().rounded(px(2.)).bg(rgba(0xffffff14)))
-                    .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .h_full()
-                            .p(px(2.))
-                            .rounded(px(2.))
-                            .bg(hi_soft)
-                            .border_1()
-                            .border_color(hi)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(div().w_full().h(px(10.)).rounded(px(2.)).bg(hi))
-                            .child(div().w_full().h(px(3.)).rounded_full().bg(rgba(0xffffff38))),
-                    ),
-                noctune_cache::LayoutMode::MobileHub => div()
-                    .w_full()
-                    .h(px(36.))
-                    .p(px(3.))
-                    .rounded(px(6.))
-                    .bg(surf.track_bg)
-                    .flex()
-                    .gap(px(2.))
-                    .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .h_full()
-                            .p(px(2.))
-                            .rounded(px(2.))
-                            .bg(hi_soft)
-                            .border_1()
-                            .border_color(hi)
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .child(div().w_full().h(px(12.)).rounded(px(2.)).bg(rgba(0xffffff20)))
-                            .child(div().w_full().h(px(6.)).rounded(px(2.)).bg(hi)),
-                    ),
-                noctune_cache::LayoutMode::LiquidGlass => div()
-                    .relative()
-                    .w_full()
-                    .h(px(36.))
-                    .rounded(px(6.))
-                    .bg(surf.track_bg)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(3.))
-                            .bottom(px(3.))
-                            .left(px(3.))
-                            .w(px(12.))
-                            .rounded(px(4.))
-                            .bg(hi_soft)
-                            .border_1()
-                            .border_color(rgba(0xffffff38)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(3.))
-                            .left(px(18.))
-                            .right(px(4.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(rgba(0xffffff22))
-                            .border_1()
-                            .border_color(rgba(0xffffff36)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(3.))
-                            .left(px(18.))
-                            .right(px(4.))
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(hi)
-                            .border_1()
-                            .border_color(rgba(0xffffff55)),
-                    ),
+            let wireframe = move |progress| {
+                let hi = theme::lerp_hsla(theme::text_muted(), surf.accent, progress);
+                let hi_soft = theme::lerp_hsla(
+                    rgba(0xffffff16).into(),
+                    theme::with_alpha(surf.accent, 0.24),
+                    progress,
+                );
+                match mode {
+                    noctune_cache::LayoutMode::Classic => div()
+                        .w_full()
+                        .h(px(36.))
+                        .p(px(3.))
+                        .rounded(px(6.))
+                        .bg(surf.track_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .gap(px(2.))
+                                .child(div().w(px(14.)).h_full().rounded(px(2.)).bg(hi_soft))
+                                .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                                .child(div().w(px(14.)).h_full().rounded(px(2.)).bg(rgba(0xffffff14))),
+                        )
+                        .child(div().w_full().h(px(6.)).rounded(px(2.)).bg(hi)),
+                    noctune_cache::LayoutMode::RightPlayer => div()
+                        .w_full()
+                        .h(px(36.))
+                        .p(px(3.))
+                        .rounded(px(6.))
+                        .bg(surf.track_bg)
+                        .flex()
+                        .gap(px(2.))
+                        .child(div().w(px(12.)).h_full().rounded(px(2.)).bg(rgba(0xffffff14)))
+                        .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .h_full()
+                                .p(px(2.))
+                                .rounded(px(2.))
+                                .bg(hi_soft)
+                                .border_1()
+                                .border_color(hi)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().w_full().h(px(10.)).rounded(px(2.)).bg(hi))
+                                .child(div().w_full().h(px(3.)).rounded_full().bg(rgba(0xffffff38))),
+                        ),
+                    noctune_cache::LayoutMode::MobileHub => div()
+                        .w_full()
+                        .h(px(36.))
+                        .p(px(3.))
+                        .rounded(px(6.))
+                        .bg(surf.track_bg)
+                        .flex()
+                        .gap(px(2.))
+                        .child(div().flex_1().h_full().rounded(px(2.)).bg(rgba(0xffffff0e)))
+                        .child(
+                            div()
+                                .w(px(22.))
+                                .h_full()
+                                .p(px(2.))
+                                .rounded(px(2.))
+                                .bg(hi_soft)
+                                .border_1()
+                                .border_color(hi)
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .child(div().w_full().h(px(12.)).rounded(px(2.)).bg(rgba(0xffffff20)))
+                                .child(div().w_full().h(px(6.)).rounded(px(2.)).bg(hi)),
+                        ),
+                    noctune_cache::LayoutMode::LiquidGlass => div()
+                        .relative()
+                        .w_full()
+                        .h(px(36.))
+                        .rounded(px(6.))
+                        .bg(surf.track_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .bottom(px(3.))
+                                .left(px(3.))
+                                .w(px(12.))
+                                .rounded(px(4.))
+                                .bg(hi_soft)
+                                .border_1()
+                                .border_color(rgba(0xffffff38)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .left(px(18.))
+                                .right(px(4.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(rgba(0xffffff22))
+                                .border_1()
+                                .border_color(rgba(0xffffff36)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(3.))
+                                .left(px(18.))
+                                .right(px(4.))
+                                .h(px(8.))
+                                .rounded_full()
+                                .bg(hi)
+                                .border_1()
+                                .border_color(rgba(0xffffff55)),
+                        ),
+                }
             };
 
             layout_row = layout_row.child(
                 div()
                     .id(id)
+                    .relative()
                     .p_2()
                     .rounded(px(10.))
-                    .bg(if active {
-                        theme::with_alpha(surf.accent, 0.12)
-                    } else {
-                        theme::bg_chip()
-                    })
+                    .bg(theme::bg_chip())
                     .border_1()
-                    .border_color(if active {
-                        surf.accent
-                    } else {
-                        surf.card_border
-                    })
+                    .border_color(surf.card_border)
                     .hover(|st| st.bg(theme::bg_chip_hover()))
                     .cursor_pointer()
                     .flex()
@@ -1906,27 +2022,33 @@ impl NoctuneApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_layout_mode(mode, window, cx);
                     }))
-                    .child(wireframe)
+                    .when(active, |el| el.child(layout_motion.marker(id.into())))
+                    .child(
+                        div().w_full().with_spring(
+                            SharedString::from(format!("{id}_wireframe_motion")),
+                            selection_ink_motion(active),
+                            move |el, progress| el.child(wireframe(progress)),
+                        ),
+                    )
                     .child(
                         div()
                             .text_xs()
-                            .font_weight(if active {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active {
-                                theme::text_primary()
-                            } else {
-                                theme::text_secondary()
-                            })
-                            .child(title),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title)
+                            .with_spring(
+                                SharedString::from(format!("{id}_label_motion")),
+                                selection_ink_motion(active),
+                                |el, progress| el.text_color(theme::lerp_hsla(
+                                    theme::text_secondary(), theme::text_primary(), progress,
+                                )),
+                            ),
                     ),
             );
         }
 
         let cur_mat = s.desktop_glass_material;
-        let mut mat_seg = surf.seg_track();
+        let mat_seg_motion = SelectionTrack::new("settings_glass_material_motion");
+        let mut mat_seg = surf.seg_track(&mat_seg_motion);
         for (mid, mat, label) in [
             (
                 "glass_mat_regular",
@@ -1946,6 +2068,7 @@ impl NoctuneApp {
         ] {
             let active = cur_mat == mat;
             mat_seg = mat_seg.child(self.render_seg_btn(
+                &mat_seg_motion,
                 mid,
                 label,
                 active,
@@ -1968,6 +2091,7 @@ impl NoctuneApp {
             .map_or("", |p| p.label);
 
         // Neat Row A: Accent dots aligned cleanly on one row
+        let accent_motion = SelectionTrack::new("settings_accent_motion");
         let accent_row = div()
             .flex()
             .items_center()
@@ -1990,17 +2114,26 @@ impl NoctuneApp {
                     )
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap_1p5()
+                            .child(accent_motion.indicator(
+                                rgba(0x00000000).into(),
+                                theme::text_primary(),
+                                2.0,
+                                11.0,
+                            ))
                             .children(theme::ACCENT_PRESETS.iter().enumerate().map(|(ai, p)| {
                                 let active = self.ui.settings.theme_accent == p.id
                                     || (self.ui.settings.theme_accent.is_empty() && ai == 0);
                                 let pid = p.id.to_string();
                                 let bg_now = self.ui.settings.theme_bg.clone();
+                                let key = SharedString::from(format!("accent_sw_{ai}"));
                                 div()
-                                    .id(SharedString::from(format!("accent_sw_{ai}")))
+                                    .id(key.clone())
+                                    .relative()
                                     .size(px(22.))
                                     .rounded_full()
                                     .cursor_pointer()
@@ -2008,11 +2141,8 @@ impl NoctuneApp {
                                     .items_center()
                                     .justify_center()
                                     .border_2()
-                                    .border_color(if active {
-                                        theme::text_primary()
-                                    } else {
-                                        rgba(0x00000000).into()
-                                    })
+                                    .border_color(rgba(0x00000000))
+                                    .when(active, |el| el.child(accent_motion.marker(key)))
                                     .hover(|st| st.border_color(rgba(0xffffff88)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         theme::apply_theme(&pid, &bg_now);
@@ -2041,7 +2171,9 @@ impl NoctuneApp {
 
         // Neat Row B: BG presets in clean equal-width grid (zero awkward overflow/wrapping!)
         let bg_cols = if shell_w < self.s(540.0) { 3 } else { 6 };
+        let bg_motion = SelectionTrack::new("settings_background_motion");
         let mut bg_grid = div()
+            .relative()
             .flex_1()
             .min_w_0()
             .p(px(3.))
@@ -2051,13 +2183,15 @@ impl NoctuneApp {
             .border_color(surf.track_border)
             .grid()
             .grid_cols(bg_cols)
-            .gap_1();
+            .gap_1()
+            .child(bg_motion.segment_indicator());
         for (bi, b) in theme::BG_PRESETS.iter().enumerate() {
             let active = self.ui.settings.theme_bg == b.id
                 || (self.ui.settings.theme_bg.is_empty() && bi == 0);
             let bid = b.id.to_string();
             let acc_now = self.ui.settings.theme_accent.clone();
             bg_grid = bg_grid.child(self.render_seg_btn(
+                &bg_motion,
                 SharedString::from(format!("bg_sw_{bi}")),
                 bg_preset_short_label(b.id, b.label),
                 active,
@@ -2092,7 +2226,8 @@ impl NoctuneApp {
         } else {
             "Выкл".to_string()
         };
-        let mut fps_seg = surf.seg_track();
+        let fps_seg_motion = SelectionTrack::new("settings_fps_motion");
+        let mut fps_seg = surf.seg_track(&fps_seg_motion);
         for (fps, label) in [
             (0u16, "Авто"),
             (240, "240"),
@@ -2102,6 +2237,7 @@ impl NoctuneApp {
         ] {
             let selected = s.desktop_fps == fps;
             fps_seg = fps_seg.child(self.render_seg_btn(
+                &fps_seg_motion,
                 SharedString::from(format!("desktop_fps_{fps}")),
                 label,
                 selected,
@@ -3649,10 +3785,12 @@ impl NoctuneApp {
 
         // Hybrid controls
         let mix_pct = yt.super_wave_yt_percent.min(100);
-        let mut mix_seg = surf.seg_track();
+        let mix_seg_motion = SelectionTrack::new("settings_mix_motion");
+        let mut mix_seg = surf.seg_track(&mix_seg_motion);
         for pct in [0u8, 15, 25, 50, 75, 100] {
             let active = mix_pct == pct;
             mix_seg = mix_seg.child(self.render_seg_btn(
+                &mix_seg_motion,
                 SharedString::from(format!("yt_mix_p_{pct}")),
                 format!("{pct}%"),
                 active,
@@ -4084,7 +4222,8 @@ impl NoctuneApp {
         surf: SettingsSurface,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut sheet_tabs = surf.seg_track();
+        let sheet_tabs_motion = SelectionTrack::new("settings_connect_sheet_motion");
+        let mut sheet_tabs = surf.seg_track(&sheet_tabs_motion);
         for (tab, id, label) in [
             (ConnectSheetTab::Pair, "l2_conn_tab_pair", "Подключить"),
             (
@@ -4095,6 +4234,7 @@ impl NoctuneApp {
         ] {
             let active = self.settings_connect_sheet_tab == tab;
             sheet_tabs = sheet_tabs.child(self.render_seg_btn(
+                &sheet_tabs_motion,
                 id,
                 label,
                 active,
@@ -4204,7 +4344,8 @@ impl NoctuneApp {
                 );
         }
 
-        let mut pair_tabs = surf.seg_track();
+        let pair_tabs_motion = SelectionTrack::new("settings_connect_pair_motion");
+        let mut pair_tabs = surf.seg_track(&pair_tabs_motion);
         for (tab, id, label) in [
             (ConnectPairTab::Qr, "ov_pair_tab_qr", "QR-код"),
             (ConnectPairTab::Code, "ov_pair_tab_code", "8-значный код"),
@@ -4212,6 +4353,7 @@ impl NoctuneApp {
         ] {
             let active = self.settings_connect_pair_tab == tab;
             pair_tabs = pair_tabs.child(self.render_seg_btn(
+                &pair_tabs_motion,
                 id,
                 label,
                 active,
@@ -4660,7 +4802,8 @@ impl NoctuneApp {
                 .to_string()
         };
 
-        let mut backend_seg = surf.seg_track();
+        let backend_seg_motion = SelectionTrack::new("settings_sync_backend_motion");
+        let mut backend_seg = surf.seg_track(&backend_seg_motion);
         for (id, mode) in [
             ("sync_mode_off", CloudSyncBackend::Disabled),
             ("sync_mode_nostr", CloudSyncBackend::Nostr),
@@ -4668,6 +4811,7 @@ impl NoctuneApp {
         ] {
             let active = self.sync_backend == mode;
             backend_seg = backend_seg.child(self.render_seg_btn(
+                &backend_seg_motion,
                 id,
                 mode.label(),
                 active,
@@ -5449,6 +5593,7 @@ impl NoctuneApp {
         };
 
         use noctune_cache::settings::CatCoat::*;
+        let coat_motion = SelectionTrack::new("settings_cat_coat_motion");
         let coats = [
             (Ginger, "Рыжий", 0xf49a48),
             (Grey, "Серый", 0x9caec9),
@@ -5555,39 +5700,36 @@ impl NoctuneApp {
                     )
                     .child(
                         div()
+                            .relative()
                             .flex()
                             .flex_wrap()
                             .gap_2()
+                            .child(coat_motion.indicator(
+                                theme::with_alpha(surf.accent, 0.12),
+                                surf.accent,
+                                1.0,
+                                24.0,
+                            ))
                             .children(coats.into_iter().enumerate().map(
                                 |(i, (coat, label, swatch))| {
                                     let selected = s.holiday_cat_coat == coat;
+                                    let key = SharedString::from(format!("l2_seas_coat_{i}"));
                                     div()
-                                        .id(SharedString::from(format!("l2_seas_coat_{i}")))
+                                        .id(key.clone())
+                                        .relative()
                                         .flex()
                                         .items_center()
                                         .gap_1p5()
                                         .px_3()
                                         .py_1p5()
                                         .rounded_full()
-                                        .bg(if selected {
-                                            theme::bg_chip_hover()
-                                        } else {
-                                            theme::bg_chip()
-                                        })
+                                        .bg(theme::bg_chip())
                                         .border_1()
-                                        .border_color(if selected {
-                                            surf.accent
-                                        } else {
-                                            rgba(0x00000000).into()
-                                        })
+                                        .border_color(rgba(0x00000000))
+                                        .when(selected, |el| el.child(coat_motion.marker(key.clone())))
                                         .hover(|st| st.bg(theme::bg_chip_hover()))
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(if selected {
-                                            theme::text_primary()
-                                        } else {
-                                            theme::text_secondary()
-                                        })
                                         .child(
                                             div()
                                                 .size(px(12.))
@@ -5604,6 +5746,13 @@ impl NoctuneApp {
                                             });
                                             cx.notify();
                                         }))
+                                        .with_spring(
+                                            SharedString::from(format!("{key}_selection_ink")),
+                                            selection_ink_motion(selected),
+                                            |el, progress| el.text_color(theme::lerp_hsla(
+                                                theme::text_secondary(), theme::text_primary(), progress,
+                                            )),
+                                        )
                                 },
                             )),
                     ),
@@ -5630,7 +5779,8 @@ impl NoctuneApp {
         let clear_covers_fn = self.trigger_clear_covers(cx);
         let clear_offline_fn = self.trigger_clear_offline(cx);
 
-        let mut limit_seg = surf.seg_track();
+        let limit_seg_motion = SelectionTrack::new("settings_storage_limit_motion");
+        let mut limit_seg = surf.seg_track(&limit_seg_motion);
         for (mb, label) in [
             (256u64, "256 МБ"),
             (512, "512 МБ"),
@@ -5640,6 +5790,7 @@ impl NoctuneApp {
         ] {
             let active = s.max_cache_mb == mb;
             limit_seg = limit_seg.child(self.render_seg_btn(
+                &limit_seg_motion,
                 SharedString::from(format!("set_cache_lim_{mb}")),
                 label,
                 active,
@@ -5769,6 +5920,42 @@ impl NoctuneApp {
 
     // ─────────────────────────── Layer-2: System (Updates, Diagnostics, Account) ───────────────────────────
 
+    fn check_prereleases(&mut self, cx: &mut Context<Self>) {
+        if self.prerelease_checking || self.update_progress.is_some() {
+            return;
+        }
+        self.prerelease_checking = true;
+        self.available_prerelease = None;
+        self.prerelease_status_msg = Some("Проверяю тестовые версии…".into());
+        let task = self.rt.spawn(updater::check_for_prerelease());
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.prerelease_checking = false;
+                match result {
+                    Ok(Ok(updater::UpdateCheckOutcome::Available(info))) => {
+                        this.prerelease_status_msg = Some(format!("Доступна тестовая версия v{}", info.version));
+                        this.available_prerelease = Some(info);
+                    }
+                    Ok(Ok(updater::UpdateCheckOutcome::UpToDate)) => {
+                        this.prerelease_status_msg = Some("Нет более новых тестовых версий".into());
+                    }
+                    Ok(Ok(updater::UpdateCheckOutcome::PendingPlatformAsset { version })) => {
+                        this.prerelease_status_msg = Some(format!("Версия v{version} опубликована, сборка для этой ОС ещё готовится"));
+                    }
+                    Ok(Err(err)) => {
+                        this.prerelease_status_msg = Some(format!("Ошибка проверки: {err}"));
+                    }
+                    Err(err) => {
+                        this.prerelease_status_msg = Some(format!("Не удалось завершить проверку: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
     fn render_l2_system(
         &self,
         surf: SettingsSurface,
@@ -5854,7 +6041,7 @@ impl NoctuneApp {
                             "Проверить обновления"
                         },
                         cx.listener(|this, _, _, cx| {
-                            if this.update_checking {
+                            if this.update_checking || this.update_progress.is_some() {
                                 return;
                             }
                             this.update_checking = true;
@@ -5879,6 +6066,103 @@ impl NoctuneApp {
                             cx.notify();
                         }),
                     )),
+            )
+            .child(
+                div()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Тестирование · Pre-release"),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(theme::with_alpha(surf.accent, 0.14))
+                                    .text_xs()
+                                    .text_color(surf.accent)
+                                    .child("BETA"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_secondary())
+                            .child("Тестовые версии могут содержать ошибки. Устанавливаются только вручную."),
+                    )
+                    .when_some(self.prerelease_status_msg.clone(), |d, msg| {
+                        d.child(div().text_xs().text_color(theme::text_secondary()).child(msg))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.action_chip(
+                                "set_check_prerelease",
+                                if self.prerelease_checking { "Проверяю…" } else { "Проверить тестовые версии" },
+                                cx.listener(|this, _, _, cx| {
+                                    this.check_prereleases(cx);
+                                }),
+                            ))
+                            .when_some(self.available_prerelease.clone(), |d, upd| {
+                                let label = if self.update_progress.is_some() {
+                                    if self.prerelease_installing {
+                                        format!(
+                                            "Установка {:.0}%…",
+                                            self.update_progress.unwrap_or(0.0) * 100.0,
+                                        )
+                                    } else {
+                                        "Сначала дождись установки…".into()
+                                    }
+                                } else if self.update_checking {
+                                    "Проверяю стабильные обновления…".into()
+                                } else {
+                                    format!("Установить v{} и перезапустить", upd.version)
+                                };
+                                d.child(
+                                    div()
+                                        .id("set_install_prerelease")
+                                        .px_3p5()
+                                        .py_1p5()
+                                        .rounded_full()
+                                        .bg(surf.accent)
+                                        .hover(|st| st.bg(theme::accent_gold_hover()))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme::text_on_accent())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.update_progress.is_some() || this.prerelease_checking || this.update_checking {
+                                                return;
+                                            }
+                                            this.update_progress = Some(0.0);
+                                            this.prerelease_installing = true;
+                                            this.prerelease_status_msg = Some(format!("Скачиваю v{}…", upd.version));
+                                            let c = this.core.clone();
+                                            let info = upd.clone();
+                                            this.rt.spawn(async move { c.install_update(info).await; });
+                                            cx.notify();
+                                        }))
+                                        .child(label),
+                                )
+                            }),
+                    ),
             )
             .when_some(self.update_progress, |d, frac| {
                 d.child(

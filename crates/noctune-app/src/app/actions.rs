@@ -1414,7 +1414,12 @@ impl NoctuneApp {
             CoreNotification::UpdateFailed(err) => {
                 self.update_checking = false;
                 self.update_progress = None;
-                self.update_status_msg = Some(format!("Ошибка: {err}"));
+                if self.prerelease_installing {
+                    self.prerelease_installing = false;
+                    self.prerelease_status_msg = Some(format!("Ошибка установки: {err}"));
+                } else {
+                    self.update_status_msg = Some(format!("Ошибка: {err}"));
+                }
                 self.show_toast(format!("Обновление не удалось: {err}"));
             }
             CoreNotification::YtStatusUpdated { status, text } => {

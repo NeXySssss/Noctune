@@ -93,11 +93,33 @@ fn is_prerelease_tag(tag: &str) -> bool {
     tag.trim().trim_start_matches(['v', 'V']).contains('-')
 }
 
+// Numbered test builds use tags such as beta2, (Beta1), beta.10 and rc1.
+// A stable version always outranks a prerelease with the same numeric version.
+fn version_key(tag: &str) -> Option<((u64, u64, u64), u8, u64)> {
+    let core = parse_semver(tag)?;
+    let Some((_, suffix)) = tag.trim().split_once('-') else {
+        return Some((core, 4, 0));
+    };
+    let suffix = suffix.trim_matches(['(', ')', ' ']).to_ascii_lowercase();
+    let (stage, number) = if let Some(n) = suffix.strip_prefix("rc") {
+        (3, n)
+    } else if let Some(n) = suffix.strip_prefix("beta") {
+        (2, n)
+    } else if let Some(n) = suffix.strip_prefix("alpha") {
+        (1, n)
+    } else {
+        (0, "")
+    };
+    let number = number
+        .trim_start_matches(['.', '-', '_', ' '])
+        .parse()
+        .unwrap_or(0);
+    Some((core, stage, number))
+}
+
 pub fn is_newer_version(remote_tag: &str, current: &str) -> bool {
-    match (parse_semver(remote_tag), parse_semver(current)) {
-        (Some(r), Some(c)) => {
-            (r, !is_prerelease_tag(remote_tag)) > (c, !is_prerelease_tag(current))
-        }
+    match (version_key(remote_tag), version_key(current)) {
+        (Some(r), Some(c)) => r > c,
         _ => false,
     }
 }
@@ -191,7 +213,7 @@ fn select_best_release(
 ) -> UpdateCheckOutcome {
     let mut ranked: Vec<((u64, u64, u64), &GhRelease)> = releases
         .iter()
-        .filter(|r| !r.draft && !r.prerelease)
+        .filter(|r| !r.draft && !r.prerelease && !is_prerelease_tag(&r.tag_name))
         .filter_map(|r| parse_semver(&r.tag_name).map(|sv| (sv, r)))
         .collect();
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -221,7 +243,55 @@ fn select_best_release(
     }
 }
 
+/// The manual test channel only selects numbered GitHub pre-releases. The rolling
+/// `preview` tag has independently uploaded platform assets and no comparable version.
+fn select_best_prerelease(
+    releases: &[GhRelease],
+    current: &str,
+    platform: TargetPlatform,
+) -> UpdateCheckOutcome {
+    let mut ranked: Vec<_> = releases
+        .iter()
+        .filter(|r| !r.draft && r.prerelease)
+        .filter_map(|r| version_key(&r.tag_name).map(|key| (key, r)))
+        .collect();
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut newest_pending = None;
+    for (_, rel) in ranked {
+        if !is_newer_version(&rel.tag_name, current) {
+            break;
+        }
+        // Only archives understood by the existing platform installer.
+        let asset = candidate_asset_names(platform)
+            .iter()
+            .find_map(|name| rel.assets.iter().find(|asset| asset.name == *name));
+        if let Some(asset) = asset {
+            return UpdateCheckOutcome::Available(UpdateInfo {
+                version: clean_version(&rel.tag_name),
+                tag: rel.tag_name.clone(),
+                asset_name: asset.name.clone(),
+                download_url: asset.browser_download_url.clone(),
+                size_bytes: asset.size,
+            });
+        }
+        newest_pending.get_or_insert_with(|| clean_version(&rel.tag_name));
+    }
+    match newest_pending {
+        Some(version) => UpdateCheckOutcome::PendingPlatformAsset { version },
+        None => UpdateCheckOutcome::UpToDate,
+    }
+}
+
 fn parse_atom_release_tags(xml: &str) -> Vec<String> {
+    parse_atom_tags(xml, false)
+}
+
+fn parse_atom_prerelease_tags(xml: &str) -> Vec<String> {
+    parse_atom_tags(xml, true)
+}
+
+fn parse_atom_tags(xml: &str, prerelease: bool) -> Vec<String> {
     let mut tags = Vec::new();
     let needle = "/releases/tag/";
     let mut rest = xml;
@@ -232,7 +302,7 @@ fn parse_atom_release_tags(xml: &str) -> Vec<String> {
             .unwrap_or(rest.len());
         let tag = rest[..end].trim();
         if !tag.is_empty()
-            && !is_prerelease_tag(tag)
+            && is_prerelease_tag(tag) == prerelease
             && parse_semver(tag).is_some()
             && !tags.iter().any(|t| t == tag)
         {
@@ -240,13 +310,14 @@ fn parse_atom_release_tags(xml: &str) -> Vec<String> {
         }
         rest = &rest[end..];
     }
-    tags.sort_by_key(|a| std::cmp::Reverse(parse_semver(a)));
+    tags.sort_by_key(|a| std::cmp::Reverse(version_key(a)));
     tags
 }
 
 async fn check_via_github_api(
     client: &reqwest::Client,
     platform: TargetPlatform,
+    prerelease: bool,
 ) -> Result<UpdateCheckOutcome> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
     let resp = client
@@ -256,7 +327,7 @@ async fn check_via_github_api(
         .await
         .context("Не удалось связаться с GitHub API")?;
 
-    if resp.status().as_u16() == 404 {
+    if resp.status().as_u16() == 404 && !prerelease {
         return Ok(UpdateCheckOutcome::UpToDate);
     }
     if !resp.status().is_success() {
@@ -264,7 +335,11 @@ async fn check_via_github_api(
     }
 
     let releases: Vec<GhRelease> = resp.json().await?;
-    Ok(select_best_release(&releases, CURRENT_VERSION, platform))
+    Ok(if prerelease {
+        select_best_prerelease(&releases, CURRENT_VERSION, platform)
+    } else {
+        select_best_release(&releases, CURRENT_VERSION, platform)
+    })
 }
 
 /// Zero-rate-limit fallback via `github.com/releases.atom` + direct asset `HEAD` probe.
@@ -273,17 +348,30 @@ async fn check_via_github_api(
 async fn check_via_web_fallback(
     client: &reqwest::Client,
     platform: TargetPlatform,
+    prerelease: bool,
 ) -> Result<UpdateCheckOutcome> {
     let atom_url = format!("https://github.com/{GITHUB_REPO}/releases.atom");
-    let mut tags = match client.get(&atom_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let body = resp.text().await.unwrap_or_default();
-            parse_atom_release_tags(&body)
+    let mut tags = if prerelease {
+        // A failed lookup is not evidence that there are no beta releases.
+        let body = client
+            .get(&atom_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        parse_atom_prerelease_tags(&body)
+    } else {
+        match client.get(&atom_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await.unwrap_or_default();
+                parse_atom_release_tags(&body)
+            }
+            _ => Vec::new(),
         }
-        _ => Vec::new(),
     };
 
-    if tags.is_empty() {
+    if tags.is_empty() && !prerelease {
         let no_redirect = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -299,7 +387,7 @@ async fn check_via_web_fallback(
             && let Some((_, tag)) = loc.rsplit_once("/releases/tag/")
         {
             let tag = tag.trim();
-            if parse_semver(tag).is_some() {
+            if parse_semver(tag).is_some() && !is_prerelease_tag(tag) {
                 tags.push(tag.to_string());
             }
         }
@@ -379,19 +467,34 @@ pub async fn release_history() -> Result<Vec<ReleaseNotes>> {
 /// never hides an older installable update or lies "up to date") and automatically falls
 /// back to rate-limit-free `github.com` endpoints if `api.github.com` returns 403/429.
 pub async fn check_for_update() -> Result<UpdateCheckOutcome> {
+    check_update_channel(false).await
+}
+
+/// Explicit, user-initiated test release check. Never used by silent auto-updates.
+pub async fn check_for_prerelease() -> Result<UpdateCheckOutcome> {
+    check_update_channel(true).await
+}
+
+async fn check_update_channel(prerelease: bool) -> Result<UpdateCheckOutcome> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(format!("noctune/{CURRENT_VERSION}"))
         .build()?;
     let platform = current_platform();
 
-    match check_via_github_api(&client, platform).await {
+    match check_via_github_api(&client, platform, prerelease).await {
         Ok(outcome) => Ok(outcome),
         Err(api_err) => {
-            tracing::warn!("GitHub API update check failed ({api_err:#}), trying github.com fallback");
-            check_via_web_fallback(&client, platform).await.map_err(|fb_err| {
-                anyhow::anyhow!("Не удалось проверить обновления ({api_err}; fallback: {fb_err})")
-            })
+            tracing::warn!(
+                "GitHub API update check failed ({api_err:#}), trying github.com fallback"
+            );
+            check_via_web_fallback(&client, platform, prerelease)
+                .await
+                .map_err(|fb_err| {
+                    anyhow::anyhow!(
+                        "Не удалось проверить обновления ({api_err}; fallback: {fb_err})"
+                    )
+                })
         }
     }
 }
@@ -678,6 +781,116 @@ mod tests {
         assert!(!is_newer_version("v0.2.0", "0.2.0"));
         assert!(!is_newer_version("v0.1.9", "0.2.0"));
         assert!(!is_newer_version("windows-portable", "0.1.0"));
+    }
+
+    #[test]
+    fn beta_versions_compare_by_stage_and_number() {
+        assert!(is_newer_version("v0.9.4-(Beta2)", "0.9.4-(Beta1)"));
+        assert!(is_newer_version("v0.9.4-beta10", "0.9.4-beta2"));
+        assert!(is_newer_version("v0.9.4-rc1", "0.9.4-Beta3"));
+        assert!(!is_newer_version("v0.9.4-beta1", "0.9.4-beta2"));
+        assert!(!is_newer_version("v0.9.4-beta1", "0.9.4"));
+        assert!(!is_newer_version("v0.9.4-Beta1", "0.9.4-(Beta1)"));
+    }
+
+    #[test]
+    fn prerelease_check_ignores_stable_drafts_and_unversioned_preview() {
+        let releases = vec![
+            GhRelease {
+                tag_name: "v0.9.7-beta1".into(),
+                draft: true,
+                prerelease: true,
+                assets: vec![mk_asset("noctune-windows-x64-portable.zip")],
+            },
+            GhRelease {
+                tag_name: "v0.9.6".into(),
+                draft: false,
+                prerelease: false,
+                assets: vec![mk_asset("noctune-windows-x64-portable.zip")],
+            },
+            GhRelease {
+                tag_name: "preview".into(),
+                draft: false,
+                prerelease: true,
+                assets: vec![mk_asset("noctune-windows-x64-portable.zip")],
+            },
+            GhRelease {
+                tag_name: "v0.9.4-(Beta10)".into(),
+                draft: false,
+                prerelease: true,
+                assets: vec![mk_asset("noctune-windows-x64-portable.zip")],
+            },
+            GhRelease {
+                tag_name: "v0.9.4-beta2".into(),
+                draft: false,
+                prerelease: true,
+                assets: vec![mk_asset("noctune-windows-x64-portable.zip")],
+            },
+        ];
+        assert!(matches!(
+            select_best_prerelease(&releases, "0.9.3", TargetPlatform::Windows),
+            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.4-(Beta10)"
+        ));
+        assert_eq!(
+            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Windows),
+            UpdateCheckOutcome::UpToDate,
+        );
+        assert!(matches!(
+            select_best_release(&releases, "0.9.3", TargetPlatform::Windows),
+            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.6"
+        ));
+    }
+
+    #[test]
+    fn prerelease_check_uses_only_installable_platform_archives() {
+        let releases = vec![
+            GhRelease {
+                tag_name: "v0.9.5-beta2".into(),
+                draft: false,
+                prerelease: true,
+                assets: vec![
+                    mk_asset("noctune-macos-arm64.dmg"),
+                    mk_asset("noctune-linux-aarch64.tar.gz"),
+                ],
+            },
+            GhRelease {
+                tag_name: "v0.9.5-beta1".into(),
+                draft: false,
+                prerelease: true,
+                assets: vec![
+                    mk_asset("noctune-macos-arm64.zip"),
+                    mk_asset("noctune-windows-x64-portable.zip"),
+                ],
+            },
+        ];
+        assert!(matches!(
+            select_best_prerelease(&releases, "0.9.4", TargetPlatform::MacOs),
+            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.5-beta1"
+        ));
+        assert!(matches!(
+            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Windows),
+            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.5-beta1"
+        ));
+        assert_eq!(
+            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Linux),
+            UpdateCheckOutcome::PendingPlatformAsset {
+                version: "0.9.5-beta2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn prerelease_atom_fallback_excludes_stable_and_rolling_preview() {
+        let xml = r#"<feed>
+            <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.9.4-(Beta2)"/></entry>
+            <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.9.4-beta10"/></entry>
+            <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/v0.9.4"/></entry>
+            <entry><link href="https://github.com/NeXySssss/Noctune/releases/tag/preview"/></entry>
+        </feed>"#;
+        assert_eq!(
+            parse_atom_prerelease_tags(xml),
+            vec!["v0.9.4-beta10", "v0.9.4-(Beta2)"]
+        );
     }
 
     #[test]

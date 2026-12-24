@@ -22,6 +22,7 @@ mod profile;
 mod right_panel;
 mod settings;
 mod settings_motion;
+mod settings_selection_motion;
 mod sidebar;
 mod stats;
 mod tracks;
@@ -380,6 +381,10 @@ pub struct NoctuneApp {
     // Auto-Updater
     news: news::News,
     available_update: Option<updater::UpdateInfo>,
+    available_prerelease: Option<updater::UpdateInfo>,
+    prerelease_checking: bool,
+    prerelease_installing: bool,
+    prerelease_status_msg: Option<String>,
     update_banner_dismissed_ver: Option<String>,
     last_notified_update_ver: Option<String>,
     update_checking: bool,
@@ -754,6 +759,10 @@ impl NoctuneApp {
             toast_anim: 0.0,
             news: news::News::default(),
             available_update: None,
+            available_prerelease: None,
+            prerelease_checking: false,
+            prerelease_installing: false,
+            prerelease_status_msg: None,
             update_banner_dismissed_ver: None,
             last_notified_update_ver: None,
             update_checking: false,
