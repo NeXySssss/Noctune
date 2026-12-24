@@ -476,10 +476,14 @@ impl PlayerCore {
             .unwrap_or_else(|| settings.playback_volume(is_mobile));
         let volume = raw_volume.clamp(0.0, max_volume);
         settings.volume = volume;
+        let headless_audio = opts.headless_audio
+            || std::env::var("NOCTUNE_HEADLESS_AUDIO")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+                .unwrap_or(false);
         let audio = Arc::new(AudioEngine::new_with_options(AudioEngineOptions {
             initial_volume: volume,
             output_device: opts.audio_output_device.clone(),
-            headless: opts.headless_audio,
+            headless: headless_audio,
         })?);
         audio.send(AudioCommand::SetMuted(settings.muted));
         audio.send(AudioCommand::SetEq(settings.eq.clone()));

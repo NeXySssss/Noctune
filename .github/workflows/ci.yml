@@ -45,21 +45,9 @@ jobs:
           sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libfontconfig1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Configure ALSA null PCM for headless tests
-        run: |
-          cat > "$HOME/.asoundrc" <<'EOF'
-          pcm.!default {
-            type null
-            hint {
-              show on
-              description "CI Null Output"
-            }
-          }
-          ctl.!default {
-            type null
-          }
-          EOF
       - name: Test (workspace)
+        env:
+          NOCTUNE_HEADLESS_AUDIO: "1"
         run: cargo test --workspace
 
   mobile:
@@ -76,7 +64,7 @@ jobs:
       - name: Install Linux dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev
+          sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libfontconfig1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev libxcursor-dev libx11-dev libgl-dev libssl-dev
       - name: Check noctune-mobile lib
         run: cargo check --manifest-path crates/noctune-mobile/Cargo.toml --lib
 

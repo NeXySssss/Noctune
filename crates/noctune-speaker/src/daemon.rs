@@ -319,15 +319,16 @@ impl ShutdownListener {
         }
     }
 
-    pub async fn wait(mut self) {
+    pub async fn wait(self) {
         #[cfg(unix)]
         {
+            let mut sigterm = self.sigterm;
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("Received SIGINT; shutting down gracefully");
                 }
                 _ = async {
-                    if let Some(ref mut s) = self.sigterm {
+                    if let Some(ref mut s) = sigterm {
                         let _ = s.recv().await;
                     } else {
                         std::future::pending::<()>().await;
