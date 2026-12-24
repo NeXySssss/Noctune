@@ -46,10 +46,10 @@ base64 = "0.22"
 hex = "0.4"
 aes = "0.8"
 ctr = "0.9"
-symphonia = { version = "0.5", features = ["flac", "isomp4", "aac", "mp3", "alac", "pcm", "ogg", "mkv"] }
-rubato = "0.16"
-ringbuf = "0.4"
-cpal = "0.15"
+symphonia = { version = "0.6", features = ["flac", "isomp4", "aac", "mp3", "alac", "pcm", "ogg", "mkv"] }
+rubato = "5.1"
+ringbuf = "0.6"
+cpal = "0.18"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }

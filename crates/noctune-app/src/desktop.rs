@@ -165,13 +165,13 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
     }));
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         if event.id == open_id {
             let _ = tx.send(Action::Open);
         } else if event.id == quit_id {
             let _ = tx.send(Action::Quit);
         }
-    }));
+    })));
 
     // Install the veto only once there is a working way back into the app.
     window.on_window_should_close(cx, move |window, _| {

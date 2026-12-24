@@ -909,10 +909,11 @@ pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>> {
         let host = cpal::default_host();
         let default_name = host
             .default_output_device()
-            .and_then(|d| d.name().ok());
+            .and_then(|d| d.description().ok().map(|desc| desc.name().to_owned()));
         let mut out = Vec::new();
         for dev in host.output_devices()? {
-            if let Ok(name) = dev.name() {
+            if let Ok(desc) = dev.description() {
+                let name = desc.name().to_owned();
                 let is_default = default_name.as_deref() == Some(name.as_str());
                 out.push(AudioOutputDevice { name, is_default });
             }
@@ -1003,8 +1004,8 @@ fn resolve_cpal_device(host: &cpal::Host, selector: &str) -> Result<cpal::Device
     use cpal::traits::{DeviceTrait, HostTrait};
     let mut named = Vec::new();
     for dev in host.output_devices()? {
-        if let Ok(name) = dev.name() {
-            named.push((name, dev));
+        if let Ok(desc) = dev.description() {
+            named.push((desc.name().to_owned(), dev));
         }
     }
     select_output_device_by_name(named, selector)
@@ -1683,7 +1684,8 @@ fn current_cpal_default_device_id(
     if let Some(id) = macos_device_watch::default_output_device_id() {
         return Some(id);
     }
-    host.default_output_device().and_then(|d| d.name().ok())
+    host.default_output_device()
+        .and_then(|d| d.description().ok().map(|desc| desc.name().to_owned()))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1703,15 +1705,18 @@ fn open_cpal_stream(
             .default_output_device()
             .ok_or_else(|| anyhow::anyhow!("No default audio output device found"))?,
     };
-    let device_name = device.name().unwrap_or_else(|_| "unknown".to_string());
+    let device_name = device
+        .description()
+        .map(|d| d.name().to_owned())
+        .unwrap_or_else(|_| "unknown".to_string());
 
     let (mut config, out_channels) = match device.supported_output_configs() {
         Ok(ranges) => {
             let all_ranges: Vec<_> = ranges.collect();
             let best_48k = all_ranges.iter().find(|r| {
                 r.channels() == 2
-                    && r.min_sample_rate().0 <= OUTPUT_SAMPLE_RATE
-                    && r.max_sample_rate().0 >= OUTPUT_SAMPLE_RATE
+                    && r.min_sample_rate() <= OUTPUT_SAMPLE_RATE
+                    && r.max_sample_rate() >= OUTPUT_SAMPLE_RATE
             });
             if let Some(range) = best_48k {
                 let buffer_size =
@@ -1719,7 +1724,7 @@ fn open_cpal_stream(
                 (
                     cpal::StreamConfig {
                         channels: 2,
-                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                        sample_rate: OUTPUT_SAMPLE_RATE,
                         buffer_size,
                     },
                     2usize,
@@ -1727,14 +1732,14 @@ fn open_cpal_stream(
             } else if let Ok(def) = device.default_output_config() {
                 let mut cfg = def.config();
                 cfg.buffer_size =
-                    select_low_latency_cpal_buffer_size(def.buffer_size(), cfg.sample_rate.0);
+                    select_low_latency_cpal_buffer_size(def.buffer_size(), cfg.sample_rate);
                 let ch = cfg.channels.max(1) as usize;
                 (cfg, ch)
             } else {
                 (
                     cpal::StreamConfig {
                         channels: 2,
-                        sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                        sample_rate: OUTPUT_SAMPLE_RATE,
                         buffer_size: cpal::BufferSize::Default,
                     },
                     2usize,
@@ -1744,7 +1749,7 @@ fn open_cpal_stream(
         Err(_) => (
             cpal::StreamConfig {
                 channels: 2,
-                sample_rate: cpal::SampleRate(OUTPUT_SAMPLE_RATE),
+                sample_rate: OUTPUT_SAMPLE_RATE,
                 buffer_size: cpal::BufferSize::Default,
             },
             2usize,
@@ -1753,7 +1758,7 @@ fn open_cpal_stream(
 
     let my_gen = active_stream_gen.fetch_add(1, Ordering::AcqRel) + 1;
     let try_open = |cfg: &cpal::StreamConfig| -> Result<cpal::Stream> {
-        let mut output = cpal_output::CpalOutput::new(cfg.sample_rate.0, out_channels)?;
+        let mut output = cpal_output::CpalOutput::new(cfg.sample_rate, out_channels)?;
         let taken = cons_thread.lock().take();
         let mut cons_guard = taken.map(|c| ConsReturnGuard::new(c, cons_thread.clone()));
         let sh = shared.clone();
@@ -1763,7 +1768,7 @@ fn open_cpal_stream(
         // If `build_output_stream` fails, the closure drops and `ConsReturnGuard` returns `cons`.
         device
             .build_output_stream(
-                cfg,
+                *cfg,
                 move |data: &mut [f32], _| {
                     if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
                         output.render(c, &sh, data);
@@ -1798,7 +1803,7 @@ fn open_cpal_stream(
         Err(e) => return Err(e),
     };
     stream.play()?;
-    Ok((stream, device_name, config.sample_rate.0))
+    Ok((stream, device_name, config.sample_rate))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]

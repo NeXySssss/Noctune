@@ -18,11 +18,11 @@ uuid.workspace = true
 noctune-cache = { path = "../noctune-cache", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }
-ksni = { version = "0.2", optional = true }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"], optional = true }
+ksni = { version = "0.3", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Media",
     "Storage_Streams",

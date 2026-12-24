@@ -132,18 +132,18 @@ fn build_ios_cpal_stream(
     } else {
         def_cfg
             .as_ref()
-            .map(|c| c.sample_rate().0)
+            .map(|c| c.sample_rate())
             .unwrap_or(OUTPUT_SAMPLE_RATE)
     };
     let config = cpal::StreamConfig {
         channels: out_channels as u16,
-        sample_rate: cpal::SampleRate(hw_rate),
+        sample_rate: hw_rate,
         buffer_size: cpal::BufferSize::Default,
     };
 
     let mut output = cpal_output::CpalOutput::new(hw_rate, out_channels)?;
     let stream = device.build_output_stream(
-        &config,
+        config,
         move |data: &mut [f32], _| {
             if let Some(mut cons) = cons_holder.try_lock() {
                 output.render(&mut cons, &shared, data);
