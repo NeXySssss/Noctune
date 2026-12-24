@@ -30,12 +30,14 @@ struct SettingsSurface {
     accent: Hsla,
 }
 
+type SelectedChoiceBounds = Rc<RefCell<Option<(SharedString, Bounds<Pixels>)>>>;
+
 /// Each choice group owns one non-interactive highlight. The selected button's
 /// bounds are measured during prepaint, so the highlight can slide even across
 /// unequal segment widths, resized windows, or the background preset grid.
 struct SelectionTrack {
     id: &'static str,
-    selected: Rc<RefCell<Option<(SharedString, Bounds<Pixels>)>>>,
+    selected: SelectedChoiceBounds,
 }
 
 impl SelectionTrack {
