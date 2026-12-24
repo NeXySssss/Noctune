@@ -4,16 +4,42 @@ use super::CpalControl;
 use parking_lot::Mutex;
 use std::marker::PhantomData;
 use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
 use windows::Win32::Foundation::{PROPERTYKEY, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
     IMMNotificationClient_Impl, MMDeviceEnumerator, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize,
 };
 use windows_core::{PCWSTR, PWSTR, Result as WinResult, implement};
+
+static PROCESS_MTA_ANCHOR: OnceLock<usize> = OnceLock::new();
+
+/// Pin the Windows process COM MTA alive and initialize `cpal`'s `'static`
+/// `IMMDeviceEnumerator` inside that immortal MTA (on a short-lived helper thread
+/// so we never disturb a caller's STA apartment such as the UI thread).
+pub(super) fn ensure_process_mta_for_cpal() {
+    let _ = PROCESS_MTA_ANCHOR.get_or_init(|| {
+        let cookie = unsafe { CoIncrementMTAUsage() }
+            .map(|c| c.0 as usize)
+            .unwrap_or_else(|e| {
+                tracing::warn!("CoIncrementMTAUsage failed ({e:?}); COM MTA may tear down early");
+                0
+            });
+        let _ = std::thread::Builder::new()
+            .name("noctune-com-mta-init".into())
+            .spawn(|| {
+                let _guard = ComMtaGuard::new();
+                use cpal::traits::HostTrait;
+                let _ = cpal::default_host().default_output_device();
+            })
+            .map(|t| t.join());
+        cookie
+    });
+}
 
 /// RAII COM apartment guard (`COINIT_MULTITHREADED`).
 /// Tolerates `RPC_E_CHANGED_MODE` if the thread already initialized COM in another apartment

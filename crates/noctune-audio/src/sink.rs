@@ -903,6 +903,8 @@ pub struct AudioOutputDevice {
 pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        #[cfg(target_os = "windows")]
+        windows_device_watch::ensure_process_mta_for_cpal();
         use cpal::traits::{DeviceTrait, HostTrait};
         let host = cpal::default_host();
         let default_name = host
@@ -1816,6 +1818,8 @@ fn start_cpal_sink_for_device(
     let thread = match std::thread::Builder::new()
         .name("noctune-cpal".into())
         .spawn(move || {
+            #[cfg(target_os = "windows")]
+            windows_device_watch::ensure_process_mta_for_cpal();
             #[cfg(target_os = "windows")]
             let _com_guard = windows_device_watch::ComMtaGuard::new();
 

@@ -1222,8 +1222,10 @@ async fn e2e_relay_restart_recovery_elects_winner_and_self_fences_loser_without_
     core_b.connect_listen_here();
     let id_b = core_b.connect_engine().self_device_id().to_string();
     wait_until(Duration::from_secs(5), "RecB took ownership at epoch 2", || {
+        let sb = core_b.state.read();
         core_b.playback_target().is_local()
-            && core_b.state.read().is_playing
+            && sb.is_playing
+            && !sb.is_buffering
             && core_b.connect_engine().playback_epoch() >= 2
             && core_a.playback_target()
                 == (PlaybackTarget::Remote {
@@ -1233,9 +1235,19 @@ async fn e2e_relay_restart_recovery_elects_winner_and_self_fences_loser_without_
     })
     .await;
 
+    wait_until(
+        Duration::from_secs(5),
+        "RecB audio clock advancing before seek",
+        || {
+            let st = core_b.state.read();
+            st.is_playing && !st.is_buffering && core_b.live_position_secs() > 0.02
+        },
+    )
+    .await;
+
     core_b.seek_secs(4.0).await;
-    wait_until(Duration::from_secs(3), "RecB seeked to >= 3.5s", || {
-        core_b.live_position_secs() >= 3.5
+    wait_until(Duration::from_secs(3), "RecB seeked past 4.05s", || {
+        core_b.live_position_secs() > 4.05
     })
     .await;
     let pos_before_restart = core_b.live_position_secs();
