@@ -409,6 +409,9 @@ impl NoctuneApp {
                                     cx.notify();
                                 }
                             }))
+                            .opacity(self.page_opacity())
+                            .relative()
+                            .top(px(self.profile_enter_offset()))
                             .child(center_body),
                     ),
             )
@@ -2393,6 +2396,8 @@ impl NoctuneApp {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .relative()
+                            .child(self.settings_anchor_marker())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.navigate(Page::Settings, cx);
                             }))

@@ -21,6 +21,7 @@ mod power_bar;
 mod profile;
 mod right_panel;
 mod settings;
+mod settings_motion;
 mod sidebar;
 mod stats;
 mod tracks;
@@ -449,8 +450,12 @@ pub struct NoctuneApp {
     confirm_logout: bool,
     confirm_yt_logout: bool,
     settings_open: bool,
+    settings_motion: settings_motion::SettingsMotion<SettingsOverlay>,
+    settings_anchor: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     settings_overlay: Option<SettingsOverlay>,
     settings_search: String,
+    connect_sheet_anim: f32,
+    connect_pair_anim: f32,
     settings_connect_sheet_tab: ConnectSheetTab,
     settings_connect_pair_tab: ConnectPairTab,
     input_select_all: bool,
@@ -818,8 +823,12 @@ impl NoctuneApp {
             confirm_logout: false,
             confirm_yt_logout: false,
             settings_open: false,
+            settings_motion: Default::default(),
+            settings_anchor: Default::default(),
             settings_overlay: None,
             settings_search: String::new(),
+            connect_sheet_anim: 1.0,
+            connect_pair_anim: 1.0,
             settings_connect_sheet_tab: ConnectSheetTab::Pair,
             settings_connect_pair_tab: ConnectPairTab::Qr,
             input_select_all: false,
@@ -2427,6 +2436,9 @@ impl NoctuneApp {
         let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
         let news_moving = self.news.animate(now);
         animating |= news_moving;
+        animating |= self.settings_motion.step(self.settings_open, self.settings_overlay, dt);
+        animating |= theme::advance(&mut self.connect_sheet_anim, true, dt, 0.24);
+        animating |= theme::advance(&mut self.connect_pair_anim, true, dt, 0.24);
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -2469,7 +2481,8 @@ impl NoctuneApp {
         }
 
         // 3. Page & tab smooth opacity transitions
-        animating |= theme::advance(&mut self.page_anim, true, dt, 0.20);
+        let page_duration = if self.page == Page::Profile { 0.36 } else { 0.20 };
+        animating |= theme::advance(&mut self.page_anim, true, dt, page_duration);
         animating |= theme::advance(&mut self.right_tab_anim, true, dt, 0.17);
 
         // 4. Overlay / popover / context menu / modal fade-in
@@ -3101,7 +3114,7 @@ impl Render for NoctuneApp {
             } else {
                 // Smooth ambient tint morph + pure GPU opacity page fade (zero pixel jumping!)
                 let tint = self.cur_header_tint;
-                let page_ease = 0.5 + 0.5 * theme::smoothstep(self.page_anim);
+                let page_ease = self.page_opacity();
 
                 let center_island = div()
                     .relative()
@@ -3139,6 +3152,8 @@ impl Render for NoctuneApp {
                                                 }
                                             }))
                                             .opacity(page_ease)
+                                            .relative()
+                                            .top(px(self.profile_enter_offset()))
                                             .child(center_body),
                                     ),
                             ),
@@ -3360,7 +3375,7 @@ impl Render for NoctuneApp {
         )
             .when_some(self.side_scrollbar(cx), |d, bar| d.child(bar))
             // Layer-1 + Layer-2 Settings modal BELOW input/import modals, context menus, and news/update overlays.
-            .when(self.settings_open, |d| {
+            .when(self.settings_open || self.settings_motion.main > 0.0, |d| {
                 d.child(self.render_settings_modal(window, cx))
             })
             .when_some(self.folder_popover.clone(), |d, pop| {

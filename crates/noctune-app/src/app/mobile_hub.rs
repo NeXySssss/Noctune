@@ -1913,6 +1913,8 @@ impl NoctuneApp {
                                 theme::hairline()
                             }),
                         })
+                        .relative()
+                        .child(self.settings_anchor_marker())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.navigate(Page::Settings, cx);
                         })),

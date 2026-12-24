@@ -7,8 +7,8 @@ use crate::icons::{Icon, icon};
 use crate::theme::{self};
 use crate::widgets::{bar_slider, compact_toggle, macos_toggle, soft_card_shadow};
 use gpui::{
-    Context, FontWeight, Hsla, MouseButton, SharedString, Window, div, linear_color_stop,
-    linear_gradient, prelude::*, px, relative, rgb, rgba,
+    Bounds, Context, FontWeight, Hsla, MouseButton, Pixels, SharedString, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use noctune_api::AudioQuality;
 use noctune_cache::CloudSyncBackend;
@@ -852,6 +852,13 @@ impl NoctuneApp {
 
     // ─────────────────────────── Layer-1 + Layer-2 Root ───────────────────────────
 
+    pub(super) fn settings_anchor_marker(&self) -> impl IntoElement {
+        let anchor = self.settings_anchor.clone();
+        canvas(move |bounds, _, _| anchor.set(Some(bounds)), |_, _, _, _| {})
+            .absolute()
+            .size_full()
+    }
+
     pub(super) fn render_settings_modal(
         &self,
         window: &Window,
@@ -971,28 +978,62 @@ impl NoctuneApp {
             l1_inner,
         );
 
-        // Layer-1 & Layer-2 are strict SIBLINGS so Liquid Glass NEVER nests glass_surface()!
+        let progress = theme::smoothstep(self.settings_motion.main);
+        let content_alpha = theme::smoothstep(((progress - 0.28) / 0.72).clamp(0.0, 1.0));
+        let target_x = (self.viewport_w - shell_w) * 0.5;
+        let target_y = (self.viewport_h - shell_h) * 0.5;
+        let anchor = self.settings_anchor.get().unwrap_or(Bounds {
+            origin: point(px(self.viewport_w - 76.0), px(self.top_inset() + 8.0)),
+            size: size(px(32.0), px(32.0)),
+        });
+        let mix = |start: Pixels, end: f32| start + (px(end) - start) * progress;
+        let radius = (f32::from(anchor.size.height) * 0.5) * (1.0 - progress) + 20.0 * progress;
+
+        // Like the bell reveal, keep the full-size UI behind a moving clip; text never reflows.
+        // Layer-1 & Layer-2 remain siblings, so Liquid Glass surfaces never nest.
         div()
             .id("settings_modal_root")
             .absolute()
             .inset_0()
+            .occlude()
             .child(
                 div()
                     .id("settings_l1_backdrop")
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x0000009e))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .bg(theme::with_alpha(rgb(0x000000).into(), 0.62 * progress))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.close_settings(cx);
-                    }))
-                    .child(l1_shell),
+                    })),
             )
-            .when_some(self.settings_overlay, |d, ov| {
+            .child(
+                div()
+                    .absolute()
+                    .left(mix(anchor.left(), target_x))
+                    .top(mix(anchor.top(), target_y))
+                    .w(mix(anchor.size.width, shell_w))
+                    .h(mix(anchor.size.height, shell_h))
+                    .rounded(px(radius))
+                    .when(progress < 1.0, |d| {
+                        d.overflow_hidden().bg(theme::with_alpha(theme::bg_outer(), 1.0 - content_alpha))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(shell_w))
+                            .h(px(shell_h))
+                            .opacity(content_alpha)
+                            .child(l1_shell),
+                    )
+                    .when(progress < 1.0 || !self.settings_open, |d| {
+                        d.child(div().absolute().inset_0().occlude())
+                    }),
+            )
+            .when_some(self.settings_motion.visible_overlay, |d, ov| {
                 d.child(self.render_settings_layer2(ov, shell_w, shell_h, surf, window, cx))
             })
     }
@@ -3060,11 +3101,14 @@ impl NoctuneApp {
         };
 
         // Receded Layer-1 dim scrim (`rgba(0x00000072)`), clicking anywhere outside Layer-2 closes Layer-2.
+        let progress = theme::smoothstep(self.settings_motion.overlay);
+        let moving = progress < 1.0 || self.settings_overlay != Some(overlay);
         div()
             .id("settings_l2_scrim")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000072))
+            .bg(theme::with_alpha(rgb(0x000000).into(), 0.45 * progress))
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -3081,7 +3125,15 @@ impl NoctuneApp {
                     .items_center()
                     .when(align_right, |d| d.justify_end())
                     .when(!align_right, |d| d.justify_center())
-                    .child(sheet_el),
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(if align_right { self.s(48.0) * (1.0 - progress) } else { 0.0 }))
+                            .top(px(if align_right { 0.0 } else { self.s(20.0) * (1.0 - progress) }))
+                            .opacity(progress)
+                            .child(sheet_el)
+                            .when(moving, |d| d.child(div().absolute().inset_0().occlude())),
+                    ),
             )
     }
 
@@ -4048,6 +4100,9 @@ impl NoctuneApp {
                 active,
                 true,
                 Box::new(cx.listener(move |this, _, _, cx| {
+                    if this.settings_connect_sheet_tab != tab {
+                        this.connect_sheet_anim = 0.0;
+                    }
                     this.settings_connect_sheet_tab = tab;
                     this.settings_overlay_scroll.reset();
                     if tab == ConnectSheetTab::Pair {
@@ -4074,7 +4129,13 @@ impl NoctuneApp {
             .flex_col()
             .gap_3p5()
             .child(sheet_tabs)
-            .child(content)
+            .child(
+                div()
+                    .relative()
+                    .top(px(self.s(8.0) * (1.0 - theme::smoothstep(self.connect_sheet_anim))))
+                    .opacity(theme::smoothstep(self.connect_sheet_anim))
+                    .child(content),
+            )
     }
 
     fn render_connect_pair_body(
@@ -4156,6 +4217,9 @@ impl NoctuneApp {
                 active,
                 true,
                 Box::new(cx.listener(move |this, _, _, cx| {
+                    if this.settings_connect_pair_tab != tab {
+                        this.connect_pair_anim = 0.0;
+                    }
                     this.settings_connect_pair_tab = tab;
                     if tab == ConnectPairTab::Code {
                         this.ensure_connect_pair_codes();
@@ -4550,7 +4614,13 @@ impl NoctuneApp {
             }
         };
 
-        surf.card().child(pair_tabs).child(tab_panel)
+        surf.card().child(pair_tabs).child(
+            div()
+                .relative()
+                .top(px(self.s(6.0) * (1.0 - theme::smoothstep(self.connect_pair_anim))))
+                .opacity(theme::smoothstep(self.connect_pair_anim))
+                .child(tab_panel),
+        )
     }
 
     // ─────────────────────────── Layer-2: Cloud Sync E2E ───────────────────────────

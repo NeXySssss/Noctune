@@ -156,6 +156,19 @@ struct SubscriptionCardData {
 }
 
 impl NoctuneApp {
+    pub(super) fn page_opacity(&self) -> f32 {
+        let start = if self.page == Page::Profile { 0.0 } else { 0.5 };
+        start + (1.0 - start) * theme::smoothstep(self.page_anim)
+    }
+
+    pub(super) fn profile_enter_offset(&self) -> f32 {
+        if self.page == Page::Profile {
+            self.s(12.0) * (1.0 - theme::smoothstep(self.page_anim))
+        } else {
+            0.0
+        }
+    }
+
     pub(super) fn trigger_profile_refresh(&mut self, cx: &mut Context<Self>) {
         if self.profile_refreshing {
             return;

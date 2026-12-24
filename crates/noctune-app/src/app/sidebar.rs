@@ -1472,6 +1472,8 @@ impl NoctuneApp {
                                         .hover(|s| s.bg(rgba(0xffffff16)))
                                         .active(|s| s.opacity(0.78))
                                         .cursor_pointer()
+                                        .relative()
+                                        .child(self.settings_anchor_marker())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.navigate(Page::Settings, cx);
                                         }))
