@@ -1,0 +1,277 @@
+name: Preview Build (Windows / Linux / macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Platform to build"
+        type: choice
+        options:
+          - windows
+          - linux
+          - macos
+          - all
+        default: windows
+        required: true
+      git_ref:
+        description: "Branch, tag, or commit SHA to build"
+        type: string
+        default: main
+        required: false
+      publish_prerelease:
+        description: "Publish to rolling 'preview' prerelease (never changes Latest)"
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: preview-${{ inputs.platform }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Prepare preview metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      full_sha: ${{ steps.meta.outputs.full_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.git_ref || 'main' }}
+          fetch-depth: 1
+      - name: Compute version and update rolling preview prerelease
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_PRERELEASE: ${{ inputs.publish_prerelease }}
+          PLATFORM: ${{ inputs.platform }}
+          GIT_REF: ${{ inputs.git_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          PKG_VER="$(awk -F'"' '/^version *= *"/{print $2; exit}' Cargo.toml)"
+          if [ -z "$PKG_VER" ]; then
+            echo "Failed to read workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          FULL_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          VERSION="${PKG_VER}-preview.${SHORT_SHA}"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "full_sha=$FULL_SHA" >> "$GITHUB_OUTPUT"
+
+          if [ "$PUBLISH_PRERELEASE" = "true" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f preview "$FULL_SHA"
+            git push -f origin refs/tags/preview
+
+            NOTES_FILE="$RUNNER_TEMP/preview-notes.md"
+            {
+              echo "Rolling preview build from \`${GIT_REF}\` (\`${SHORT_SHA}\`) — does **not** change Latest."
+              echo ""
+              echo "- **Version:** \`${VERSION}\`"
+              echo "- **Commit:** \`${FULL_SHA}\`"
+              echo "- **Message:** ${COMMIT_MSG}"
+              echo "- **Requested platform(s):** \`${PLATFORM}\`"
+            } > "$NOTES_FILE"
+
+            if gh release view preview --repo "${{ github.repository }}" >/dev/null 2>&1; then
+              gh release edit preview \
+                --repo "${{ github.repository }}" \
+                --title "Noctune Preview (${SHORT_SHA})" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease \
+                --latest=false
+            else
+              gh release create preview \
+                --repo "${{ github.repository }}" \
+                --title "Noctune Preview (${SHORT_SHA})" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease \
+                --latest=false
+            fi
+          fi
+
+  windows-x64:
+    name: Preview Windows x64
+    needs: prepare
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'windows' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.full_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: preview-windows
+      - name: Build release (Windows x64 MSVC)
+        shell: pwsh
+        run: |
+          $env:NOCTUNE_RELEASE_VERSION = "${{ needs.prepare.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path "target/release/build/examples","target/release/build/deps" | Out-Null
+          cargo build --release -p noctune-app
+      - name: Package Windows Portable zip
+        shell: pwsh
+        run: |
+          $pkg = "dist/Noctune-Portable"
+          New-Item -ItemType Directory -Force -Path $pkg, "$pkg/.legacy-updater" | Out-Null
+          Copy-Item "target/release/noctune.exe" "$pkg/noctune.exe"
+          Copy-Item "target/release/noctune.exe" "$pkg/.legacy-updater/ym-native.exe"
+          New-Item -ItemType File -Force -Path $pkg/portable | Out-Null
+          Copy-Item "README.md" "$pkg/README.txt"
+          (Get-Item "$pkg/.legacy-updater").Attributes = 'Directory,Hidden'
+          (Get-Item "$pkg/.legacy-updater/ym-native.exe").Attributes = 'Archive,Hidden'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = (Join-Path (Get-Location) "dist/noctune-windows-x64-portable.zip")
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          $zip = [System.IO.Compression.ZipFile]::Open($zipPath, 'Create')
+          try {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/noctune.exe", "noctune.exe") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/portable", "portable") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/README.txt", "README.txt") | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, "$pkg/.legacy-updater/ym-native.exe", ".legacy-updater/ym-native.exe") | Out-Null
+          } finally {
+            $zip.Dispose()
+          }
+          Get-Item $zipPath
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctune-windows-x64-portable
+          path: dist/noctune-windows-x64-portable.zip
+          retention-days: 14
+      - name: Upload Windows asset to preview prerelease
+        if: ${{ inputs.publish_prerelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload preview dist/noctune-windows-x64-portable.zip --clobber --repo "${{ github.repository }}"
+
+  linux-x64:
+    name: Preview Linux x64
+    needs: prepare
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'linux' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.full_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: preview-linux
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libfontconfig1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
+      - name: Build release (Linux x86_64)
+        env:
+          NOCTUNE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release -p noctune-app
+      - name: Package tar.gz
+        run: |
+          mkdir -p dist stage/.legacy-updater
+          cp target/release/noctune stage/noctune
+          cp target/release/noctune stage/.legacy-updater/ym-native
+          chmod +x stage/noctune stage/.legacy-updater/ym-native
+          tar -C stage -czf dist/noctune-linux-x86_64.tar.gz noctune .legacy-updater/ym-native
+          ls -lh dist/noctune-linux-x86_64.tar.gz
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctune-linux-x86_64
+          path: dist/noctune-linux-x86_64.tar.gz
+          retention-days: 14
+      - name: Upload Linux asset to preview prerelease
+        if: ${{ inputs.publish_prerelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload preview dist/noctune-linux-x86_64.tar.gz --clobber --repo "${{ github.repository }}"
+
+  macos-arm64:
+    name: Preview macOS arm64
+    needs: prepare
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'macos' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.full_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: preview-macos
+      - name: Build Apple Silicon (arm64)
+        env:
+          NOCTUNE_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: cargo build --release --target aarch64-apple-darwin -p noctune-app
+      - name: Package Apple Silicon .app and .zip
+        run: |
+          set -euo pipefail
+          VER="${{ needs.prepare.outputs.version }}"
+          SHORT_VER="${VER%%-*}"
+          APP="dist/Noctune.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/aarch64-apple-darwin/release/noctune "$APP/Contents/MacOS/noctune"
+          chmod +x "$APP/Contents/MacOS/noctune"
+          file "$APP/Contents/MacOS/noctune"
+          if [ -f assets/icon.png ]; then
+            ICONSET="dist/AppIcon.iconset"
+            mkdir -p "$ICONSET"
+            for sz in 16 32 128 256 512; do
+              sips -z $sz $sz assets/icon.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+              dbl=$((sz * 2))
+              sips -z $dbl $dbl assets/icon.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            done
+            iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+          fi
+          cat > "$APP/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>ru</string>
+            <key>CFBundleDisplayName</key><string>Noctune</string>
+            <key>CFBundleExecutable</key><string>noctune</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
+            <key>CFBundleIdentifier</key><string>dev.nexys.noctune</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Noctune</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${SHORT_VER}</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSMinimumSystemVersion</key><string>15.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "$APP"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent Noctune.app noctune-macos-arm64.zip)
+          ls -lh dist/noctune-macos-arm64.zip
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctune-macos-arm64
+          path: dist/noctune-macos-arm64.zip
+          retention-days: 14
+      - name: Upload macOS asset to preview prerelease
+        if: ${{ inputs.publish_prerelease }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload preview dist/noctune-macos-arm64.zip --clobber --repo "${{ github.repository }}"

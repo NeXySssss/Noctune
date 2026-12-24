@@ -173,7 +173,7 @@ jobs:
   macos-arm64:
     needs: create-release
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos' }}
-    runs-on: macos-26
+    runs-on: macos-15
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
@@ -300,7 +300,7 @@ jobs:
   ios-arm64:
     needs: create-release
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.platform == 'ios' }}
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:

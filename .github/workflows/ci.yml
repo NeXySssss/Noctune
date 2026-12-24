@@ -1,0 +1,87 @@
+name: CI (Linux + Windows + macOS)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "design/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "design/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (clippy + tests + mobile check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev pkg-config libdbus-1-dev libasound2-dev libfontconfig1-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
+      - name: Clippy (workspace excluding mobile)
+        run: cargo clippy --workspace --exclude noctune-mobile --all-targets -- -D warnings
+      - name: Test (workspace excluding mobile)
+        run: cargo test --workspace --exclude noctune-mobile
+      - name: Check noctune-mobile lib
+        run: cargo check -p noctune-mobile --lib
+
+  windows:
+    name: Windows (clippy + audio/os-media/cache tests)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-windows
+      - name: Clippy (workspace excluding mobile)
+        run: cargo clippy --workspace --exclude noctune-mobile --all-targets -- -D warnings
+      - name: Test core platform crates
+        run: cargo test -p noctune-audio -p noctune-os-media -p noctune-cache
+
+  macos:
+    name: macOS (clippy + audio/os-media tests)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos
+      - name: Clippy (app + audio + os-media)
+        run: cargo clippy -p noctune-app -p noctune-audio -p noctune-os-media --all-targets -- -D warnings
+      - name: Test platform audio/media crates
+        run: cargo test -p noctune-audio -p noctune-os-media

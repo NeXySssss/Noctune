@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows_core::{PCWSTR, PWSTR, Result as WinResult, implement};
 
 /// RAII COM apartment guard (`COINIT_MULTITHREADED`).
 /// Tolerates `RPC_E_CHANGED_MODE` if the thread already initialized COM in another apartment
@@ -65,7 +65,7 @@ impl Drop for CoTaskMemPwstr {
     }
 }
 
-#[windows::core::implement(IMMNotificationClient)]
+#[implement(IMMNotificationClient)]
 struct DeviceNotificationClient {
     ctrl_tx: Mutex<Sender<CpalControl>>,
 }
@@ -78,16 +78,16 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         &self,
         _pwstrdeviceid: &PCWSTR,
         _dwnewstate: DEVICE_STATE,
-    ) -> windows::core::Result<()> {
+    ) -> WinResult<()> {
         let _ = self.ctrl_tx.lock().send(CpalControl::DefaultDeviceChanged);
         Ok(())
     }
 
-    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
         Ok(())
     }
 
-    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> WinResult<()> {
         let _ = self.ctrl_tx.lock().send(CpalControl::DefaultDeviceChanged);
         Ok(())
     }
@@ -97,7 +97,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         flow: EDataFlow,
         role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
-    ) -> windows::core::Result<()> {
+    ) -> WinResult<()> {
         if flow == eRender && (role == eConsole || role == eMultimedia) {
             let _ = self.ctrl_tx.lock().send(CpalControl::DefaultDeviceChanged);
         }
@@ -108,7 +108,7 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
         &self,
         _pwstrdeviceid: &PCWSTR,
         _key: &PROPERTYKEY,
-    ) -> windows::core::Result<()> {
+    ) -> WinResult<()> {
         Ok(())
     }
 }

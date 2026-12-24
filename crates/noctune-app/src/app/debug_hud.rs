@@ -171,8 +171,10 @@ fn process_sample() -> Option<(u64, u64)> {
     let rss_bytes = unsafe {
         let mut info: libc::mach_task_basic_info = std::mem::zeroed();
         let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
         let kr = libc::task_info(
-            libc::mach_task_self(),
+            task,
             libc::MACH_TASK_BASIC_INFO,
             std::ptr::addr_of_mut!(info).cast::<libc::integer_t>(),
             &mut count,
