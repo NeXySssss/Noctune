@@ -517,6 +517,18 @@ fn save_to_path_with_hook(
         }
     }
 
+    if let Some(kr) = keyring {
+        if kr.store(&json_bytes) {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+            return Ok(());
+        }
+        // Clear any stale OS keyring entry so future reads never load obsolete secrets
+        // instead of the newer 0600 local fallback file.
+        kr.clear();
+    }
+
     #[cfg(target_os = "windows")]
     {
         match dpapi_transform(&json_bytes, true) {
@@ -535,18 +547,6 @@ fn save_to_path_with_hook(
                 );
             }
         }
-    }
-
-    if let Some(kr) = keyring {
-        if kr.store(&json_bytes) {
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-            }
-            return Ok(());
-        }
-        // Clear any stale OS keyring entry so future reads never load obsolete secrets
-        // instead of the newer 0600 local fallback file.
-        kr.clear();
     }
 
     write_private_file(path, &json_bytes)?;
