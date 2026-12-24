@@ -5,12 +5,11 @@ use std::str::FromStr;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
-use k256::elliptic_curve::Group;
+use k256::elliptic_curve::{Generate, Group};
 use k256::elliptic_curve::point::AffineCoordinates;
-use k256::elliptic_curve::rand_core::RngCore;
+use k256::elliptic_curve::rand_core::{Rng, UnwrapErr};
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use k256::{ProjectivePoint, PublicKey, SecretKey};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -28,6 +27,10 @@ use crate::{
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub(crate) fn os_rng() -> UnwrapErr<rand::rngs::SysRng> {
+    UnwrapErr(rand::rngs::SysRng)
+}
+
 /// Default official coordinator x-only secp256k1 public key (`https://noctune.advansednx.ru`,
 /// configurable via `NOCTUNE_CONNECT_COORDINATOR_PK` env var for staging/tests).
 pub const OFFICIAL_COORDINATOR_PK: PubKey32 = PubKey32([
@@ -40,7 +43,7 @@ pub const OFFICIAL_COORDINATOR_PK: PubKey32 = PubKey32([
 pub fn official_coordinator_pk() -> PubKey32 {
     if let Ok(raw) = std::env::var("NOCTUNE_CONNECT_COORDINATOR_PK")
         && let Ok(pk) = PubKey32::from_hex(raw.trim())
-        && VerifyingKey::from_bytes(&pk.0).is_ok()
+        && VerifyingKey::from_slice(&pk.0).is_ok()
     {
         return pk;
     }
@@ -70,7 +73,7 @@ impl PubKey32 {
     }
 
     pub fn to_verifying_key(&self) -> Result<VerifyingKey> {
-        VerifyingKey::from_bytes(&self.0)
+        VerifyingKey::from_slice(&self.0)
             .map_err(|_| ProtoError::Crypto("invalid BIP-340 x-only public key"))
     }
 
@@ -255,7 +258,7 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Resu
         return Err(ProtoError::Crypto("invalid HKDF output length"));
     }
     let effective_salt = if salt.is_empty() { &[0u8; 32][..] } else { salt };
-    let mut extractor = <HmacSha256 as Mac>::new_from_slice(effective_salt)
+    let mut extractor = HmacSha256::new_from_slice(effective_salt)
         .map_err(|_| ProtoError::Crypto("HKDF extract init failed"))?;
     extractor.update(ikm);
     let prk = Zeroizing::new(extractor.finalize().into_bytes());
@@ -264,7 +267,7 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Resu
     let mut prev: Vec<u8> = Vec::new();
     let n = out_len.div_ceil(32);
     for counter in 1..=n {
-        let mut expander = <HmacSha256 as Mac>::new_from_slice(&prk)
+        let mut expander = HmacSha256::new_from_slice(&prk)
             .map_err(|_| ProtoError::Crypto("HKDF expand init failed"))?;
         expander.update(&prev);
         expander.update(info);
@@ -303,7 +306,7 @@ pub fn derive_room_secret_from_sync(sync_secret: &[u8]) -> Result<Zeroizing<[u8;
 
 pub(crate) fn schnorr_sign_digest(sk: &SigningKey, digest: &[u8; 32]) -> Result<Sig64> {
     let mut aux_rand = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *aux_rand);
+    os_rng().fill_bytes(&mut *aux_rand);
     let sig = sk
         .sign_raw(digest, &aux_rand)
         .map_err(|_| ProtoError::Crypto("Schnorr signing failed"))?;
@@ -320,7 +323,7 @@ pub(crate) fn schnorr_verify_digest(pk: PubKey32, digest: &[u8; 32], sig: &Sig64
 
 fn derive_room_signing_key(room_secret: &[u8; 32]) -> Result<SigningKey> {
     let first = hkdf_sha256_array::<32>(b"", room_secret, HKDF_ROOM_SK_INFO)?;
-    if let Ok(sk) = SigningKey::from_bytes(&*first) {
+    if let Ok(sk) = SigningKey::from_slice(&*first) {
         return Ok(sk);
     }
     for attempt in 1u32..=16 {
@@ -328,7 +331,7 @@ fn derive_room_signing_key(room_secret: &[u8; 32]) -> Result<SigningKey> {
         info.extend_from_slice(HKDF_ROOM_SK_INFO);
         info.extend_from_slice(&attempt.to_be_bytes());
         let candidate = hkdf_sha256_array::<32>(b"", room_secret, &info)?;
-        if let Ok(sk) = SigningKey::from_bytes(&*candidate) {
+        if let Ok(sk) = SigningKey::from_slice(&*candidate) {
             return Ok(sk);
         }
     }
@@ -356,7 +359,7 @@ impl fmt::Debug for RoomIdentity {
 impl RoomIdentity {
     pub fn generate() -> Result<Self> {
         let mut secret = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *secret);
+        os_rng().fill_bytes(&mut *secret);
         Self::from_secret(*secret)
     }
 
@@ -636,13 +639,13 @@ impl fmt::Debug for DeviceIdentity {
 
 impl DeviceIdentity {
     pub fn generate() -> Result<Self> {
-        let sk = SigningKey::random(&mut OsRng);
+        let sk = SigningKey::generate_from_rng(&mut os_rng());
         let sk_bytes: [u8; 32] = sk.to_bytes().into();
         Self::from_secret_bytes(sk_bytes)
     }
 
     pub fn from_secret_bytes(sk_bytes: [u8; 32]) -> Result<Self> {
-        let sk = SigningKey::from_bytes(&sk_bytes)
+        let sk = SigningKey::from_slice(&sk_bytes)
             .map_err(|_| ProtoError::Crypto("invalid device signing key bytes"))?;
         let pk_bytes: [u8; 32] = sk.verifying_key().to_bytes().into();
         let device_pk = PubKey32(pk_bytes);
@@ -673,7 +676,7 @@ impl DeviceIdentity {
     }
 
     pub fn signing_key(&self) -> Result<SigningKey> {
-        SigningKey::from_bytes(&*self.device_sk)
+        SigningKey::from_slice(&*self.device_sk)
             .map_err(|_| ProtoError::Crypto("invalid stored device signing key"))
     }
 
@@ -930,7 +933,7 @@ impl fmt::Debug for GroupKey {
 impl GroupKey {
     pub fn new_random(key_epoch: u32) -> Self {
         let mut key = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *key);
+        os_rng().fill_bytes(&mut *key);
         Self { key_epoch, key }
     }
 
@@ -976,7 +979,7 @@ pub fn wrap_group_key_for_device(
     recipient_device_pk: PubKey32,
 ) -> Result<WrappedGroupKey> {
     let recipient_point: ProjectivePoint = recipient_device_pk.to_even_y_public_key()?.into();
-    let ephem_sk = SecretKey::random(&mut OsRng);
+    let ephem_sk = SecretKey::generate_from_rng(&mut os_rng());
     let ephem_pk_bytes: [u8; 33] = ephem_sk
         .public_key()
         .to_sec1_bytes()
@@ -996,11 +999,11 @@ pub fn wrap_group_key_for_device(
     let cipher = XChaCha20Poly1305::new((&*wrap_key).into());
 
     let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce);
+    os_rng().fill_bytes(&mut nonce);
     let aad = key_wrap_aad(room_id, new_group_key.key_epoch, recipient_device_pk);
     let ciphertext = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::from(nonce),
             Payload {
                 msg: &*new_group_key.key,
                 aad: &aad,
@@ -1063,7 +1066,7 @@ pub fn unwrap_group_key(
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
-                XNonce::from_slice(&wrapped.nonce),
+                &XNonce::from(wrapped.nonce),
                 Payload {
                     msg: &wrapped.ciphertext,
                     aad: &aad,

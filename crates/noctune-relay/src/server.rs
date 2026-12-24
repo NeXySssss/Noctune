@@ -22,8 +22,9 @@ use noctune_connect_proto::{
     verify_auth_challenge,
 };
 use parking_lot::Mutex;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng;
+use rand::rngs::SysRng;
+use rand::rand_core::UnwrapErr;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -545,7 +546,7 @@ where
     let (mut ws_sink, mut ws_stream) = ws.split();
 
     let mut nonce = [0u8; 32];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
 
     let challenge = WireMessage::AuthChallenge {
         nonce,

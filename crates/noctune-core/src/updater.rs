@@ -526,7 +526,7 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     let mut found = false;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
-        let name = entry.name().to_string();
+        let name = entry.name()?.into_owned();
         if name.ends_with("noctune.exe") || name.ends_with("ym-native.exe") {
             let mut out = std::fs::File::create(&new_exe)?;
             std::io::copy(&mut entry, &mut out)?;

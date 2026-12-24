@@ -1,10 +1,9 @@
-use hmac::{Hmac, Mac};
-use k256::elliptic_curve::Group;
+use hmac::{Hmac, KeyInit, Mac};
+use k256::elliptic_curve::{Generate, Group};
 use k256::elliptic_curve::ops::Reduce;
-use k256::elliptic_curve::rand_core::RngCore;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
-use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, PublicKey, Scalar, U256};
-use rand::rngs::OsRng;
+use k256::elliptic_curve::rand_core::Rng;
+use k256::elliptic_curve::sec1::ToSec1Point;
+use k256::{FieldBytes, NonZeroScalar, ProjectivePoint, PublicKey, Scalar};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -65,7 +64,7 @@ pub fn generate_spake2_code() -> String {
     let mut buf = [0u8; 16];
     let mut filled = 0usize;
     while filled < 8 {
-        OsRng.fill_bytes(&mut buf);
+        crate::crypto::os_rng().fill_bytes(&mut buf);
         for &b in &buf {
             if filled == 8 {
                 break;
@@ -140,7 +139,7 @@ fn encode_compressed_point(point: &ProjectivePoint) -> Result<[u8; 33]> {
     if bool::from(point.is_identity()) {
         return Err(ProtoError::Crypto("cannot encode identity point"));
     }
-    let encoded = point.to_affine().to_encoded_point(true);
+    let encoded = point.to_affine().to_sec1_point(true);
     let arr: [u8; 33] = encoded
         .as_bytes()
         .try_into()
@@ -158,8 +157,12 @@ pub fn derive_spake2_w(normalized_code: &str) -> Result<Scalar> {
     )?);
     let two_128 = Scalar::from(1u128 << 64) * Scalar::from(1u128 << 64);
     let two_256 = two_128 * two_128;
-    let hi = <Scalar as Reduce<U256>>::reduce_bytes(FieldBytes::from_slice(&okm[..32]));
-    let lo = <Scalar as Reduce<U256>>::reduce_bytes(FieldBytes::from_slice(&okm[32..64]));
+    let mut hi_bytes = FieldBytes::default();
+    hi_bytes.copy_from_slice(&okm[..32]);
+    let mut lo_bytes = FieldBytes::default();
+    lo_bytes.copy_from_slice(&okm[32..64]);
+    let hi = <Scalar as Reduce<FieldBytes>>::reduce(&hi_bytes);
+    let lo = <Scalar as Reduce<FieldBytes>>::reduce(&lo_bytes);
     let w = hi * two_256 + lo;
     if bool::from(w.is_zero()) {
         return Err(ProtoError::Crypto("derived SPAKE2 scalar w is zero"));
@@ -241,7 +244,7 @@ impl Spake2Initiator {
     pub fn start(code: &str) -> Result<(Self, [u8; 33])> {
         let normalized_code = Zeroizing::new(normalize_spake2_code(code)?);
         let w = derive_spake2_w(&normalized_code)?;
-        let x = *NonZeroScalar::random(&mut OsRng);
+        let x = *NonZeroScalar::generate_from_rng(&mut crate::crypto::os_rng());
         let m_point = validate_sec1_compressed_point(&SPAKE2_M_COMPRESSED)?;
         let p_a_point = ProjectivePoint::GENERATOR * x + m_point * w;
         let p_a = encode_compressed_point(&p_a_point)?;
@@ -289,7 +292,7 @@ impl Spake2Joiner {
     pub fn start(code: &str) -> Result<(Self, [u8; 33])> {
         let normalized_code = Zeroizing::new(normalize_spake2_code(code)?);
         let w = derive_spake2_w(&normalized_code)?;
-        let y = *NonZeroScalar::random(&mut OsRng);
+        let y = *NonZeroScalar::generate_from_rng(&mut crate::crypto::os_rng());
         let n_point = validate_sec1_compressed_point(&SPAKE2_N_COMPRESSED)?;
         let p_b_point = ProjectivePoint::GENERATOR * y + n_point * w;
         let p_b = encode_compressed_point(&p_b_point)?;

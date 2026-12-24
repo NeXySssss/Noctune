@@ -22,8 +22,8 @@ use std::io::Write;
 
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use k256::EncodedPoint;
-use k256::elliptic_curve::sec1::FromEncodedPoint;
+use k256::Sec1Point;
+use k256::elliptic_curve::sec1::FromSec1Point;
 use noctune_connect_proto::*;
 use sha2::{Digest, Sha256};
 
@@ -531,8 +531,8 @@ fn t5_spake2_crypto_and_8_char_code_roundtrip_and_rejections() {
     off_curve[0] = 0x02;
     for x_byte in 1u8..=255 {
         off_curve[32] = x_byte;
-        let ep = EncodedPoint::from_bytes(off_curve).expect("33 bytes");
-        if !bool::from(k256::ProjectivePoint::from_encoded_point(&ep).is_some()) {
+        let ep = Sec1Point::from_bytes(off_curve).expect("33 bytes");
+        if !bool::from(k256::ProjectivePoint::from_sec1_point(&ep).is_some()) {
             break;
         }
     }

@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use k256::elliptic_curve::rand_core::RngCore;
+use k256::elliptic_curve::Generate;
+use k256::elliptic_curve::rand_core::{Rng, UnwrapErr};
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,7 +19,7 @@ const CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 /// Generates a fresh 40-bit room code formatted as `NOCT-XXXX-XXXX`.
 pub fn generate_room_code() -> String {
     let mut rnd = [0u8; 8];
-    OsRng.fill_bytes(&mut rnd);
+    UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut rnd);
     let mut chars = [0u8; 8];
     for (slot, byte) in chars.iter_mut().zip(rnd) {
         *slot = CODE_ALPHABET[(byte & 0x1f) as usize];
@@ -97,7 +98,7 @@ impl RoomCrypto {
             normalize_room_code(code).ok_or_else(|| anyhow!("Неверный формат кода комнаты"))?;
         let room_tag = derive_hex_tag(&canonical);
         let aead_key = derive_aead_key(&canonical);
-        let signing_key = SigningKey::random(&mut OsRng);
+        let signing_key = SigningKey::generate_from_rng(&mut UnwrapErr(rand::rngs::SysRng));
         let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
         Ok(Self {
             room_code: canonical,
@@ -121,12 +122,12 @@ impl RoomCrypto {
     /// a freshly signed NIP-01 ephemeral event (`kind = 25410`).
     pub fn seal_nostr_event(&self, plaintext: &[u8]) -> Result<NostrEvent> {
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce_bytes);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.aead_key));
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.aead_key));
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad: self.room_tag.as_bytes(),
@@ -151,10 +152,10 @@ impl RoomCrypto {
         let id = hex::encode(id_bytes);
 
         let mut aux_rand = [0u8; 32];
-        OsRng.fill_bytes(&mut aux_rand);
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut aux_rand);
         let sig = self
             .signing_key
-            .sign_prehash_with_aux_rand(&id_bytes, &aux_rand)
+            .sign_raw(&id_bytes, &aux_rand)
             .map_err(|_| anyhow!("BIP-340 Schnorr signing failed"))?;
 
         Ok(NostrEvent {
@@ -190,7 +191,7 @@ impl RoomCrypto {
 
         let pk_bytes = hex::decode(&ev.pubkey).ok()?;
         let sig_bytes = hex::decode(&ev.sig).ok()?;
-        let vk = VerifyingKey::from_bytes(&pk_bytes).ok()?;
+        let vk = VerifyingKey::from_slice(&pk_bytes).ok()?;
         let sig = Signature::try_from(sig_bytes.as_slice()).ok()?;
         vk.verify_raw(&id_bytes, &sig).ok()?;
 
@@ -199,10 +200,11 @@ impl RoomCrypto {
             return None;
         }
         let (nonce_bytes, ciphertext) = blob.split_at(12);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.aead_key));
+        let nonce_arr: [u8; 12] = nonce_bytes.try_into().ok()?;
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.aead_key));
         cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                &Nonce::from(nonce_arr),
                 Payload {
                     msg: ciphertext,
                     aad: self.room_tag.as_bytes(),
