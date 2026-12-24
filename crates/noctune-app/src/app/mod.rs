@@ -90,6 +90,18 @@ impl PlayerWindow {
             cx.notify();
         })
         .detach();
+        let player_hud = player.clone();
+        let mut last_hud_toggle: Option<Instant> = None;
+        cx.intercept_keystrokes(move |ev, window, cx| {
+            if debug_hud::is_debug_hud_shortcut(&ev.keystroke) {
+                cx.stop_propagation();
+                if last_hud_toggle.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+                    last_hud_toggle = Some(Instant::now());
+                    player_hud.update(cx, |app, cx| app.toggle_debug_hud(window, cx));
+                }
+            }
+        })
+        .detach();
         Self {
             player,
             snow_start: Instant::now(),
@@ -153,10 +165,8 @@ impl Render for PlayerWindow {
         );
         #[cfg(windows)]
         let root = root.child(crate::desktop::window_buttons(window.is_maximized()));
-        let player = self.player.read(cx);
-        root.when(player.ui.settings.modules.debug_hud, |d| {
-            d.when_some(player.debug_hud.clone(), |d, hud| d.child(hud))
-        })
+        let hud = self.player.read(cx).debug_hud.clone();
+        root.when_some(hud, |d, hud| d.child(hud))
     }
 }
 
@@ -2777,9 +2787,6 @@ fn desktop_frame_presets() {
 impl Render for NoctuneApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Track live viewport size for responsive breakpoints & apply global UI scale
-        if !self.ui.settings.modules.debug_hud && self.debug_hud.take().is_some() {
-            window.set_frame_sampling(false);
-        }
         let vp = window.viewport_size();
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
