@@ -78,6 +78,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ci-windows
+      - name: Prepare ort-sys build dirs (Windows debug)
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path "target/debug/build/examples","target/debug/build/deps" | Out-Null
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test core platform crates
