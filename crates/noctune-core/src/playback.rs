@@ -1077,10 +1077,17 @@ impl PlayerCore {
         }
 
         // 3. Optional user-configured `list_v2.json` replacement manifest
+        let active_manifest = self.active_uncensor_manifest();
+        let resolved_dur_ms = if track.duration_ms > 0 {
+            track.duration_ms
+        } else {
+            active_manifest
+                .as_ref()
+                .and_then(|m| m.duration_ms_for(&track.id))
+                .unwrap_or(0)
+        };
         if auto_uncensor {
-            let manifest_urls = self
-                .uncensor_manifest
-                .read()
+            let manifest_urls = active_manifest
                 .as_ref()
                 .and_then(|m| m.audio_urls.get(&track.id).cloned())
                 .unwrap_or_default();
@@ -1113,7 +1120,7 @@ impl PlayerCore {
                                     key_hex: None,
                                     codec_hint,
                                 },
-                                duration_ms: track.duration_ms,
+                                duration_ms: resolved_dur_ms,
                                 r128_lufs: track.r128.as_ref().map(|r| r.i),
                                 r128_peak: track.r128.as_ref().map(|r| r.tp),
                                 start_playing,
@@ -1141,6 +1148,23 @@ impl PlayerCore {
                     }
                 }
             }
+        }
+
+        // Synthetic `F_ckCensor` tracks do not exist in Yandex Music API — never call `get_file_info`.
+        if crate::uncensor::is_synthetic_track_id(&track.id) {
+            let mode = self.provider_mode();
+            if mode.uses_youtube()
+                && yt_enabled
+                && yt_settings.auto_fallback
+                && let Ok(res) = self
+                    .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
+                    .await
+            {
+                return Ok(res);
+            }
+            anyhow::bail!(
+                "Восстановленный трек недоступен — подключите базу FkCensorData в модуле Uncensor"
+            );
         }
 
         // 4. Network stream (manifest audioSourceId / catalog Uncensor twin / YT Fallback & Uncut)
@@ -1184,9 +1208,7 @@ impl PlayerCore {
         };
 
         if auto_uncensor {
-            let alt_source_id = self
-                .uncensor_manifest
-                .read()
+            let alt_source_id = active_manifest
                 .as_ref()
                 .and_then(|m| m.audio_source_ids.get(&track.id).cloned())
                 .filter(|id| !id.is_empty() && id != &track.id);
@@ -1209,7 +1231,7 @@ impl PlayerCore {
                                     key_hex,
                                     codec_hint: Some(info.codec.clone()),
                                 },
-                                duration_ms: track.duration_ms,
+                                duration_ms: resolved_dur_ms,
                                 r128_lufs: track.r128.as_ref().map(|r| r.i),
                                 r128_peak: track.r128.as_ref().map(|r| r.tp),
                                 start_playing,
@@ -2547,7 +2569,7 @@ impl PlayerCore {
             let _ = self.cache.record_play_event(&ev);
             self.mark_sync_dirty();
         }
-        if track.is_youtube() {
+        if track.is_youtube() || crate::uncensor::is_synthetic_track_id(&track.id) {
             return;
         }
         let Some(cli) = self.client() else { return };

@@ -1,12 +1,45 @@
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::time::Duration;
-use noctune_api::{Track, NoctuneApiClient};
+use noctune_api::{
+    Album, AlbumWithTracks, Artist, ArtistBriefInfo, LyricLine, LyricsInfo, NoctuneApiClient,
+    Track, TrackLyrics,
+};
 
 const MAX_DURATION_DIFF_MS: u64 = 12_000;
 const MAX_CACHE_ENTRIES: usize = 1000;
 const MAX_LOCAL_SCAN_DEPTH: usize = 4;
+
+/// Maximum manifest download / file size accepted by [`load_manifest`] (10 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum lyrics download size accepted by [`fetch_manifest_lyrics`] (256 KiB).
+pub const MAX_LYRICS_BYTES: usize = 256 * 1024;
+/// Base ID for synthetic `F_ckCensor` tracks that do not exist in Yandex Music catalog.
+pub const SYNTHETIC_TRACK_ID_BASE: u64 = 600_000_000_000_000;
+/// Base ID for synthetic `F_ckCensor` albums that do not exist in Yandex Music catalog.
+pub const SYNTHETIC_ALBUM_ID_BASE: u64 = 2_000_000_000;
+
+/// Returns `true` when `id` is a synthetic `F_ckCensor` track ID (`>= SYNTHETIC_TRACK_ID_BASE`).
+pub fn is_synthetic_track_id(id: &str) -> bool {
+    let head = id.trim().split(':').next().unwrap_or("");
+    !head.is_empty()
+        && head.bytes().all(|b| b.is_ascii_digit())
+        && head
+            .parse::<u64>()
+            .is_ok_and(|n| n >= SYNTHETIC_TRACK_ID_BASE)
+}
+
+/// Returns `true` when `id` is a synthetic `F_ckCensor` album ID (`>= SYNTHETIC_ALBUM_ID_BASE`).
+pub fn is_synthetic_album_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && trimmed
+            .parse::<u64>()
+            .is_ok_and(|n| n >= SYNTHETIC_ALBUM_ID_BASE)
+}
 
 /// Audio file extensions accepted when scanning a local replacement directory.
 /// Strictly matches formats decodable by `noctune-audio`'s compiled `symphonia` features
@@ -56,7 +89,7 @@ pub const KNOWN_UNCENSOR_MANIFESTS: &[KnownUncensorManifest] = &[
     KnownUncensorManifest {
         id: "fkcensor",
         name: "FkCensorData",
-        hint: "~3 300 треков · база F_ckCensor",
+        hint: "~3 400 треков · 84 альбома · 1 600 текстов · база F_ckCensor",
         url: "https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/list_v2.json",
     },
     KnownUncensorManifest {
@@ -99,13 +132,60 @@ pub struct ManifestSourceStatus {
     pub error: Option<String>,
 }
 
-/// Parsed replacement manifest following `list_v2.json` (`sources[].tracksStorages[]` and
-/// `sources[].tracks[id].__fckCensor.audioSourceId`) or v1 `list.json` (`tracks` map).
+/// Track metadata override parsed from `sources[].tracks[id]`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ManifestTrackOverride {
+    pub title: Option<String>,
+    pub artists: Option<Vec<Artist>>,
+    pub cover_uri: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub lyrics_url: Option<String>,
+    pub insertion_index: Option<i32>,
+}
+
+/// Album metadata and tracklist override parsed from `sources[].albums[id]`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ManifestAlbumOverride {
+    pub title: Option<String>,
+    pub artists: Option<Vec<Artist>>,
+    pub cover_uri: Option<String>,
+    pub release_date: Option<String>,
+    pub year: Option<i32>,
+    pub volumes: Option<Vec<Vec<String>>>,
+    pub insertion_index: Option<i32>,
+    pub replace_artists_in_volumes: bool,
+}
+
+/// Explicit release insertion position inside an artist's discography or popular tracks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestInsertion {
+    pub release_id: String,
+    pub index: i32,
+}
+
+/// Explicit track and album insertions for a single artist.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestArtistInsertions {
+    pub tracks: Vec<ManifestInsertion>,
+    pub albums: Vec<ManifestInsertion>,
+}
+
+/// Parsed replacement manifest following `list_v2.json` (`sources[].tracksStorages[]`,
+/// `tracks`, `albums`, `artists`, `artistsInsertions`) or v1 `list.json` (`tracks` map).
 #[derive(Debug, Clone, Default)]
 pub struct ReplacementManifest {
     pub source_url: String,
     pub audio_urls: HashMap<String, Vec<String>>,
     pub audio_source_ids: HashMap<String, String>,
+    pub track_durations: HashMap<String, u64>,
+    pub track_overrides: HashMap<String, ManifestTrackOverride>,
+    pub album_overrides: HashMap<String, ManifestAlbumOverride>,
+    pub artist_popular: HashMap<String, Vec<String>>,
+    pub artist_insertions: HashMap<String, ManifestArtistInsertions>,
+    pub track_to_album: HashMap<String, String>,
+    pub artist_albums: HashMap<String, Vec<String>>,
+    pub artist_tracks: HashMap<String, Vec<String>>,
+    pub allowed_loopback_origins: HashSet<String>,
 }
 
 impl ReplacementManifest {
@@ -113,6 +193,178 @@ impl ReplacementManifest {
         let mut keys: HashSet<&str> = self.audio_urls.keys().map(String::as_str).collect();
         keys.extend(self.audio_source_ids.keys().map(String::as_str));
         keys.len()
+    }
+
+    pub fn restored_album_count(&self) -> usize {
+        self.album_overrides
+            .values()
+            .filter(|a| a.title.as_deref().is_some_and(|t| !t.trim().is_empty()))
+            .count()
+    }
+
+    pub fn restored_lyrics_count(&self) -> usize {
+        self.track_overrides
+            .values()
+            .filter(|t| t.lyrics_url.as_deref().is_some_and(|u| !u.trim().is_empty()))
+            .count()
+    }
+
+    pub fn has_any_content(&self) -> bool {
+        !self.audio_urls.is_empty()
+            || !self.audio_source_ids.is_empty()
+            || !self.track_overrides.is_empty()
+            || !self.album_overrides.is_empty()
+            || !self.artist_popular.is_empty()
+            || !self.artist_insertions.is_empty()
+    }
+
+    pub fn has_audio_replacement(&self, track_id: &str) -> bool {
+        self.audio_urls
+            .get(track_id)
+            .is_some_and(|u| !u.is_empty())
+            || self.audio_source_ids.contains_key(track_id)
+    }
+
+    pub fn duration_ms_for(&self, track_id: &str) -> Option<u64> {
+        self.track_durations
+            .get(track_id)
+            .copied()
+            .filter(|&ms| ms > 0)
+            .or_else(|| {
+                self.track_overrides
+                    .get(track_id)
+                    .and_then(|ov| ov.duration_ms)
+                    .filter(|&ms| ms > 0)
+            })
+    }
+
+    pub fn lyrics_url_for(&self, track_id: &str) -> Option<&str> {
+        self.track_overrides
+            .get(track_id)
+            .and_then(|ov| ov.lyrics_url.as_deref())
+            .filter(|u| !u.trim().is_empty())
+    }
+
+    pub fn rebuild_indexes(&mut self) {
+        self.track_to_album.clear();
+        self.artist_albums.clear();
+        self.artist_tracks.clear();
+
+        let mut album_ids: Vec<&String> = self.album_overrides.keys().collect();
+        album_ids.sort_by(|a, b| {
+            let a_titled = self
+                .album_overrides
+                .get(*a)
+                .and_then(|ov| ov.title.as_deref())
+                .is_some_and(|t| !t.trim().is_empty());
+            let b_titled = self
+                .album_overrides
+                .get(*b)
+                .and_then(|ov| ov.title.as_deref())
+                .is_some_and(|t| !t.trim().is_empty());
+            b_titled.cmp(&a_titled).then_with(|| a.cmp(b))
+        });
+
+        let mut artist_album_sets: HashMap<String, HashSet<String>> = HashMap::new();
+        for aid in album_ids {
+            let Some(ov) = self.album_overrides.get(aid) else {
+                continue;
+            };
+            if let Some(volumes) = &ov.volumes {
+                for disc in volumes {
+                    for tid in disc {
+                        self.track_to_album
+                            .entry(tid.clone())
+                            .or_insert_with(|| aid.clone());
+                    }
+                }
+            }
+            if ov.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                && let Some(artists) = &ov.artists
+            {
+                for artist in artists {
+                    if !artist.id.trim().is_empty() {
+                        artist_album_sets
+                            .entry(artist.id.clone())
+                            .or_default()
+                            .insert(aid.clone());
+                    }
+                }
+            }
+        }
+
+        for (artist_id, set) in artist_album_sets {
+            let mut list: Vec<String> = set.into_iter().collect();
+            list.sort_by(|a, b| {
+                let ov_a = self.album_overrides.get(a);
+                let ov_b = self.album_overrides.get(b);
+                let key_a = (
+                    ov_a.and_then(|o| o.year).unwrap_or(0),
+                    ov_a.and_then(|o| o.release_date.as_deref()).unwrap_or(""),
+                    a.as_str(),
+                );
+                let key_b = (
+                    ov_b.and_then(|o| o.year).unwrap_or(0),
+                    ov_b.and_then(|o| o.release_date.as_deref()).unwrap_or(""),
+                    b.as_str(),
+                );
+                key_b.cmp(&key_a)
+            });
+            self.artist_albums.insert(artist_id, list);
+        }
+
+        let mut artist_track_candidates: HashMap<String, Vec<String>> = HashMap::new();
+        let mut track_ids: Vec<&String> = self.track_overrides.keys().collect();
+        track_ids.sort();
+        for tid in track_ids {
+            let Some(ov) = self.track_overrides.get(tid) else {
+                continue;
+            };
+            if ov.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                continue;
+            }
+            if let Some(artists) = &ov.artists {
+                for artist in artists {
+                    if !artist.id.trim().is_empty() {
+                        artist_track_candidates
+                            .entry(artist.id.clone())
+                            .or_default()
+                            .push(tid.clone());
+                    }
+                }
+            }
+        }
+
+        let mut all_artists: HashSet<String> =
+            artist_track_candidates.keys().cloned().collect();
+        all_artists.extend(self.artist_popular.keys().cloned());
+        for artist_id in all_artists {
+            let mut ordered = Vec::new();
+            let mut seen = HashSet::new();
+            if let Some(pop) = self.artist_popular.get(&artist_id) {
+                for tid in pop {
+                    if self
+                        .track_overrides
+                        .get(tid)
+                        .and_then(|o| o.title.as_deref())
+                        .is_some_and(|t| !t.trim().is_empty())
+                        && seen.insert(tid.clone())
+                    {
+                        ordered.push(tid.clone());
+                    }
+                }
+            }
+            if let Some(cands) = artist_track_candidates.get(&artist_id) {
+                for tid in cands {
+                    if seen.insert(tid.clone()) {
+                        ordered.push(tid.clone());
+                    }
+                }
+            }
+            if !ordered.is_empty() {
+                self.artist_tracks.insert(artist_id, ordered);
+            }
+        }
     }
 
     pub fn merge_from(&mut self, other: ReplacementManifest) {
@@ -124,6 +376,721 @@ impl ReplacementManifest {
         for (tid, alt_id) in other.audio_source_ids {
             self.audio_source_ids.entry(tid).or_insert(alt_id);
         }
+        for (tid, dur) in other.track_durations {
+            if dur > 0 {
+                self.track_durations.entry(tid).or_insert(dur);
+            }
+        }
+        for (tid, ov) in other.track_overrides {
+            let dst = self.track_overrides.entry(tid).or_default();
+            if dst.title.is_none() {
+                dst.title = ov.title;
+            }
+            if dst.artists.is_none() {
+                dst.artists = ov.artists;
+            }
+            if dst.cover_uri.is_none() {
+                dst.cover_uri = ov.cover_uri;
+            }
+            if dst.duration_ms.is_none() {
+                dst.duration_ms = ov.duration_ms;
+            }
+            if dst.lyrics_url.is_none() {
+                dst.lyrics_url = ov.lyrics_url;
+            }
+            if dst.insertion_index.is_none() {
+                dst.insertion_index = ov.insertion_index;
+            }
+        }
+        for (aid, ov) in other.album_overrides {
+            let dst = self.album_overrides.entry(aid).or_default();
+            if dst.title.is_none() {
+                dst.title = ov.title;
+            }
+            if dst.artists.is_none() {
+                dst.artists = ov.artists;
+            }
+            if dst.cover_uri.is_none() {
+                dst.cover_uri = ov.cover_uri;
+            }
+            if dst.release_date.is_none() {
+                dst.release_date = ov.release_date;
+            }
+            if dst.year.is_none() {
+                dst.year = ov.year;
+            }
+            if dst.volumes.is_none() {
+                dst.volumes = ov.volumes;
+            }
+            if dst.insertion_index.is_none() {
+                dst.insertion_index = ov.insertion_index;
+            }
+            if ov.replace_artists_in_volumes {
+                dst.replace_artists_in_volumes = true;
+            }
+        }
+        for (artist_id, pop) in other.artist_popular {
+            let dst = self.artist_popular.entry(artist_id).or_default();
+            for tid in pop {
+                if !dst.iter().any(|existing| existing == &tid) {
+                    dst.push(tid);
+                }
+            }
+        }
+        for (artist_id, ins) in other.artist_insertions {
+            let dst = self.artist_insertions.entry(artist_id).or_default();
+            for item in ins.tracks {
+                push_unique_insertion(&mut dst.tracks, item);
+            }
+            for item in ins.albums {
+                push_unique_insertion(&mut dst.albums, item);
+            }
+        }
+        self.allowed_loopback_origins
+            .extend(other.allowed_loopback_origins);
+        self.rebuild_indexes();
+    }
+
+    pub fn apply_track_override(&self, track: &mut Track) {
+        if self.has_audio_replacement(&track.id) {
+            track.available = true;
+            track.error = None;
+        }
+        if let Some(ov) = self.track_overrides.get(&track.id) {
+            if let Some(title) = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                track.title = title.to_string();
+            }
+            if let Some(artists) = ov.artists.as_ref().filter(|a| !a.is_empty()) {
+                track.artists = artists.clone();
+            }
+            if let Some(cover) = ov
+                .cover_uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                track.cover_uri = Some(cover.to_string());
+            }
+            if let Some(dur) = ov.duration_ms.filter(|&ms| ms > 0) {
+                track.duration_ms = dur;
+            }
+            if let Some(url) = ov
+                .lyrics_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let synced = url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(url)
+                    .to_ascii_lowercase()
+                    .ends_with(".lrc");
+                let info = track.lyrics_info.get_or_insert_with(LyricsInfo::default);
+                if synced {
+                    info.has_available_sync_lyrics = true;
+                }
+                info.has_available_text_lyrics = true;
+            }
+        }
+        if track.duration_ms == 0
+            && let Some(dur) = self.duration_ms_for(&track.id)
+        {
+            track.duration_ms = dur;
+        }
+        if track.albums.is_empty()
+            && let Some(album_id) = self.track_to_album.get(&track.id)
+            && let Some(summary) = self.build_album_summary(album_id)
+        {
+            if track
+                .cover_uri
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty())
+                && let Some(ref cov) = summary.cover_uri
+            {
+                track.cover_uri = Some(cov.clone());
+            }
+            track.albums.push(summary);
+        }
+    }
+
+    pub fn build_album_summary(&self, album_id: &str) -> Option<Album> {
+        let ov = self.album_overrides.get(album_id)?;
+        let title = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let track_count = ov
+            .volumes
+            .as_ref()
+            .map(|vols| vols.iter().map(Vec::len).sum::<usize>() as u32);
+        Some(Album {
+            id: album_id.to_string(),
+            title: title.to_string(),
+            year: ov.year,
+            release_date: ov.release_date.clone(),
+            available: Some(true),
+            track_count,
+            cover_uri: ov.cover_uri.clone(),
+            artists: ov.artists.clone().unwrap_or_default(),
+            ..Default::default()
+        })
+    }
+
+    pub fn apply_album_override(&self, album: &mut Album) {
+        let Some(ov) = self.album_overrides.get(&album.id) else {
+            return;
+        };
+        album.available = Some(true);
+        if let Some(title) = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            album.title = title.to_string();
+        }
+        if let Some(artists) = ov.artists.as_ref().filter(|a| !a.is_empty()) {
+            album.artists = artists.clone();
+        }
+        if let Some(cover) = ov
+            .cover_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            album.cover_uri = Some(cover.to_string());
+        }
+        if ov.release_date.is_some() {
+            album.release_date = ov.release_date.clone();
+        }
+        if ov.year.is_some() {
+            album.year = ov.year;
+        }
+        if let Some(volumes) = &ov.volumes {
+            let count = volumes.iter().map(Vec::len).sum::<usize>() as u32;
+            if count > 0 {
+                album.track_count = Some(count);
+            }
+        }
+    }
+
+    pub fn build_synthetic_track(
+        &self,
+        track_id: &str,
+        album_ctx: Option<&Album>,
+        replace_artists_from_album: bool,
+    ) -> Option<Track> {
+        let ov = self.track_overrides.get(track_id);
+        let has_audio = self.has_audio_replacement(track_id);
+        let title = ov
+            .and_then(|o| o.title.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if title.is_none() && !has_audio {
+            return None;
+        }
+        let mut track = Track {
+            id: track_id.to_string(),
+            title: title.unwrap_or(track_id).to_string(),
+            duration_ms: self.duration_ms_for(track_id).unwrap_or(0),
+            available: has_audio || ov.is_some(),
+            ..Default::default()
+        };
+        if let Some(alb) = album_ctx {
+            if track.cover_uri.is_none() {
+                track.cover_uri = alb.cover_uri.clone();
+            }
+            if track.artists.is_empty() && !alb.artists.is_empty() {
+                track.artists = alb.artists.clone();
+            }
+            track.albums.push(alb.clone());
+        }
+        self.apply_track_override(&mut track);
+        if replace_artists_from_album
+            && let Some(alb) = album_ctx
+            && !alb.artists.is_empty()
+        {
+            track.artists = alb.artists.clone();
+        }
+        Some(track)
+    }
+
+    pub fn collect_missing_ym_track_ids_for_album(
+        &self,
+        album_id: &str,
+        existing_ids: &HashSet<String>,
+    ) -> Vec<String> {
+        let Some(ov) = self.album_overrides.get(album_id) else {
+            return Vec::new();
+        };
+        let Some(volumes) = &ov.volumes else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for disc in volumes {
+            for tid in disc {
+                if !is_synthetic_track_id(tid)
+                    && !existing_ids.contains(tid)
+                    && seen.insert(tid.clone())
+                {
+                    out.push(tid.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn patch_album_with_tracks(
+        &self,
+        mut alb: AlbumWithTracks,
+        fetched_tracks: &HashMap<String, Track>,
+    ) -> AlbumWithTracks {
+        let Some(ov) = self.album_overrides.get(&alb.id) else {
+            for disc in &mut alb.volumes {
+                for t in disc {
+                    self.apply_track_override(t);
+                }
+            }
+            return alb;
+        };
+
+        alb.available = Some(true);
+        if let Some(title) = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            alb.title = title.to_string();
+        }
+        if let Some(artists) = ov.artists.as_ref().filter(|a| !a.is_empty()) {
+            alb.artists = artists.clone();
+        }
+        if let Some(cover) = ov
+            .cover_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            alb.cover_uri = Some(cover.to_string());
+        }
+        if ov.release_date.is_some() {
+            alb.release_date = ov.release_date.clone();
+        }
+        if ov.year.is_some() {
+            alb.year = ov.year;
+        }
+
+        let summary = Album {
+            id: alb.id.clone(),
+            title: alb.title.clone(),
+            year: alb.year,
+            release_date: alb.release_date.clone(),
+            album_type: alb.album_type.clone(),
+            version: alb.version.clone(),
+            available: Some(true),
+            meta_type: alb.meta_type.clone(),
+            likes_count: alb.likes_count,
+            genre: alb.genre.clone(),
+            cover_uri: alb.cover_uri.clone(),
+            og_image: alb.og_image.clone(),
+            artists: alb.artists.clone(),
+            content_warning: alb.content_warning.clone(),
+            ..Default::default()
+        };
+
+        let mut existing: HashMap<String, Track> = HashMap::new();
+        for disc in &alb.volumes {
+            for t in disc {
+                existing.entry(t.id.clone()).or_insert_with(|| t.clone());
+            }
+        }
+
+        if let Some(volumes) = &ov.volumes {
+            let mut new_volumes = Vec::with_capacity(volumes.len());
+            for disc in volumes {
+                let mut tracks = Vec::with_capacity(disc.len());
+                for tid in disc {
+                    let resolved = if let Some(mut t) = existing.get(tid).cloned() {
+                        self.apply_track_override(&mut t);
+                        if t.albums.is_empty() {
+                            t.albums.push(summary.clone());
+                        }
+                        if t.cover_uri
+                            .as_deref()
+                            .is_none_or(|c| c.trim().is_empty())
+                        {
+                            t.cover_uri = summary.cover_uri.clone();
+                        }
+                        if ov.replace_artists_in_volumes && !summary.artists.is_empty() {
+                            t.artists = summary.artists.clone();
+                        }
+                        Some(t)
+                    } else if let Some(mut t) = fetched_tracks.get(tid).cloned() {
+                        self.apply_track_override(&mut t);
+                        if t.albums.is_empty() {
+                            t.albums.push(summary.clone());
+                        }
+                        if t.cover_uri
+                            .as_deref()
+                            .is_none_or(|c| c.trim().is_empty())
+                        {
+                            t.cover_uri = summary.cover_uri.clone();
+                        }
+                        if ov.replace_artists_in_volumes && !summary.artists.is_empty() {
+                            t.artists = summary.artists.clone();
+                        }
+                        Some(t)
+                    } else {
+                        self.build_synthetic_track(
+                            tid,
+                            Some(&summary),
+                            ov.replace_artists_in_volumes,
+                        )
+                    };
+                    if let Some(t) = resolved {
+                        tracks.push(t);
+                    }
+                }
+                new_volumes.push(tracks);
+            }
+            alb.volumes = new_volumes;
+        } else {
+            for disc in &mut alb.volumes {
+                for t in disc {
+                    self.apply_track_override(t);
+                    if ov.replace_artists_in_volumes && !summary.artists.is_empty() {
+                        t.artists = summary.artists.clone();
+                    }
+                }
+            }
+        }
+        alb
+    }
+
+    pub fn build_album_with_tracks(
+        &self,
+        album_id: &str,
+        fetched_tracks: &HashMap<String, Track>,
+    ) -> Option<AlbumWithTracks> {
+        let summary = self.build_album_summary(album_id)?;
+        let stub = AlbumWithTracks {
+            id: summary.id,
+            title: summary.title,
+            year: summary.year,
+            release_date: summary.release_date,
+            available: Some(true),
+            cover_uri: summary.cover_uri,
+            artists: summary.artists,
+            ..Default::default()
+        };
+        Some(self.patch_album_with_tracks(stub, fetched_tracks))
+    }
+
+    pub fn collect_artist_missing_ym_ids(
+        &self,
+        artist_id: &str,
+        existing_album_ids: &HashSet<String>,
+        existing_track_ids: &HashSet<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut missing_albums = Vec::new();
+        let mut seen_a = HashSet::new();
+        let mut missing_tracks = Vec::new();
+        let mut seen_t = HashSet::new();
+
+        if let Some(ins) = self.artist_insertions.get(artist_id) {
+            for item in &ins.albums {
+                let id = &item.release_id;
+                if !is_synthetic_album_id(id)
+                    && !existing_album_ids.contains(id)
+                    && self.build_album_summary(id).is_none()
+                    && seen_a.insert(id.clone())
+                {
+                    missing_albums.push(id.clone());
+                }
+            }
+            for item in &ins.tracks {
+                let id = &item.release_id;
+                if !is_synthetic_track_id(id)
+                    && !existing_track_ids.contains(id)
+                    && self.build_synthetic_track(id, None, false).is_none()
+                    && seen_t.insert(id.clone())
+                {
+                    missing_tracks.push(id.clone());
+                }
+            }
+        }
+        if let Some(pop) = self.artist_popular.get(artist_id) {
+            for id in pop {
+                if !is_synthetic_track_id(id)
+                    && !existing_track_ids.contains(id)
+                    && self.build_synthetic_track(id, None, false).is_none()
+                    && seen_t.insert(id.clone())
+                {
+                    missing_tracks.push(id.clone());
+                }
+            }
+        }
+        (missing_albums, missing_tracks)
+    }
+
+    pub fn apply_artist_restoration(
+        &self,
+        info: &mut ArtistBriefInfo,
+        fetched_albums: &HashMap<String, Album>,
+        fetched_tracks: &HashMap<String, Track>,
+    ) {
+        let artist_id = info.artist.id.clone();
+        for alb in &mut info.albums {
+            self.apply_album_override(alb);
+        }
+        for alb in &mut info.last_releases {
+            self.apply_album_override(alb);
+        }
+        for tr in &mut info.popular_tracks {
+            self.apply_track_override(tr);
+        }
+
+        let insertions = self.artist_insertions.get(&artist_id);
+        let mut album_ids_present: HashSet<String> =
+            info.albums.iter().map(|a| a.id.clone()).collect();
+        let mut inserted_album_ids: HashSet<String> = HashSet::new();
+
+        if let Some(ins) = insertions {
+            let mut pos_ins: Vec<&ManifestInsertion> =
+                ins.albums.iter().filter(|i| i.index >= 0).collect();
+            pos_ins.sort_by_key(|i| i.index);
+            let mut neg_ins: Vec<&ManifestInsertion> =
+                ins.albums.iter().filter(|i| i.index < 0).collect();
+            neg_ins.sort_by_key(|i| i.index);
+
+            for item in pos_ins.into_iter().chain(neg_ins) {
+                let id = &item.release_id;
+                if album_ids_present.contains(id) {
+                    continue;
+                }
+                let resolved = self.build_album_summary(id).or_else(|| {
+                    fetched_albums.get(id).cloned().map(|mut a| {
+                        self.apply_album_override(&mut a);
+                        a
+                    })
+                });
+                if let Some(alb) = resolved {
+                    let at = resolve_insertion_index(item.index, info.albums.len());
+                    album_ids_present.insert(alb.id.clone());
+                    inserted_album_ids.insert(alb.id.clone());
+                    info.albums.insert(at, alb);
+                }
+            }
+        }
+
+        if let Some(extra_aids) = self.artist_albums.get(&artist_id) {
+            let mut extra = Vec::new();
+            for aid in extra_aids {
+                if album_ids_present.contains(aid) || inserted_album_ids.contains(aid) {
+                    continue;
+                }
+                if let Some(alb) = self.build_album_summary(aid) {
+                    album_ids_present.insert(alb.id.clone());
+                    extra.push(alb);
+                }
+            }
+            if !extra.is_empty() {
+                info.albums.extend(extra);
+                if insertions.is_none_or(|i| i.albums.is_empty()) {
+                    info.albums
+                        .sort_by_key(|a| std::cmp::Reverse(a.release_sort_key()));
+                }
+            }
+        }
+
+        if info.last_releases.is_empty() && !info.albums.is_empty() {
+            let mut latest = info.albums.clone();
+            latest.sort_by_key(|a| std::cmp::Reverse(a.release_sort_key()));
+            latest.truncate(4);
+            info.last_releases = latest;
+        }
+        if let Some(pager) = info.albums_pager.as_mut() {
+            pager.total = pager.total.max(info.albums.len() as u32);
+        }
+
+        // Popular tracks restoration: explicit `popular` in order -> `insertions.tracks` -> fallback `artist_tracks` (cap 20)
+        let mut track_ids_present: HashSet<String> =
+            info.popular_tracks.iter().map(|t| t.id.clone()).collect();
+        let resolve_track = |tid: &str| -> Option<Track> {
+            self.build_synthetic_track(tid, None, false).or_else(|| {
+                fetched_tracks.get(tid).cloned().map(|mut t| {
+                    self.apply_track_override(&mut t);
+                    t
+                })
+            })
+        };
+
+        if let Some(pop_ids) = self.artist_popular.get(&artist_id) {
+            let mut rebuilt = Vec::new();
+            let mut seen = HashSet::new();
+            for tid in pop_ids {
+                if !seen.insert(tid.clone()) {
+                    continue;
+                }
+                let found = info
+                    .popular_tracks
+                    .iter()
+                    .find(|t| &t.id == tid)
+                    .cloned()
+                    .or_else(|| resolve_track(tid));
+                if let Some(t) = found {
+                    rebuilt.push(t);
+                }
+            }
+            for t in info.popular_tracks.drain(..) {
+                if seen.insert(t.id.clone()) {
+                    rebuilt.push(t);
+                }
+            }
+            info.popular_tracks = rebuilt;
+            track_ids_present = info.popular_tracks.iter().map(|t| t.id.clone()).collect();
+        }
+
+        if let Some(ins) = insertions {
+            let mut pos_ins: Vec<&ManifestInsertion> =
+                ins.tracks.iter().filter(|i| i.index >= 0).collect();
+            pos_ins.sort_by_key(|i| i.index);
+            let mut neg_ins: Vec<&ManifestInsertion> =
+                ins.tracks.iter().filter(|i| i.index < 0).collect();
+            neg_ins.sort_by_key(|i| i.index);
+
+            for item in pos_ins.into_iter().chain(neg_ins) {
+                let id = &item.release_id;
+                if track_ids_present.contains(id) {
+                    continue;
+                }
+                if let Some(tr) = resolve_track(id) {
+                    let at = resolve_insertion_index(item.index, info.popular_tracks.len());
+                    track_ids_present.insert(tr.id.clone());
+                    info.popular_tracks.insert(at, tr);
+                }
+            }
+        }
+
+        if let Some(fallback_tids) = self.artist_tracks.get(&artist_id) {
+            for tid in fallback_tids {
+                if info.popular_tracks.len() >= 20 {
+                    break;
+                }
+                if track_ids_present.contains(tid) {
+                    continue;
+                }
+                if let Some(tr) = resolve_track(tid) {
+                    track_ids_present.insert(tr.id.clone());
+                    info.popular_tracks.push(tr);
+                }
+            }
+        }
+    }
+
+    pub fn search_restored(
+        &self,
+        query: &str,
+        max_tracks: usize,
+        max_albums: usize,
+    ) -> (Vec<Track>, Vec<Album>) {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let full_query = tokens.join(" ");
+
+        let mut scored_tracks: Vec<(u8, Track)> = Vec::new();
+        if max_tracks > 0 {
+            for (tid, ov) in &self.track_overrides {
+                let Some(raw_title) = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let title_lower = raw_title.to_lowercase();
+                let artist_lower = ov
+                    .artists
+                    .as_ref()
+                    .map(|arts| {
+                        arts.iter()
+                            .map(|a| a.name.to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let rank = match_rank(&full_query, &tokens, &title_lower, &artist_lower);
+                if let Some(r) = rank
+                    && let Some(tr) = self.build_synthetic_track(tid, None, false)
+                {
+                    scored_tracks.push((r, tr));
+                }
+            }
+            scored_tracks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            scored_tracks.truncate(max_tracks);
+        }
+
+        let mut scored_albums: Vec<(u8, Album)> = Vec::new();
+        if max_albums > 0 {
+            for (aid, ov) in &self.album_overrides {
+                let Some(raw_title) = ov.title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let title_lower = raw_title.to_lowercase();
+                let artist_lower = ov
+                    .artists
+                    .as_ref()
+                    .map(|arts| {
+                        arts.iter()
+                            .map(|a| a.name.to_lowercase())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let rank = match_rank(&full_query, &tokens, &title_lower, &artist_lower);
+                if let Some(r) = rank
+                    && let Some(alb) = self.build_album_summary(aid)
+                {
+                    scored_albums.push((r, alb));
+                }
+            }
+            scored_albums.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            scored_albums.truncate(max_albums);
+        }
+
+        (
+            scored_tracks.into_iter().map(|(_, t)| t).collect(),
+            scored_albums.into_iter().map(|(_, a)| a).collect(),
+        )
+    }
+}
+
+fn match_rank(full_query: &str, tokens: &[String], title_lower: &str, artist_lower: &str) -> Option<u8> {
+    let combined = if artist_lower.is_empty() {
+        title_lower.to_string()
+    } else {
+        format!("{artist_lower} {title_lower}")
+    };
+    if !tokens.iter().all(|tok| combined.contains(tok)) {
+        return None;
+    }
+    if title_lower == full_query {
+        Some(0)
+    } else if title_lower.starts_with(full_query) {
+        Some(1)
+    } else if !artist_lower.is_empty() && tokens.iter().all(|tok| artist_lower.contains(tok)) {
+        Some(2)
+    } else {
+        Some(3)
+    }
+}
+
+fn resolve_insertion_index(idx: i32, len: usize) -> usize {
+    if idx >= 0 {
+        (idx as usize).min(len)
+    } else {
+        let offset = (-(i64::from(idx)) - 1).max(0) as usize;
+        len.saturating_sub(offset)
+    }
+}
+
+fn push_unique_insertion(list: &mut Vec<ManifestInsertion>, item: ManifestInsertion) {
+    if !list.iter().any(|existing| existing.release_id == item.release_id) {
+        list.push(item);
     }
 }
 
@@ -134,13 +1101,252 @@ fn push_unique_url(map: &mut HashMap<String, Vec<String>>, id: String, url: Stri
     }
 }
 
-fn normalize_manifest_url(raw: &str) -> String {
+fn is_loopback_host(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "::1" {
+        return true;
+    }
+    if let Ok(ip4) = host.parse::<Ipv4Addr>() {
+        return ip4.is_loopback();
+    }
+    if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+        return ip6.is_loopback();
+    }
+    false
+}
+
+fn is_forbidden_host(raw_host: &str) -> bool {
+    let host = raw_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || is_loopback_host(&host)
+        || host == "0.0.0.0"
+        || host == "::"
+    {
+        return true;
+    }
+    if let Ok(ip4) = host.parse::<Ipv4Addr>() {
+        return ip4.is_unspecified() || ip4.is_link_local();
+    }
+    if let Ok(ip6) = host.parse::<Ipv6Addr>() {
+        return ip6.is_unspecified() || ip6.is_unicast_link_local();
+    }
+    false
+}
+
+fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if after.is_empty() {
+            Some((host, None))
+        } else if let Some(port_s) = after.strip_prefix(':') {
+            let port = port_s.parse::<u16>().ok()?;
+            Some((host, Some(port)))
+        } else {
+            None
+        }
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, port_s)) if !h.contains(':') && !port_s.is_empty() && port_s.bytes().all(|b| b.is_ascii_digit()) => {
+                let port = port_s.parse::<u16>().ok()?;
+                Some((h, Some(port)))
+            }
+            Some((h, _)) if host_port.contains(':') && h.contains(':') => Some((host_port, None)),
+            Some((h, _)) => Some((h, None)),
+            None => Some((host_port, None)),
+        }
+    }
+}
+
+/// Extract normalized lowercase `"{scheme}://{host}:{port}"` strictly from an explicit
+/// `http://` or `https://` URL (never bare hostnames or local file paths).
+fn extract_http_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.contains("://") {
+    let (scheme_raw, after_scheme) = trimmed.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return None;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let (host_raw, port_opt) = split_authority_host_port(authority)?;
+    let host_clean = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host_clean.is_empty() {
+        return None;
+    }
+    let port = port_opt.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    if host_clean.contains(':') {
+        Some(format!("{scheme}://[{host_clean}]:{port}"))
+    } else {
+        Some(format!("{scheme}://{host_clean}:{port}"))
+    }
+}
+
+fn allowed_loopback_origin_from_source(source_url: &str) -> Option<String> {
+    let origin = extract_http_origin(source_url)?;
+    let (_, after_scheme) = origin.split_once("://")?;
+    let (host, _) = split_authority_host_port(after_scheme)?;
+    is_loopback_host(host).then_some(origin)
+}
+
+fn normalize_safe_manifest_url_for_origin(
+    raw: &str,
+    allowed_loopback_origin: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let normalized = if trimmed.contains("://") {
+        let (scheme, _) = trimmed.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
         trimmed.to_string()
     } else {
+        let lower = trimmed.to_ascii_lowercase();
+        for forbidden in ["javascript:", "data:", "file:", "blob:", "vbscript:", "ftp:"] {
+            if lower.starts_with(forbidden) {
+                return None;
+            }
+        }
         format!("https://{}", trimmed.trim_start_matches('/'))
+    };
+
+    let (_, after_scheme) = normalized.split_once("://")?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let (host, _) = split_authority_host_port(authority)?;
+    if is_forbidden_host(host) {
+        let same_loopback_origin = is_loopback_host(host)
+            && allowed_loopback_origin.is_some()
+            && extract_http_origin(&normalized).as_deref() == allowed_loopback_origin;
+        if !same_loopback_origin {
+            return None;
+        }
     }
+    Some(normalized)
+}
+
+#[cfg(test)]
+fn normalize_safe_manifest_url(raw: &str) -> Option<String> {
+    normalize_safe_manifest_url_for_origin(raw, None)
+}
+
+fn normalize_cover_uri_for_origin(
+    raw: &str,
+    allowed_loopback_origin: Option<&str>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    if trimmed.contains("://") {
+        return normalize_safe_manifest_url_for_origin(trimmed, allowed_loopback_origin);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in ["javascript:", "data:", "file:", "blob:", "vbscript:", "ftp:"] {
+        if lower.starts_with(forbidden) {
+            return None;
+        }
+    }
+    let host_part = trimmed.split('/').next().unwrap_or("");
+    if is_forbidden_host(host_part.split(':').next().unwrap_or("")) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn append_version_query(url: &str, v: &str) -> String {
+    let clean_v = v.trim();
+    if clean_v.is_empty() {
+        return url.to_string();
+    }
+    if url.contains('?') {
+        format!("{url}&v={clean_v}")
+    } else {
+        format!("{url}?v={clean_v}")
+    }
+}
+
+fn parse_year_from_release_date(release_date: &str) -> Option<i32> {
+    let head = release_date.trim().get(..4)?;
+    if !head.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i32 = head.parse().ok()?;
+    (1900..=2100).contains(&year).then_some(year)
+}
+
+fn parse_artists_array(val: Option<&serde_json::Value>) -> Option<Vec<Artist>> {
+    let arr = val?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let id = item.get("id").and_then(json_id_string).unwrap_or_default();
+        if let Some(name) = name {
+            out.push(Artist {
+                id,
+                name: name.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_volumes_array(val: Option<&serde_json::Value>) -> Option<Vec<Vec<String>>> {
+    let discs = val?.as_array()?;
+    let mut out = Vec::with_capacity(discs.len());
+    for disc in discs {
+        let Some(items) = disc.as_array() else {
+            continue;
+        };
+        let mut ids = Vec::with_capacity(items.len());
+        for item in items {
+            if let Some(id) =
+                json_id_string(item).or_else(|| item.get("id").and_then(json_id_string))
+            {
+                ids.push(id);
+            }
+        }
+        out.push(ids);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn json_id_string(v: &serde_json::Value) -> Option<String> {
@@ -151,29 +1357,252 @@ fn json_id_string(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn json_i32(v: &serde_json::Value) -> Option<i32> {
+    v.as_i64().and_then(|n| i32::try_from(n).ok())
+}
+
+fn json_u64_pos(v: &serde_json::Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n > 0)
+}
+
 /// Parse a `list_v2.json` (`sources[]`) or v1 `list.json` (`tracks` map) replacement manifest.
 pub fn parse_list_v2_manifest(json_str: &str, source_url: String) -> anyhow::Result<ReplacementManifest> {
     let root: serde_json::Value = serde_json::from_str(json_str)
         .map_err(|e| anyhow::anyhow!("Некорректный JSON манифеста: {e}"))?;
 
+    let allowed_loopback_origin = allowed_loopback_origin_from_source(&source_url);
+    let allowed_origin_ref = allowed_loopback_origin.as_deref();
     let mut manifest = ReplacementManifest {
         source_url,
         ..Default::default()
     };
+    if let Some(ref origin) = allowed_loopback_origin {
+        manifest.allowed_loopback_origins.insert(origin.clone());
+    }
 
     if let Some(sources) = root.get("sources").and_then(|v| v.as_array()) {
         for src in sources {
             if let Some(tracks_obj) = src.get("tracks").and_then(|v| v.as_object()) {
                 for (tid, val) in tracks_obj {
-                    if let Some(alt_id) = val
-                        .get("__fckCensor")
-                        .and_then(|fc| fc.get("audioSourceId"))
+                    let fc = val.get("__fckCensor");
+                    if let Some(alt_id) = fc
+                        .and_then(|f| f.get("audioSourceId"))
                         .and_then(json_id_string)
                     {
                         manifest
                             .audio_source_ids
                             .entry(tid.clone())
                             .or_insert(alt_id);
+                    }
+
+                    let title = val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let artists = parse_artists_array(val.get("artists"));
+                    let cover_uri = val
+                        .get("coverUri")
+                        .and_then(|v| v.as_str())
+                        .and_then(|u| normalize_cover_uri_for_origin(u, allowed_origin_ref));
+                    let duration_ms = val.get("durationMs").and_then(json_u64_pos);
+                    let lyrics_url = fc
+                        .and_then(|f| f.get("lyrics"))
+                        .and_then(|v| v.as_str())
+                        .and_then(|u| normalize_safe_manifest_url_for_origin(u, allowed_origin_ref));
+                    let insertion_index = fc
+                        .and_then(|f| f.get("insertionIndex"))
+                        .and_then(json_i32);
+
+                    if let Some(dur) = duration_ms {
+                        manifest.track_durations.entry(tid.clone()).or_insert(dur);
+                    }
+
+                    let has_meta = title.is_some()
+                        || artists.is_some()
+                        || cover_uri.is_some()
+                        || duration_ms.is_some()
+                        || lyrics_url.is_some()
+                        || insertion_index.is_some();
+                    if has_meta {
+                        if let Some(idx) = insertion_index
+                            && let Some(ref arts) = artists
+                        {
+                            for artist in arts {
+                                if !artist.id.trim().is_empty() {
+                                    let entry = manifest
+                                        .artist_insertions
+                                        .entry(artist.id.clone())
+                                        .or_default();
+                                    push_unique_insertion(
+                                        &mut entry.tracks,
+                                        ManifestInsertion {
+                                            release_id: tid.clone(),
+                                            index: idx,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+
+                        let ov = manifest.track_overrides.entry(tid.clone()).or_default();
+                        if ov.title.is_none() {
+                            ov.title = title;
+                        }
+                        if ov.artists.is_none() {
+                            ov.artists = artists;
+                        }
+                        if ov.cover_uri.is_none() {
+                            ov.cover_uri = cover_uri;
+                        }
+                        if ov.duration_ms.is_none() {
+                            ov.duration_ms = duration_ms;
+                        }
+                        if ov.lyrics_url.is_none() {
+                            ov.lyrics_url = lyrics_url;
+                        }
+                        if ov.insertion_index.is_none() {
+                            ov.insertion_index = insertion_index;
+                        }
+                    }
+                }
+            }
+
+            if let Some(albums_obj) = src.get("albums").and_then(|v| v.as_object()) {
+                for (aid, val) in albums_obj {
+                    let fc = val.get("__fckCensor");
+                    let title = val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let artists = parse_artists_array(val.get("artists"));
+                    let cover_uri = val
+                        .get("coverUri")
+                        .and_then(|v| v.as_str())
+                        .and_then(|u| normalize_cover_uri_for_origin(u, allowed_origin_ref));
+                    let release_date = val
+                        .get("releaseDate")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let year = val
+                        .get("year")
+                        .and_then(json_i32)
+                        .or_else(|| release_date.as_deref().and_then(parse_year_from_release_date));
+                    let volumes = parse_volumes_array(val.get("volumes"));
+                    let insertion_index = fc
+                        .and_then(|f| f.get("insertionIndex"))
+                        .and_then(json_i32);
+                    let replace_artists_in_volumes = fc
+                        .and_then(|f| f.get("replaceArtistsInAlbumVolumes"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+
+                    if let Some(idx) = insertion_index
+                        && let Some(ref arts) = artists
+                    {
+                        for artist in arts {
+                            if !artist.id.trim().is_empty() {
+                                let entry = manifest
+                                    .artist_insertions
+                                    .entry(artist.id.clone())
+                                    .or_default();
+                                push_unique_insertion(
+                                    &mut entry.albums,
+                                    ManifestInsertion {
+                                        release_id: aid.clone(),
+                                        index: idx,
+                                    },
+                                );
+                            }
+                        }
+                    }
+
+                    let ov = manifest.album_overrides.entry(aid.clone()).or_default();
+                    if ov.title.is_none() {
+                        ov.title = title;
+                    }
+                    if ov.artists.is_none() {
+                        ov.artists = artists;
+                    }
+                    if ov.cover_uri.is_none() {
+                        ov.cover_uri = cover_uri;
+                    }
+                    if ov.release_date.is_none() {
+                        ov.release_date = release_date;
+                    }
+                    if ov.year.is_none() {
+                        ov.year = year;
+                    }
+                    if ov.volumes.is_none() {
+                        ov.volumes = volumes;
+                    }
+                    if ov.insertion_index.is_none() {
+                        ov.insertion_index = insertion_index;
+                    }
+                    if replace_artists_in_volumes {
+                        ov.replace_artists_in_volumes = true;
+                    }
+                }
+            }
+
+            if let Some(artists_obj) = src.get("artists").and_then(|v| v.as_object()) {
+                for (artist_id, val) in artists_obj {
+                    if let Some(pop_arr) = val
+                        .get("__fckCensor")
+                        .and_then(|f| f.get("popular"))
+                        .and_then(|v| v.as_array())
+                    {
+                        let entry = manifest
+                            .artist_popular
+                            .entry(artist_id.clone())
+                            .or_default();
+                        for item in pop_arr {
+                            if let Some(tid) = json_id_string(item)
+                                && !entry.iter().any(|existing| existing == &tid)
+                            {
+                                entry.push(tid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ins_obj) = src.get("artistsInsertions").and_then(|v| v.as_object()) {
+                for (artist_id, val) in ins_obj {
+                    let entry = manifest
+                        .artist_insertions
+                        .entry(artist_id.clone())
+                        .or_default();
+                    if let Some(arr) = val.get("tracks").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let (Some(release_id), Some(index)) = (
+                                item.get("releaseId").and_then(json_id_string),
+                                item.get("index").and_then(json_i32),
+                            ) {
+                                push_unique_insertion(
+                                    &mut entry.tracks,
+                                    ManifestInsertion { release_id, index },
+                                );
+                            }
+                        }
+                    }
+                    if let Some(arr) = val.get("albums").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let (Some(release_id), Some(index)) = (
+                                item.get("releaseId").and_then(json_id_string),
+                                item.get("index").and_then(json_i32),
+                            ) {
+                                push_unique_insertion(
+                                    &mut entry.albums,
+                                    ManifestInsertion { release_id, index },
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -190,33 +1619,54 @@ pub fn parse_list_v2_manifest(json_str: &str, source_url: String) -> anyhow::Res
                             let tid = json_id_string(item)
                                 .or_else(|| item.get("id").and_then(json_id_string));
                             if let Some(id) = tid {
-                                let url = normalize_manifest_url(&tmpl.replace("%%", &id));
-                                push_unique_url(&mut manifest.audio_urls, id, url);
+                                if let Some(dur) = item.get("durationMs").and_then(json_u64_pos) {
+                                    manifest.track_durations.entry(id.clone()).or_insert(dur);
+                                }
+                                let mut raw_url = tmpl.replace("%%", &id);
+                                if let Some(ver) = item.get("v").and_then(json_id_string) {
+                                    raw_url = append_version_query(&raw_url, &ver);
+                                }
+                                if let Some(url) =
+                                    normalize_safe_manifest_url_for_origin(&raw_url, allowed_origin_ref)
+                                {
+                                    push_unique_url(&mut manifest.audio_urls, id, url);
+                                }
                             }
                         }
                     }
 
                     if let Some(repl_obj) = storage.get("tracks").and_then(|v| v.as_object()) {
                         for (tid, repl) in repl_obj {
+                            if let Some(dur) = repl.get("durationMs").and_then(json_u64_pos) {
+                                manifest.track_durations.entry(tid.clone()).or_insert(dur);
+                            }
                             let raw_val = json_id_string(repl)
                                 .or_else(|| repl.get("url").and_then(json_id_string));
                             if let Some(raw) = raw_val {
-                                let resolved = if !raw.contains("://") {
+                                let mut combined = if !raw.contains("://") {
                                     if let Some(tmpl) = url_template {
-                                        normalize_manifest_url(&tmpl.replace("%%", &raw))
+                                        tmpl.replace("%%", &raw)
                                     } else {
-                                        normalize_manifest_url(&raw)
+                                        raw
                                     }
                                 } else {
-                                    normalize_manifest_url(&raw)
+                                    raw
                                 };
-                                push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+                                if let Some(ver) = repl.get("v").and_then(json_id_string) {
+                                    combined = append_version_query(&combined, &ver);
+                                }
+                                if let Some(resolved) =
+                                    normalize_safe_manifest_url_for_origin(&combined, allowed_origin_ref)
+                                {
+                                    push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        manifest.rebuild_indexes();
         return Ok(manifest);
     }
 
@@ -224,17 +1674,102 @@ pub fn parse_list_v2_manifest(json_str: &str, source_url: String) -> anyhow::Res
         for (tid, val) in tracks_obj {
             let raw_val =
                 json_id_string(val).or_else(|| val.get("url").and_then(json_id_string));
-            if let Some(raw) = raw_val {
-                let resolved = normalize_manifest_url(&raw);
+            if let Some(raw) = raw_val
+                && let Some(resolved) =
+                    normalize_safe_manifest_url_for_origin(&raw, allowed_origin_ref)
+            {
                 push_unique_url(&mut manifest.audio_urls, tid.clone(), resolved);
             }
         }
+        manifest.rebuild_indexes();
         return Ok(manifest);
     }
 
     Err(anyhow::anyhow!(
         "Неизвестный формат манифеста (ожидается list_v2.json или list.json)"
     ))
+}
+
+async fn read_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        anyhow::bail!("Ответ превышает лимит размера ({len} > {max_bytes} байт)");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("Ответ превышает лимит размера ({max_bytes} байт)");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| anyhow::anyhow!("Некорректный UTF-8 ответа: {e}"))
+}
+
+/// Fetch and parse lyrics from a manifest lyrics URL (`.lrc` or plain text) with bounded reads.
+/// Same-origin loopback URLs are allowed ONLY when listed in `allowed_loopback_origins`.
+pub async fn fetch_manifest_lyrics_for_manifest(
+    http: &reqwest::Client,
+    track_id: &str,
+    url: &str,
+    allowed_loopback_origins: &HashSet<String>,
+) -> Option<TrackLyrics> {
+    let url_origin = extract_http_origin(url);
+    let matched_loopback = url_origin
+        .as_deref()
+        .filter(|o| allowed_loopback_origins.contains(*o));
+    let safe_url = normalize_safe_manifest_url_for_origin(url, matched_loopback)?;
+    let resp = http
+        .get(&safe_url)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let text = read_response_text_bounded(resp, MAX_LYRICS_BYTES)
+        .await
+        .ok()?;
+    let synced_lines = crate::library::parse_lrc_lines(&text);
+    if !synced_lines.is_empty() {
+        return Some(TrackLyrics {
+            track_id: track_id.to_string(),
+            synced: true,
+            lines: synced_lines,
+            writers: Vec::new(),
+        });
+    }
+    let plain_lines: Vec<LyricLine> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| LyricLine {
+            time_secs: 0.0,
+            text: l.to_string(),
+        })
+        .collect();
+    if plain_lines.is_empty() {
+        None
+    } else {
+        Some(TrackLyrics {
+            track_id: track_id.to_string(),
+            synced: false,
+            lines: plain_lines,
+            writers: Vec::new(),
+        })
+    }
+}
+
+/// Fetch and parse lyrics from a remote manifest lyrics URL (strictly blocks loopback/SSRF).
+pub async fn fetch_manifest_lyrics(
+    http: &reqwest::Client,
+    track_id: &str,
+    url: &str,
+) -> Option<TrackLyrics> {
+    fetch_manifest_lyrics_for_manifest(http, track_id, url, &HashSet::new()).await
 }
 
 /// Load a `list_v2.json` replacement manifest from an HTTP(S) URL or local JSON file path.
@@ -244,13 +1779,13 @@ pub async fn load_manifest(http: &reqwest::Client, url_or_path: &str) -> anyhow:
         return Ok(ReplacementManifest::default());
     }
     let raw = if src.starts_with("http://") || src.starts_with("https://") {
-        http.get(src)
+        let resp = http
+            .get(src)
             .timeout(Duration::from_secs(15))
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?
+            .error_for_status()?;
+        read_response_text_bounded(resp, MAX_MANIFEST_BYTES).await?
     } else {
         let path = if let Some(rest) = src.strip_prefix("~/") {
             dirs::home_dir()
@@ -259,6 +1794,13 @@ pub async fn load_manifest(http: &reqwest::Client, url_or_path: &str) -> anyhow:
         } else {
             PathBuf::from(src)
         };
+        let meta = tokio::fs::metadata(&path).await?;
+        if meta.len() > MAX_MANIFEST_BYTES as u64 {
+            anyhow::bail!(
+                "Локальный манифест превышает лимит размера ({} > {MAX_MANIFEST_BYTES} байт)",
+                meta.len()
+            );
+        }
         tokio::fs::read_to_string(&path).await?
     };
     parse_list_v2_manifest(&raw, src.to_string())
@@ -1489,5 +3031,332 @@ mod tests {
         assert!(yt_title_looks_clean("Track (Clean Version)"));
         assert!(yt_title_looks_clean("Track [Radio Edit]"));
         assert!(!yt_title_looks_clean("Track (Explicit)"));
+    }
+
+    #[test]
+    fn url_safety_and_synthetic_ids_validate_strictly() {
+        assert!(is_synthetic_track_id("600000000000001"));
+        assert!(is_synthetic_track_id("600000000000042:2000000001"));
+        assert!(!is_synthetic_track_id("599999999999999"));
+        assert!(!is_synthetic_track_id("yt:abc123"));
+        assert!(!is_synthetic_track_id(""));
+
+        assert!(is_synthetic_album_id("2000000000"));
+        assert!(is_synthetic_album_id("2000000084"));
+        assert!(!is_synthetic_album_id("1999999999"));
+        assert!(!is_synthetic_album_id("yt:MPREb_123"));
+
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "http://localhost/list_v2.json",
+            "https://sub.localhost/a.mp3",
+            "http://127.0.0.1:8080/track.mp3",
+            "http://0.0.0.0/track.mp3",
+            "http://[::1]:9000/track.mp3",
+            "http://169.254.169.254/latest/meta-data",
+            "https://example.com/has space.mp3",
+        ] {
+            assert!(
+                normalize_safe_manifest_url(bad).is_none(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        for good in [
+            "https://example.com/a.mp3",
+            "cdn.example/tracks/%%",
+            "https://hf.example/track?id=1",
+            "http://mirror2.example/list_v2.json",
+        ] {
+            assert!(
+                normalize_safe_manifest_url(good).is_some(),
+                "expected acceptance for {good}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_full_fkcensor_list_v2_manifest_and_merge_priority() {
+        let json = r#"{
+            "sources": [{
+                "tracksStorages": [{
+                    "urlTemplate": "cdn.example/tracks/%%",
+                    "trackIds": [
+                        { "id": 600000000000001, "durationMs": 185000, "v": 2 },
+                        "25168291"
+                    ],
+                    "tracks": {
+                        "700": { "url": "https://cdn.example/700.mp3?sig=1", "durationMs": 210000, "v": 3 },
+                        "999": "http://127.0.0.1/evil.mp3"
+                    }
+                }],
+                "tracks": {
+                    "600000000000001": {
+                        "title": "Запрещённый Трек",
+                        "artists": [{ "id": 42, "name": "Тестовый Артист" }],
+                        "durationMs": 185000,
+                        "__fckCensor": {
+                            "lyrics": "https://cdn.example/lyrics/600000000000001.lrc?v=1",
+                            "insertionIndex": 0
+                        }
+                    },
+                    "600000000000002": {
+                        "title": "Midnight Echo",
+                        "artists": [{ "id": 42, "name": "Тестовый Артист" }],
+                        "__fckCensor": {
+                            "lyrics": "https://cdn.example/lyrics/2.txt",
+                            "insertionIndex": -1
+                        }
+                    },
+                    "25168291": {
+                        "title": "Revived Track",
+                        "artists": [{ "id": 42, "name": "Тестовый Артист" }],
+                        "__fckCensor": {
+                            "lyrics": "file:///etc/passwd"
+                        }
+                    }
+                },
+                "albums": {
+                    "2000000001": {
+                        "title": "Синтетический Альбом",
+                        "artists": [{ "id": 42, "name": "Тестовый Артист" }],
+                        "coverUri": "avatars.yandex.net/get-music-content/1/abc/%%",
+                        "releaseDate": "2023-05-10T00:00:00+00:00",
+                        "volumes": [[{ "id": 600000000000001 }, 25168291]],
+                        "__fckCensor": {
+                            "insertionIndex": 0,
+                            "replaceArtistsInAlbumVolumes": true
+                        }
+                    },
+                    "1000": {
+                        "title": "Частичный Альбом",
+                        "artists": [{ "id": 42, "name": "Тестовый Артист" }],
+                        "releaseDate": "2021-01-01",
+                        "volumes": [["10", "600000000000002"]],
+                        "__fckCensor": {
+                            "replaceArtistsInAlbumVolumes": true
+                        }
+                    }
+                },
+                "artists": {
+                    "42": {
+                        "__fckCensor": {
+                            "popular": [600000000000002, 25168291]
+                        }
+                    }
+                },
+                "artistsInsertions": {
+                    "42": {
+                        "tracks": [{ "index": 1, "releaseId": "25168291" }],
+                        "albums": [{ "index": -1, "releaseId": "1000" }]
+                    }
+                }
+            }]
+        }"#;
+
+        let mut m =
+            parse_list_v2_manifest(json, "https://example.com/list_v2.json".into()).unwrap();
+        assert_eq!(m.restored_album_count(), 2);
+        assert_eq!(m.restored_lyrics_count(), 2);
+        assert!(!m.audio_urls.contains_key("999"));
+        assert_eq!(
+            m.audio_urls.get("600000000000001").map(Vec::as_slice),
+            Some(&["https://cdn.example/tracks/600000000000001?v=2".to_string()][..])
+        );
+        assert_eq!(
+            m.audio_urls.get("700").map(Vec::as_slice),
+            Some(&["https://cdn.example/700.mp3?sig=1&v=3".to_string()][..])
+        );
+        assert_eq!(m.duration_ms_for("600000000000001"), Some(185_000));
+        assert_eq!(
+            m.lyrics_url_for("600000000000001"),
+            Some("https://cdn.example/lyrics/600000000000001.lrc?v=1")
+        );
+        assert!(m.lyrics_url_for("25168291").is_none());
+
+        // Merge priority keeps first manifest metadata intact
+        let secondary = parse_list_v2_manifest(
+            r#"{
+                "sources": [{
+                    "tracks": {
+                        "600000000000001": {
+                            "title": "Перезаписанное Название",
+                            "durationMs": 999999
+                        }
+                    }
+                }]
+            }"#,
+            "https://mirror2.example/list_v2.json".into(),
+        )
+        .unwrap();
+        m.merge_from(secondary);
+        assert_eq!(
+            m.track_overrides["600000000000001"].title.as_deref(),
+            Some("Запрещённый Трек")
+        );
+        assert_eq!(m.duration_ms_for("600000000000001"), Some(185_000));
+
+        // apply_track_override: revival + lyrics_info + album cover inheritance
+        let mut revived = Track {
+            id: "600000000000001".into(),
+            available: false,
+            error: Some("no-rights".into()),
+            ..Default::default()
+        };
+        m.apply_track_override(&mut revived);
+        assert!(revived.available);
+        assert!(revived.error.is_none());
+        assert_eq!(revived.title, "Запрещённый Трек");
+        assert_eq!(revived.duration_ms, 185_000);
+        assert_eq!(
+            revived.lyrics_info,
+            Some(LyricsInfo {
+                has_available_sync_lyrics: true,
+                has_available_text_lyrics: true,
+            })
+        );
+        assert_eq!(revived.albums.len(), 1);
+        assert_eq!(revived.albums[0].id, "2000000001");
+        assert_eq!(
+            revived.cover_uri.as_deref(),
+            Some("avatars.yandex.net/get-music-content/1/abc/%%")
+        );
+
+        // Synthetic album reconstruction
+        let synth_alb = m.build_album_with_tracks("2000000001", &HashMap::new()).unwrap();
+        assert_eq!(synth_alb.title, "Синтетический Альбом");
+        assert_eq!(synth_alb.year, Some(2023));
+        assert_eq!(synth_alb.all_tracks().len(), 2);
+
+        // Partial album reconstruction with fetched YM track & replace_artists_in_volumes
+        let existing_ym = make_track("10", "Existing", "99", "Old Artist", 120_000, true, None);
+        let stub = AlbumWithTracks {
+            id: "1000".into(),
+            title: "Old Title".into(),
+            volumes: vec![vec![]],
+            ..Default::default()
+        };
+        let mut fetched = HashMap::new();
+        fetched.insert("10".into(), existing_ym);
+        let patched = m.patch_album_with_tracks(stub, &fetched);
+        assert_eq!(patched.title, "Частичный Альбом");
+        assert_eq!(patched.volumes[0].len(), 2);
+        assert_eq!(patched.volumes[0][0].id, "10");
+        assert_eq!(patched.volumes[0][0].artists[0].name, "Тестовый Артист");
+        assert_eq!(patched.volumes[0][1].id, "600000000000002");
+
+        // Artist discography restoration: positive/negative indexes + popular + fallback
+        let mut brief = ArtistBriefInfo {
+            artist: Artist {
+                id: "42".into(),
+                name: "Тестовый Артист".into(),
+                ..Default::default()
+            },
+            albums: vec![Album {
+                id: "existing-alb".into(),
+                title: "Существующий".into(),
+                year: Some(2020),
+                ..Default::default()
+            }],
+            popular_tracks: vec![make_track("base-t", "Base", "42", "Тестовый Артист", 100_000, true, None)],
+            albums_pager: Some(noctune_api::Pager {
+                page: 0,
+                per_page: 20,
+                total: 1,
+            }),
+            ..Default::default()
+        };
+        m.apply_artist_restoration(&mut brief, &HashMap::new(), &HashMap::new());
+        assert_eq!(brief.albums.len(), 3);
+        assert_eq!(brief.albums[0].id, "2000000001"); // index 0
+        assert_eq!(brief.albums[1].id, "existing-alb");
+        assert_eq!(brief.albums[2].id, "1000"); // index -1
+        assert!(!brief.last_releases.is_empty());
+        assert_eq!(brief.albums_pager.as_ref().unwrap().total, 3);
+        // Insertion index 0 places 600000000000001 first, followed by popular order [600000000000002, 25168291]
+        assert_eq!(brief.popular_tracks[0].id, "600000000000001");
+        assert_eq!(brief.popular_tracks[1].id, "600000000000002");
+        assert_eq!(brief.popular_tracks[2].id, "25168291");
+        assert_eq!(brief.popular_tracks[3].id, "base-t");
+
+        // Cyrillic & Latin search_restored
+        let (tr_ru, alb_ru) = m.search_restored("запрещённый", 10, 10);
+        assert_eq!(tr_ru.len(), 1);
+        assert_eq!(tr_ru[0].id, "600000000000001");
+        assert!(alb_ru.is_empty());
+
+        let (tr_en, _) = m.search_restored("midnight echo", 10, 10);
+        assert_eq!(tr_en.len(), 1);
+        assert_eq!(tr_en[0].id, "600000000000002");
+
+        let (_, alb_found) = m.search_restored("синтетический альбом", 10, 10);
+        assert_eq!(alb_found.len(), 1);
+        assert_eq!(alb_found[0].id, "2000000001");
+    }
+
+    #[test]
+    fn loopback_urls_allowed_only_for_exact_same_origin() {
+        let json = r#"{
+            "sources": [{
+                "tracksStorages": [{
+                    "urlTemplate": "http://127.0.0.1:8080/audio/%%.wav",
+                    "trackIds": [1],
+                    "tracks": {
+                        "2": "http://127.0.0.1:17834/now-playing",
+                        "3": "http://169.254.169.254/meta"
+                    }
+                }]
+            }]
+        }"#;
+
+        // Remote manifest rejects all loopback/link-local
+        let remote = parse_list_v2_manifest(json, "https://example.com/list_v2.json".into()).unwrap();
+        assert!(remote.audio_urls.is_empty());
+        assert!(remote.allowed_loopback_origins.is_empty());
+
+        // Local file manifest rejects all loopback/link-local
+        let local_file = parse_list_v2_manifest(json, "/tmp/list_v2.json".into()).unwrap();
+        assert!(local_file.audio_urls.is_empty());
+        assert!(local_file.allowed_loopback_origins.is_empty());
+
+        // Loopback manifest allows exact same scheme+host+port ONLY
+        let loopback = parse_list_v2_manifest(json, "http://127.0.0.1:8080/list_v2.json".into()).unwrap();
+        assert_eq!(
+            loopback.audio_urls.get("1").map(Vec::as_slice),
+            Some(&["http://127.0.0.1:8080/audio/1.wav".to_string()][..])
+        );
+        assert!(!loopback.audio_urls.contains_key("2"));
+        assert!(!loopback.audio_urls.contains_key("3"));
+        assert!(loopback
+            .allowed_loopback_origins
+            .contains("http://127.0.0.1:8080"));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network smoke test against real FkCensorData list_v2.json"]
+    async fn live_fkcensor_manifest_parses_all_sections() {
+        let http = reqwest::Client::new();
+        let m = load_manifest(&http, KNOWN_UNCENSOR_MANIFESTS[0].url)
+            .await
+            .unwrap();
+        let tracks = m.unique_track_count();
+        let titled_albums = m.restored_album_count();
+        let total_albums = m.album_overrides.len();
+        let lyrics = m.restored_lyrics_count();
+        let sample_album = m.build_album_with_tracks("2000000001", &HashMap::new());
+        let (stry_tracks, stry_albums) = m.search_restored("Стрыкало", 5, 5);
+        println!(
+            "FkCensorData: tracks={tracks}, total_albums={total_albums} (titled={titled_albums}), lyrics={lyrics}, sample_2000000001={:?}, search(Стрыкало)=({} tracks, {} albums)",
+            sample_album.as_ref().map(|a| (&a.title, a.all_tracks().len())),
+            stry_tracks.len(),
+            stry_albums.len()
+        );
+        assert!(tracks > 3000, "expected >3000 tracks, got {tracks}");
+        assert!(total_albums > 80, "expected >80 total album overrides, got {total_albums}");
+        assert!(titled_albums >= 30, "expected >=30 titled albums, got {titled_albums}");
+        assert!(lyrics > 1500, "expected >1500 lyrics, got {lyrics}");
     }
 }

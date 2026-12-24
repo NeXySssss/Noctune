@@ -15,6 +15,8 @@ use noctune_connect_proto::{ConnectUncensorPolicy, RemotePlaybackCmd};
 
 pub(crate) fn clear_uncensor_ui_state(st: &mut PlayerUiState) {
     st.uncensor_manifest_count = 0;
+    st.uncensor_manifest_albums_count = 0;
+    st.uncensor_manifest_lyrics_count = 0;
     st.uncensor_manifest_ids.clear();
     st.uncensor_manifest_ids.shrink_to_fit();
     st.uncensor_manifest_statuses.clear();
@@ -513,7 +515,9 @@ impl PlayerCore {
     }
 
     pub async fn load_track_credits(&self, track_id: String) {
-        if track_id.starts_with(noctune_api::YT_ID_PREFIX) {
+        if track_id.starts_with(noctune_api::YT_ID_PREFIX)
+            || crate::uncensor::is_synthetic_track_id(&track_id)
+        {
             self.emit(CoreNotification::TrackCreditsLoaded {
                 track_id,
                 credits: Vec::new(),
@@ -844,6 +848,17 @@ impl PlayerCore {
                 }
             }
         }
+    }
+
+    /// Return the active loaded replacement manifest, strictly suppressed when Uncensor is
+    /// disabled or while operating in `YoutubeOnly` mode.
+    pub(crate) fn active_uncensor_manifest(
+        &self,
+    ) -> Option<Arc<crate::uncensor::ReplacementManifest>> {
+        if !self.effective_uncensor_enabled() || self.is_youtube_only() {
+            return None;
+        }
+        self.uncensor_manifest.read().clone()
     }
 
     /// Effective Uncensor manifest URLs (remote HTTP(S) or configured local manifests),
@@ -1538,6 +1553,9 @@ impl PlayerCore {
             return;
         }
         let total = merged.unique_track_count();
+        let albums_count = merged.restored_album_count();
+        let lyrics_count = merged.restored_lyrics_count();
+        let has_content = merged.has_any_content();
         let ok_count = statuses.iter().filter(|s| s.error.is_none()).count();
         let err_count = statuses.len().saturating_sub(ok_count);
         let ui_statuses: Vec<(String, usize, Option<String>)> = statuses
@@ -1554,28 +1572,67 @@ impl PlayerCore {
                 .cloned()
                 .collect()
         };
-        if total > 0 {
+        if has_content {
             *self.last_uncensor_manifest_fail.lock() = None;
         } else {
             *self.last_uncensor_manifest_fail.lock() =
                 Some((urls.clone(), std::time::Instant::now()));
         }
-        *self.uncensor_manifest.write() = (total > 0).then_some(merged);
+        let merged_arc = has_content.then(|| Arc::new(merged));
+        *self.uncensor_manifest.write() = merged_arc.clone();
         *self.loaded_uncensor_manifest_urls.write() = urls;
         {
             let mut st = self.state.write();
             st.uncensor_manifest_count = total;
+            st.uncensor_manifest_albums_count = albums_count;
+            st.uncensor_manifest_lyrics_count = lyrics_count;
             st.uncensor_manifest_ids = manifest_ids;
             st.uncensor_manifest_statuses = ui_statuses;
+            if let Some(ref m) = merged_arc
+                && st.settings.effective_provider_mode().uses_yandex()
+            {
+                for tid in m.audio_urls.keys().chain(m.audio_source_ids.keys()) {
+                    st.unavailable_track_ids.remove(tid);
+                }
+                for tr in &mut st.liked_tracks {
+                    if !tr.is_youtube() {
+                        m.apply_track_override(tr);
+                    }
+                }
+                for tr in &mut st.queue {
+                    if !tr.is_youtube() {
+                        m.apply_track_override(tr);
+                    }
+                }
+                for tr in &mut st.history_tracks {
+                    if !tr.is_youtube() {
+                        m.apply_track_override(tr);
+                    }
+                }
+            }
         }
         self.emit(CoreNotification::LibraryUpdated);
         if notify_toast {
+            let mut extras = Vec::new();
+            if albums_count > 0 {
+                extras.push(format!("{albums_count} альб."));
+            }
+            if lyrics_count > 0 {
+                extras.push(format!("{lyrics_count} текст."));
+            }
+            let extra_suffix = if extras.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", extras.join(" · "))
+            };
             let msg = if err_count > 0 && ok_count == 0 {
                 format!("Не удалось загрузить листы подмен ({err_count} с ошибкой)")
             } else if err_count > 0 {
-                format!("Загружено {total} треков из {ok_count} листов (ошибок: {err_count})")
+                format!(
+                    "Загружено {total} треков{extra_suffix} из {ok_count} листов (ошибок: {err_count})"
+                )
             } else {
-                format!("Загружено {total} уник. треков из {ok_count} листов")
+                format!("Загружено {total} уник. треков{extra_suffix} из {ok_count} листов")
             };
             self.emit(CoreNotification::Toast(msg));
         }

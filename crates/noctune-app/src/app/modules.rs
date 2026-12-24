@@ -23,7 +23,7 @@ const MODULES: &[ModRow] = &[
     (ModulesTab::Audio, "sleep_timer", "mod_sw_sleep_timer", Icon::History,
      "Таймер сна", "Плавное затухание громкости и автоматическая пауза по таймеру", true),
     (ModulesTab::Audio, "uncensor", "mod_sw_uncensor", Icon::Note,
-     "Оригинальные и Explicit версии", "Поиск оригинальных версий без цензуры в каталоге Яндекса и локальные аудиофайлы", true),
+     "Оригинальные и Explicit версии", "Оригинальные версии без цензуры, удалённые треки/альбомы, тексты (F_ckCensor) и локальные файлы", true),
     (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
      "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
     (ModulesTab::Visual, "debug_hud", "mod_sw_debug_hud", Icon::ChartBar,
@@ -74,6 +74,43 @@ fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
 
 pub(super) fn should_reload_uncensor_on_backup(m: &ModulesConfig) -> bool {
     m.prefer_original_tracks && !m.effective_uncensor_manifest_urls().is_empty()
+}
+
+fn format_uncensor_summary(man_n: usize, tracks: usize, albums: usize, lyrics: usize) -> String {
+    let mut parts = vec![format!("Листов: {man_n}")];
+    if tracks > 0 {
+        parts.push(format!("{tracks} тр."));
+    }
+    if albums > 0 {
+        parts.push(format!("{albums} альб."));
+    }
+    if lyrics > 0 {
+        parts.push(format!("{lyrics} текст."));
+    }
+    parts.join(" · ")
+}
+
+fn format_uncensor_catalog_stats(tracks: usize, albums: usize, lyrics: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    if tracks > 0 {
+        parts.push(format!(
+            "{tracks} {}",
+            theme::plural_ru(tracks as i64, "трек", "трека", "треков")
+        ));
+    }
+    if albums > 0 {
+        parts.push(format!(
+            "{albums} {}",
+            theme::plural_ru(albums as i64, "альбом", "альбома", "альбомов")
+        ));
+    }
+    if lyrics > 0 {
+        parts.push(format!(
+            "{lyrics} {}",
+            theme::plural_ru(lyrics as i64, "текст", "текста", "текстов")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 pub(super) fn active_modules_count(m: &ModulesConfig) -> (usize, usize) {
@@ -675,11 +712,12 @@ impl NoctuneApp {
                 self.ui.current_track_uncensor_badge.clone()
                     .or_else(|| {
                         (man_n > 0).then(|| {
-                            if self.ui.uncensor_manifest_count > 0 {
-                                format!("Листов: {man_n} · {} тр.", self.ui.uncensor_manifest_count)
-                            } else {
-                                format!("Листов: {man_n}")
-                            }
+                            format_uncensor_summary(
+                                man_n,
+                                self.ui.uncensor_manifest_count,
+                                self.ui.uncensor_manifest_albums_count,
+                                self.ui.uncensor_manifest_lyrics_count,
+                            )
                         })
                     })
                     .or_else(|| (!m.local_audio_overrides.is_empty()).then(|| format!("{} подмен", m.local_audio_overrides.len())))
@@ -1053,7 +1091,7 @@ impl NoctuneApp {
             format!("Подмена отдельных треков локальными аудиофайлами с диска.{badge_txt}")
         } else {
             format!(
-                "Автоматически ищет оригинальные версии без цензуры в каталоге Яндекса, подключённых базах и локальных аудиофайлах.{badge_txt}"
+                "Автоматически ищет оригинальные версии без цензуры в каталоге Яндекса и локальных файлах. Подключённые базы list_v2.json (например, FkCensorData) восстанавливают оригинальное аудио, удалённые альбомы и треки в каталоге и поиске, а также тексты без цензуры.{badge_txt}"
             )
         };
 
@@ -1244,17 +1282,25 @@ impl NoctuneApp {
             }
         }
 
-        let man_count = self.ui.uncensor_manifest_count;
+        let catalog_stats = format_uncensor_catalog_stats(
+            self.ui.uncensor_manifest_count,
+            self.ui.uncensor_manifest_albums_count,
+            self.ui.uncensor_manifest_lyrics_count,
+        );
         let reload_cb = cx.listener(|t, _, _, cx| {
             let c = t.core.clone();
             t.rt.spawn(async move { c.reload_uncensor_manifests(true).await });
             cx.notify();
         });
-        let man_hdr = btw()
-            .child(sec_t(format!(
-                "Подключённые листы ({}) · всего уникальных треков: {man_count}",
+        let man_hdr_txt = match catalog_stats {
+            Some(stats) => format!(
+                "Подключённые листы ({}) · восстановлено: {stats}",
                 active_urls.len()
-            )))
+            ),
+            None => format!("Подключённые листы ({})", active_urls.len()),
+        };
+        let man_hdr = btw()
+            .child(sec_t(man_hdr_txt))
             .when(!active_urls.is_empty(), |d| {
                 d.child(self.chip("mod_unc_reload_all", "Обновить все", Some(Icon::Repeat), reload_cb))
             });
@@ -1935,8 +1981,31 @@ impl NoctuneApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_mod_on, mod_flag, should_reload_uncensor_on_backup};
+    use super::{
+        format_uncensor_catalog_stats, format_uncensor_summary, is_mod_on, mod_flag,
+        should_reload_uncensor_on_backup,
+    };
     use noctune_cache::ModulesConfig;
+
+    #[test]
+    fn uncensor_summary_and_stats_format_restored_counts_cleanly() {
+        assert_eq!(format_uncensor_summary(1, 0, 0, 0), "Листов: 1");
+        assert_eq!(format_uncensor_summary(1, 3400, 0, 0), "Листов: 1 · 3400 тр.");
+        assert_eq!(
+            format_uncensor_summary(1, 3400, 84, 1600),
+            "Листов: 1 · 3400 тр. · 84 альб. · 1600 текст."
+        );
+
+        assert_eq!(format_uncensor_catalog_stats(0, 0, 0), None);
+        assert_eq!(
+            format_uncensor_catalog_stats(3400, 0, 0),
+            Some("3400 треков".to_owned())
+        );
+        assert_eq!(
+            format_uncensor_catalog_stats(3400, 84, 1600),
+            Some("3400 треков · 84 альбома · 1600 текстов".to_owned())
+        );
+    }
 
     #[test]
     fn debug_overlay_is_opt_in() {

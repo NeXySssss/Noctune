@@ -210,6 +210,20 @@ pub fn track_list_subtitle(st: &PlayerUiState, track: &Track) -> String {
     }
 }
 
+fn format_manifest_catalog_counts(tracks: usize, albums: usize, lyrics: usize) -> String {
+    let mut parts = Vec::new();
+    if tracks > 0 {
+        parts.push(plural_ru(tracks, "трек", "трека", "треков"));
+    }
+    if albums > 0 {
+        parts.push(plural_ru(albums, "альбом", "альбома", "альбомов"));
+    }
+    if lyrics > 0 {
+        parts.push(plural_ru(lyrics, "текст", "текста", "текстов"));
+    }
+    parts.join(" · ")
+}
+
 pub fn settings_uncensor_summary(
     st: &PlayerUiState,
     cache_len: usize,
@@ -219,6 +233,8 @@ pub fn settings_uncensor_summary(
     let urls = m.effective_uncensor_manifest_urls();
     let man_n = urls.len();
     let man_tracks = st.uncensor_manifest_count;
+    let man_albums = st.uncensor_manifest_albums_count;
+    let man_lyrics = st.uncensor_manifest_lyrics_count;
     let local_n = m.local_audio_overrides.len();
     let cat_n = m.uncensor_track_overrides.len();
     let manual_total = m.manual_uncensor_override_count();
@@ -245,11 +261,9 @@ pub fn settings_uncensor_summary(
     if enabled {
         parts.push("Автопоиск оригиналов включён".to_owned());
         if man_n > 0 {
-            if man_tracks > 0 {
-                parts.push(format!(
-                    "Баз: {man_n} ({})",
-                    plural_ru(man_tracks, "трек", "трека", "треков")
-                ));
+            let counts = format_manifest_catalog_counts(man_tracks, man_albums, man_lyrics);
+            if !counts.is_empty() {
+                parts.push(format!("Баз: {man_n} ({counts})"));
             } else {
                 parts.push(format!("Баз: {man_n}"));
             }
@@ -367,11 +381,37 @@ pub fn build_manifest_choices(st: &PlayerUiState) -> (String, String, Vec<Choice
             active_urls.len()
         )
     } else {
-        format!(
-            "Подключено баз: {} · уникальных треков: {}. Нажмите на активную базу, чтобы отключить её.",
-            active_urls.len(),
-            st.uncensor_manifest_count
-        )
+        let mut extras = Vec::new();
+        if st.uncensor_manifest_albums_count > 0 {
+            extras.push(plural_ru(
+                st.uncensor_manifest_albums_count,
+                "альбом",
+                "альбома",
+                "альбомов",
+            ));
+        }
+        if st.uncensor_manifest_lyrics_count > 0 {
+            extras.push(plural_ru(
+                st.uncensor_manifest_lyrics_count,
+                "текст",
+                "текста",
+                "текстов",
+            ));
+        }
+        if extras.is_empty() {
+            format!(
+                "Подключено баз: {} · уникальных треков: {}. Нажмите на активную базу, чтобы отключить её.",
+                active_urls.len(),
+                st.uncensor_manifest_count
+            )
+        } else {
+            format!(
+                "Подключено баз: {} · уникальных треков: {} · {}. Нажмите на активную базу, чтобы отключить её.",
+                active_urls.len(),
+                st.uncensor_manifest_count,
+                extras.join(" · ")
+            )
+        }
     };
 
     ("Базы подмен (Uncensor)".to_owned(), hint, options)
@@ -942,6 +982,22 @@ mod tests {
         assert!(on.status_note.contains("3300 треков"));
         assert!(on.status_note.contains("Ручных замен: 2"));
         assert!(on.status_note.contains("Сейчас: ОРИГИНАЛ"));
+
+        st.uncensor_manifest_albums_count = 84;
+        st.uncensor_manifest_lyrics_count = 1600;
+        let enriched = settings_uncensor_summary(&st, 5);
+        assert!(
+            enriched
+                .status_note
+                .contains("Баз: 1 (3300 треков · 84 альбома · 1600 текстов)"),
+            "unexpected status_note: {}",
+            enriched.status_note
+        );
+        let (_, hint, _) = build_manifest_choices(&st);
+        assert!(
+            hint.contains("уникальных треков: 3300 · 84 альбома · 1600 текстов"),
+            "unexpected manifest hint: {hint}"
+        );
     }
 
     #[test]

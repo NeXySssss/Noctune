@@ -428,6 +428,8 @@ pub struct PlayerUiState {
     pub track_ratings: HashMap<String, u8>,
     pub current_track_uncensor_badge: Option<String>,
     pub uncensor_manifest_count: usize,
+    pub uncensor_manifest_albums_count: usize,
+    pub uncensor_manifest_lyrics_count: usize,
     pub uncensor_manifest_ids: HashSet<String>,
     pub uncensor_manifest_statuses: Vec<(String, usize, Option<String>)>,
     pub unavailable_track_ids: HashSet<String>,

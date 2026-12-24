@@ -223,7 +223,7 @@ pub struct PlayerCore {
     jam: Arc<jam::JamController>,
     jam_event_tx: mpsc::UnboundedSender<jam::JamIncomingEvent>,
     uncensor_cache: Arc<RwLock<HashMap<String, Option<Track>>>>,
-    uncensor_manifest: Arc<RwLock<Option<uncensor::ReplacementManifest>>>,
+    uncensor_manifest: Arc<RwLock<Option<Arc<uncensor::ReplacementManifest>>>>,
     uncensor_manifest_gen: Arc<std::sync::atomic::AtomicU64>,
     uncensor_mode: UncensorInheritanceMode,
     configured_uncensor_manifests: Vec<String>,

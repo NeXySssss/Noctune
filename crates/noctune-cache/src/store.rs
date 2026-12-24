@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use noctune_api::{Album, Artist, Playlist, Track};
 
+const KV_RESTORED_LIKED_TRACKS: &str = "restored_liked_tracks_json";
+const KV_RESTORED_LIKED_ALBUMS: &str = "restored_liked_albums_json";
+
 #[derive(Debug, Clone)]
 pub struct OfflineEntry {
     pub track_id: String,
@@ -494,6 +497,38 @@ impl CacheStore {
     pub fn delete_yt_liked_album(&self, album_id: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM yt_liked_albums WHERE album_id = ?1", [album_id])?;
+        Ok(())
+    }
+
+    pub fn load_restored_liked_tracks(&self) -> Vec<Track> {
+        self.get_meta(KV_RESTORED_LIKED_TRACKS)
+            .and_then(|json| serde_json::from_str::<Vec<Track>>(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_restored_liked_tracks(&self, tracks: &[Track]) -> Result<()> {
+        let json = serde_json::to_string(tracks)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?1, ?2)",
+            params![KV_RESTORED_LIKED_TRACKS, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_restored_liked_albums(&self) -> Vec<Album> {
+        self.get_meta(KV_RESTORED_LIKED_ALBUMS)
+            .and_then(|json| serde_json::from_str::<Vec<Album>>(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_restored_liked_albums(&self, albums: &[Album]) -> Result<()> {
+        let json = serde_json::to_string(albums)?;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?1, ?2)",
+            params![KV_RESTORED_LIKED_ALBUMS, json],
+        )?;
         Ok(())
     }
 
@@ -1180,6 +1215,10 @@ impl CacheStore {
         tx.execute("DELETE FROM playlists", [])?;
         tx.execute("DELETE FROM history", [])?;
         tx.execute("DELETE FROM kv_meta WHERE key = 'likes_revision'", [])?;
+        tx.execute(
+            "DELETE FROM kv_meta WHERE key IN (?1, ?2)",
+            params![KV_RESTORED_LIKED_TRACKS, KV_RESTORED_LIKED_ALBUMS],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -2505,5 +2544,49 @@ mod tests {
         let saved_after_del = store.load_yt_saved_playlists();
         assert_eq!(saved_after_del.len(), 1);
         assert_eq!(saved_after_del[0].kind, 900_002);
+    }
+
+    #[test]
+    fn restored_liked_tracks_and_albums_round_trip_and_clear_on_logout() {
+        use noctune_api::{Album, Track};
+        let store = CacheStore::open_in_memory().unwrap();
+        assert!(store.load_restored_liked_tracks().is_empty());
+        assert!(store.load_restored_liked_albums().is_empty());
+
+        let yt_track = Track::from_youtube("yt_only", "YT Song".into(), vec![], None, 120_000, None, false);
+        store.save_yt_liked_tracks(std::slice::from_ref(&yt_track)).unwrap();
+
+        let restored_track = Track {
+            id: "600000000000001".into(),
+            title: "Restored Track".into(),
+            available: true,
+            duration_ms: 195_000,
+            ..Default::default()
+        };
+        let restored_album = Album {
+            id: "2000000001".into(),
+            title: "Restored Album".into(),
+            year: Some(2024),
+            available: Some(true),
+            ..Default::default()
+        };
+
+        store
+            .save_restored_liked_tracks(std::slice::from_ref(&restored_track))
+            .unwrap();
+        store
+            .save_restored_liked_albums(std::slice::from_ref(&restored_album))
+            .unwrap();
+
+        assert_eq!(store.load_restored_liked_tracks(), vec![restored_track]);
+        assert_eq!(store.load_restored_liked_albums(), vec![restored_album]);
+        // Isolated from yt_liked_tracks
+        assert_eq!(store.load_yt_liked_tracks().len(), 1);
+        assert_eq!(store.load_yt_liked_tracks()[0].id, "yt:yt_only");
+
+        store.clear_account_data().unwrap();
+        assert!(store.load_restored_liked_tracks().is_empty());
+        assert!(store.load_restored_liked_albums().is_empty());
+        assert_eq!(store.load_yt_liked_tracks().len(), 1);
     }
 }

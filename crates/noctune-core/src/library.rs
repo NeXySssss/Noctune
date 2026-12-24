@@ -727,6 +727,17 @@ impl PlayerCore {
         } else {
             Vec::new()
         };
+        let restored_likes_disk: Vec<Track> = if mode.uses_yandex() {
+            self.cache.load_restored_liked_tracks()
+        } else {
+            Vec::new()
+        };
+        let restored_albums_disk: Vec<Album> = if mode.uses_yandex() {
+            self.cache.load_restored_liked_albums()
+        } else {
+            Vec::new()
+        };
+        let active_manifest = self.active_uncensor_manifest();
         let yt_albums_disk: Vec<Album> = if mode.uses_youtube() {
             self.cache.load_yt_liked_albums()
         } else {
@@ -856,18 +867,35 @@ impl PlayerCore {
             noctune_cache::MusicProviderMode::YandexOnly => {
                 let mut seen_t = HashSet::new();
                 let mut likes = Vec::new();
-                for t in ym_likes_disk
+                for mut t in restored_likes_disk
                     .into_iter()
+                    .chain(ym_likes_disk)
                     .chain(st.liked_tracks.iter().filter(|t| !t.is_youtube()).cloned())
                 {
                     if !t.is_youtube() && seen_t.insert(t.id.clone()) {
+                        if let Some(ref m) = active_manifest {
+                            m.apply_track_override(&mut t);
+                        }
                         likes.push(t);
                     }
                 }
                 st.liked_ids = likes.iter().map(|t| t.id.clone()).collect();
                 st.liked_tracks = likes;
 
-                st.liked_albums.retain(|a| !a.is_youtube());
+                let mut seen_a = HashSet::new();
+                let mut albums = Vec::new();
+                for mut a in restored_albums_disk
+                    .into_iter()
+                    .chain(st.liked_albums.iter().filter(|a| !a.is_youtube()).cloned())
+                {
+                    if !a.is_youtube() && seen_a.insert(a.id.clone()) {
+                        if let Some(ref m) = active_manifest {
+                            m.apply_album_override(&mut a);
+                        }
+                        albums.push(a);
+                    }
+                }
+                st.liked_albums = albums;
                 st.liked_artists.retain(|a| !a.is_youtube());
 
                 let mut seen_p = HashSet::new();
@@ -894,17 +922,30 @@ impl PlayerCore {
                 }
             }
             noctune_cache::MusicProviderMode::Hybrid => {
-                let ym_likes: Vec<Track> = ym_likes_disk
+                let mut seen_ym = HashSet::new();
+                let mut ym_likes: Vec<Track> = Vec::new();
+                for mut t in restored_likes_disk
                     .into_iter()
+                    .chain(ym_likes_disk)
                     .chain(st.liked_tracks.iter().filter(|t| !t.is_youtube()).cloned())
-                    .collect();
+                {
+                    if !t.is_youtube() && seen_ym.insert(t.id.clone()) {
+                        if let Some(ref m) = active_manifest {
+                            m.apply_track_override(&mut t);
+                        }
+                        ym_likes.push(t);
+                    }
+                }
                 let yt_likes: Vec<Track> = yt_likes_disk
                     .into_iter()
                     .chain(st.liked_tracks.iter().filter(|t| t.is_youtube()).cloned())
                     .collect();
                 let mut unusable_ym_ids: HashSet<String> = st.unavailable_track_ids.clone();
                 for t in &ym_likes {
-                    if !t.is_youtube() && Self::is_track_blocked_in_state(&st, t) {
+                    let covered = active_manifest
+                        .as_ref()
+                        .is_some_and(|m| m.has_audio_replacement(&t.id));
+                    if !covered && !t.is_youtube() && Self::is_track_blocked_in_state(&st, t) {
                         unusable_ym_ids.insert(t.id.clone());
                     }
                 }
@@ -917,12 +958,19 @@ impl PlayerCore {
                 st.liked_ids = liked_ids;
                 st.liked_tracks = likes;
 
-                let ym_albums: Vec<Album> = st
-                    .liked_albums
-                    .iter()
-                    .filter(|a| !a.is_youtube())
-                    .cloned()
-                    .collect();
+                let mut seen_ym_a = HashSet::new();
+                let mut ym_albums: Vec<Album> = Vec::new();
+                for mut a in restored_albums_disk
+                    .into_iter()
+                    .chain(st.liked_albums.iter().filter(|a| !a.is_youtube()).cloned())
+                {
+                    if !a.is_youtube() && seen_ym_a.insert(a.id.clone()) {
+                        if let Some(ref m) = active_manifest {
+                            m.apply_album_override(&mut a);
+                        }
+                        ym_albums.push(a);
+                    }
+                }
                 let yt_albums: Vec<Album> = yt_albums_disk
                     .into_iter()
                     .chain(st.liked_albums.iter().filter(|a| a.is_youtube()).cloned())
@@ -983,6 +1031,9 @@ impl PlayerCore {
         }
         let Some(cli) = self.client() else { return };
         let include_yt = mode.uses_youtube();
+        let active_manifest = self.active_uncensor_manifest();
+        let restored_likes_disk = self.cache.load_restored_liked_tracks();
+        let restored_albums_disk = self.cache.load_restored_liked_albums();
 
         // 1. Likes (incremental by revision; YM likes stored purely in `liked_tracks`, YT likes isolated in `yt_liked_tracks`!)
         if let Ok(lib) = cli.get_liked_track_ids().await {
@@ -1007,6 +1058,9 @@ impl PlayerCore {
             for yt in &yt_likes {
                 ids.insert(yt.id.clone());
             }
+            for rt in &restored_likes_disk {
+                ids.insert(rt.id.clone());
+            }
 
             let old_rev = *self.liked_revision.read();
             let ym_cached_empty = self
@@ -1030,12 +1084,32 @@ impl PlayerCore {
                     {
                         return;
                     }
-                    let pure_ym: Vec<Track> = ym_tracks
+                    let mut pure_ym: Vec<Track> = ym_tracks
                         .into_iter()
                         .filter(|t| !t.is_youtube())
                         .collect();
                     let _ = self.cache.save_liked_tracks(lib.revision, &pure_ym);
                     *self.liked_revision.write() = lib.revision;
+                    if let Some(ref m) = active_manifest {
+                        for tr in &mut pure_ym {
+                            m.apply_track_override(tr);
+                        }
+                    }
+                    let mut seen_r = HashSet::new();
+                    let mut ym_with_restored: Vec<Track> = Vec::new();
+                    for mut rt in restored_likes_disk.clone() {
+                        if seen_r.insert(rt.id.clone()) {
+                            if let Some(ref m) = active_manifest {
+                                m.apply_track_override(&mut rt);
+                            }
+                            ym_with_restored.push(rt);
+                        }
+                    }
+                    for t in pure_ym {
+                        if seen_r.insert(t.id.clone()) {
+                            ym_with_restored.push(t);
+                        }
+                    }
                     let canonical_links = if include_yt {
                         let vids: HashSet<String> = yt_likes
                             .iter()
@@ -1048,19 +1122,26 @@ impl PlayerCore {
                     let mut st = self.state.write();
                     let (combined, merged_ids) = if include_yt {
                         let mut unusable_ym_ids = st.unavailable_track_ids.clone();
-                        for t in &pure_ym {
-                            if Self::is_track_blocked_in_state(&st, t) {
+                        for t in &ym_with_restored {
+                            let covered = active_manifest
+                                .as_ref()
+                                .is_some_and(|m| m.has_audio_replacement(&t.id));
+                            if !covered && Self::is_track_blocked_in_state(&st, t) {
                                 unusable_ym_ids.insert(t.id.clone());
                             }
                         }
                         dedupe_hybrid_liked_tracks(
                             &canonical_links,
-                            pure_ym,
+                            ym_with_restored,
                             yt_likes,
                             &unusable_ym_ids,
                         )
                     } else {
-                        (pure_ym, ids.clone())
+                        let merged = ym_with_restored
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect::<HashSet<_>>();
+                        (ym_with_restored, ids.union(&merged).cloned().collect())
                     };
                     st.liked_ids = ids.union(&merged_ids).cloned().collect();
                     st.liked_tracks = combined;
@@ -1085,15 +1166,38 @@ impl PlayerCore {
                 };
                 let mut st = self.state.write();
                 st.liked_ids = ids;
+                if let Some(ref m) = active_manifest {
+                    for tr in &mut st.liked_tracks {
+                        if !tr.is_youtube() {
+                            m.apply_track_override(tr);
+                        }
+                    }
+                }
                 if !include_yt {
                     st.liked_tracks.retain(|t| !t.is_youtube());
+                    for mut rt in restored_likes_disk.clone() {
+                        if !st.liked_tracks.iter().any(|t| t.id == rt.id) {
+                            if let Some(ref m) = active_manifest {
+                                m.apply_track_override(&mut rt);
+                            }
+                            st.liked_tracks.insert(0, rt);
+                        }
+                    }
                 } else {
-                    let existing_ym: Vec<Track> = st
-                        .liked_tracks
-                        .iter()
-                        .filter(|t| !t.is_youtube())
-                        .cloned()
-                        .collect();
+                    let mut seen_ym = HashSet::new();
+                    let mut existing_ym: Vec<Track> = Vec::new();
+                    for mut t in restored_likes_disk
+                        .clone()
+                        .into_iter()
+                        .chain(st.liked_tracks.iter().filter(|t| !t.is_youtube()).cloned())
+                    {
+                        if !t.is_youtube() && seen_ym.insert(t.id.clone()) {
+                            if let Some(ref m) = active_manifest {
+                                m.apply_track_override(&mut t);
+                            }
+                            existing_ym.push(t);
+                        }
+                    }
                     let existing_yt: Vec<Track> = st
                         .liked_tracks
                         .iter()
@@ -1103,7 +1207,10 @@ impl PlayerCore {
                         .collect();
                     let mut unusable_ym_ids = st.unavailable_track_ids.clone();
                     for t in &existing_ym {
-                        if Self::is_track_blocked_in_state(&st, t) {
+                        let covered = active_manifest
+                            .as_ref()
+                            .is_some_and(|m| m.has_audio_replacement(&t.id));
+                        if !covered && Self::is_track_blocked_in_state(&st, t) {
                             unusable_ym_ids.insert(t.id.clone());
                         }
                     }
@@ -1201,10 +1308,20 @@ impl PlayerCore {
             {
                 return;
             }
+            let mut seen_a = HashSet::new();
+            let mut ym_albums = Vec::new();
+            for mut a in restored_albums_disk.into_iter().chain(albums) {
+                if seen_a.insert(a.id.clone()) {
+                    if let Some(ref m) = active_manifest {
+                        m.apply_album_override(&mut a);
+                    }
+                    ym_albums.push(a);
+                }
+            }
             let merged_albums = if include_yt {
-                dedupe_hybrid_liked_albums(albums, self.cache.load_yt_liked_albums())
+                dedupe_hybrid_liked_albums(ym_albums, self.cache.load_yt_liked_albums())
             } else {
-                albums
+                ym_albums
             };
             self.state.write().liked_albums = merged_albums;
         }
@@ -1663,10 +1780,136 @@ impl PlayerCore {
         if let Some(ref yt) = yt_ok {
             self.store_yt_search_continuation(trimmed, "all", yt.continuation.clone());
         }
-        let unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+        let mut unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+        self.merge_manifest_into_unified_search(trimmed, "all", &mut unified);
         self.register_discovered_yt_playlists(&unified.playlists);
         self.state.write().unified_search = Some(unified.clone());
         self.emit(CoreNotification::UnifiedSearchLoaded(unified));
+    }
+
+    fn merge_manifest_into_search_response(
+        &self,
+        query: &str,
+        kind: &str,
+        resp: &mut SearchResponse,
+    ) {
+        let Some(manifest) = self.active_uncensor_manifest() else {
+            return;
+        };
+        if let Some(ref mut bucket) = resp.tracks {
+            for t in &mut bucket.results {
+                if !t.is_youtube() {
+                    manifest.apply_track_override(t);
+                }
+            }
+        }
+        if let Some(ref mut bucket) = resp.albums {
+            for a in &mut bucket.results {
+                if !a.is_youtube() {
+                    manifest.apply_album_override(a);
+                }
+            }
+        }
+        let max_tracks = match kind {
+            "all" => 8,
+            "track" => 15,
+            _ => 0,
+        };
+        let max_albums = match kind {
+            "all" => 6,
+            "album" => 12,
+            _ => 0,
+        };
+        let (extra_tracks, extra_albums) = manifest.search_restored(query, max_tracks, max_albums);
+        if !extra_tracks.is_empty() {
+            let bucket = resp.tracks.get_or_insert_with(|| noctune_api::SearchBucket {
+                total: 0,
+                per_page: 20,
+                results: Vec::new(),
+            });
+            let mut seen: HashSet<String> = bucket.results.iter().map(|t| t.id.clone()).collect();
+            for tr in extra_tracks {
+                if seen.insert(tr.id.clone()) {
+                    bucket.results.push(tr);
+                    bucket.total = bucket.total.saturating_add(1);
+                }
+            }
+        }
+        if !extra_albums.is_empty() {
+            let bucket = resp.albums.get_or_insert_with(|| noctune_api::SearchBucket {
+                total: 0,
+                per_page: 20,
+                results: Vec::new(),
+            });
+            let mut seen: HashSet<String> = bucket.results.iter().map(|a| a.id.clone()).collect();
+            for alb in extra_albums {
+                if seen.insert(alb.id.clone()) {
+                    bucket.results.push(alb);
+                    bucket.total = bucket.total.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn merge_manifest_into_unified_search(
+        &self,
+        query: &str,
+        kind: &str,
+        unified: &mut UnifiedSearchResponse,
+    ) {
+        let Some(manifest) = self.active_uncensor_manifest() else {
+            return;
+        };
+        for g in &mut unified.tracks {
+            if let Some(ref mut ym) = g.ym_track {
+                manifest.apply_track_override(ym);
+            }
+        }
+        for a in &mut unified.albums {
+            if !a.is_youtube() {
+                manifest.apply_album_override(a);
+            }
+        }
+        let max_tracks = match kind {
+            "all" => 8,
+            "track" => 15,
+            _ => 0,
+        };
+        let max_albums = match kind {
+            "all" => 6,
+            "album" => 12,
+            _ => 0,
+        };
+        let (extra_tracks, extra_albums) = manifest.search_restored(query, max_tracks, max_albums);
+        if !extra_tracks.is_empty() {
+            let mut seen_ym: HashSet<String> = unified
+                .tracks
+                .iter()
+                .filter_map(|g| g.ym_track.as_ref().map(|t| t.id.clone()))
+                .collect();
+            for tr in extra_tracks {
+                if seen_ym.insert(tr.id.clone()) {
+                    let key = format!("fc:{}", tr.id);
+                    unified.tracks.push(crate::types::UnifiedTrackGroup {
+                        canonical_key: key,
+                        ym_track: Some(tr),
+                        yt_track: None,
+                        default_source: TrackSource::Yandex,
+                        selected_source: TrackSource::Yandex,
+                        badge: "YM",
+                    });
+                }
+            }
+        }
+        if !extra_albums.is_empty() {
+            let mut seen_a: HashSet<String> =
+                unified.albums.iter().map(|a| a.id.clone()).collect();
+            for alb in extra_albums {
+                if seen_a.insert(alb.id.clone()) {
+                    unified.albums.push(alb);
+                }
+            }
+        }
     }
 
     pub fn switch_unified_search_source(&self, canonical_key: &str) -> Option<TrackSource> {
@@ -1750,18 +1993,21 @@ impl PlayerCore {
             if let Some(ref yt) = yt_ok {
                 self.store_yt_search_continuation(trimmed, &kind, yt.continuation.clone());
             }
-            let raw_unified = build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+            let mut raw_unified =
+                build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+            self.merge_manifest_into_unified_search(trimmed, &kind, &mut raw_unified);
             self.register_discovered_yt_playlists(&raw_unified.playlists);
             let merged_unified =
                 self.merge_unified_search_into_state(trimmed, &kind, raw_unified, false);
             self.emit(CoreNotification::UnifiedSearchLoaded(merged_unified));
 
-            if let Some(ym) = ym_ok {
+            if let Some(mut ym) = ym_ok {
+                self.merge_manifest_into_search_response(trimmed, &kind, &mut ym);
                 self.emit(CoreNotification::SearchLoaded(ym));
             } else if let Some(ref yt) = yt_ok {
-                self.emit(CoreNotification::SearchLoaded(yt_search_to_ym_response(
-                    trimmed, yt,
-                )));
+                let mut resp = yt_search_to_ym_response(trimmed, yt);
+                self.merge_manifest_into_search_response(trimmed, &kind, &mut resp);
+                self.emit(CoreNotification::SearchLoaded(resp));
             }
             return;
         }
@@ -1868,8 +2114,9 @@ impl PlayerCore {
         }
 
         match cli.search(trimmed, &kind, page).await {
-            Ok(res) => {
+            Ok(mut res) => {
                 if page == 0 {
+                    self.merge_manifest_into_search_response(trimmed, &kind, &mut res);
                     self.emit(CoreNotification::SearchLoaded(res));
                 } else {
                     self.emit(CoreNotification::SearchPageLoaded {
@@ -2020,6 +2267,55 @@ impl PlayerCore {
         }
     }
 
+    async fn enrich_artist_brief_with_manifest(
+        &self,
+        info: &mut ArtistBriefInfo,
+        cli: &NoctuneApiClient,
+    ) {
+        let Some(manifest) = self.active_uncensor_manifest() else {
+            return;
+        };
+        let mut existing_albums: HashSet<String> =
+            info.albums.iter().map(|a| a.id.clone()).collect();
+        for a in &info.last_releases {
+            existing_albums.insert(a.id.clone());
+        }
+        let existing_tracks: HashSet<String> =
+            info.popular_tracks.iter().map(|t| t.id.clone()).collect();
+        let (missing_album_ids, missing_track_ids) = manifest.collect_artist_missing_ym_ids(
+            &info.artist.id,
+            &existing_albums,
+            &existing_tracks,
+        );
+        let (alb_res, tr_res) = tokio::join!(
+            async {
+                if missing_album_ids.is_empty() {
+                    None
+                } else {
+                    cli.get_albums_by_ids(&missing_album_ids).await.ok()
+                }
+            },
+            async {
+                if missing_track_ids.is_empty() {
+                    None
+                } else {
+                    cli.get_tracks(&missing_track_ids).await.ok()
+                }
+            }
+        );
+        let fetched_albums: HashMap<String, Album> = alb_res
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let fetched_tracks: HashMap<String, Track> = tr_res
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        manifest.apply_artist_restoration(info, &fetched_albums, &fetched_tracks);
+    }
+
     pub async fn fetch_merged_artist_discography(&self, artist_id: &str) -> Result<ArtistBriefInfo> {
         let yt_enabled = self.is_youtube_enabled();
         let cli_opt = self.client();
@@ -2056,6 +2352,7 @@ impl PlayerCore {
                         );
                         if let Ok(mut ym_brief) = ym_brief_res {
                             merge_artist_releases(&mut ym_brief, ym_direct_res.ok());
+                            self.enrich_artist_brief_with_manifest(&mut ym_brief, &cli).await;
                             let yt_releases: Vec<_> = yt_detail
                                 .albums
                                 .into_iter()
@@ -2107,6 +2404,7 @@ impl PlayerCore {
             }
         };
         merge_artist_releases(&mut info, direct);
+        self.enrich_artist_brief_with_manifest(&mut info, &cli).await;
 
         if yt_enabled && !info.artist.name.trim().is_empty() {
             let target_norm = normalize_match_text(&info.artist.name);
@@ -2202,7 +2500,23 @@ impl PlayerCore {
             .get_artist_direct_albums(&artist_id, page, ARTIST_ALBUMS_PAGE_SIZE, &sort_by)
             .await
         {
-            Ok(resp) => {
+            Ok(mut resp) => {
+                if page == 0 && self.active_uncensor_manifest().is_some() {
+                    let mut tmp = ArtistBriefInfo {
+                        artist: Artist {
+                            id: artist_id.clone(),
+                            ..Default::default()
+                        },
+                        albums: std::mem::take(&mut resp.albums),
+                        albums_pager: Some(resp.pager.clone()),
+                        ..Default::default()
+                    };
+                    self.enrich_artist_brief_with_manifest(&mut tmp, &cli).await;
+                    resp.albums = tmp.albums;
+                    if let Some(p) = tmp.albums_pager {
+                        resp.pager = p;
+                    }
+                }
                 self.emit(CoreNotification::ArtistAlbumsPageLoaded {
                     artist_id,
                     sort_by,
@@ -2220,6 +2534,86 @@ impl PlayerCore {
                 self.emit(CoreNotification::Toast(format!(
                     "Не удалось загрузить альбомы: {e}"
                 )));
+            }
+        }
+    }
+
+    async fn fetch_resolved_ym_album(&self, album_id: &str) -> Result<noctune_api::AlbumWithTracks> {
+        let manifest = self.active_uncensor_manifest();
+        let cli_opt = self.client();
+        if crate::uncensor::is_synthetic_album_id(album_id) {
+            let Some(m) = manifest else {
+                anyhow::bail!(
+                    "Восстановленный альбом недоступен — подключите базу FkCensorData в модуле Uncensor"
+                );
+            };
+            let missing = m.collect_missing_ym_track_ids_for_album(album_id, &HashSet::new());
+            let fetched_tracks: HashMap<String, Track> = if !missing.is_empty()
+                && let Some(ref cli) = cli_opt
+            {
+                cli.get_tracks(&missing)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            return m.build_album_with_tracks(album_id, &fetched_tracks).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Восстановленный альбом недоступен — подключите базу FkCensorData в модуле Uncensor"
+                )
+            });
+        }
+
+        let Some(cli) = cli_opt else {
+            anyhow::bail!("Нет активной сессии");
+        };
+        match cli.get_album_with_tracks(album_id).await {
+            Ok(alb) => {
+                if let Some(m) = manifest {
+                    let existing: HashSet<String> =
+                        alb.volumes.iter().flatten().map(|t| t.id.clone()).collect();
+                    let missing = m.collect_missing_ym_track_ids_for_album(album_id, &existing);
+                    let fetched_tracks: HashMap<String, Track> = if !missing.is_empty() {
+                        cli.get_tracks(&missing)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|t| (t.id.clone(), t))
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+                    Ok(m.patch_album_with_tracks(alb, &fetched_tracks))
+                } else {
+                    Ok(alb)
+                }
+            }
+            Err(e) => {
+                let err_lower = e.to_string().to_ascii_lowercase();
+                let is_not_found = err_lower.contains("404")
+                    || err_lower.contains("not found")
+                    || err_lower.contains("not-found");
+                if is_not_found && let Some(m) = manifest {
+                    let missing =
+                        m.collect_missing_ym_track_ids_for_album(album_id, &HashSet::new());
+                    let fetched_tracks: HashMap<String, Track> = if !missing.is_empty() {
+                        cli.get_tracks(&missing)
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|t| (t.id.clone(), t))
+                            .collect()
+                    } else {
+                        HashMap::new()
+                    };
+                    if let Some(alb) = m.build_album_with_tracks(album_id, &fetched_tracks) {
+                        return Ok(alb);
+                    }
+                }
+                Err(e)
             }
         }
     }
@@ -2252,21 +2646,17 @@ impl PlayerCore {
             }
             return;
         }
-        let Some(cli) = self.client() else {
-            self.emit(CoreNotification::AlbumLoadFailed {
-                album_id,
-                error: "Нет активной сессии".into(),
-            });
-            return;
-        };
-        match cli.get_album_with_tracks(&album_id).await {
+        match self.fetch_resolved_ym_album(&album_id).await {
             Ok(alb) => self.emit(CoreNotification::AlbumLoaded(alb)),
             Err(e) => {
+                let msg = e.to_string();
                 self.emit(CoreNotification::AlbumLoadFailed {
                     album_id,
-                    error: e.to_string(),
+                    error: msg.clone(),
                 });
-                self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}")));
+                if msg != "Нет активной сессии" {
+                    self.emit(CoreNotification::Toast(format!("Ошибка альбома: {msg}")));
+                }
             }
         }
     }
@@ -2301,8 +2691,7 @@ impl PlayerCore {
             }
             return;
         }
-        let Some(cli) = self.client() else { return };
-        match cli.get_album_with_tracks(&album_id).await {
+        match self.fetch_resolved_ym_album(&album_id).await {
             Ok(alb) => {
                 let alb_title = alb.title.clone();
                 let tracks = alb.all_tracks();
@@ -2316,7 +2705,12 @@ impl PlayerCore {
                     self.play_queue(tracks, 0, false).await;
                 }
             }
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка альбома: {e}"))),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg != "Нет активной сессии" {
+                    self.emit(CoreNotification::Toast(format!("Ошибка альбома: {msg}")));
+                }
+            }
         }
     }
 
@@ -2427,7 +2821,16 @@ impl PlayerCore {
         }
         let Some(cli) = self.client() else { return };
         match cli.get_playlist(owner_uid, kind).await {
-            Ok(pl) => {
+            Ok(mut pl) => {
+                if let Some(m) = self.active_uncensor_manifest() {
+                    for entry in &mut pl.tracks {
+                        if let Some(ref mut tr) = entry.track
+                            && !tr.is_youtube()
+                        {
+                            m.apply_track_override(tr);
+                        }
+                    }
+                }
                 let pl_title = pl.title.clone();
                 let tracks: Vec<Track> = pl.tracks.into_iter().filter_map(|e| e.track).collect();
                 if tracks.is_empty() {
@@ -2479,7 +2882,18 @@ impl PlayerCore {
             return;
         };
         match cli.get_playlist(owner_uid, kind).await {
-            Ok(pl) => self.emit(CoreNotification::PlaylistLoaded(pl)),
+            Ok(mut pl) => {
+                if let Some(m) = self.active_uncensor_manifest() {
+                    for entry in &mut pl.tracks {
+                        if let Some(ref mut tr) = entry.track
+                            && !tr.is_youtube()
+                        {
+                            m.apply_track_override(tr);
+                        }
+                    }
+                }
+                self.emit(CoreNotification::PlaylistLoaded(pl));
+            }
             Err(e) => {
                 self.emit(CoreNotification::PlaylistLoadFailed {
                     owner_uid,
@@ -2725,6 +3139,24 @@ impl PlayerCore {
             meta = Some(crate::ytmusic::yt_track_to_model(&yt_meta));
         }
 
+        // Manifest-provided lyrics take precedence for restored tracks (and work even without YM).
+        if yt_vid.is_none()
+            && let Some(manifest) = self.active_uncensor_manifest()
+            && let Some(lyr_url) = manifest.lyrics_url_for(&track_id)
+            && let Some(lyr) =
+                crate::uncensor::fetch_manifest_lyrics_for_manifest(
+                    &self.http,
+                    &track_id,
+                    lyr_url,
+                    &manifest.allowed_loopback_origins,
+                )
+                .await
+        {
+            self.store_live_lyrics_if_current(&lyr);
+            self.emit(CoreNotification::LyricsLoaded(lyr));
+            return;
+        }
+
         // Native YouTube Music + LRCLIB lyrics path when in YoutubeOnly (or when Yandex session is absent).
         if cli_opt.is_none() {
             if yt_enabled || meta.is_some() {
@@ -2820,7 +3252,9 @@ impl PlayerCore {
         };
 
         let mut ym_err: Option<String> = None;
-        if let Some(ref ym_id) = target_ym_id {
+        if let Some(ref ym_id) = target_ym_id
+            && !crate::uncensor::is_synthetic_track_id(ym_id)
+        {
             match cli.get_lyrics(ym_id).await {
                 Ok(mut lyr) if !lyr.lines.is_empty() => {
                     lyr.track_id = track_id.clone();
@@ -2912,7 +3346,10 @@ impl PlayerCore {
         if clean.is_empty() {
             return;
         }
-        if track.is_youtube() || self.client().is_none() {
+        if track.is_youtube()
+            || crate::uncensor::is_synthetic_track_id(&track.id)
+            || self.client().is_none()
+        {
             let rec = HybridPlaylistRecord {
                 id: format!("hybrid:{}", uuid::Uuid::new_v4()),
                 kind: 0,
@@ -3281,6 +3718,54 @@ impl PlayerCore {
             return;
         }
 
+        if crate::uncensor::is_synthetic_track_id(&track.id) {
+            let existing_meta = {
+                let st = self.state.read();
+                st.playlists
+                    .iter()
+                    .find(|p| p.kind == kind && p.owner_uid() != 0)
+                    .or_else(|| st.playlists.iter().find(|p| p.kind == kind))
+                    .cloned()
+            };
+            let ym_owner_uid = existing_meta
+                .as_ref()
+                .map(|p| p.owner_uid())
+                .or_else(|| self.client().map(|c| c.uid()))
+                .unwrap_or(0);
+            let promoted_id = format!("hybrid:ym:{ym_owner_uid}:{kind}");
+            if let Some(existing_hybrid) = self.cache.get_hybrid_playlist(&promoted_id) {
+                if existing_hybrid.tracks.iter().any(|t| t.id == track.id) {
+                    self.emit(CoreNotification::Toast(format!(
+                        "Трек уже есть в «{}»",
+                        existing_hybrid.title
+                    )));
+                    return;
+                }
+                match self
+                    .cache
+                    .add_track_to_hybrid_playlist(&existing_hybrid.id, track)
+                {
+                    Ok(saved) => {
+                        let pl = saved.to_playlist();
+                        self.upsert_hybrid_playlist_in_state(&pl);
+                        self.mark_sync_dirty();
+                        self.sync_mobile_browse_tree();
+                        self.emit(CoreNotification::Toast(format!("Добавлено в «{}»", pl.title)));
+                        self.emit(CoreNotification::PlaylistLoaded(pl));
+                        self.emit(CoreNotification::LibraryUpdated);
+                    }
+                    Err(e) => {
+                        self.emit(CoreNotification::Toast(format!("Ошибка добавления: {e}")));
+                    }
+                }
+                return;
+            }
+            self.emit(CoreNotification::Toast(
+                "Восстановленный трек можно добавить только в локальный плейлист".into(),
+            ));
+            return;
+        }
+
         let Some(cli) = self.client() else { return };
         let owner_uid = cli.uid();
         match cli.get_playlist(owner_uid, kind).await {
@@ -3502,6 +3987,36 @@ impl PlayerCore {
     }
 
     pub(crate) async fn toggle_like_track_local(self: &Arc<Self>, track: Track) {
+        if crate::uncensor::is_synthetic_track_id(&track.id) {
+            let already = {
+                let mut st = self.state.write();
+                let already = st.liked_ids.contains(&track.id);
+                if already {
+                    st.liked_ids.remove(&track.id);
+                    st.liked_tracks.retain(|t| t.id != track.id);
+                } else {
+                    st.liked_ids.insert(track.id.clone());
+                    st.disliked_ids.remove(&track.id);
+                    if !st.liked_tracks.iter().any(|t| t.id == track.id) {
+                        st.liked_tracks.insert(0, track.clone());
+                    }
+                }
+                already
+            };
+            let mut restored = self.cache.load_restored_liked_tracks();
+            if already {
+                restored.retain(|t| t.id != track.id);
+            } else if !restored.iter().any(|t| t.id == track.id) {
+                restored.insert(0, track.clone());
+            }
+            let _ = self.cache.save_restored_liked_tracks(&restored);
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            if already {
+                self.emit(CoreNotification::UnlikedTrack { track });
+            }
+            return;
+        }
         if track.is_youtube() {
             // Resolve canonical link outside the global state write lock.
             let pre_link = track
@@ -3757,6 +4272,37 @@ impl PlayerCore {
     }
 
     pub async fn toggle_like_album(self: &Arc<Self>, album: noctune_api::Album) {
+        if crate::uncensor::is_synthetic_album_id(&album.id) {
+            let already = {
+                let mut st = self.state.write();
+                let already = st.liked_albums.iter().any(|a| a.id == album.id);
+                if already {
+                    st.liked_albums.retain(|a| a.id != album.id);
+                    let key_pin = format!("alb:{}", album.id);
+                    st.settings.pinned_items.retain(|k| k != &key_pin);
+                    st.settings.remove_item_from_folders(&key_pin);
+                    self.save_settings_if_persistent(&st.settings);
+                } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                    st.liked_albums.insert(0, album.clone());
+                }
+                already
+            };
+            let mut restored = self.cache.load_restored_liked_albums();
+            if already {
+                restored.retain(|a| a.id != album.id);
+            } else if !restored.iter().any(|a| a.id == album.id) {
+                restored.insert(0, album.clone());
+            }
+            let _ = self.cache.save_restored_liked_albums(&restored);
+            self.sync_mobile_browse_tree();
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast(if already {
+                format!("Альбом «{}» убран из медиатеки", album.title)
+            } else {
+                format!("Альбом «{}» сохранён в медиатеку", album.title)
+            }));
+            return;
+        }
         if album.is_youtube() {
             let key = album_dedupe_key(&album);
             let already = {
@@ -4118,7 +4664,10 @@ impl PlayerCore {
                 st.liked_ids.contains(&track.id),
             )
         };
-        let res = if track.is_youtube() {
+        let is_synthetic = crate::uncensor::is_synthetic_track_id(&track.id);
+        let res = if is_synthetic {
+            Ok(())
+        } else if track.is_youtube() {
             if self.is_yt_authenticated()
                 && let Some(vid) = track.youtube_video_id().map(str::to_string)
             {
@@ -4166,7 +4715,11 @@ impl PlayerCore {
                     }
                 }
                 if !already {
-                    if track.is_youtube() {
+                    if is_synthetic {
+                        let mut restored = self.cache.load_restored_liked_tracks();
+                        restored.retain(|t| t.id != track.id);
+                        let _ = self.cache.save_restored_liked_tracks(&restored);
+                    } else if track.is_youtube() {
                         let mut yt_likes = self.load_yt_liked_tracks_with_migration();
                         yt_likes.retain(|t| t.id != track.id);
                         let _ = self.cache.save_yt_liked_tracks(&yt_likes);
@@ -4177,18 +4730,20 @@ impl PlayerCore {
                             .read()
                             .liked_tracks
                             .iter()
-                            .filter(|t| !t.is_youtube())
+                            .filter(|t| !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id))
                             .cloned()
                             .collect();
                         let _ = self.cache.save_liked_tracks(rev, &ym_likes);
                     }
                 }
                 self.emit(CoreNotification::LibraryUpdated);
-                self.send_rotor_feedback(
-                    if already { "undislike" } else { "dislike" },
-                    &track.id,
-                    None,
-                );
+                if !is_synthetic {
+                    self.send_rotor_feedback(
+                        if already { "undislike" } else { "dislike" },
+                        &track.id,
+                        None,
+                    );
+                }
                 if already {
                     self.emit(CoreNotification::Toast("Дизлайк снят".into()));
                 } else {
@@ -4221,7 +4776,10 @@ impl PlayerCore {
     }
 
     pub async fn undo_dislike_track(self: &Arc<Self>, track: Track, restore_like: bool) {
-        if track.is_youtube() {
+        let is_synthetic = crate::uncensor::is_synthetic_track_id(&track.id);
+        if is_synthetic {
+            // Local-only undo for synthetic F_ckCensor tracks (never hit Yandex API).
+        } else if track.is_youtube() {
             if self.is_yt_authenticated()
                 && let Some(vid) = track.youtube_video_id().map(str::to_string)
             {
@@ -4308,7 +4866,13 @@ impl PlayerCore {
             }
         }
         if restore_like {
-            if track.is_youtube() {
+            if is_synthetic {
+                let mut restored = self.cache.load_restored_liked_tracks();
+                if !restored.iter().any(|t| t.id == track.id) {
+                    restored.insert(0, track.clone());
+                }
+                let _ = self.cache.save_restored_liked_tracks(&restored);
+            } else if track.is_youtube() {
                 let mut yt_likes = self.load_yt_liked_tracks_with_migration();
                 if !yt_likes.iter().any(|t| t.id == track.id) {
                     yt_likes.insert(0, track.clone());
@@ -4321,13 +4885,15 @@ impl PlayerCore {
                     .read()
                     .liked_tracks
                     .iter()
-                    .filter(|t| !t.is_youtube())
+                    .filter(|t| !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id))
                     .cloned()
                     .collect();
                 let _ = self.cache.save_liked_tracks(rev, &ym_likes);
             }
         }
-        self.send_rotor_feedback("undislike", &track.id, None);
+        if !is_synthetic {
+            self.send_rotor_feedback("undislike", &track.id, None);
+        }
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(if restore_like {
             format!("«{}» возвращён в любимые", track.title)
@@ -7299,6 +7865,127 @@ mod tests {
             assert!(st.liked_ids.contains("123456"));
             assert!(st.liked_ids.contains("yt:voSnahSwitch"));
         }
+
+        core.shutdown_gracefully().await;
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn restored_synthetic_likes_and_manifest_are_isolated_from_youtube_only() {
+        let (_guard, root) = crate::test_core_lock().await;
+        let iso = root.join(format!("fc-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&iso).unwrap();
+
+        let (core, _rx) = PlayerCore::start(Some("noctune_fc_iso_test"), false)
+            .await
+            .unwrap();
+
+        let manifest_json = r#"{
+            "sources": [{
+                "tracksStorages": [{
+                    "urlTemplate": "cdn.example/tracks/%%",
+                    "trackIds": [{ "id": 600000000000001, "durationMs": 180000 }]
+                }],
+                "tracks": {
+                    "600000000000001": {
+                        "title": "Restored Secret",
+                        "artists": [{ "id": 10, "name": "Test Artist" }],
+                        "durationMs": 180000
+                    }
+                },
+                "albums": {
+                    "2000000001": {
+                        "title": "Restored LP",
+                        "artists": [{ "id": 10, "name": "Test Artist" }],
+                        "volumes": [[600000000000001]]
+                    }
+                }
+            }]
+        }"#;
+        let manifest_path = iso.join("list_v2.json");
+        std::fs::write(&manifest_path, manifest_json).unwrap();
+
+        {
+            let mut st = core.state.write();
+            st.settings.modules.prefer_original_tracks = true;
+            st.settings.modules.uncensor_manifest_urls =
+                vec![manifest_path.display().to_string()];
+            st.settings.provider_mode = Some(noctune_cache::MusicProviderMode::Hybrid);
+        }
+        core.reload_uncensor_manifests(false).await;
+        assert!(core.active_uncensor_manifest().is_some());
+        assert_eq!(core.state.read().uncensor_manifest_albums_count, 1);
+
+        let synth_track = Track {
+            id: "600000000000001".into(),
+            title: "Restored Secret".into(),
+            available: true,
+            duration_ms: 180_000,
+            ..Default::default()
+        };
+        let synth_album = Album {
+            id: "2000000001".into(),
+            title: "Restored LP".into(),
+            available: Some(true),
+            ..Default::default()
+        };
+
+        // Like synthetic track & album without any Yandex session
+        core.toggle_like_track_local(synth_track.clone()).await;
+        core.toggle_like_album(synth_album.clone()).await;
+        assert!(core.state.read().liked_ids.contains(&synth_track.id));
+        assert!(core.state.read().liked_albums.iter().any(|a| a.id == synth_album.id));
+        assert_eq!(core.cache.load_restored_liked_tracks().len(), 1);
+        assert_eq!(core.cache.load_restored_liked_albums().len(), 1);
+
+        // Dislike and undo-dislike synthetic track locally
+        core.dislike_track(synth_track.clone()).await;
+        assert!(core.state.read().disliked_ids.contains(&synth_track.id));
+        assert!(!core.state.read().liked_ids.contains(&synth_track.id));
+        assert!(core.cache.load_restored_liked_tracks().is_empty());
+
+        core.undo_dislike_track(synth_track.clone(), true).await;
+        assert!(!core.state.read().disliked_ids.contains(&synth_track.id));
+        assert!(core.state.read().liked_ids.contains(&synth_track.id));
+        assert_eq!(core.cache.load_restored_liked_tracks().len(), 1);
+
+        // Search merge works in Hybrid
+        let mut resp = SearchResponse {
+            text: "restored secret".into(),
+            ..Default::default()
+        };
+        core.merge_manifest_into_search_response("restored secret", "all", &mut resp);
+        assert_eq!(
+            resp.tracks.as_ref().map(|b| b.results.len()).unwrap_or(0),
+            1
+        );
+
+        // Switching to YoutubeOnly MUST strictly isolate manifest + restored likes + albums
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YoutubeOnly)
+            .await;
+        assert!(core.active_uncensor_manifest().is_none());
+        assert!(!core.state.read().liked_ids.contains(&synth_track.id));
+        assert!(!core.state.read().liked_tracks.iter().any(|t| t.id == synth_track.id));
+        assert!(!core.state.read().liked_albums.iter().any(|a| a.id == synth_album.id));
+
+        let mut yt_resp = SearchResponse {
+            text: "restored secret".into(),
+            ..Default::default()
+        };
+        core.merge_manifest_into_search_response("restored secret", "all", &mut yt_resp);
+        assert!(yt_resp.tracks.is_none());
+
+        // Switching back to YandexOnly restores them cleanly
+        core.set_provider_mode(noctune_cache::MusicProviderMode::YandexOnly)
+            .await;
+        assert!(core.active_uncensor_manifest().is_some());
+        assert!(core.state.read().liked_ids.contains(&synth_track.id));
+        assert!(core.state.read().liked_albums.iter().any(|a| a.id == synth_album.id));
+
+        // Synthetic album resolves directly without YM API session
+        let alb = core.fetch_resolved_ym_album("2000000001").await.unwrap();
+        assert_eq!(alb.title, "Restored LP");
+        assert_eq!(alb.all_tracks().len(), 1);
 
         core.shutdown_gracefully().await;
         let _ = std::fs::remove_dir_all(&iso);
