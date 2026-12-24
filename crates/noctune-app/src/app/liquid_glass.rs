@@ -2580,7 +2580,11 @@ impl NoctuneApp {
                 .current_track_uncensor_badge
                 .clone()
                 .filter(|b| {
-                    !b.is_empty() && !matches!(b.as_str(), "YT" | "YT FALLBACK" | "YT UNCUT")
+                    !b.is_empty()
+                        && !matches!(
+                            b.as_str(),
+                            "YT" | "ТОЛЬКО YT" | "YT FALLBACK" | "ЯМ → YT" | "YT UNCUT" | "ЯМ · UNCUT"
+                        )
                 });
             let liked = self.ui.liked_ids.contains(&tr.id);
             let disliked = self.ui.disliked_ids.contains(&tr.id);

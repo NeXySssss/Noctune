@@ -89,9 +89,9 @@ pub fn uncensor_short_badge(raw: &str) -> &'static str {
         "EXPLICIT" => "EXPLICIT",
         "ORIGINAL" => "ОРИГИНАЛ",
         "UNCENSOR" => "БЕЗ ЦЕНЗУРЫ",
-        "YT UNCUT" | "YT_UNCUT" => "YT UNCUT",
-        "YT FALLBACK" | "YT_FALLBACK" => "YT FALLBACK",
-        "YT" | "YTMUSIC" | "YOUTUBE" => "YT",
+        "YT UNCUT" | "YT_UNCUT" | "ЯМ · UNCUT" => "ЯМ · UNCUT",
+        "YT FALLBACK" | "YT_FALLBACK" | "ЯМ → YT" => "ЯМ → YT",
+        "YT" | "YTMUSIC" | "YOUTUBE" | "ТОЛЬКО YT" => "ТОЛЬКО YT",
         "FLAC" | "YM FLAC" => "FLAC",
         _ => "ОРИГИНАЛ",
     }
@@ -106,9 +106,9 @@ pub fn uncensor_compact_pill_tag(raw: &str) -> &'static str {
         "EXPLICIT" => "E",
         "ORIGINAL" => "ОРИГ",
         "UNCENSOR" => "Б/Ц",
-        "YT UNCUT" | "YT_UNCUT" => "YT UNCUT",
-        "YT FALLBACK" | "YT_FALLBACK" => "YT FALL",
-        "YT" | "YTMUSIC" | "YOUTUBE" => "YT",
+        "YT UNCUT" | "YT_UNCUT" | "ЯМ · UNCUT" => "ЯМ · UNCUT",
+        "YT FALLBACK" | "YT_FALLBACK" | "ЯМ → YT" => "ЯМ → YT",
+        "YT" | "YTMUSIC" | "YOUTUBE" | "ТОЛЬКО YT" => "ТОЛЬКО YT",
         "FLAC" | "YM FLAC" => "FLAC",
         _ => "ОРИГ",
     }
@@ -121,9 +121,9 @@ pub fn uncensor_source_badge(raw: &str) -> &'static str {
         "EXPLICIT" => "EXPLICIT",
         "ORIGINAL" => "ОРИГИНАЛ",
         "UNCENSOR" => "БЕЗ ЦЕНЗУРЫ",
-        "YT UNCUT" | "YT_UNCUT" => "YT UNCUT",
-        "YT FALLBACK" | "YT_FALLBACK" => "YT FALLBACK",
-        "YT" | "YTMUSIC" | "YOUTUBE" => "YT MUSIC",
+        "YT UNCUT" | "YT_UNCUT" | "ЯМ · UNCUT" => "ЯМ · UNCUT",
+        "YT FALLBACK" | "YT_FALLBACK" | "ЯМ → YT" => "ЯМ → YT",
+        "YT" | "YTMUSIC" | "YOUTUBE" | "ТОЛЬКО YT" => "ТОЛЬКО YT",
         "FLAC" | "YM FLAC" => "YM FLAC",
         _ => "ОРИГИНАЛ",
     }
@@ -136,9 +136,9 @@ pub fn uncensor_list_tag(raw: &str) -> &'static str {
         "EXPLICIT" => "Explicit",
         "ORIGINAL" => "Оригинал",
         "UNCENSOR" => "Без цензуры",
-        "YT UNCUT" | "YT_UNCUT" => "YT Uncut",
-        "YT FALLBACK" | "YT_FALLBACK" => "YT Fallback",
-        "YT" | "YTMUSIC" | "YOUTUBE" => "YouTube",
+        "YT UNCUT" | "YT_UNCUT" | "ЯМ · UNCUT" => "ЯМ · Uncut",
+        "YT FALLBACK" | "YT_FALLBACK" | "ЯМ → YT" => "ЯМ → YT",
+        "YT" | "YTMUSIC" | "YOUTUBE" | "ТОЛЬКО YT" => "Только YT",
         "FLAC" | "YM FLAC" => "YM FLAC",
         _ => "Оригинал",
     }
@@ -1114,13 +1114,13 @@ mod tests {
 
     #[test]
     fn yt_badges_surface_expected_labels() {
-        assert_eq!(uncensor_short_badge("YT UNCUT"), "YT UNCUT");
-        assert_eq!(uncensor_short_badge("yt fallback"), "YT FALLBACK");
-        assert_eq!(uncensor_short_badge("yt"), "YT");
+        assert_eq!(uncensor_short_badge("YT UNCUT"), "ЯМ · UNCUT");
+        assert_eq!(uncensor_short_badge("yt fallback"), "ЯМ → YT");
+        assert_eq!(uncensor_short_badge("yt"), "ТОЛЬКО YT");
         assert_eq!(uncensor_short_badge("flac"), "FLAC");
-        assert_eq!(uncensor_compact_pill_tag("YT UNCUT"), "YT UNCUT");
-        assert_eq!(uncensor_compact_pill_tag("YT FALLBACK"), "YT FALL");
-        assert_eq!(uncensor_source_badge("YT"), "YT MUSIC");
-        assert_eq!(uncensor_list_tag("YT UNCUT"), "YT Uncut");
+        assert_eq!(uncensor_compact_pill_tag("YT UNCUT"), "ЯМ · UNCUT");
+        assert_eq!(uncensor_compact_pill_tag("YT FALLBACK"), "ЯМ → YT");
+        assert_eq!(uncensor_source_badge("YT"), "ТОЛЬКО YT");
+        assert_eq!(uncensor_list_tag("YT UNCUT"), "ЯМ · Uncut");
     }
 }

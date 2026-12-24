@@ -636,7 +636,10 @@ impl NoctuneApp {
                 .clone()
                 .filter(|b| {
                     !b.is_empty()
-                        && !matches!(b.as_str(), "YT" | "YT FALLBACK" | "YT UNCUT")
+                        && !matches!(
+                            b.as_str(),
+                            "YT" | "ТОЛЬКО YT" | "YT FALLBACK" | "ЯМ → YT" | "YT UNCUT" | "ЯМ · UNCUT"
+                        )
                 });
             // Keep short track titles uncrushed: put origin/uncensor badges on the artist row
             // whenever uncensor is present or the left cluster is tight.

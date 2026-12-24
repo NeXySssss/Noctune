@@ -3616,6 +3616,54 @@ impl PlayerCore {
         }
 
         if track.is_youtube() {
+            // Primary + Sub architecture: if this YT track exists in Yandex Music,
+            // promote and add the native Yandex track directly to the YM playlist!
+            if self.provider_mode().uses_yandex()
+                && let Some(cli) = self.client()
+                && let Some(vid) = track.youtube_video_id().map(str::to_string)
+                && let Some(ym_tr) = self.find_matching_ym_track_for_yt(&cli, &track, &vid).await
+                && self
+                    .state
+                    .read()
+                    .playlists
+                    .iter()
+                    .any(|p| p.kind == kind && p.owner_uid() != 0)
+            {
+                let owner_uid = cli.uid();
+                if let Ok(pl) = cli.get_playlist(owner_uid, kind).await {
+                    let already_present = pl.tracks.iter().any(|e| {
+                        e.id == ym_tr.id || e.track.as_ref().is_some_and(|t| t.id == ym_tr.id)
+                    });
+                    if already_present {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Трек уже есть в плейлисте ЯМ «{}»",
+                            pl.title
+                        )));
+                        return;
+                    }
+                    match cli
+                        .playlist_add_track(kind, pl.revision, &ym_tr.id, ym_tr.album_id())
+                        .await
+                    {
+                        Ok(updated) => {
+                            self.emit(CoreNotification::Toast(format!(
+                                "Добавлено в плейлист ЯМ «{}»",
+                                updated.title
+                            )));
+                            self.emit(CoreNotification::PlaylistLoaded(updated));
+                            self.sync_library().await;
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "YM playlist add failed for promoted track {}: {e}; falling back to hybrid",
+                                ym_tr.id
+                            );
+                        }
+                    }
+                }
+            }
+
             let existing_meta = {
                 let st = self.state.read();
                 st.playlists
@@ -3647,7 +3695,10 @@ impl PlayerCore {
                         self.upsert_hybrid_playlist_in_state(&pl);
                         self.mark_sync_dirty();
                         self.sync_mobile_browse_tree();
-                        self.emit(CoreNotification::Toast(format!("Добавлено в «{}»", pl.title)));
+                        self.emit(CoreNotification::Toast(format!(
+                            "Добавлено в «{}» (только YT · нет в ЯМ)",
+                            pl.title
+                        )));
                         self.emit(CoreNotification::PlaylistLoaded(pl));
                         self.emit(CoreNotification::LibraryUpdated);
                     }
@@ -3707,7 +3758,7 @@ impl PlayerCore {
                     self.mark_sync_dirty();
                     self.sync_mobile_browse_tree();
                     self.emit(CoreNotification::Toast(format!(
-                        "Создана гибридная копия «{}» с треком YouTube",
+                        "Создана гибридная копия «{}» (только YT · нет в ЯМ)",
                         pl.title
                     )));
                     self.emit(CoreNotification::PlaylistLoaded(pl));
@@ -3786,7 +3837,7 @@ impl PlayerCore {
                 {
                     Ok(updated) => {
                         self.emit(CoreNotification::Toast(format!(
-                            "Добавлено в «{}»",
+                            "Добавлено в плейлист ЯМ «{}»",
                             updated.title
                         )));
                         self.emit(CoreNotification::PlaylistLoaded(updated));
@@ -4018,6 +4069,38 @@ impl PlayerCore {
             return;
         }
         if track.is_youtube() {
+            let already_liked = self.state.read().liked_ids.contains(&track.id);
+            let mut ym_like_error: Option<String> = None;
+            // Primary + Sub architecture: in Hybrid mode, check Yandex Music FIRST when liking
+            // a YT track so tracks present in YM get real YM likes (FLAC, synced to account)
+            // instead of silent YT-only entries.
+            if !already_liked
+                && self.provider_mode().uses_yandex()
+                && let Some(cli) = self.client()
+                && let Some(vid) = track.youtube_video_id().map(str::to_string)
+                && let Some(ym_tr) = self.find_matching_ym_track_for_yt(&cli, &track, &vid).await
+            {
+                let ym_usable = {
+                    let st = self.state.read();
+                    is_ym_track_playable(&ym_tr, &st.unavailable_track_ids)
+                        && !Self::is_track_blocked_in_state(&st, &ym_tr)
+                };
+                if ym_usable {
+                    match cli.like_track(&ym_tr.id).await {
+                        Ok(()) => {
+                            self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr);
+                            self.emit(CoreNotification::Toast(
+                                "Добавлено в Яндекс Музыку".into(),
+                            ));
+                            return;
+                        }
+                        Err(e) => {
+                            ym_like_error = Some(e.to_string());
+                        }
+                    }
+                }
+            }
+
             // Resolve canonical link outside the global state write lock.
             let pre_link = track
                 .youtube_video_id()
@@ -4083,6 +4166,13 @@ impl PlayerCore {
             self.emit(CoreNotification::LibraryUpdated);
             if already {
                 self.emit(CoreNotification::UnlikedTrack { track });
+            } else if self.provider_mode().uses_yandex() {
+                let msg = if ym_like_error.is_some() {
+                    "Добавлено только в YT · ошибка ЯМ"
+                } else {
+                    "Добавлено только в YT · в ЯМ не найден"
+                };
+                self.emit(CoreNotification::Toast(msg.into()));
             }
             return;
         }
@@ -4178,9 +4268,127 @@ impl PlayerCore {
                 self.emit(CoreNotification::LibraryUpdated);
                 if already {
                     self.emit(CoreNotification::UnlikedTrack { track });
+                } else if self.provider_mode().uses_youtube() {
+                    self.emit(CoreNotification::Toast(
+                        "Добавлено в Яндекс Музыку".into(),
+                    ));
                 }
             }
             Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
+        }
+    }
+
+    fn finish_promote_yt_to_ym_like(&self, yt_track: &Track, vid: &str, ym_tr: &Track) {
+        if self.cache.get_canonical_link_for_yt(vid).is_none() {
+            let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
+                ym_track_id: ym_tr.id.clone(),
+                yt_video_id: vid.to_string(),
+                isrc: None,
+                norm_artist: normalize_match_text(&ym_tr.artist_names()),
+                norm_title: normalize_match_text(&ym_tr.display_title()),
+                ym_duration_ms: ym_tr.duration_ms,
+                yt_duration_ms: yt_track.duration_ms,
+                link_kind: CanonicalLinkKind::Version,
+                yt_codec: None,
+                yt_bitrate_kbps: None,
+                updated_at: chrono::Utc::now().timestamp(),
+            });
+        }
+        let mut yt_likes = self.load_yt_liked_tracks_with_migration();
+        let mut removed_ids: Vec<String> = Vec::new();
+        yt_likes.retain(|t| {
+            if t.id == yt_track.id || is_canonical_ym_yt_pair(&self.cache, ym_tr, t) {
+                removed_ids.push(t.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed_ids.is_empty() {
+            let _ = self.cache.save_yt_liked_tracks(&yt_likes);
+        }
+        let canonical_links = {
+            let vids: HashSet<String> = self
+                .state
+                .read()
+                .liked_tracks
+                .iter()
+                .filter_map(|t| t.youtube_video_id().map(str::to_string))
+                .collect();
+            resolve_canonical_links_map(&self.cache, vids)
+        };
+        {
+            let mut st = self.state.write();
+            for rid in &removed_ids {
+                st.liked_ids.remove(rid);
+            }
+            st.liked_ids.remove(&yt_track.id);
+            st.liked_tracks.retain(|t| {
+                t.id != yt_track.id
+                    && !removed_ids.contains(&t.id)
+                    && (!t.is_youtube()
+                        || !is_canonical_ym_yt_pair_cached(&canonical_links, ym_tr, t))
+            });
+            st.liked_ids.insert(ym_tr.id.clone());
+            st.disliked_ids.remove(&ym_tr.id);
+            if !st.liked_tracks.iter().any(|t| t.id == ym_tr.id) {
+                st.liked_tracks.insert(0, ym_tr.clone());
+            }
+        }
+        self.send_rotor_feedback("like", &ym_tr.id, None);
+        self.sync_mobile_browse_tree();
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
+    pub async fn promote_yt_track_to_ym(self: &Arc<Self>, track: Track) {
+        if !track.is_youtube() {
+            return;
+        }
+        if !self.provider_mode().uses_yandex() {
+            self.emit(CoreNotification::Toast(
+                "Режим «Только YouTube Music» — Яндекс Музыка отключена".into(),
+            ));
+            return;
+        }
+        let Some(cli) = self.client() else {
+            self.emit(CoreNotification::Toast(
+                "Войдите в Яндекс Музыку для переноса трека".into(),
+            ));
+            return;
+        };
+        let Some(vid) = track.youtube_video_id().map(str::to_string) else {
+            return;
+        };
+        let Some(ym_tr) = self.find_matching_ym_track_for_yt(&cli, &track, &vid).await else {
+            self.emit(CoreNotification::Toast(
+                "В Яндекс Музыке трек не найден".into(),
+            ));
+            return;
+        };
+        let ym_usable = {
+            let st = self.state.read();
+            is_ym_track_playable(&ym_tr, &st.unavailable_track_ids)
+                && !Self::is_track_blocked_in_state(&st, &ym_tr)
+        };
+        if !ym_usable {
+            self.emit(CoreNotification::Toast(
+                "Трек найден в ЯМ, но сейчас недоступен".into(),
+            ));
+            return;
+        }
+        match cli.like_track(&ym_tr.id).await {
+            Ok(()) => {
+                self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr);
+                self.emit(CoreNotification::Toast(format!(
+                    "Перенесено в Яндекс Музыку: {}",
+                    ym_tr.display_title()
+                )));
+            }
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!(
+                    "Ошибка добавления в ЯМ: {e}"
+                )));
+            }
         }
     }
 
@@ -7986,6 +8194,83 @@ mod tests {
         let alb = core.fetch_resolved_ym_album("2000000001").await.unwrap();
         assert_eq!(alb.title, "Restored LP");
         assert_eq!(alb.all_tracks().len(), 1);
+
+        core.shutdown_gracefully().await;
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn hybrid_like_yt_track_reports_honest_yt_only_toast_and_promotes_cleanly() {
+        let (_guard, _root) = crate::test_core_lock().await;
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-primary-sub-like-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&iso).unwrap();
+        let (core, mut rx) = PlayerCore::start_with_options(crate::PlayerCoreOptions {
+            bus_suffix: Some("noctune_primary_sub_test".into()),
+            enable_tray: false,
+            isolated_dir: Some(iso.clone()),
+            headless_audio: true,
+            ..Default::default()
+        })
+        .await
+        .expect("start core");
+        core.set_provider_mode(noctune_cache::MusicProviderMode::Hybrid)
+            .await;
+
+        let yt_track = Track::from_youtube(
+            "pSubTestVid9",
+            "Unique Sub Track".to_string(),
+            vec![Artist {
+                id: "yt:art:sub".into(),
+                name: "Sub Artist".into(),
+                ..Default::default()
+            }],
+            None,
+            213_000,
+            None,
+            false,
+        );
+        core.toggle_like_track_local(yt_track.clone()).await;
+        assert!(core.state.read().liked_ids.contains(&yt_track.id));
+        assert_eq!(core.cache.load_yt_liked_tracks().len(), 1);
+
+        let mut saw_yt_only_toast = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreNotification::Toast(msg) = ev
+                && msg == "Добавлено только в YT · в ЯМ не найден"
+            {
+                saw_yt_only_toast = true;
+            }
+        }
+        assert!(
+            saw_yt_only_toast,
+            "Hybrid YT-only like must emit honest toast"
+        );
+
+        let ym_track = Track {
+            id: "777888999".into(),
+            title: "Unique Sub Track".into(),
+            duration_ms: 213_000,
+            available: true,
+            artists: vec![Artist {
+                id: "123".into(),
+                name: "Sub Artist".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        core.finish_promote_yt_to_ym_like(&yt_track, "pSubTestVid9", &ym_track);
+        assert!(core.state.read().liked_ids.contains(&ym_track.id));
+        assert!(!core.state.read().liked_ids.contains(&yt_track.id));
+        assert!(core.cache.load_yt_liked_tracks().is_empty());
+        assert_eq!(
+            core.cache
+                .get_canonical_link_for_yt("pSubTestVid9")
+                .map(|l| l.ym_track_id),
+            Some("777888999".to_string())
+        );
 
         core.shutdown_gracefully().await;
         let _ = std::fs::remove_dir_all(&iso);

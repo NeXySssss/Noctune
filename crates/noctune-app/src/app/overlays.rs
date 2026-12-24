@@ -344,6 +344,7 @@ impl NoctuneApp {
         };
 
         let tr_like = track.clone();
+        let tr_promote = track.clone();
         let tr1 = track.clone();
         let tr_tail = track.clone();
         let tr_jam = track.clone();
@@ -411,6 +412,26 @@ impl NoctuneApp {
                     cx.notify();
                 })),
             ))
+            .when(
+                track.is_youtube() && !self.ui.settings.effective_provider_mode().is_youtube_only(),
+                |d| {
+                    d.child(item_row(
+                        "ctx_promote_ym",
+                        Icon::Search,
+                        "Найти и добавить в ЯМ",
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            let c = this.core.clone();
+                            let t = tr_promote.clone();
+                            this.rt.spawn(async move {
+                                c.promote_yt_track_to_ym(t).await;
+                            });
+                            cx.notify();
+                        })),
+                    ))
+                },
+            )
             .child(item_row(
                 "ctx_next",
                 Icon::Queue,

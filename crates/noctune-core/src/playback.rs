@@ -1443,7 +1443,7 @@ impl PlayerCore {
     }
 
 
-    async fn find_matching_ym_track_for_yt(
+    pub(crate) async fn find_matching_ym_track_for_yt(
         &self,
         cli: &NoctuneApiClient,
         yt_track: &Track,

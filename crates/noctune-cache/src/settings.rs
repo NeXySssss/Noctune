@@ -232,7 +232,7 @@ impl MusicProviderMode {
 
     pub const fn label_ru(self) -> &'static str {
         match self {
-            Self::Hybrid => "ЯМ + YouTube Music",
+            Self::Hybrid => "ЯМ (основная) + YT (доп.)",
             Self::YandexOnly => "Только Яндекс Музыка",
             Self::YoutubeOnly => "Только YouTube Music",
         }
@@ -338,7 +338,7 @@ impl Default for YouTubeMusicSettings {
             auto_fallback: true,
             auto_uncensor: true,
             unified_search: true,
-            super_wave_yt_percent: 25,
+            super_wave_yt_percent: 15,
             yt_dlp_fallback: !cfg!(any(target_os = "android", target_os = "ios")),
             yt_dlp_fallback_explicit: false,
             cookie_header: String::new(),
@@ -2239,7 +2239,7 @@ mod tests {
         assert!(legacy.yt_music.auto_fallback);
         assert!(legacy.yt_music.auto_uncensor);
         assert!(legacy.yt_music.unified_search);
-        assert_eq!(legacy.yt_music.super_wave_yt_percent, 25);
+        assert_eq!(legacy.yt_music.super_wave_yt_percent, 15);
         assert_eq!(
             legacy.yt_music.yt_dlp_fallback,
             !cfg!(any(target_os = "android", target_os = "ios"))

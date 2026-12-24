@@ -2560,7 +2560,7 @@ mod tests {
         let legacy_json = r#"{"version":1,"updated_at":1,"theme_accent":"gold"}"#;
         let legacy: SyncedProfile = serde_json::from_str(legacy_json).unwrap();
         assert!(legacy.yt_enabled);
-        assert_eq!(legacy.yt_super_wave_percent, 25);
+        assert_eq!(legacy.yt_super_wave_percent, 15);
         assert!(legacy.hybrid_playlists.is_empty());
         assert_eq!(legacy.layout_mode, noctune_cache::LayoutMode::Classic);
         assert_eq!(

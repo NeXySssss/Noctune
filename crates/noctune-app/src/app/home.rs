@@ -2313,7 +2313,7 @@ impl NoctuneApp {
                                         ))
                                     })
                                     .when_some(origin_pill, |d, (lbl, o_yt)| {
-                                        if lbl == "YT FALLBACK" || lbl == "YT UNCUT" {
+                                        if matches!(lbl, "ЯМ → YT" | "ЯМ · UNCUT" | "YT FALLBACK" | "YT UNCUT") {
                                             d.child(self.render_source_pill(lbl, o_yt, false))
                                         } else {
                                             d
