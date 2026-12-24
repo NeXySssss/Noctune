@@ -804,6 +804,8 @@ impl NoctuneApp {
                     div()
                         .id(SharedString::from(format!("{id}_veil")))
                         .size_full()
+                        .rounded(px(20.))
+                        .overflow_hidden()
                         .when_some(max_h_px, |d, mh| d.max_h(px(mh)))
                         .bg(backing)
                         .flex()
@@ -891,6 +893,7 @@ impl NoctuneApp {
                     .left_0()
                     .right_0()
                     .h(px(120.))
+                    .rounded_t(px(20.))
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(theme::with_alpha(surf.accent, 0.09), 0.0),
@@ -902,8 +905,8 @@ impl NoctuneApp {
                 div()
                     .absolute()
                     .top_0()
-                    .left_0()
-                    .right_0()
+                    .left(px(20.))
+                    .right(px(20.))
                     .h(px(1.))
                     .bg(rgba(0xffffff24)),
             )
@@ -1435,6 +1438,8 @@ impl NoctuneApp {
                     .gap_2p5()
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
@@ -1934,7 +1939,9 @@ impl NoctuneApp {
                     .gap_2p5()
                     .child(
                         div()
-                            .w(px(48.))
+                            .min_w(self.spx(58.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
@@ -2028,8 +2035,9 @@ impl NoctuneApp {
             .gap_2p5()
             .child(
                 div()
-                    .w(px(48.))
+                    .min_w(self.spx(58.))
                     .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::text_secondary())
@@ -2166,6 +2174,8 @@ impl NoctuneApp {
                             })
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::text_secondary())
@@ -2255,6 +2265,8 @@ impl NoctuneApp {
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
                                     .child("Лимит FPS"),
@@ -2997,8 +3009,8 @@ impl NoctuneApp {
                 div()
                     .absolute()
                     .top_0()
-                    .left_0()
-                    .right_0()
+                    .left(px(20.))
+                    .right(px(20.))
                     .h(px(1.))
                     .bg(rgba(0xffffff28)),
             )

@@ -3411,7 +3411,7 @@ impl NoctuneApp {
             .gap(self.spx(if very_narrow { 8.0 } else { 12.0 }));
 
         if let Some(tint_col) = ambient_overlay {
-            dock_inner = dock_inner.bg(tint_col);
+            dock_inner = dock_inner.rounded(px(LG_DOCK_RADIUS)).bg(tint_col);
         }
 
         dock_inner = dock_inner
