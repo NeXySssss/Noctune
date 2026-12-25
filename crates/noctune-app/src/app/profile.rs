@@ -161,7 +161,10 @@ impl NoctuneApp {
         start + (1.0 - start) * theme::smoothstep(self.page_anim)
     }
 
-    pub(super) fn profile_enter_offset(&self) -> f32 {
+    pub(super) fn profile_enter_offset(&self, reduce_motion: bool) -> f32 {
+        if reduce_motion {
+            return 0.0;
+        }
         if self.page == Page::Profile {
             self.s(12.0) * (1.0 - theme::smoothstep(self.page_anim))
         } else {

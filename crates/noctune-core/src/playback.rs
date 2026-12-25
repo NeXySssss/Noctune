@@ -214,6 +214,33 @@ pub(crate) fn score_ym_candidate_for_yt(yt: &Track, cand: &Track) -> Option<i32>
     if yt_title.is_empty() || ym_title.is_empty() {
         return None;
     }
+    // Reject tribute/karaoke/cover-band impostors unless the source YT track itself asks for one.
+    const IMPOSTOR_TOKENS: &[&str] = &[
+        "tribute",
+        "karaoke",
+        "cover band",
+        "made famous by",
+        "originally performed by",
+        "ringtone",
+        "lullaby",
+        "8-bit",
+    ];
+    let yt_haystack = format!(
+        "{} {}",
+        yt_artist.to_ascii_lowercase(),
+        yt_title.to_ascii_lowercase()
+    );
+    let ym_haystack = format!(
+        "{} {}",
+        ym_artist.to_ascii_lowercase(),
+        ym_title.to_ascii_lowercase()
+    );
+    if IMPOSTOR_TOKENS
+        .iter()
+        .any(|tok| ym_haystack.contains(tok) && !yt_haystack.contains(tok))
+    {
+        return None;
+    }
     if yt_ym_variant_flags(&yt_title) != yt_ym_variant_flags(&ym_title) {
         return None;
     }
@@ -3820,5 +3847,62 @@ mod tests {
         assert!(!should_auto_skip_wave_error(false, true, false, true, false));
         assert!(!should_auto_skip_wave_error(true, false, false, true, false));
         assert!(!should_auto_skip_wave_error(true, true, false, false, false));
+    }
+
+    #[test]
+    fn score_ym_candidate_rejects_tribute_and_karaoke_impostors() {
+        use noctune_api::Artist;
+        let yt = Track::from_youtube(
+            "dQw4w9WgXcQ",
+            "Never Gonna Give You Up".into(),
+            vec![Artist {
+                id: "yt:rick".into(),
+                name: "Rick Astley".into(),
+                ..Default::default()
+            }],
+            None,
+            213_000,
+            None,
+            false,
+        );
+        let tribute = Track {
+            id: "6228762".into(),
+            title: "Never Gonna Give You Up".into(),
+            artists: vec![Artist {
+                id: "1158960".into(),
+                name: "Rick Astley Tribute Band".into(),
+                ..Default::default()
+            }],
+            duration_ms: 211_270,
+            available: true,
+            ..Default::default()
+        };
+        let karaoke = Track {
+            id: "9999991".into(),
+            title: "Never Gonna Give You Up (Karaoke)".into(),
+            artists: vec![Artist {
+                id: "123".into(),
+                name: "Rick Astley".into(),
+                ..Default::default()
+            }],
+            duration_ms: 213_000,
+            available: true,
+            ..Default::default()
+        };
+        let real_ym = Track {
+            id: "1112223".into(),
+            title: "Never Gonna Give You Up".into(),
+            artists: vec![Artist {
+                id: "100".into(),
+                name: "Rick Astley".into(),
+                ..Default::default()
+            }],
+            duration_ms: 213_000,
+            available: true,
+            ..Default::default()
+        };
+        assert_eq!(score_ym_candidate_for_yt(&yt, &tribute), None);
+        assert_eq!(score_ym_candidate_for_yt(&yt, &karaoke), None);
+        assert!(score_ym_candidate_for_yt(&yt, &real_ym).is_some());
     }
 }

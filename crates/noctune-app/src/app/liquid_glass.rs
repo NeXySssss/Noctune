@@ -411,7 +411,7 @@ impl NoctuneApp {
                             }))
                             .opacity(self.page_opacity())
                             .relative()
-                            .top(px(self.profile_enter_offset()))
+                            .top(px(self.profile_enter_offset(cx.reduce_motion())))
                             .child(center_body),
                     ),
             )

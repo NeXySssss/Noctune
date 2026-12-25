@@ -2443,11 +2443,22 @@ impl NoctuneApp {
         let high_fps_playback = self.ui.is_playing
             && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
         let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
+        let reduce_motion = cx.reduce_motion();
         let news_moving = self.news.animate(now);
         animating |= news_moving;
-        animating |= self.settings_motion.step(self.settings_open, self.settings_overlay, dt);
-        animating |= theme::advance(&mut self.connect_sheet_anim, true, dt, 0.24);
-        animating |= theme::advance(&mut self.connect_pair_anim, true, dt, 0.24);
+        animating |= self.settings_motion.step(
+            self.settings_open,
+            self.settings_overlay,
+            dt,
+            reduce_motion,
+        );
+        if reduce_motion {
+            self.connect_sheet_anim = 1.0;
+            self.connect_pair_anim = 1.0;
+        } else {
+            animating |= theme::advance(&mut self.connect_sheet_anim, true, dt, 0.24);
+            animating |= theme::advance(&mut self.connect_pair_anim, true, dt, 0.24);
+        }
 
         // 1. Live lock-free audio clock for monitor-Hz seekbar & Karaoke sweep
         let live_pos = if self.ui.is_playing && !self.ui.is_buffering {
@@ -2490,8 +2501,12 @@ impl NoctuneApp {
         }
 
         // 3. Page & tab smooth opacity transitions
-        let page_duration = if self.page == Page::Profile { 0.36 } else { 0.20 };
-        animating |= theme::advance(&mut self.page_anim, true, dt, page_duration);
+        if reduce_motion {
+            self.page_anim = 1.0;
+        } else {
+            let page_duration = if self.page == Page::Profile { 0.36 } else { 0.20 };
+            animating |= theme::advance(&mut self.page_anim, true, dt, page_duration);
+        }
         animating |= theme::advance(&mut self.right_tab_anim, true, dt, 0.17);
 
         // 4. Overlay / popover / context menu / modal fade-in
@@ -3162,7 +3177,7 @@ impl Render for NoctuneApp {
                                             }))
                                             .opacity(page_ease)
                                             .relative()
-                                            .top(px(self.profile_enter_offset()))
+                                            .top(px(self.profile_enter_offset(cx.reduce_motion())))
                                             .child(center_body),
                                     ),
                             ),

@@ -1098,6 +1098,8 @@ impl NoctuneApp {
             origin: point(px(self.viewport_w - 76.0), px(self.top_inset() + 8.0)),
             size: size(px(32.0), px(32.0)),
         });
+        let anchor_left = anchor.center().x < px(self.viewport_w * 0.5);
+        let anchor_bottom = anchor.center().y > px(self.viewport_h * 0.5);
         let mix = |start: Pixels, end: f32| start + (px(end) - start) * progress;
         let radius = (f32::from(anchor.size.height) * 0.5) * (1.0 - progress) + 20.0 * progress;
 
@@ -1134,8 +1136,10 @@ impl NoctuneApp {
                     .child(
                         div()
                             .absolute()
-                            .top_0()
-                            .right_0()
+                            .when(anchor_left, |d| d.left_0())
+                            .when(!anchor_left, |d| d.right_0())
+                            .when(anchor_bottom, |d| d.bottom_0())
+                            .when(!anchor_bottom, |d| d.top_0())
                             .w(px(shell_w))
                             .h(px(shell_h))
                             .opacity(content_alpha)
@@ -1258,6 +1262,7 @@ impl NoctuneApp {
                                         return;
                                     }
                                     this.update_progress = Some(0.0);
+                                    this.prerelease_installing = false;
                                     this.update_status_msg =
                                         Some(format!("Скачиваю {}...", upd.asset_name));
                                     let c = this.core.clone();
@@ -5725,11 +5730,21 @@ impl NoctuneApp {
                                         .px_3()
                                         .py_1p5()
                                         .rounded_full()
-                                        .bg(theme::bg_chip())
+                                        .bg(if selected {
+                                            rgba(0x00000000).into()
+                                        } else {
+                                            theme::bg_chip()
+                                        })
                                         .border_1()
                                         .border_color(rgba(0x00000000))
                                         .when(selected, |el| el.child(coat_motion.marker(key.clone())))
-                                        .hover(|st| st.bg(theme::bg_chip_hover()))
+                                        .hover(move |st| {
+                                            if selected {
+                                                st
+                                            } else {
+                                                st.bg(theme::bg_chip_hover())
+                                            }
+                                        })
                                         .cursor_pointer()
                                         .text_xs()
                                         .child(
@@ -6016,6 +6031,7 @@ impl NoctuneApp {
                                         return;
                                     }
                                     this.update_progress = Some(0.0);
+                                    this.prerelease_installing = false;
                                     this.update_status_msg =
                                         Some(format!("Скачиваю {}...", upd.asset_name));
                                     let c = this.core.clone();

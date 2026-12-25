@@ -555,6 +555,7 @@ impl NoctuneApp {
                                             return;
                                         }
                                         this.update_progress = Some(0.0);
+                                        this.prerelease_installing = false;
                                         this.update_status_msg = Some(format!(
                                             "Скачиваю {}...",
                                             info_install.asset_name

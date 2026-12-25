@@ -1063,19 +1063,41 @@ impl PlayerCore {
             }
 
             let old_rev = *self.liked_revision.read();
-            let ym_cached_empty = self
-                .state
-                .read()
-                .liked_tracks
+            let id_list: Vec<String> = lib
+                .tracks
                 .iter()
-                .all(Track::is_youtube);
-            if lib.revision != old_rev || ym_cached_empty {
-                let id_list: Vec<String> = lib
-                    .tracks
-                    .iter()
-                    .filter(|t| !t.id.starts_with(noctune_api::YT_ID_PREFIX))
-                    .map(|t| t.id.clone())
-                    .collect();
+                .filter(|t| !t.id.starts_with(noctune_api::YT_ID_PREFIX))
+                .map(|t| t.id.clone())
+                .collect();
+            let lib_ym_ids: HashSet<String> = id_list.iter().cloned().collect();
+            let (ym_cached_empty, ym_ids_mismatch) = {
+                let st_r = self.state.read();
+                let empty = st_r.liked_tracks.iter().all(Track::is_youtube);
+                let mut cached_ym_ids = HashSet::new();
+                for t in &st_r.liked_tracks {
+                    if !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id) {
+                        cached_ym_ids.insert(t.id.clone());
+                    }
+                }
+                let has_stale_ym = cached_ym_ids.iter().any(|id| !lib_ym_ids.contains(id));
+                let has_missing_ym = lib_ym_ids.iter().any(|id| {
+                    !cached_ym_ids.contains(id)
+                        && (!include_yt || !st_r.unavailable_track_ids.contains(id))
+                        && (!include_yt
+                            || !st_r
+                                .liked_tracks
+                                .iter()
+                                .any(|t| t.is_youtube()))
+                });
+                let mismatch = if include_yt {
+                    let yt_present = st_r.liked_tracks.iter().any(Track::is_youtube);
+                    has_stale_ym || (has_missing_ym && !yt_present)
+                } else {
+                    cached_ym_ids != lib_ym_ids
+                };
+                (empty, mismatch)
+            };
+            if lib.revision != old_rev || ym_cached_empty || ym_ids_mismatch {
                 if let Ok(ym_tracks) = cli.get_tracks(&id_list).await {
                     if self
                         .provider_mode_gen
@@ -1165,6 +1187,11 @@ impl PlayerCore {
                     HashMap::new()
                 };
                 let mut st = self.state.write();
+                st.liked_tracks.retain(|t| {
+                    t.is_youtube()
+                        || crate::uncensor::is_synthetic_track_id(&t.id)
+                        || ids.contains(&t.id)
+                });
                 st.liked_ids = ids;
                 if let Some(ref m) = active_manifest {
                     for tr in &mut st.liked_tracks {
@@ -4087,8 +4114,8 @@ impl PlayerCore {
                 };
                 if ym_usable {
                     match cli.like_track(&ym_tr.id).await {
-                        Ok(()) => {
-                            self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr);
+                        Ok(new_rev) => {
+                            self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr, new_rev);
                             self.emit(CoreNotification::Toast(
                                 "Добавлено в Яндекс Музыку".into(),
                             ));
@@ -4184,7 +4211,7 @@ impl PlayerCore {
             cli.like_track(&track.id).await
         };
         match res {
-            Ok(()) => {
+            Ok(new_rev) => {
                 let mut removed_yt_twin_vids: Vec<String> = Vec::new();
                 // Pre-resolve canonical links for all in-memory YT liked tracks outside the write lock.
                 let canonical_links = if !already {
@@ -4263,6 +4290,7 @@ impl PlayerCore {
                         });
                     }
                 }
+                self.persist_ym_liked_tracks_cache(new_rev);
                 self.send_rotor_feedback(if already { "unlike" } else { "like" }, &track.id, None);
                 self.sync_mobile_browse_tree();
                 self.emit(CoreNotification::LibraryUpdated);
@@ -4278,7 +4306,31 @@ impl PlayerCore {
         }
     }
 
-    fn finish_promote_yt_to_ym_like(&self, yt_track: &Track, vid: &str, ym_tr: &Track) {
+    fn persist_ym_liked_tracks_cache(&self, new_revision: Option<i64>) {
+        let rev = if let Some(r) = new_revision {
+            *self.liked_revision.write() = r;
+            r
+        } else {
+            *self.liked_revision.read()
+        };
+        let ym_likes: Vec<Track> = self
+            .state
+            .read()
+            .liked_tracks
+            .iter()
+            .filter(|t| !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id))
+            .cloned()
+            .collect();
+        let _ = self.cache.save_liked_tracks(rev, &ym_likes);
+    }
+
+    fn finish_promote_yt_to_ym_like(
+        &self,
+        yt_track: &Track,
+        vid: &str,
+        ym_tr: &Track,
+        new_revision: Option<i64>,
+    ) {
         if self.cache.get_canonical_link_for_yt(vid).is_none() {
             let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
                 ym_track_id: ym_tr.id.clone(),
@@ -4335,6 +4387,7 @@ impl PlayerCore {
                 st.liked_tracks.insert(0, ym_tr.clone());
             }
         }
+        self.persist_ym_liked_tracks_cache(new_revision);
         self.send_rotor_feedback("like", &ym_tr.id, None);
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
@@ -4377,8 +4430,8 @@ impl PlayerCore {
             return;
         }
         match cli.like_track(&ym_tr.id).await {
-            Ok(()) => {
-                self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr);
+            Ok(new_rev) => {
+                self.finish_promote_yt_to_ym_like(&track, &vid, &ym_tr, new_rev);
                 self.emit(CoreNotification::Toast(format!(
                     "Перенесено в Яндекс Музыку: {}",
                     ym_tr.display_title()
@@ -4984,6 +5037,7 @@ impl PlayerCore {
     }
 
     pub async fn undo_dislike_track(self: &Arc<Self>, track: Track, restore_like: bool) {
+        let mut restored_rev: Option<i64> = None;
         let is_synthetic = crate::uncensor::is_synthetic_track_id(&track.id);
         if is_synthetic {
             // Local-only undo for synthetic F_ckCensor tracks (never hit Yandex API).
@@ -5011,8 +5065,10 @@ impl PlayerCore {
                 )));
                 return;
             }
-            if restore_like {
-                let _ = cli.like_track(&track.id).await;
+            if restore_like
+                && let Ok(new_rev) = cli.like_track(&track.id).await
+            {
+                restored_rev = new_rev;
             }
         }
         let canonical_links = if restore_like {
@@ -5087,16 +5143,7 @@ impl PlayerCore {
                 }
                 let _ = self.cache.save_yt_liked_tracks(&yt_likes);
             } else {
-                let rev = *self.liked_revision.read();
-                let ym_likes: Vec<Track> = self
-                    .state
-                    .read()
-                    .liked_tracks
-                    .iter()
-                    .filter(|t| !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id))
-                    .cloned()
-                    .collect();
-                let _ = self.cache.save_liked_tracks(rev, &ym_likes);
+                self.persist_ym_liked_tracks_cache(restored_rev);
             }
         }
         if !is_synthetic {
@@ -8261,16 +8308,30 @@ mod tests {
             }],
             ..Default::default()
         };
-        core.finish_promote_yt_to_ym_like(&yt_track, "pSubTestVid9", &ym_track);
+        core.finish_promote_yt_to_ym_like(&yt_track, "pSubTestVid9", &ym_track, Some(55));
         assert!(core.state.read().liked_ids.contains(&ym_track.id));
         assert!(!core.state.read().liked_ids.contains(&yt_track.id));
         assert!(core.cache.load_yt_liked_tracks().is_empty());
+        assert_eq!(
+            core.cache.load_liked_tracks(),
+            (55, vec![ym_track.clone()]),
+            "promoting YT track to YM must persist updated YM likes and revision to SQLite immediately"
+        );
         assert_eq!(
             core.cache
                 .get_canonical_link_for_yt("pSubTestVid9")
                 .map(|l| l.ym_track_id),
             Some("777888999".to_string())
         );
+
+        // Removing the YM track from state and persisting updates SQLite cache immediately so restart cannot resurrect it.
+        {
+            let mut st = core.state.write();
+            st.liked_ids.remove(&ym_track.id);
+            st.liked_tracks.retain(|t| t.id != ym_track.id);
+        }
+        core.persist_ym_liked_tracks_cache(Some(56));
+        assert_eq!(core.cache.load_liked_tracks(), (56, vec![]));
 
         core.shutdown_gracefully().await;
         let _ = std::fs::remove_dir_all(&iso);

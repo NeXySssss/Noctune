@@ -882,7 +882,9 @@ pub(crate) fn format_np_quality_pill(st: &PlayerUiState) -> (String, bool, bool)
         || st.current_track.as_ref().is_some_and(|t| t.is_youtube())
         || unc_badge.is_some_and(|b| b.to_ascii_uppercase().contains("YT"));
     let origin_badge = if st.current_playback_origin.is_youtube() {
-        Some(st.current_playback_origin.badge())
+        Some(crate::uncensor_ui::uncensor_source_badge(
+            st.current_playback_origin.badge(),
+        ))
     } else if st.current_track.as_ref().is_some_and(|t| t.is_youtube()) {
         Some("YT")
     } else {
@@ -2729,18 +2731,18 @@ mod tests {
         st.current_track_uncensor_badge = None;
         st.current_playback_origin = PlaybackOrigin::YtUncut;
         st.quality_badge = "YT · OPUS".into();
-        assert_eq!(format_np_source(&st, false), "YT UNCUT");
+        assert_eq!(format_np_source(&st, false), "ЯМ · UNCUT");
         assert_eq!(
             format_np_quality_pill(&st),
-            ("YT UNCUT · OPUS".to_owned(), false, true)
+            ("ЯМ · UNCUT · OPUS".to_owned(), false, true)
         );
 
         st.current_playback_origin = PlaybackOrigin::YtFallback;
         st.quality_badge.clear();
-        assert_eq!(format_np_source(&st, false), "YT FALLBACK");
+        assert_eq!(format_np_source(&st, false), "ЯМ → YT");
         assert_eq!(
             format_np_quality_pill(&st),
-            ("YT FALLBACK".to_owned(), false, true)
+            ("ЯМ → YT".to_owned(), false, true)
         );
     }
 

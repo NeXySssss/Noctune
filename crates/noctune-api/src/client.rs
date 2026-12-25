@@ -55,6 +55,8 @@ pub struct NoctuneApiClient {
     http: Client,
     token: String,
     uid: u64,
+    #[cfg(test)]
+    base_url_override: Option<String>,
 }
 
 fn is_retryable_http_status(code: u16) -> bool {
@@ -63,6 +65,10 @@ fn is_retryable_http_status(code: u16) -> bool {
 
 fn is_retryable_reqwest_err(e: &reqwest::Error) -> bool {
     e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()
+}
+
+fn parse_like_revision(val: &serde_json::Value) -> Option<i64> {
+    val.get("revision").and_then(|v| v.as_i64())
 }
 
 impl NoctuneApiClient {
@@ -79,7 +85,20 @@ impl NoctuneApiClient {
             http,
             token: token.into(),
             uid,
+            #[cfg(test)]
+            base_url_override: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_base_url(
+        token: impl Into<String>,
+        uid: u64,
+        base_url: impl Into<String>,
+    ) -> Result<Self> {
+        let mut cli = Self::new(token, uid)?;
+        cli.base_url_override = Some(base_url.into().trim_end_matches('/').to_string());
+        Ok(cli)
     }
 
     pub fn token(&self) -> &str {
@@ -103,7 +122,11 @@ impl NoctuneApiClient {
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path.to_string()
         } else {
-            format!("{API_BASE}/{}", path.trim_start_matches('/'))
+            #[cfg(test)]
+            let base = self.base_url_override.as_deref().unwrap_or(API_BASE);
+            #[cfg(not(test))]
+            let base = API_BASE;
+            format!("{base}/{}", path.trim_start_matches('/'))
         };
         self.http
             .request(method, url)
@@ -314,31 +337,47 @@ impl NoctuneApiClient {
         Ok(all)
     }
 
-    pub async fn like_track(&self, track_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/tracks/add", self.uid);
-        let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).query(&[("track-id", track_id)]))
+    pub async fn like_track(&self, track_id: &str) -> Result<Option<i64>> {
+        let path = format!("users/{}/likes/tracks/add-multiple", self.uid);
+        let val: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("track-ids", track_id)]),
+            )
             .await?;
-        Ok(())
+        Ok(parse_like_revision(&val))
     }
 
-    pub async fn unlike_track(&self, track_id: &str) -> Result<()> {
-        let path = format!("users/{}/likes/tracks/{track_id}/remove", self.uid);
-        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
-        Ok(())
+    pub async fn unlike_track(&self, track_id: &str) -> Result<Option<i64>> {
+        let path = format!("users/{}/likes/tracks/remove", self.uid);
+        let val: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("track-ids", track_id)]),
+            )
+            .await?;
+        Ok(parse_like_revision(&val))
     }
 
     pub async fn dislike_track(&self, track_id: &str) -> Result<()> {
-        let path = format!("users/{}/dislikes/tracks/add", self.uid);
+        let path = format!("users/{}/dislikes/tracks/add-multiple", self.uid);
         let _: serde_json::Value = self
-            .send_json(self.request(Method::POST, &path).query(&[("track-id", track_id)]))
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("track-ids", track_id)]),
+            )
             .await?;
         Ok(())
     }
 
     pub async fn undislike_track(&self, track_id: &str) -> Result<()> {
-        let path = format!("users/{}/dislikes/tracks/{track_id}/remove", self.uid);
-        let _: serde_json::Value = self.send_json(self.request(Method::POST, &path)).await?;
+        let path = format!("users/{}/dislikes/tracks/remove", self.uid);
+        let _: serde_json::Value = self
+            .send_json(
+                self.request(Method::POST, &path)
+                    .form(&[("track-ids", track_id)]),
+            )
+            .await?;
         Ok(())
     }
 
@@ -1378,5 +1417,71 @@ mod tests {
         for code in [400, 401, 403, 404, 410, 451] {
             assert!(!is_retryable_http_status(code), "expected {code} fatal");
         }
+    }
+
+    #[tokio::test]
+    async fn track_like_and_dislike_endpoints_use_canonical_paths_and_parse_revision() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                r#"{"result":{"revision":1527}}"#,
+                r#"{"result":{"revision":1528}}"#,
+                r#"{"result":"ok"}"#,
+                r#"{"result":"ok"}"#,
+            ];
+            let mut captured = Vec::new();
+            for body in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                captured.push(raw);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let cli =
+            NoctuneApiClient::new_with_base_url("test-token", 42, format!("http://{addr}"))
+                .unwrap();
+        assert_eq!(cli.like_track("6228762").await.unwrap(), Some(1527));
+        assert_eq!(cli.unlike_track("6228762").await.unwrap(), Some(1528));
+        cli.dislike_track("6228762").await.unwrap();
+        cli.undislike_track("6228762").await.unwrap();
+
+        let captured = server.await.unwrap();
+        let expected_paths = [
+            "POST /users/42/likes/tracks/add-multiple HTTP/1.1",
+            "POST /users/42/likes/tracks/remove HTTP/1.1",
+            "POST /users/42/dislikes/tracks/add-multiple HTTP/1.1",
+            "POST /users/42/dislikes/tracks/remove HTTP/1.1",
+        ];
+        for (req, expected_line) in captured.iter().zip(expected_paths.iter()) {
+            assert!(
+                req.starts_with(expected_line),
+                "expected request line `{expected_line}`, got:\n{req}"
+            );
+            assert!(
+                req.ends_with("track-ids=6228762"),
+                "expected form body `track-ids=6228762`, got:\n{req}"
+            );
+        }
+        assert_eq!(
+            parse_like_revision(&serde_json::json!("ok")),
+            None
+        );
+        assert_eq!(
+            parse_like_revision(&serde_json::json!({"revision": 99})),
+            Some(99)
+        );
     }
 }
