@@ -326,6 +326,40 @@ enum SinkState {
     Unavailable,
 }
 
+// CPAL 0.15 exposes WASAPI HRESULTs only as BackendSpecific error text.
+// A busy default endpoint is retryable; other startup errors are not hidden.
+#[cfg(any(target_os = "windows", all(test, not(target_os = "android"))))]
+fn defer_busy_windows_default_output(
+    err: anyhow::Error,
+    cons: ringbuf::HeapCons<f32>,
+    opts: &AudioEngineOptions,
+) -> Result<(SinkState, Option<String>)> {
+    let backend_error = match err.downcast_ref::<cpal::BuildStreamError>() {
+        Some(cpal::BuildStreamError::BackendSpecific { err }) => Some(err),
+        _ => match err.downcast_ref::<cpal::PlayStreamError>() {
+            Some(cpal::PlayStreamError::BackendSpecific { err }) => Some(err),
+            _ => None,
+        },
+    };
+    let device_in_use = backend_error.is_some_and(|err| {
+        err.description
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token.eq_ignore_ascii_case("0x8889000A"))
+    });
+    if opts.headless
+        || !crate::sink::is_default_device_selector(opts.output_device.as_deref())
+        || !device_in_use
+    {
+        return Err(err);
+    }
+
+    let message = format!("Windows default audio output is in use; playback will retry: {err}");
+    tracing::warn!("{message}");
+    // Retain the real consumer and retry the default output on playback rather
+    // than starting a null sink or selecting an unexpected audio device.
+    Ok((SinkState::Released(cons), Some(message)))
+}
+
 pub struct AudioEngine {
     cmd_tx: Sender<DecoderCommand>,
     shared: Arc<OutputShared>,
@@ -448,15 +482,25 @@ impl AudioEngine {
 
         let shared = Arc::new(OutputShared::new(opts.initial_volume));
 
-        let sink = try_start_audio_sink_with_options(
+        let (sink_state, initial_error) = match try_start_audio_sink_with_options(
             cons,
             shared.clone(),
             opts.output_device.as_deref(),
             opts.headless,
-        )
-        .map_err(|(err, _cons)| err)?;
+        ) {
+            Ok(sink) => (SinkState::Open(sink), None),
+            #[cfg(target_os = "windows")]
+            Err((err, returned_cons)) => {
+                defer_busy_windows_default_output(err, returned_cons, &opts)?
+            }
+            #[cfg(not(target_os = "windows"))]
+            Err((err, _cons)) => return Err(err),
+        };
         let (cmd_tx, cmd_rx) = mpsc::channel::<DecoderCommand>();
-        let telemetry = Arc::new(Mutex::new(AudioTelemetry::default()));
+        let telemetry = Arc::new(Mutex::new(AudioTelemetry {
+            last_error: initial_error,
+            ..AudioTelemetry::default()
+        }));
         let base_pos_frames = Arc::new(AtomicU64::new(0));
         let pos_seq = Arc::new(AtomicU64::new(0));
         let pending_seek_frames = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
@@ -495,7 +539,7 @@ impl AudioEngine {
             has_active_track,
             latest_load_gen,
             active_stream_stalled,
-            sink_state: Mutex::new(SinkState::Open(sink)),
+            sink_state: Mutex::new(sink_state),
             output_device: opts.output_device,
             headless: opts.headless,
             #[cfg(test)]
@@ -3876,6 +3920,68 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_file(&wav);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn windows_busy_default_output_preserves_consumer_and_retries_only_exact_error() {
+        use super::{defer_busy_windows_default_output, AudioEngineOptions, SinkState};
+        use ringbuf::traits::{Consumer, Producer, Split};
+        use ringbuf::HeapRb;
+
+        let backend_error = |description: &str| {
+            anyhow::Error::new(cpal::BuildStreamError::BackendSpecific {
+                err: cpal::BackendSpecificError {
+                    description: description.into(),
+                },
+            })
+        };
+        let options = |selector: Option<&str>, headless| AudioEngineOptions {
+            output_device: selector.map(str::to_owned),
+            headless,
+            ..AudioEngineOptions::default()
+        };
+        for selector in [None, Some("  DeFaUlT  ")] {
+            let (mut prod, cons) = HeapRb::<f32>::new(4).split();
+            prod.try_push(0.25).unwrap();
+            let (state, error) = defer_busy_windows_default_output(
+                backend_error("0x8889000A"),
+                cons,
+                &options(selector, false),
+            )
+            .expect("busy default output must defer startup");
+            let SinkState::Released(mut returned_cons) = state else {
+                panic!("expected a released sink, not a null sink");
+            };
+            assert_eq!(returned_cons.try_pop(), Some(0.25));
+            assert!(error.is_some_and(|e| e.contains("0x8889000A")));
+        }
+        let (_, cons) = HeapRb::<f32>::new(4).split();
+        assert!(defer_busy_windows_default_output(
+            cpal::PlayStreamError::BackendSpecific {
+                err: cpal::BackendSpecificError { description: "(0x8889000a)".into() },
+            }.into(),
+            cons,
+            &options(None, false),
+        ).is_ok());
+        for (description, selector, headless) in [
+            ("0x8889000A", Some("USB DAC"), false),
+            ("0x8889000A", Some(""), false),
+            ("0x8889000A", None, true),
+            ("0x88890004", None, false),
+            ("0x8889000AB", None, false),
+        ] {
+            let (_, cons) = HeapRb::<f32>::new(4).split();
+            assert!(defer_busy_windows_default_output(
+                backend_error(description), cons, &options(selector, headless),
+            ).is_err());
+        }
+        let (_, cons) = HeapRb::<f32>::new(4).split();
+        assert!(defer_busy_windows_default_output(
+            anyhow::anyhow!("No default output device (0x8889000A)"),
+            cons,
+            &options(None, false),
+        ).is_err());
     }
 
     #[test]

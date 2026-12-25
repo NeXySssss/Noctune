@@ -926,7 +926,7 @@ pub fn list_output_devices() -> Result<Vec<AudioOutputDevice>> {
 }
 
 #[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
-fn is_default_device_selector(selector: Option<&str>) -> bool {
+pub(crate) fn is_default_device_selector(selector: Option<&str>) -> bool {
     match selector {
         None => true,
         Some(s) => s.trim().eq_ignore_ascii_case("default"),

@@ -1424,6 +1424,83 @@ impl NoctuneApp {
         (sb, center, rp)
     }
 
+    fn resize_panel_to(&mut self, drag: ResizeDrag, mouse_x: f32, cx: &mut Context<Self>) {
+        let dx = (mouse_x - drag.start_x) / self.ui_scale;
+        let (width, next_width) = match drag.edge {
+            ResizeEdge::Left => {
+                let max_sb = if self.is_liquid_glass() { 400.0 } else { 440.0 };
+                (
+                    &mut self.sidebar_width,
+                    (drag.start_width + dx).clamp(190.0, max_sb),
+                )
+            }
+            ResizeEdge::Right => {
+                let (min_rp, max_rp) = match self.layout_mode() {
+                    noctune_cache::LayoutMode::Classic => (240.0, 540.0),
+                    noctune_cache::LayoutMode::LiquidGlass => (280.0, 520.0),
+                    noctune_cache::LayoutMode::RightPlayer
+                    | noctune_cache::LayoutMode::MobileHub => (290.0, 540.0),
+                };
+                (
+                    &mut self.right_panel_width,
+                    (drag.start_width - dx).clamp(min_rp, max_rp),
+                )
+            }
+        };
+        if *width != next_width {
+            *width = next_width;
+            cx.notify();
+        }
+    }
+
+    fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_resize.take().is_some() {
+            self.core
+                .set_ui_layout(self.ui_scale, self.sidebar_width, self.right_panel_width);
+            cx.notify();
+        }
+    }
+
+    // Expanding moves the pointer over the center, but shrinking moves it over the
+    // inspector. Its occluding hitbox blocks the root div's bubble-phase handlers.
+    // Capture move/up at window level for the whole drag, regardless of hit testing.
+    fn panel_resize_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let on_move = cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            if let Some(drag) = this.dragging_resize {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    this.resize_panel_to(drag, f32::from(ev.position.x), cx);
+                } else {
+                    this.finish_panel_resize(cx);
+                }
+            }
+        });
+        let on_up = cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
+            if ev.button == MouseButton::Left
+                && let Some(drag) = this.dragging_resize
+            {
+                this.resize_panel_to(drag, f32::from(ev.position.x), cx);
+                this.finish_panel_resize(cx);
+            }
+        });
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        on_move(ev, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        on_up(ev, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
+    }
+
     fn center_w(&self) -> f32 {
         self.effective_pane_widths().1
     }
@@ -2965,7 +3042,7 @@ impl Render for NoctuneApp {
                     }
                 }
             }))
-            // Global mouse move & mouse up for smooth panel resizing
+            // Mouse move & mouse up for scrollbar and scale controls
             .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if let Some((start, travel)) = this.scroll_drag {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -2977,36 +3054,6 @@ impl Render for NoctuneApp {
                         this.scroll_drag = None;
                     }
                 }
-                if let Some(drag) = this.dragging_resize {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        let dx = (f32::from(ev.position.x) - drag.start_x) / this.ui_scale;
-                        match drag.edge {
-                            ResizeEdge::Left => {
-                                let max_sb = if this.is_liquid_glass() { 400.0 } else { 440.0 };
-                                this.sidebar_width = (drag.start_width + dx).clamp(190.0, max_sb);
-                            }
-                            ResizeEdge::Right => {
-                                let (min_rp, max_rp) = match this.layout_mode() {
-                                    noctune_cache::LayoutMode::Classic => (240.0, 540.0),
-                                    noctune_cache::LayoutMode::LiquidGlass => (280.0, 520.0),
-                                    noctune_cache::LayoutMode::RightPlayer
-                                    | noctune_cache::LayoutMode::MobileHub => (290.0, 540.0),
-                                };
-                                this.right_panel_width =
-                                    (drag.start_width - dx).clamp(min_rp, max_rp);
-                            }
-                        }
-                        cx.notify();
-                    } else {
-                        this.dragging_resize = None;
-                        this.core.set_ui_layout(
-                            this.ui_scale,
-                            this.sidebar_width,
-                            this.right_panel_width,
-                        );
-                        cx.notify();
-                    }
-                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -3014,14 +3061,6 @@ impl Render for NoctuneApp {
                     this.scroll_drag = None;
                     if let Some(scale) = this.scale_preview.take() {
                         this.set_ui_scale(scale, cx);
-                        cx.notify();
-                    }
-                    if this.dragging_resize.take().is_some() {
-                        this.core.set_ui_layout(
-                            this.ui_scale,
-                            this.sidebar_width,
-                            this.right_panel_width,
-                        );
                         cx.notify();
                     }
                 }),
@@ -3036,7 +3075,8 @@ impl Render for NoctuneApp {
             })
             .text_color(theme::text_primary())
             .when(!is_lg, |d| d.bg(theme::bg_outer()).pt(px(self.top_inset())))
-            .relative();
+            .relative()
+            .child(self.panel_resize_capture(cx));
 
         let toast_ease = theme::smoothstep(self.toast_anim);
 
