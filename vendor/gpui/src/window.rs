@@ -6246,7 +6246,9 @@ impl Window {
                         WindowAppearance::Dark | WindowAppearance::VibrantDark
                     )
                 }),
-                inactive: !self.is_window_active(),
+                // NOCTUNE: keep Liquid Glass material visually consistent across Alt+Tab.
+                // Window activation still controls input and focus; it must not dim glass.
+                inactive: false,
                 increased_contrast: u8::from(self.increased_contrast),
                 finish,
                 group_edge,

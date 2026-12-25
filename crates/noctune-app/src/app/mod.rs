@@ -8,6 +8,7 @@ mod eq;
 mod fullscreen;
 mod home;
 mod image_cache;
+mod launch_motion;
 mod library;
 mod liquid_glass;
 mod liquid_glass_views;
@@ -61,13 +62,17 @@ use noctune_core::{
 pub struct PlayerWindow {
     player: gpui::Entity<NoctuneApp>,
     snow_start: Instant,
+    glass_launch: Option<launch_motion::LaunchMotion>,
 }
 
 impl PlayerWindow {
     pub fn new(player: gpui::Entity<NoctuneApp>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let player_vis = player.clone();
-        cx.observe_window_visibility(window, move |_, visibility, _, cx| {
+        cx.observe_window_visibility(window, move |this, visibility, _, cx| {
             if !visibility.is_visible() {
+                if let Some(motion) = this.glass_launch.as_mut() {
+                    motion.pause();
+                }
                 player_vis.update(cx, |app, cx| {
                     app.core.set_spectrum_ui_active(false);
                     app.frame_pending = false;
@@ -104,9 +109,14 @@ impl PlayerWindow {
             }
         })
         .detach();
+        let glass_launch = player
+            .read(cx)
+            .is_liquid_glass()
+            .then(launch_motion::LaunchMotion::default);
         Self {
             player,
             snow_start: Instant::now(),
+            glass_launch,
         }
     }
 }
@@ -148,9 +158,15 @@ impl Render for PlayerWindow {
             root.child(self.player.clone())
         };
         // Animate above the cached player without waiting for network or blocking input.
-        let launch = (self.snow_start.elapsed().as_secs_f32() / 0.72).min(1.0);
+        let visible = window.is_visible();
+        let launch = match self.glass_launch.as_mut() {
+            Some(motion) => motion.sample(Instant::now(), visible, cx.reduce_motion()),
+            None => (self.snow_start.elapsed().as_secs_f32() / 0.72).min(1.0),
+        };
         let root = root.when(launch < 1.0, |d| {
-            window.request_animation_frame();
+            if visible || self.glass_launch.is_none() {
+                window.request_animation_frame();
+            }
             let fade = 1.0 - theme::smoothstep(launch);
             d.child(div().absolute().inset_0().flex().flex_col().items_center().justify_center()
                 .bg(theme::with_alpha(theme::bg_outer(), fade))
