@@ -617,7 +617,15 @@ impl NoctuneApp {
                 hero_inner = hero_inner.child(prow);
             }
             (
-                Some(self.lg_hero_band(self.cur_header_tint, hero_inner)),
+                // Home already sits on the Liquid Glass shell's full-window ambient canvas.
+                // Keep the floating-capsule clearance, but do not paint another hero scrim:
+                // its opaque gradient ends at the home header bounds as a visible rectangle.
+                Some(
+                    div()
+                        .w_full()
+                        .pt(px(self.lg_hero_top_clearance()))
+                        .child(hero_inner),
+                ),
                 div().flex().flex_col().gap_6().px_6().pb_8(),
             )
         } else {

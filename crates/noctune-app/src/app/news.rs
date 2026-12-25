@@ -46,6 +46,7 @@ pub(super) struct News {
     pub(super) open: bool,
     selected: String,
     pub(super) releases: Vec<Release>,
+    stable_rollback: Option<updater::StableRollbackTarget>,
     loading: bool,
     failed: bool,
 }
@@ -53,6 +54,7 @@ pub(super) struct News {
 pub(super) struct Release {
     tag: String,
     date: String,
+    prerelease: bool,
     rows: Vec<Note>,
 }
 
@@ -136,34 +138,39 @@ impl NoctuneApp {
         self.news.selected = tag;
         self.news.open = true;
         if self.news.loading
-            || self
-                .news
-                .releases
-                .iter()
-                .any(|r| r.tag == self.news.selected)
+            || (self.news.stable_rollback.is_none()
+                && !self.news.failed
+                && self.news.releases.iter().any(|r| r.tag == self.news.selected))
         {
             return;
         }
         self.news.loading = true;
         self.news.failed = false;
+        // A test build refreshes the stable target when reopening history
+        // rather than keeping an older rollback target for the entire session.
+        self.news.stable_rollback = None;
         let task = self.rt.spawn(async {
             updater::release_history().await.map(|records| {
-                records
+                let rollback = updater::stable_rollback_target(&records);
+                let items = records
                     .into_iter()
                     .map(|r| Release {
                         tag: r.tag_name,
                         date: release_date(&r.published_at),
+                        prerelease: r.prerelease,
                         rows: parse_notes(&r.body),
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (items, rollback)
             })
         });
         cx.spawn(async move |this, cx| {
             let releases = task.await.ok().and_then(Result::ok);
             let _ = this.update(cx, |this, cx| {
                 this.news.loading = false;
-                if let Some(items) = releases {
+                if let Some((items, rollback)) = releases {
                     this.news.releases = items;
+                    this.news.stable_rollback = rollback;
                 } else {
                     this.news.failed = true;
                 }
@@ -331,13 +338,21 @@ impl NoctuneApp {
             return None;
         }
         let selected = &self.news.selected;
-        let info_install = self
-            .available_update
-            .clone()
-            .filter(|info| info.tag == *selected);
+        let rollback_info = match &self.news.stable_rollback {
+            Some(updater::StableRollbackTarget::Available(info)) => Some(info.clone()),
+            _ => None,
+        };
+        let info_install = self.available_update.clone().filter(|info| {
+            info.tag == *selected
+                && rollback_info.as_ref().is_none_or(|stable| stable.tag != info.tag)
+        });
         let details_release_url = update_release_url(selected);
         let current = format!("v{}", updater::CURRENT_VERSION);
-        let prog = info_install.as_ref().and(self.update_progress);
+        let prog = if info_install.is_some() || rollback_info.is_some() {
+            self.update_progress
+        } else {
+            None
+        };
         let width = (self.viewport_w - 48.).min(820.);
         let height = (self.viewport_h - 78.).min(600.);
         let destination = Bounds {
@@ -408,7 +423,11 @@ impl NoctuneApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_secondary())
-                            .child(release.date.clone()),
+                            .child(format!(
+                                "{} · {}",
+                                release.date,
+                                if release.prerelease { "Бета" } else { "Стабильная" },
+                            )),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.news.selected.clone_from(&tag);
@@ -418,6 +437,8 @@ impl NoctuneApp {
         }
         let badge = if selected == &current {
             "Установлена"
+        } else if rollback_info.as_ref().is_some_and(|info| info.tag == *selected) {
+            "Стабильная · Доступен откат"
         } else if info_install.is_some() {
             "Доступно обновление"
         } else {
@@ -508,6 +529,7 @@ impl NoctuneApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .px_5()
                     .py_3()
@@ -534,6 +556,68 @@ impl NoctuneApp {
                                 cx.notify();
                             }))
                             .child("Релиз на GitHub"),
+                    )
+                    .when_some(
+                        match &self.news.stable_rollback {
+                            Some(updater::StableRollbackTarget::PendingPlatformAsset { version }) => {
+                                Some(format!("Нет сборки v{version} для этой ОС и архитектуры"))
+                            }
+                            Some(updater::StableRollbackTarget::NotAvailable) => {
+                                Some("Стабильная версия пока недоступна".into())
+                            }
+                            _ => None,
+                        },
+                        |d, status| d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_secondary())
+                                .child(status),
+                        ),
+                    )
+                    .when_some(
+                        rollback_info.filter(|_| self.update_progress.is_none()),
+                        |d, info| {
+                            let label = format!(
+                                "Вернуться на стабильную v{} и перезапустить",
+                                info.version,
+                            );
+                            d.child(
+                                div()
+                                    .id("release_history_rollback")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .bg(theme::accent_gold())
+                                    .text_color(theme::text_on_accent())
+                                    .hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.update_progress.is_some()
+                                            || this.update_checking
+                                            || this.prerelease_checking
+                                            || this.news.loading
+                                        {
+                                            return;
+                                        }
+                                        this.news.selected.clone_from(&info.tag);
+                                        this.update_progress = Some(0.0);
+                                        this.prerelease_installing = false;
+                                        this.update_status_msg = Some(format!(
+                                            "Возвращаюсь на стабильную v{}…",
+                                            info.version,
+                                        ));
+                                        let core = this.core.clone();
+                                        let target = info.clone();
+                                        this.rt.spawn(async move {
+                                            core.install_update(target).await;
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(label),
+                            )
+                        },
                     )
                     .when_some(
                         info_install.filter(|_| prog.is_none()),

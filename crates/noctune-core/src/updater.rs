@@ -442,9 +442,110 @@ pub struct ReleaseNotes {
     pub body: String,
     #[serde(default)]
     draft: bool,
+    pub prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
 }
 
-/// History is read-only. Installation uses the platform-aware update check below.
+/// Result of explicitly switching a test build back to the stable channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StableRollbackTarget {
+    Available(UpdateInfo),
+    PendingPlatformAsset { version: String },
+    NotAvailable,
+}
+
+fn stable_archive_names(platform: TargetPlatform, arch: &str) -> &'static [&'static str] {
+    match (platform, arch) {
+        (TargetPlatform::Linux, "x86_64")
+        | (TargetPlatform::Windows, "x86_64") => candidate_asset_names(platform),
+        (TargetPlatform::Linux, "aarch64") => &[
+            "noctune-linux-aarch64.tar.gz",
+            "noctune-linux-arm64.tar.gz",
+            "ym-native-linux-aarch64.tar.gz",
+            "ym-native-linux-arm64.tar.gz",
+        ],
+        (TargetPlatform::MacOs, "aarch64") => &[
+            "noctune-macos-arm64.zip",
+            "noctune-macos-universal.zip",
+            "ym-native-macos-arm64.zip",
+            "ym-native-macos-universal.zip",
+        ],
+        (TargetPlatform::MacOs, "x86_64") => &[
+            "noctune-macos-x86_64.zip",
+            "noctune-macos-universal.zip",
+            "ym-native-macos-x86_64.zip",
+            "ym-native-macos-universal.zip",
+        ],
+        _ => &[],
+    }
+}
+
+fn select_stable_rollback(
+    releases: &[ReleaseNotes],
+    current: &str,
+    platform: TargetPlatform,
+    arch: &str,
+) -> Option<StableRollbackTarget> {
+    let candidates = stable_archive_names(platform, arch);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer the GitHub release flag when the installed tag is present. The
+    // release workflow embeds NOCTUNE_RELEASE_VERSION (including beta suffix),
+    // so old test builds outside the history still know they're pre-releases.
+    let current_version = clean_version(current);
+    let is_test = releases
+        .iter()
+        .find(|r| !r.draft && clean_version(&r.tag_name) == current_version)
+        .map_or_else(|| is_prerelease_tag(current), |r| r.prerelease);
+    if !is_test {
+        return None;
+    }
+
+    // Deliberately do not use is_newer_version: this is a manual channel
+    // switch, and the most recent stable release may be numerically older.
+    // GitHub prerelease/draft flags are authoritative for the target.
+    let Some((_, release)) = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease)
+        .filter_map(|r| version_key(&r.tag_name).map(|key| (key, r)))
+        .max_by_key(|(key, _)| *key)
+    else {
+        return Some(StableRollbackTarget::NotAvailable);
+    };
+
+    let version = clean_version(&release.tag_name);
+    let Some(asset) = candidates.iter().find_map(|name| {
+        release.assets.iter().find(|asset| asset.name == *name)
+    }) else {
+        // Do not silently install an older stable release or another OS/arch
+        // build if the latest stable target doesn't have this desktop asset.
+        return Some(StableRollbackTarget::PendingPlatformAsset { version });
+    };
+
+    Some(StableRollbackTarget::Available(UpdateInfo {
+        version,
+        tag: release.tag_name.clone(),
+        asset_name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+        size_bytes: asset.size,
+    }))
+}
+
+/// Available only for test builds. Called on the explicitly opened release
+/// history, not by normal (automatic) update checks.
+pub fn stable_rollback_target(releases: &[ReleaseNotes]) -> Option<StableRollbackTarget> {
+    select_stable_rollback(
+        releases,
+        CURRENT_VERSION,
+        current_platform(),
+        std::env::consts::ARCH,
+    )
+}
+
+/// Fetch published release notes and asset metadata. Installation remains a separate action.
 pub async fn release_history() -> Result<Vec<ReleaseNotes>> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100");
     let mut releases: Vec<ReleaseNotes> = reqwest::Client::builder()
@@ -950,6 +1051,80 @@ mod tests {
         assert_eq!(
             select_best_release(&releases, "0.8.0", TargetPlatform::Linux),
             UpdateCheckOutcome::UpToDate
+        );
+    }
+
+    #[test]
+    fn stable_rollback_accepts_older_release_and_ignores_drafts_and_betas() {
+        let releases: Vec<ReleaseNotes> = serde_json::from_value(serde_json::json!([
+            {"tag_name": "v0.9.9", "draft": true, "prerelease": false},
+            {"tag_name": "v0.9.8", "draft": false, "prerelease": true,
+             "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/beta"}]},
+            {"tag_name": "v0.9.3", "draft": false, "prerelease": false,
+             "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/stable"}]},
+            {"tag_name": "v0.9.2", "draft": false, "prerelease": false,
+             "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/old"}]}
+        ])).expect("valid GitHub release fixtures");
+        assert!(matches!(
+            select_stable_rollback(&releases, "0.9.4-(Beta3)", TargetPlatform::Windows, "x86_64"),
+            Some(StableRollbackTarget::Available(ref i))
+                if i.tag == "v0.9.3" && i.download_url == "https://example.invalid/stable"
+        ));
+        assert_eq!(
+            select_stable_rollback(&releases, "0.9.3", TargetPlatform::Windows, "x86_64"),
+            None
+        );
+    }
+
+    #[test]
+    fn stable_rollback_uses_github_prerelease_flag_and_same_numeric_version() {
+        let releases: Vec<ReleaseNotes> = serde_json::from_value(serde_json::json!([
+            {"tag_name": "v0.9.4", "prerelease": false,
+             "assets": [{"name": "noctune-linux-x86_64.tar.gz", "browser_download_url": "https://example.invalid/linux"}]},
+            {"tag_name": "v0.9.5", "prerelease": true}
+        ])).expect("valid GitHub release fixtures");
+        for current in ["0.9.4-(Beta3)", "0.9.5"] {
+            assert!(matches!(
+                select_stable_rollback(&releases, current, TargetPlatform::Linux, "x86_64"),
+                Some(StableRollbackTarget::Available(ref i)) if i.tag == "v0.9.4"
+            ));
+        }
+    }
+
+    #[test]
+    fn stable_rollback_requires_the_latest_stable_platform_archive() {
+        let releases: Vec<ReleaseNotes> = serde_json::from_value(serde_json::json!([
+            {"tag_name": "v0.9.4", "prerelease": false, "assets": [
+                {"name": "noctune-linux-aarch64.tar.gz", "browser_download_url": "https://example.invalid/arm"},
+                {"name": "noctune-macos-arm64.zip", "browser_download_url": "https://example.invalid/mac"},
+                {"name": "noctune-speaker-windows-x64.zip", "browser_download_url": "https://example.invalid/speaker"}
+            ]},
+            {"tag_name": "v0.9.3", "prerelease": false, "assets": [
+                {"name": "noctune-linux-x86_64.tar.gz", "browser_download_url": "https://example.invalid/old-linux"},
+                {"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/old-win"}
+            ]}
+        ])).expect("valid GitHub release fixtures");
+        assert!(matches!(
+            select_stable_rollback(&releases, "0.9.5-beta1", TargetPlatform::MacOs, "aarch64"),
+            Some(StableRollbackTarget::Available(ref i)) if i.asset_name == "noctune-macos-arm64.zip"
+        ));
+        assert!(matches!(
+            select_stable_rollback(&releases, "0.9.5-beta1", TargetPlatform::Linux, "aarch64"),
+            Some(StableRollbackTarget::Available(ref i)) if i.asset_name == "noctune-linux-aarch64.tar.gz"
+        ));
+        assert_eq!(
+            select_stable_rollback(&releases, "0.9.5-beta1", TargetPlatform::MacOs, "x86_64"),
+            Some(StableRollbackTarget::PendingPlatformAsset { version: "0.9.4".into() })
+        );
+        for platform in [TargetPlatform::Linux, TargetPlatform::Windows] {
+            assert_eq!(
+                select_stable_rollback(&releases, "0.9.5-beta1", platform, "x86_64"),
+                Some(StableRollbackTarget::PendingPlatformAsset { version: "0.9.4".into() })
+            );
+        }
+        assert_eq!(
+            select_stable_rollback(&releases, "0.9.5-beta1", TargetPlatform::Other, "aarch64"),
+            None
         );
     }
 
