@@ -401,6 +401,7 @@ pub struct NoctuneApp {
     prerelease_checking: bool,
     prerelease_installing: bool,
     prerelease_status_msg: Option<String>,
+    beta_consent_open: bool,
     update_banner_dismissed_ver: Option<String>,
     last_notified_update_ver: Option<String>,
     update_checking: bool,
@@ -779,6 +780,7 @@ impl NoctuneApp {
             prerelease_checking: false,
             prerelease_installing: false,
             prerelease_status_msg: None,
+            beta_consent_open: false,
             update_banner_dismissed_ver: None,
             last_notified_update_ver: None,
             update_checking: false,
@@ -887,6 +889,9 @@ impl NoctuneApp {
 
         if app.ui.settings.stream_widget_enabled {
             app.set_stream_widget_enabled(true, cx);
+        }
+        if app.ui.settings.beta_updates_enabled {
+            app.check_prereleases(cx);
         }
         if app.tree_visible && !app.auth_required && app.page == Page::Home {
             app.core

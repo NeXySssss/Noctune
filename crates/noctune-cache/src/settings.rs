@@ -656,6 +656,8 @@ pub struct AppSettings {
     pub desktop_vsync: bool,
     #[serde(default)]
     pub last_seen_release: String,
+    #[serde(default)]
+    pub beta_updates_enabled: bool,
     pub ui_scale: f32,
     pub theme_accent: String,
     pub theme_bg: String,
@@ -820,6 +822,7 @@ impl Default for AppSettings {
             desktop_fps: 0,
             desktop_vsync: true,
             last_seen_release: String::new(),
+            beta_updates_enabled: false,
             ui_scale: 1.0,
             theme_accent: "gold".to_owned(),
             theme_bg: "obsidian".to_owned(),

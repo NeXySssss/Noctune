@@ -1151,6 +1151,100 @@ impl NoctuneApp {
             .when_some(self.settings_motion.visible_overlay, |d, ov| {
                 d.child(self.render_settings_layer2(ov, shell_w, shell_h, surf, window, cx))
             })
+            .when(self.beta_consent_open, |d| {
+                d.child(self.render_beta_consent(surf, window, cx))
+            })
+    }
+
+    fn render_beta_consent(
+        &self,
+        surf: SettingsSurface,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let body = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text_primary())
+                    .child("Включить тестирование?"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child("Тестовые версии могут содержать ошибки, зависать или повредить настройки и локальные данные. Устанавливай их на свой риск."),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_secondary())
+                    .child("Нажимая «Включить», ты соглашаешься участвовать в тестировании и сообщать об ошибках через GitHub Issues. Тестовые обновления можно отключить в любой момент."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(self.action_chip(
+                        "beta_consent_cancel",
+                        "Не сейчас",
+                        cx.listener(|this, _, _, cx| {
+                            this.beta_consent_open = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("beta_consent_accept")
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(surf.accent)
+                            .hover(|st| st.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_on_accent())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.accept_beta_updates(cx);
+                            }))
+                            .child("Включить тестирование"),
+                    ),
+            );
+
+        div()
+            .id("beta_consent_overlay")
+            .absolute()
+            .inset_0()
+            .bg(theme::with_alpha(rgb(0x000000).into(), 0.62))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.beta_consent_open = false;
+                cx.notify();
+            }))
+            .child(self.wrap_settings_shell(
+                "beta_consent_sheet",
+                self.s(470.0),
+                (None, Some(self.s(300.0))),
+                true,
+                window,
+                body,
+            ))
     }
 
     fn render_settings_header(
@@ -5925,8 +6019,11 @@ impl NoctuneApp {
 
     // ─────────────────────────── Layer-2: System (Updates, Diagnostics, Account) ───────────────────────────
 
-    fn check_prereleases(&mut self, cx: &mut Context<Self>) {
-        if self.prerelease_checking || self.update_progress.is_some() {
+    pub(super) fn check_prereleases(&mut self, cx: &mut Context<Self>) {
+        if !self.ui.settings.beta_updates_enabled
+            || self.prerelease_checking
+            || self.update_progress.is_some()
+        {
             return;
         }
         self.prerelease_checking = true;
@@ -5961,12 +6058,33 @@ impl NoctuneApp {
         cx.notify();
     }
 
+    fn toggle_beta_updates(&mut self, cx: &mut Context<Self>) {
+        if self.ui.settings.beta_updates_enabled {
+            self.ui.settings.beta_updates_enabled = false;
+            self.core.set_beta_updates_enabled(false);
+            self.available_prerelease = None;
+            self.prerelease_status_msg = Some("Тестовые обновления отключены".into());
+            self.beta_consent_open = false;
+        } else {
+            self.beta_consent_open = true;
+        }
+        cx.notify();
+    }
+
+    fn accept_beta_updates(&mut self, cx: &mut Context<Self>) {
+        self.ui.settings.beta_updates_enabled = true;
+        self.core.set_beta_updates_enabled(true);
+        self.beta_consent_open = false;
+        self.check_prereleases(cx);
+    }
+
     fn render_l2_system(
         &self,
         surf: SettingsSurface,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_yt_only = self.is_youtube_only();
+        let beta_enabled = self.ui.settings.beta_updates_enabled;
         let copy_report_fn = self.trigger_copy_debug_report(cx);
 
         let updates_card = surf
@@ -6106,13 +6224,46 @@ impl NoctuneApp {
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme::text_secondary())
-                            .child("Тестовые версии могут содержать ошибки. Устанавливаются только вручную."),
+                            .id("beta_updates_toggle_row")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_beta_updates(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Получать beta-обновления"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(if beta_enabled {
+                                                "Тестирование включено · можно отключить в любой момент"
+                                            } else {
+                                                "Тестовые сборки могут быть нестабильными"
+                                            }),
+                                    ),
+                            )
+                            .child(compact_toggle("beta_updates_toggle", beta_enabled)),
                     )
-                    .when_some(self.prerelease_status_msg.clone(), |d, msg| {
-                        d.child(div().text_xs().text_color(theme::text_secondary()).child(msg))
-                    })
+                    .when(beta_enabled, |d| {
+                        d.when_some(self.prerelease_status_msg.clone(), |d, msg| {
+                            d.child(div().text_xs().text_color(theme::text_secondary()).child(msg))
+                        })
                     .child(
                         div()
                             .flex()
@@ -6168,7 +6319,8 @@ impl NoctuneApp {
                                         .child(label),
                                 )
                             }),
-                    ),
+                    )
+                    }),
             )
             .when_some(self.update_progress, |d, frac| {
                 d.child(

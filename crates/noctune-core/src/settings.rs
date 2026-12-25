@@ -232,6 +232,12 @@ impl PlayerCore {
         let _ = st.settings.save();
     }
 
+    pub fn set_beta_updates_enabled(&self, enabled: bool) {
+        let mut st = self.state.write();
+        st.settings.beta_updates_enabled = enabled;
+        let _ = st.settings.save();
+    }
+
     pub fn acknowledge_release(&self, version: &str) {
         let mut st = self.state.write();
         st.settings.last_seen_release = version.to_owned();

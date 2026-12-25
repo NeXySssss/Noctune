@@ -182,16 +182,31 @@ impl NoctuneApp {
 
     pub(super) fn close_news(&mut self) {
         self.news.open = false;
-        if let Some(info) = &self.available_update
-            && self.news.selected == info.tag
-        {
+        let selected_update = self
+            .available_update
+            .as_ref()
+            .or_else(|| {
+                self.ui
+                    .settings
+                    .beta_updates_enabled
+                    .then_some(self.available_prerelease.as_ref())
+                    .flatten()
+            });
+        if let Some(info) = selected_update.filter(|info| self.news.selected == info.tag) {
             self.update_banner_dismissed_ver = Some(info.version.clone());
         }
     }
 
     pub(super) fn release_bell(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bell = self.news.bell.clone();
-        let unread = self.available_update.as_ref().map_or_else(
+        let available_update = self.available_update.as_ref().or_else(|| {
+            self.ui
+                .settings
+                .beta_updates_enabled
+                .then_some(self.available_prerelease.as_ref())
+                .flatten()
+        });
+        let unread = available_update.map_or_else(
             || self.ui.settings.last_seen_release != updater::CURRENT_VERSION,
             |info| self.update_banner_dismissed_ver.as_ref() != Some(&info.version),
         );
@@ -230,7 +245,14 @@ impl NoctuneApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.news.open = !this.news.open;
                 if this.news.open {
-                    let tag = if let Some(info) = &this.available_update {
+                    let available_update = this.available_update.clone().or_else(|| {
+                        this.ui
+                            .settings
+                            .beta_updates_enabled
+                            .then(|| this.available_prerelease.clone())
+                            .flatten()
+                    });
+                    let tag = if let Some(info) = available_update {
                         this.update_banner_dismissed_ver = Some(info.version.clone());
                         info.tag.clone()
                     } else {
@@ -342,7 +364,13 @@ impl NoctuneApp {
             Some(updater::StableRollbackTarget::Available(info)) => Some(info.clone()),
             _ => None,
         };
-        let info_install = self.available_update.clone().filter(|info| {
+        let info_install = self.available_update.clone().or_else(|| {
+            self.ui
+                .settings
+                .beta_updates_enabled
+                .then(|| self.available_prerelease.clone())
+                .flatten()
+        }).filter(|info| {
             info.tag == *selected
                 && rollback_info.as_ref().is_none_or(|stable| stable.tag != info.tag)
         });
