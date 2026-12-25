@@ -281,20 +281,19 @@ impl SettingsSurface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layer2Layout {
-    RightDrawer(u32),
     CenteredSheet(u32),
 }
 
 fn layer2_layout(overlay: SettingsOverlay) -> Layer2Layout {
     match overlay {
-        SettingsOverlay::YouTube => Layer2Layout::RightDrawer(520),
-        SettingsOverlay::YouTubeTransport => Layer2Layout::RightDrawer(440),
-        SettingsOverlay::CloudSync => Layer2Layout::RightDrawer(500),
-        SettingsOverlay::Connect => Layer2Layout::CenteredSheet(560),
-        SettingsOverlay::Integrations => Layer2Layout::CenteredSheet(520),
-        SettingsOverlay::Seasonal => Layer2Layout::CenteredSheet(500),
-        SettingsOverlay::Storage => Layer2Layout::CenteredSheet(480),
-        SettingsOverlay::System => Layer2Layout::CenteredSheet(520),
+        SettingsOverlay::YouTube | SettingsOverlay::CloudSync | SettingsOverlay::Connect => {
+            Layer2Layout::CenteredSheet(560)
+        }
+        SettingsOverlay::YouTubeTransport
+        | SettingsOverlay::Integrations
+        | SettingsOverlay::Seasonal
+        | SettingsOverlay::Storage
+        | SettingsOverlay::System => Layer2Layout::CenteredSheet(520),
     }
 }
 
@@ -1077,7 +1076,7 @@ impl NoctuneApp {
                         div()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child("Esc — закрыть  ·  Все разделы открываются поверх"),
+                            .child("Esc — закрыть"),
                     ),
             );
 
@@ -1444,6 +1443,13 @@ impl NoctuneApp {
             .flex_col()
             .gap_3p5()
             .when(wide, |d| d.flex_1().min_w_0())
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::text_primary())
+                    .child("Основное"),
+            )
             .child(self.render_sources_audio_card(surf, cx))
             .child(self.render_appearance_frames_card(shell_w, surf, cx));
 
@@ -3049,12 +3055,12 @@ impl NoctuneApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (title, subtitle, footer, back_to_yt, body) = match overlay {
+        let (title, subtitle, footer, has_back, body) = match overlay {
             SettingsOverlay::YouTube => (
                 "YouTube Music",
                 "Аккаунт, медиатека, гибридные настройки и Super-Wave",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_youtube(surf, cx).into_any_element(),
             ),
             SettingsOverlay::YouTubeTransport => (
@@ -3068,42 +3074,42 @@ impl NoctuneApp {
                 "Noctune Connect",
                 "Прямое SPAKE2-сопряжение, устройства комнаты и Relay-сервер",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_connect(surf, cx).into_any_element(),
             ),
             SettingsOverlay::CloudSync => (
                 "Облачная синхронизация E2E",
                 "Шифрование на устройстве — без ключа данные никто не прочитает",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_cloud_sync(surf, cx).into_any_element(),
             ),
             SettingsOverlay::Integrations => (
                 "Интеграции",
                 "Discord Rich Presence, виджет OBS, Ynison и системный трей",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_integrations(surf, cx).into_any_element(),
             ),
             SettingsOverlay::Seasonal => (
                 "Сезонное оформление",
                 "Праздничные эффекты с 15 декабря по 15 января",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_seasonal(surf, cx).into_any_element(),
             ),
             SettingsOverlay::Storage => (
                 "Хранилище и кэш",
                 "Обложки, офлайн-треки и лимит локального кэша",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_storage(surf, cx).into_any_element(),
             ),
             SettingsOverlay::System => (
                 "Система и диагностика",
                 "Обновления, отладка F8 HUD, отчёты об ошибках и аккаунт",
                 "Esc — вернуться в Настройки",
-                false,
+                true,
                 self.render_l2_system(surf, cx).into_any_element(),
             ),
         };
@@ -3130,10 +3136,10 @@ impl NoctuneApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(back_to_yt, |row| {
+                            .when(has_back, |row| {
                                 row.child(
                                     div()
-                                        .id("l2_back_to_yt")
+                                        .id("l2_back_to_settings")
                                         .px_2()
                                         .py_0p5()
                                         .rounded(px(7.))
@@ -3145,11 +3151,15 @@ impl NoctuneApp {
                                         .gap_1()
                                         .text_xs()
                                         .text_color(theme::text_secondary())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.open_layer2(SettingsOverlay::YouTube, cx);
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if overlay == SettingsOverlay::YouTubeTransport {
+                                                this.open_layer2(SettingsOverlay::YouTube, cx);
+                                            } else {
+                                                this.close_layer2(cx);
+                                            }
                                         }))
                                         .child(icon(Icon::Back, 11.0, theme::text_secondary()))
-                                        .child("YT"),
+                                        .child("Назад"),
                                 )
                             })
                             .child(
@@ -3211,37 +3221,17 @@ impl NoctuneApp {
                     .child(footer),
             );
 
-        let (align_right, sheet_el) = match layer2_layout(overlay) {
-            Layer2Layout::RightDrawer(w) => {
-                let drawer_w = self.s(w as f32).min((shell_w - 16.0).max(300.0));
-                (
-                    true,
-                    self.wrap_settings_shell(
-                        "settings_l2_drawer",
-                        drawer_w,
-                        (Some(shell_h), None),
-                        true,
-                        window,
-                        sheet_inner,
-                    ),
-                )
-            }
-            Layer2Layout::CenteredSheet(w) => {
-                let sheet_w = self.s(w as f32).min((shell_w - 24.0).max(300.0));
-                let max_h = (shell_h - 32.0).max(320.0);
-                (
-                    false,
-                    self.wrap_settings_shell(
-                        "settings_l2_sheet",
-                        sheet_w,
-                        (None, Some(max_h)),
-                        true,
-                        window,
-                        sheet_inner,
-                    ),
-                )
-            }
-        };
+        let Layer2Layout::CenteredSheet(w) = layer2_layout(overlay);
+        let sheet_w = self.s(w as f32).min((shell_w - 24.0).max(300.0));
+        let max_h = (shell_h - 32.0).max(320.0);
+        let sheet_el = self.wrap_settings_shell(
+            "settings_l2_sheet",
+            sheet_w,
+            (None, Some(max_h)),
+            true,
+            window,
+            sheet_inner,
+        );
 
         // Receded Layer-1 dim scrim (`rgba(0x00000072)`), clicking anywhere outside Layer-2 closes Layer-2.
         let progress = theme::smoothstep(self.settings_motion.overlay);
@@ -3266,13 +3256,11 @@ impl NoctuneApp {
                     .h(px(shell_h))
                     .flex()
                     .items_center()
-                    .when(align_right, |d| d.justify_end())
-                    .when(!align_right, |d| d.justify_center())
+                    .justify_center()
                     .child(
                         div()
                             .relative()
-                            .left(px(if align_right { self.s(48.0) * (1.0 - progress) } else { 0.0 }))
-                            .top(px(if align_right { 0.0 } else { self.s(20.0) * (1.0 - progress) }))
+                            .top(px(self.s(20.0) * (1.0 - progress)))
                             .opacity(progress)
                             .child(sheet_el)
                             .when(moving, |d| d.child(div().absolute().inset_0().occlude())),
@@ -6509,15 +6497,15 @@ mod tests {
     fn all_eight_layer2_overlays_have_expected_sheet_geometry() {
         assert_eq!(
             layer2_layout(SettingsOverlay::YouTube),
-            Layer2Layout::RightDrawer(520)
+            Layer2Layout::CenteredSheet(560)
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::YouTubeTransport),
-            Layer2Layout::RightDrawer(440)
+            Layer2Layout::CenteredSheet(520)
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::CloudSync),
-            Layer2Layout::RightDrawer(500)
+            Layer2Layout::CenteredSheet(560)
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::Connect),
@@ -6529,11 +6517,11 @@ mod tests {
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::Seasonal),
-            Layer2Layout::CenteredSheet(500)
+            Layer2Layout::CenteredSheet(520)
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::Storage),
-            Layer2Layout::CenteredSheet(480)
+            Layer2Layout::CenteredSheet(520)
         );
         assert_eq!(
             layer2_layout(SettingsOverlay::System),

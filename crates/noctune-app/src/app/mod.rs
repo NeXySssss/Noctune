@@ -3453,7 +3453,9 @@ impl Render for NoctuneApp {
             }),
             cx,
         )
-            .when_some(self.side_scrollbar(cx), |d, bar| d.child(bar))
+            .when(!self.settings_open && self.settings_motion.main <= 0.0, |d| {
+                d.when_some(self.side_scrollbar(cx), |d, bar| d.child(bar))
+            })
             // Layer-1 + Layer-2 Settings modal BELOW input/import modals, context menus, and news/update overlays.
             .when(self.settings_open || self.settings_motion.main > 0.0, |d| {
                 d.child(self.render_settings_modal(window, cx))
