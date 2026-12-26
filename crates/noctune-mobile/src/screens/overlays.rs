@@ -1032,7 +1032,7 @@ script_mod! {
                     auth_footer := Label{
                         width: Fill padding: Inset{top: 10}
                         align: Align{x: 0.5}
-                        text: "NOCTUNE · 0.9.4"
+                        text: "NOCTUNE · 0.9.5"
                         draw_text.color: #x8a8680
                         draw_text.text_style: theme.font_code{font_size: 8.25}
                     }
