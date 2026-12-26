@@ -33,6 +33,8 @@ pub fn is_compact_layout(width: f64, height: f64) -> bool {
 pub(crate) struct PlayerDriver {
     pub slide_frame: Option<NextFrame>,
     pub carousel_frame: Option<NextFrame>,
+    pub carousel_timeout: Timer,
+    carousel_last_time: Option<f64>,
     pub karaoke_frame: Option<NextFrame>,
     pub karaoke_last_time: f64,
     pub lyrics_rx: Option<mpsc::Receiver<Option<TrackLyrics>>>,
@@ -405,8 +407,14 @@ script_mod! {
                     draw_bg.border_color: #x00000000
                     align: Center
                     clip_x: true
-                    art_current := ArtCard{}
-                    art_neighbor := ArtCard{visible: false}
+                    art_current := View{
+                        width: Fill height: Fill flow: Overlay align: Center
+                        ArtCard{}
+                    }
+                    art_neighbor := View{
+                        visible: false width: Fill height: Fill flow: Overlay align: Center
+                        ArtCard{}
+                    }
                     press_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
                 }
 
@@ -1015,6 +1023,8 @@ fn place_cards(ui: &WidgetRef, cx: &mut Cx, carousel: &CarouselMotion) {
         }
     };
     if carousel.full {
+        // Translate full-width Views, since ArtCard measures a centered square
+        // and cannot be moved through the generic ViewRef API itself.
         pair(ids!(art_current), ids!(art_neighbor), carousel.width);
         pair(
             ids!(caption_current),
@@ -1040,6 +1050,11 @@ pub(crate) fn clear_carousel(
     ui.image(cx, ids!(mini_neighbor.cover_wrap.mini_cover))
         .set_texture(cx, None);
     driver.carousel_frame = None;
+    driver.carousel_last_time = None;
+    if !driver.carousel_timeout.is_empty() {
+        cx.stop_timer(driver.carousel_timeout);
+        driver.carousel_timeout = Timer::empty();
+    }
     driver.carousel_target = None;
     driver.carousel_artwork = None;
 }
@@ -1636,7 +1651,7 @@ pub(crate) fn sync_lyrics(
     }
     let should_animate = has_synced
         && !reduce_motion
-        && (is_playing || fade || state.karaoke.auto_scrolling);
+        && (is_playing || fade || (state.karaoke.auto_scrolling && !state.karaoke.is_manual()));
     if should_animate && driver.karaoke_frame.is_none() {
         driver.karaoke_frame = Some(cx.new_next_frame());
     }
@@ -1672,11 +1687,9 @@ pub(crate) fn on_next_frame(
         if state.suspended {
             clear_carousel(ui, cx, state, driver);
         } else if let Some(carousel) = state.carousel.as_mut() {
-            let target = carousel.target_index;
-            let source_rev = carousel.source_revision;
-            let source_idx = carousel.source_index;
-            let source_id = carousel.source_track_id.clone();
-            match carousel.advance(0.016) {
+            let dt = driver.carousel_last_time.replace(ne.time)
+                .map_or(0.016, |last| (ne.time - last).clamp(0.0, 0.05));
+            match carousel.advance(dt) {
                 CarouselStep::Active => {
                     place_cards(ui, cx, carousel);
                     driver.carousel_frame = Some(cx.new_next_frame());
@@ -1686,8 +1699,10 @@ pub(crate) fn on_next_frame(
                 }
                 CarouselStep::CommitSkip { to_next } => {
                     place_cards(ui, cx, carousel);
-                    skip_track(to_next, source_rev, source_idx, source_id, target);
-                    driver.carousel_frame = Some(cx.new_next_frame());
+                    skip_track(to_next, carousel.source_revision, carousel.source_index,
+                        carousel.source_track_id.clone(), carousel.target_index);
+                    // The last frame stays still until the core confirms the switch.
+                    driver.carousel_timeout = cx.start_timeout(crate::motion::CAROUSEL_WAIT_TIMEOUT_SECS);
                 }
             }
         }
@@ -1739,6 +1754,7 @@ pub(crate) fn on_next_frame(
 
         if state.karaoke.auto_scrolling && !state.karaoke.is_manual() {
             let id = active.unwrap_or_default();
+            state.karaoke.remaining_center_secs -= dt;
             if let Some(mut rows) = list.borrow_mut() {
                 let top = (rows.area().rect(cx).size.y * 0.34).min(120.0);
                 if let Some(y) = rows.position_of_item(cx, id) {
@@ -1751,15 +1767,12 @@ pub(crate) fn on_next_frame(
                     let first = rows.first_id();
                     let scroll = rows.first_scroll();
                     rows.set_first_id_and_scroll(first, scroll + delta * ease);
-                    state.karaoke.remaining_center_secs -= dt;
-                    state.karaoke.auto_scrolling =
-                        delta.abs() > 0.6 && state.karaoke.remaining_center_secs > 0.0;
+                    state.karaoke.auto_scrolling = delta.abs() > 0.6;
                 } else {
                     rows.set_first_id_and_scroll(id.saturating_sub(1), 0.0);
-                    state.karaoke.remaining_center_secs -= dt;
-                    state.karaoke.auto_scrolling = state.karaoke.remaining_center_secs > 0.0;
                 }
             }
+            state.karaoke.auto_scrolling &= state.karaoke.remaining_center_secs > 0.0;
             list.redraw(cx);
         } else if fade {
             list.redraw(cx);
@@ -1769,8 +1782,7 @@ pub(crate) fn on_next_frame(
         if !reduce_motion
             && (is_playing
                 || fade
-                || state.karaoke.auto_scrolling
-                || (is_playing && state.karaoke.is_manual() && state.karaoke.follow_enabled))
+                || (state.karaoke.auto_scrolling && !state.karaoke.is_manual()))
         {
             driver.karaoke_frame = Some(cx.new_next_frame());
         } else {

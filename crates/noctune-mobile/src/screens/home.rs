@@ -73,6 +73,11 @@ script_mod! {
                 }
                 press_pad := TouchPad{ a11y_name: "Статистика прослушиваний" }
             }
+            shortcut_search := TabItem{
+                width: 48 height: 48
+                IconSearchOn{ width: 22 height: 22 }
+                press_pad := TouchPad{ a11y_name: "Поиск" }
+            }
         }
 
         light_strip := View{
@@ -398,6 +403,7 @@ impl HomeBody {
         let narrow = width < 380.0;
         let ultra_narrow = width < 350.0;
         let gutter = if narrow { 16.0 } else { 24.0 };
+        self.view.view(cx, ids!(home_quality)).set_visible(cx, !narrow);
         for id in [
             ids!(home_header) as &[LiveId],
             ids!(home_coll_header),
@@ -947,12 +953,6 @@ pub(crate) fn handle_actions(
                 core.toggle_play_pause();
                 out.push(UiAction::SyncUi);
             } else {
-                let toast = if core.is_youtube_only() {
-                    "Запускаем Волну YouTube Music"
-                } else {
-                    "Запускаем Мою волну"
-                };
-                out.push(UiAction::ShowToast(toast.into()));
                 runtime::spawn(async move {
                     if core.is_youtube_only() && !core.state.read().wave_active {
                         core.start_wave(

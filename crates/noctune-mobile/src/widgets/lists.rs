@@ -9,7 +9,6 @@ use crate::state::{
 };
 use crate::theme::{srgb, srgba, ThemePalette};
 use crate::widgets::primitives::{tint, tint_with_border};
-use crate::widgets::touch_pad::TouchPad;
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
@@ -1205,10 +1204,6 @@ impl Widget for LyricsList {
                                     bar_color: #(bar_col)
                                 }
                             });
-                        }
-                        if let Some(mut pad) = item.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>()
-                        {
-                            pad.set_press_feedback(cx, synced);
                         }
                         let label = item.label(cx, ids!(line));
                         label.set_text(cx, &line.text);

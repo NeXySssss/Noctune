@@ -36,9 +36,8 @@ use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::PlayerCore;
 
-const NAV_ITEMS: [&[LiveId]; 5] = [
+const NAV_ITEMS: [&[LiveId]; 4] = [
     ids!(nav_home),
-    ids!(nav_search),
     ids!(nav_library),
     ids!(nav_jam),
     ids!(nav_settings),
@@ -178,35 +177,6 @@ mod dsl {
                             }
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Главная" }
-                    }
-                    nav_search := TabItem{
-                        height: 50
-                        idle := View{
-                            visible: true
-                            width: Fill height: Fill
-                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
-                            caption := NavCaption{
-                                text: "Поиск"
-                                draw_text.color: #x8a8680
-                                draw_text.text_style: theme.font_regular{font_size: 9.0}
-                            }
-                        }
-                        selected := View{
-                            visible: false
-                            width: Fill height: Fill
-                            flow: Down spacing: 4 align: Align{x: 0.5 y: 0.5}
-                            caption := NavCaption{
-                                text: "Поиск"
-                                draw_text.color: #xf3efe8
-                                draw_text.text_style: theme.font_bold{font_size: 9.0}
-                            }
-                            dot := RoundedView{
-                                width: 4 height: 4
-                                draw_bg.color: #xff6b2c
-                                draw_bg.border_radius: 1.0
-                            }
-                        }
-                        press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Поиск" }
                     }
                     nav_library := TabItem{
                         height: 50
@@ -1125,14 +1095,7 @@ pub(crate) fn route_for_page_id(id: LiveId) -> Option<NavRoute> {
 pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) {
     match state.route {
         NavRoute::Home | NavRoute::Jam | NavRoute::Settings => (false, None),
-        NavRoute::Search => {
-            if state.interface == MobileInterface::Classic {
-                (true, Some(live_id!(page_home)))
-            } else {
-                (false, None)
-            }
-        }
-        NavRoute::Studio | NavRoute::Tree => (true, Some(live_id!(page_home))),
+        NavRoute::Search | NavRoute::Studio | NavRoute::Tree => (true, Some(live_id!(page_home))),
         NavRoute::Stats => {
             let back = state.return_route.unwrap_or(NavRoute::Home);
             (true, Some(page_id_for_route(back)))
@@ -1286,9 +1249,7 @@ pub(crate) fn apply_route_visibility(ui: &WidgetRef, cx: &mut Cx, state: &Mobile
         selected,
         NavRoute::Home | NavRoute::Studio | NavRoute::Stats | NavRoute::Tree
     );
-    let classic = state.interface == MobileInterface::Classic;
-    set_tab_active(ui, cx, ids!(nav_home), home || (classic && selected == NavRoute::Search));
-    set_tab_active(ui, cx, ids!(nav_search), selected == NavRoute::Search);
+    set_tab_active(ui, cx, ids!(nav_home), home || selected == NavRoute::Search);
     set_tab_active(ui, cx, ids!(nav_library), selected == NavRoute::Library);
     set_tab_active(ui, cx, ids!(nav_jam), selected == NavRoute::Jam);
     set_tab_active(
@@ -1416,7 +1377,6 @@ pub(crate) fn handle_nav_actions(
 ) -> Option<NavRoute> {
     for (id, route) in [
         (ids!(nav_home), NavRoute::Home),
-        (ids!(nav_search), NavRoute::Search),
         (ids!(nav_library), NavRoute::Library),
         (ids!(nav_jam), NavRoute::Jam),
         (ids!(nav_settings), NavRoute::Settings),

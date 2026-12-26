@@ -47,6 +47,25 @@ script_mod! {
                         monolith_layout := mod.widgets.AppShellRoot{}
                         liquid_glass_layout := mod.widgets.LiquidGlassAppShellRoot{}
                     }
+                    launch_layer := SolidView{
+                        visible: false width: Fill height: Fill align: Center
+                        draw_bg.color: #x08080a
+                        launch_mark := View{
+                            width: Fit height: Fit flow: Right spacing: 12 align: Center
+                            View{
+                                width: Fit height: 38 flow: Right spacing: 3 align: Center
+                                launch_bar_0 := RoundedView{ width: 4 height: 12 draw_bg.border_radius: 2.0 }
+                                launch_bar_1 := RoundedView{ width: 4 height: 25 draw_bg.border_radius: 2.0 }
+                                launch_bar_2 := RoundedView{ width: 4 height: 36 draw_bg.border_radius: 2.0 }
+                                launch_bar_3 := RoundedView{ width: 4 height: 21 draw_bg.border_radius: 2.0 }
+                                launch_bar_4 := RoundedView{ width: 4 height: 14 draw_bg.border_radius: 2.0 }
+                            }
+                            launch_title := Label{
+                                text: "Noctune" padding: 0
+                                draw_text.text_style: theme.font_bold{font_size: 22.0}
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -123,8 +142,8 @@ fn classify_nav_transition(
             | NavRoute::Equalizer
             | NavRoute::Queue
             | NavRoute::DjMix
-    ) || (to == NavRoute::Search
-        && state.interface == crate::state::MobileInterface::Classic)
+            | NavRoute::Search
+    )
         || (to == NavRoute::Library
             && (state.opened_playlist.is_some()
                 || state.opened_artist.is_some()
@@ -143,9 +162,7 @@ fn classify_nav_transition(
             | NavRoute::Equalizer
             | NavRoute::Queue
             | NavRoute::DjMix
-    ) || (from == NavRoute::Search
-        && state.interface == crate::state::MobileInterface::Classic
-        && to == NavRoute::Home);
+    ) || (from == NavRoute::Search && to == NavRoute::Home);
     if leaving_child {
         return NavTransition::Pop;
     }
@@ -198,6 +215,12 @@ pub struct App {
     #[rust]
     tick_timer: Timer,
     #[rust]
+    launch_frame: Option<NextFrame>,
+    #[rust]
+    launch_pending: bool,
+    #[rust]
+    launch_start: Option<std::time::Instant>,
+    #[rust]
     tick_cadence: TickCadence,
     #[rust]
     search_timer: Timer,
@@ -238,6 +261,38 @@ impl ScriptHook for App {
 }
 
 impl App {
+    fn paint_launch(&self, cx: &mut Cx, fade: f32) {
+        let palette = &self.state.palette;
+        let layer = self.ui.widget(cx, ids!(launch_layer));
+        let mut bg = palette.bg_outer;
+        let mut ink = palette.text_primary;
+        let mut accent = palette.accent_primary;
+        bg.w = fade;
+        ink.w = fade;
+        accent.w = fade;
+        crate::widgets::tint(cx, layer.clone(), bg);
+        for id in [
+            ids!(launch_bar_0) as &[LiveId], ids!(launch_bar_1), ids!(launch_bar_2),
+            ids!(launch_bar_3), ids!(launch_bar_4),
+        ] {
+            crate::widgets::tint(cx, layer.widget(cx, id), accent);
+        }
+        layer.label(cx, ids!(launch_title)).set_text_color(cx, ink);
+        if let Some(mut mark) = layer.view(cx, ids!(launch_mark)).borrow_mut() {
+            mark.layout.padding.bottom = 14.0 * f64::from(fade);
+        }
+        layer.redraw(cx);
+    }
+
+    fn finish_launch(&mut self, cx: &mut Cx) {
+        if self.launch_pending || self.launch_start.is_some() {
+            self.launch_pending = false;
+            self.launch_start = None;
+            self.launch_frame = None;
+            self.ui.view(cx, ids!(launch_layer)).set_visible(cx, false);
+        }
+    }
+
     fn has_current_track(&self) -> bool {
         runtime::get_core()
             .map(|c| c.state.read().current_track.is_some())
@@ -579,7 +634,6 @@ impl App {
         let captions = self.state.effective_nav_labels(None);
         for id in [
             ids!(nav_home) as &[LiveId],
-            ids!(nav_search),
             ids!(nav_library),
             ids!(nav_jam),
             ids!(nav_settings),
@@ -1436,6 +1490,13 @@ impl App {
                             .route_stage(cx, ids!(content_area))
                             .start_intra_pop_reveal(cx, live_id!(page_library), reduce_motion);
                     }
+                }
+            }
+            NavRoute::Settings => {
+                if !screens::settings::back(&self.ui, cx, &mut self.state) {
+                    cx.hide_text_ime();
+                    cx.set_key_focus(Area::Empty);
+                    self.navigate_with(cx, NavRoute::Home, pop_transition);
                 }
             }
             NavRoute::Search => {
@@ -2457,19 +2518,12 @@ impl App {
             }
             ChoiceValue::SleepMenu => {
                 let st = core.state.read();
-                let mut options = vec![ChoiceEntry::new(
-                    ChoiceValue::SleepAfterTrack,
-                    "После этого трека",
-                    st.sleep_after_current,
-                )];
-                options.extend([15, 30, 45, 60].map(|m| {
-                    ChoiceEntry::new(
-                        ChoiceValue::SleepMinutes(Some(m)),
-                        format!("Через {m} мин"),
-                        false,
-                    )
-                }));
-                if st.sleep_after_current || st.sleep_timer_end_ts.is_some() {
+                let count = st.sleep_tracks_remaining();
+                let mut options = vec![
+                    ChoiceEntry::new(ChoiceValue::SleepTimeMenu, "По времени", st.sleep_timer_end_ts.is_some()),
+                    ChoiceEntry::new(ChoiceValue::SleepCountMenu, "По количеству треков", count > 0),
+                ];
+                if count > 0 || st.sleep_timer_end_ts.is_some() {
                     options.push(ChoiceEntry::new(
                         ChoiceValue::SleepMinutes(None),
                         "Выключить таймер",
@@ -2484,6 +2538,31 @@ impl App {
                     options,
                 );
                 return;
+            }
+            ChoiceValue::SleepTimeMenu => {
+                let options = [5, 10, 15, 30, 45, 60, 90, 120].into_iter().map(|m| {
+                    ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(m)), format!("{m} мин"), false)
+                }).collect();
+                self.open_choices_modal(cx, "По времени", "Когда поставить музыку на паузу?", options);
+                return;
+            }
+            ChoiceValue::SleepCountMenu => {
+                let left = core.state.read().sleep_tracks_remaining();
+                let options = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20].into_iter().map(|n| {
+                    ChoiceEntry::new(
+                        ChoiceValue::SleepTracks(n),
+                        crate::state::plural_ru(n as usize, "трек", "трека", "треков"),
+                        n == left,
+                    )
+                }).collect();
+                self.open_choices_modal(cx, "По количеству треков", "Текущий трек считается первым", options);
+                return;
+            }
+            ChoiceValue::SleepTracks(n) => {
+                core.mutate_settings(|s| s.modules.sleep_timer = true);
+                core.set_sleep_tracks(n);
+                let label = crate::state::plural_ru(n as usize, "трек", "трека", "треков");
+                self.show_toast(cx, &format!("Пауза через {label}"));
             }
             ChoiceValue::SleepAfterTrack => {
                 core.mutate_settings(|s| s.modules.sleep_timer = true);
@@ -6007,6 +6086,11 @@ impl MatchEvent for App {
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.refresh_platform_permissions();
         self.navigate_with(cx, NavRoute::Home, NavTransition::Instant);
+        if !render_snapshot().read().reduce_motion {
+            self.launch_pending = true;
+            self.ui.view(cx, ids!(launch_layer)).set_visible(cx, true);
+            self.paint_launch(cx, 1.0);
+        }
         if self.state.provider_mode.is_youtube_only() {
             self.maybe_prompt_notifications_once();
         }
@@ -6269,6 +6353,17 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let (Some(start), Event::NextFrame(frame)) = (self.launch_start, event) {
+            if self.launch_frame.is_some_and(|id| frame.set.contains(&id)) {
+                let t = (start.elapsed().as_secs_f32() / 0.72).min(1.0);
+                if t >= 1.0 || render_snapshot().read().reduce_motion {
+                    self.finish_launch(cx);
+                } else {
+                    self.paint_launch(cx, 1.0 - t * t * (3.0 - 2.0 * t));
+                    self.launch_frame = Some(cx.new_next_frame());
+                }
+            }
+        }
         if self.state.metrics.enabled && matches!(event, Event::Draw(_)) {
             let y = self
                 .ui
@@ -6411,6 +6506,7 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::Background | Event::Pause) {
+            self.finish_launch(cx);
             self.cancel_active_gestures(cx);
             let had_ime = self.state.ime_height_dp > 0.0;
             self.state.ime_height_dp = 0.0;
@@ -6433,6 +6529,11 @@ impl AppMain for App {
                 core.save_session_now();
                 runtime::tokio_rt().spawn_blocking(move || core.trim_on_background());
             }
+        }
+
+        if self.player_driver.carousel_timeout.is_event(event).is_some() {
+            self.player_driver.carousel_timeout = Timer::empty();
+            screens::player::clear_carousel(&self.ui, cx, &mut self.state, &mut self.player_driver);
         }
 
         if self.search_timer.is_event(event).is_some() && self.state.route == NavRoute::Search {
@@ -6609,6 +6710,11 @@ impl AppMain for App {
             }
         }
         if matches!(event, Event::Draw(_)) {
+            if self.launch_pending {
+                self.launch_pending = false;
+                self.launch_start = Some(std::time::Instant::now());
+                self.launch_frame = Some(cx.new_next_frame());
+            }
             self.enforce_image_cache_budget(cx);
         }
     }
@@ -6662,8 +6768,7 @@ mod tests {
             assert_eq!(app.ui.widget(&mut cx, ids!(main_window)).widget_uid(), window);
             assert_ne!(app.ui.widget(&mut cx, ids!(pref_interface.press_pad)).widget_uid(), WidgetUid(0));
             assert_ne!(app.ui.widget(&mut cx, ids!(pref_reduce_transparency.press_pad)).widget_uid(), WidgetUid(0));
-            assert_eq!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid() != WidgetUid(0), classic);
-            assert_eq!(app.ui.widget(&mut cx, ids!(nav_search)).widget_uid() != WidgetUid(0), !classic);
+            assert_ne!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid(), WidgetUid(0));
             if interface == crate::state::MobileInterface::LiquidGlass {
                 assert_ne!(
                     app.ui.widget(&mut cx, ids!(liquid_glass_deck)).widget_uid(),
@@ -6682,7 +6787,7 @@ mod tests {
         }
         app.navigate(&mut cx, NavRoute::Home);
         for id in [
-            ids!(nav_search.press_pad) as &[LiveId],
+            ids!(shortcut_search.press_pad) as &[LiveId],
             ids!(nav_library.press_pad),
             ids!(shortcut_tree.press_pad),
             ids!(tree_star.press_pad),
@@ -7491,7 +7596,6 @@ mod tests {
         // Root bottom-nav tabs cannot swipe back and switch instantaneously.
         for root in [
             NavRoute::Home,
-            NavRoute::Search,
             NavRoute::Library,
             NavRoute::Jam,
             NavRoute::Settings,
@@ -7501,14 +7605,14 @@ mod tests {
         }
         assert_eq!(
             classify_nav_transition(NavRoute::Home, NavRoute::Search, &st),
-            NavTransition::Instant
+            NavTransition::Push
         );
         assert_eq!(
             classify_nav_transition(NavRoute::Home, NavRoute::Library, &st),
             NavTransition::Instant
         );
 
-        // Classic Search is pushed from Home and swipes back to Home.
+        // Search opens from Home in every layout.
         st.interface = crate::state::MobileInterface::Classic;
         st.route = NavRoute::Search;
         assert_eq!(
@@ -10742,7 +10846,7 @@ mod tests {
         screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
 
         // ------------------------------------------------------------------
-        // P0-5: Root Search hides redundant btn_search_back in Monolith/LG, keeps in Classic
+        // Search is opened from Home and has its own Back action in every layout.
         // ------------------------------------------------------------------
         for iface in [
             crate::state::MobileInterface::Monolith,
@@ -10756,8 +10860,8 @@ mod tests {
             app.state.search_query = "Кино".into();
             screens::search::sync(&app.ui, &mut cx, &app.state, None);
             assert!(
-                !app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
-                "P0-5: root Search in {iface:?} must hide redundant btn_search_back"
+                app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
+                "Search in {iface:?} must keep the Back button visible"
             );
             assert!(app.ui.view(&mut cx, ids!(btn_search_clear)).visible());
         }
@@ -10978,13 +11082,12 @@ mod tests {
             );
         }
 
-        // Default LiquidGlass nav labels ON (all 5 dock captions visible), Classic defaults OFF.
+        // Default LiquidGlass nav labels ON (all four dock captions visible), Classic defaults OFF.
         assert!(app.state.mobile_lg_nav_labels);
         assert!(app.state.effective_nav_labels(None));
         app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
         for nav_id in [
             ids!(nav_home) as &[LiveId],
-            ids!(nav_search),
             ids!(nav_library),
             ids!(nav_jam),
             ids!(nav_settings),

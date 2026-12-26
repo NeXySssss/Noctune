@@ -1765,9 +1765,20 @@ fn sync_sleep_strip(
     ui: &WidgetRef,
     cx: &mut Cx,
     palette: &ThemePalette,
-    after: bool,
+    tracks: u32,
     end_ts: Option<i64>,
 ) {
+    let after = tracks == 1;
+    let status = if tracks > 1 {
+        crate::state::plural_ru(tracks as usize, "трек", "трека", "треков")
+    } else {
+        sleep_status_label(after, end_ts)
+    };
+    if crate::screens::is_classic(ui, cx) {
+        ui.label(cx, ids!(btn_sleep_menu.content.label))
+            .set_text(cx, &format!("Таймер сна · {status}"));
+        return;
+    }
     let active_mins = end_ts.map(|end| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1788,7 +1799,7 @@ fn sync_sleep_strip(
     };
 
     ui.label(cx, ids!(btn_sleep_menu.meta))
-        .set_text(cx, &sleep_status_label(after, end_ts));
+        .set_text(cx, &status);
 
     for (id, mins_opt) in SLEEP_STRIP_BTNS {
         let selected = match mins_opt {
@@ -1819,7 +1830,7 @@ pub(crate) struct TrackActionsViewData {
     save_meta: String,
     unc_meta: &'static str,
     unc_is_local: bool,
-    sleep_after: bool,
+    sleep_tracks: u32,
     sleep_end_ts: Option<i64>,
     current_cover: Option<std::path::PathBuf>,
 }
@@ -1903,7 +1914,7 @@ impl TrackActionsViewData {
             save_meta,
             unc_meta,
             unc_is_local,
-            sleep_after: st.sleep_after_current,
+            sleep_tracks: st.sleep_tracks_remaining(),
             sleep_end_ts: st.sleep_timer_end_ts,
             current_cover,
         }
@@ -2018,7 +2029,7 @@ pub(crate) fn apply_track_actions_view_data(
     ui.widget(cx, ids!(btn_track_yt_versions))
         .set_visible(cx, data.show_yt_versions);
 
-    sync_sleep_strip(ui, cx, &palette, data.sleep_after, data.sleep_end_ts);
+    sync_sleep_strip(ui, cx, &palette, data.sleep_tracks, data.sleep_end_ts);
     apply_track_actions_geometry(
         ui,
         cx,
@@ -2130,7 +2141,7 @@ pub(crate) fn compute_track_actions_height(
     let wanted = if is_classic {
         // top(20) + title/artist(~76) + spacing(20) + buttons(50 + 8 each) + back(48) + bottom_pad
         let btn_count = if guest { 1usize } else { 2usize }
-            + 2 // track_like + save_track
+            + 3 // track_like + save_track + sleep_menu
             + usize::from(show_go_artist)
             + usize::from(show_go_album)
             + usize::from(show_uncensor)

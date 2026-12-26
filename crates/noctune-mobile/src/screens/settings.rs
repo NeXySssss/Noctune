@@ -146,6 +146,71 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.SettingsTab = mod.widgets.SegChip{
+        width: Fill height: 44
+        idle.width: Fill idle.height: Fill idle.padding: 0
+        idle.draw_bg.border_radius: 12.0
+        idle.base_wrap.visible: false
+        idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.5}
+        active.width: Fill active.height: Fill active.padding: 0
+        active.draw_bg.border_radius: 12.0
+        active.draw_bg.border_size: 1.0
+        active.base_wrap.visible: false
+        active.indicator_wrap.visible: false
+        active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.5}
+    }
+
+    mod.widgets.SettingsNavigator = View{
+        width: Fill height: Fit flow: Down spacing: 8
+        padding: Inset{bottom: 6}
+        settings_query := TextField{
+            width: Fill height: 44
+            padding: Inset{left: 14 right: 14}
+            draw_bg.border_radius: 14.0
+            input.empty_text: "Поиск по настройкам"
+            input.return_key_type: Search
+            underline.visible: false
+        }
+        settings_tabs := View{
+            width: Fill height: Fit flow: Down spacing: 6
+            View{
+                width: Fill height: 44 flow: Right spacing: 6
+                section_tab_0 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Основное" active.lbl.text: "Основное"
+                    press_pad.a11y_name: "Основное"
+                }
+                section_tab_1 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Связь" active.lbl.text: "Связь"
+                    press_pad.a11y_name: "Связь"
+                }
+                section_tab_2 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "YouTube" active.lbl.text: "YouTube"
+                    press_pad.a11y_name: "YouTube"
+                }
+            }
+            View{
+                width: Fill height: 44 flow: Right spacing: 6
+                section_tab_3 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Дизайн" active.lbl.text: "Дизайн"
+                    press_pad.a11y_name: "Дизайн"
+                }
+                section_tab_4 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Память" active.lbl.text: "Память"
+                    press_pad.a11y_name: "Память"
+                }
+                section_tab_5 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Система" active.lbl.text: "Система"
+                    press_pad.a11y_name: "Система"
+                }
+            }
+        }
+        settings_reset := SubtleBtn{
+            width: Fill visible: false
+            content.label.text: "Сбросить поиск"
+            press_pad.a11y_name: "Сбросить поиск"
+        }
+    }
+
     mod.widgets.SettingsPage = ScrollYView{
         visible: false
         width: Fill height: Fill
@@ -177,6 +242,9 @@ script_mod! {
                 }
             }
 
+            settings_nav := SettingsNavigator{}
+            section_account := View{
+                width: Fill height: Fit flow: Down spacing: 4
             account_card := RoundedView{
                 width: Fill height: Fit
                 margin: Inset{bottom: 6}
@@ -270,6 +338,9 @@ script_mod! {
                 }
             }
 
+            }
+            section_connect := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_connect := SettingsHeading{ text: "NOCTUNE CONNECT" }
             settings_card_connect := SettingsGroup{
                 pref_connect_enabled := TogglePreference{
@@ -343,6 +414,9 @@ script_mod! {
                 text: "Управление воспроизведением и перенос треков между вашими устройствами."
             }
 
+            }
+            section_sync := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_sync := SettingsHeading{ text: "СИНХРОНИЗАЦИЯ" }
             settings_card_sync := SettingsGroup{
                 pref_sync_mode := Preference{
@@ -396,6 +470,9 @@ script_mod! {
                 text: "Откройте на компьютере Настройки → Синхронизация → «QR для телефона»."
             }
 
+            }
+            section_audio := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_audio := SettingsHeading{ text: "ЗВУК" }
             settings_card_audio := SettingsGroup{
                 pref_quality := Preference{
@@ -426,6 +503,9 @@ script_mod! {
                 }
             }
 
+            }
+            section_uncensor := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_uncensor := SettingsHeading{ text: "ОРИГИНАЛЬНЫЕ И EXPLICIT ВЕРСИИ" }
             settings_card_uncensor := SettingsGroup{
                 pref_uncensor := TogglePreference{
@@ -455,6 +535,9 @@ script_mod! {
                 text: "Выключено (кэш и базы в памяти очищены)."
             }
 
+            }
+            section_yt := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_yt := SettingsHeading{ text: "YOUTUBE MUSIC" }
             settings_card_yt := SettingsGroup{
                 pref_yt_enabled := TogglePreference{
@@ -511,6 +594,9 @@ script_mod! {
                 text: "YT: не проверялось"
             }
 
+            }
+            section_theme := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_theme := SettingsHeading{ text: "ОФОРМЛЕНИЕ И ТЕКСТ" }
             settings_card_theme := SettingsGroup{
                 pref_interface := Preference{
@@ -570,6 +656,9 @@ script_mod! {
                 }
             }
 
+            }
+            section_storage := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_storage := SettingsHeading{ text: "ПАМЯТЬ И УСТРОЙСТВА" }
             settings_card_storage := SettingsGroup{
                 pref_offline := Preference{
@@ -610,6 +699,9 @@ script_mod! {
                 text: ""
             }
 
+            }
+            section_winter := View{
+                width: Fill height: Fit flow: Down spacing: 4
             settings_heading_winter := SettingsHeading{ text: "ЗИМНИЕ ЭФФЕКТЫ И ANDROID AUTO" }
             settings_card_winter := SettingsGroup{
                 pref_snow := TogglePreference{
@@ -655,6 +747,7 @@ script_mod! {
             winter_note := Note{
                 padding: Inset{top: 8}
                 text: "Гирлянда работает с 15 декабря по 15 января. Рыбка возвращает кота. Очистка кэша не удаляет скачанную музыку."
+            }
             }
         }
     }
@@ -899,12 +992,82 @@ pub(crate) fn sync_preferences(
         .set_text(cx, &format!("{} МБ", s.max_cache_mb));
 }
 
+const TABS: &[&[LiveId]] = &[
+    ids!(section_tab_0), ids!(section_tab_1), ids!(section_tab_2),
+    ids!(section_tab_3), ids!(section_tab_4), ids!(section_tab_5),
+];
+
+// Filter parent groups only. Provider and platform checks still own individual rows.
+const GROUPS: &[(&[LiveId], usize, &str)] = &[
+    (ids!(section_account), 0, "основное аккаунт профиль вход выход сервисы источник яндекс"),
+    (ids!(section_audio), 0, "звук музыка качество адаптивное нормализация кроссфейд эквалайзер eq flac aac"),
+    (ids!(section_connect), 1, "связь noctune connect сопряжение устройства код qr relay"),
+    (ids!(section_sync), 1, "связь облачная синхронизация webdav ключ e2e"),
+    (ids!(section_uncensor), 2, "youtube оригинальные explicit версии цензура"),
+    (ids!(section_yt), 2, "youtube music ютуб прокси proxy socks5 http lan импорт авторизация"),
+    (ids!(section_theme), 3, "дизайн оформление тема интерфейс цвет акцент фон стекло масштаб подписи текст песен караоке смещение анимации"),
+    (ids!(section_storage), 4, "память кэш кеш хранилище офлайн загрузки устройства данные статистика диагностика fps"),
+    (ids!(section_winter), 5, "система зимние эффекты снег гирлянда кот окрас android auto разрешения фон уведомления камера отладка отчёт"),
+];
+
+fn sync_sections(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    let query = state.settings_query.trim().to_lowercase();
+    let searching = !query.is_empty();
+    ui.view(cx, ids!(settings_tabs)).set_visible(cx, !searching);
+    ui.view(cx, ids!(settings_reset)).set_visible(cx, searching);
+    let mut found = false;
+    for &(id, tab, keywords) in GROUPS {
+        let visible = if searching {
+            query.split_whitespace().all(|word| keywords.contains(word))
+        } else {
+            tab == state.settings_section
+        };
+        found |= visible;
+        ui.view(cx, id).set_visible(cx, visible);
+    }
+    if searching {
+        let label = if found { "Сбросить поиск" } else { "Ничего не найдено · Сбросить" };
+        ui.label(cx, ids!(settings_reset.content.label)).set_text(cx, label);
+    } else {
+        for (i, id) in TABS.iter().enumerate() {
+            crate::widgets::set_seg_active(ui, cx, id, i == state.settings_section);
+        }
+    }
+}
+
+fn select_section(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState, index: usize) {
+    cx.hide_text_ime();
+    cx.set_key_focus(Area::Empty);
+    state.settings_section = index;
+    state.settings_query.clear();
+    ui.text_input(cx, ids!(settings_query.input)).set_text(cx, "");
+    sync_sections(ui, cx, state);
+    let scroll = if state.interface == crate::state::MobileInterface::Classic {
+        ids!(classic_settings_scroll)
+    } else {
+        ids!(page_settings)
+    };
+    ui.view(cx, scroll).set_scroll_pos(cx, dvec2(0.0, 0.0));
+}
+
+pub(crate) fn back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> bool {
+    if !state.settings_query.is_empty() {
+        select_section(ui, cx, state, state.settings_section);
+    } else if state.settings_section != 0 {
+        select_section(ui, cx, state, 0);
+    } else {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn sync(
     ui: &WidgetRef,
     cx: &mut Cx,
     state: &MobileState,
     core: Option<&PlayerCore>,
 ) {
+    sync_sections(ui, cx, state);
     if state.interface == crate::state::MobileInterface::Classic {
         classic::sync(ui, cx, state, core);
         return;
@@ -1344,6 +1507,24 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    let surface = if palette.is_liquid_glass {
+        palette.glass_palette().liquid_glass_capsule_bg
+    } else {
+        palette.bg_card
+    };
+    tint(cx, ui.widget(cx, ids!(settings_query)), surface);
+    for id in TABS {
+        let chip = ui.widget(cx, id);
+        tint(cx, chip.widget(cx, ids!(idle)), surface);
+        chip.label(cx, ids!(idle.lbl)).set_text_color(cx, palette.text_secondary);
+        tint_with_border(
+            cx,
+            chip.widget(cx, ids!(active)),
+            srgba(palette.accent_hex, 0.18),
+            srgba(palette.accent_hex, 0.55),
+        );
+        chip.label(cx, ids!(active.lbl)).set_text_color(cx, palette.ivory);
+    }
     if crate::screens::is_classic(ui, cx) {
         classic::apply_palette(ui, cx, palette);
         return;
@@ -1528,6 +1709,22 @@ pub(crate) fn handle_actions(
         };
     }
 
+    let input = ui.text_input(cx, ids!(settings_query.input));
+    if input.changed(actions).is_some() {
+        state.settings_query = input.text();
+        sync_sections(ui, cx, state);
+        return Vec::new();
+    }
+    if tap!(settings_reset) {
+        select_section(ui, cx, state, state.settings_section);
+        return Vec::new();
+    }
+    for (index, id) in TABS.iter().enumerate() {
+        if tapped(ui.widget(cx, id), actions, cx) {
+            select_section(ui, cx, state, index);
+            return Vec::new();
+        }
+    }
     if tap!(pref_measure) {
         let next = !state.metrics.enabled;
         state.metrics = metrics::Metrics {

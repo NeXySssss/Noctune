@@ -89,6 +89,7 @@ script_mod! {
                     btn_go_artist := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к артисту" press_pad.a11y_name: "Перейти к артисту" }
                     btn_go_album := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к альбому" press_pad.a11y_name: "Перейти к альбому" }
                     btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
+                    btn_sleep_menu := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Таймер сна" press_pad.a11y_name: "Таймер сна" }
                     btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
                     btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
                     btn_track_yt_versions := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Версии с YouTube" }
@@ -624,6 +625,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ids!(btn_go_artist),
         ids!(btn_go_album),
         ids!(btn_track_like),
+        ids!(btn_sleep_menu),
         ids!(btn_save_track),
         ids!(btn_track_uncensor),
         ids!(btn_track_yt_versions),
