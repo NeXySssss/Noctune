@@ -216,7 +216,8 @@ pub struct NoctuneApp {
     right_tab: RightTab,
     right_scroll_offsets: HashMap<RightTab, f32>,
     fullscreen: bool,
-    lg_sidebar_manual_collapsed: bool,
+    sidebar_collapsed: bool,
+    sidebar_collapse: f32,
     last_window_layout_mode: Option<noctune_cache::LayoutMode>,
     last_window_glass_material: Option<noctune_cache::GlassMaterialMode>,
     sidebar_filter: SidebarFilter,
@@ -371,6 +372,8 @@ pub struct NoctuneApp {
     fs_anim: f32,
     cover_play_scale: f32,
     track_swap_anim: f32,
+    departing_track: Option<Track>,
+    track_direction: f32,
     dj_mix_visual_prog: f32,
     vol_visual: f32,
     overlay_anim: f32,
@@ -579,6 +582,7 @@ impl NoctuneApp {
             ui.yt_transport_status_text.clone()
         };
         let init_unified_search = ui.unified_search.clone();
+        let sidebar_collapsed = ui.settings.desktop_sidebar_collapsed;
         let cover_cache = image_cache::LruImageCache::new(cx);
         core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
@@ -605,7 +609,8 @@ impl NoctuneApp {
             right_tab: RightTab::NowPlaying,
             right_scroll_offsets: HashMap::new(),
             fullscreen: false,
-            lg_sidebar_manual_collapsed: false,
+            sidebar_collapsed,
+            sidebar_collapse: if sidebar_collapsed { 1.0 } else { 0.0 },
             last_window_layout_mode: None,
             last_window_glass_material: None,
             sidebar_filter: SidebarFilter::Playlists,
@@ -752,6 +757,8 @@ impl NoctuneApp {
             fs_anim: 0.0,
             cover_play_scale: 0.0,
             track_swap_anim: 1.0,
+            departing_track: None,
+            track_direction: 0.0,
             dj_mix_visual_prog: 0.0,
             vol_visual: init_vol,
             overlay_anim: 0.0,
@@ -1011,6 +1018,15 @@ impl NoctuneApp {
                     let playing = snap.is_playing;
 
                     let track_changed = cur_id != last_track_id;
+                    if track_changed {
+                        this.departing_track = this.ui.current_track.clone()
+                            .filter(|old| cur_id.as_ref().is_some_and(|id| id != &old.id));
+                        this.track_direction = match snap.queue_index as i64 - this.ui.queue_index as i64 {
+                            -1 => -1.0,
+                            1 => 1.0,
+                            _ => 0.0,
+                        };
+                    }
                     let wave_params_changed =
                         snap.wave_track_params.len() != this.ui.wave_track_params.len()
                             || (track_changed
@@ -1250,7 +1266,7 @@ impl NoctuneApp {
 
                     if track_changed {
                         this.playback_clock = Default::default();
-                        this.track_swap_anim = 0.0;
+                        this.track_swap_anim = if this.departing_track.is_some() { 0.0 } else { 1.0 };
                         this.lyrics_user_cooldown = 0.0;
                         this.lyrics_scroll.reset();
                         this.fs_lyrics_scroll.reset();
@@ -1440,6 +1456,9 @@ impl NoctuneApp {
             if show_left && sb + rp > budget && right_slide > 0.01 {
                 sb = (budget - rp).max(130.0);
             }
+        }
+        if show_left {
+            sb += (self.s(64.0) - sb) * theme::smoothstep(self.sidebar_collapse);
         }
         let center = (vw - sb - rp - gutters).max(260.0);
         (sb, center, rp)
@@ -2637,7 +2656,15 @@ impl NoctuneApp {
         }
 
         // 6. Track swap fade & DJ mix progress interpolation
-        animating |= theme::advance(&mut self.track_swap_anim, true, dt, 0.25);
+        if reduce_motion {
+            self.track_swap_anim = 1.0;
+            self.sidebar_collapse = if self.sidebar_collapsed { 1.0 } else { 0.0 };
+        }
+        animating |= theme::advance(&mut self.track_swap_anim, true, dt, 0.20);
+        if self.track_swap_anim >= 1.0 {
+            self.departing_track = None;
+        }
+        animating |= theme::advance(&mut self.sidebar_collapse, self.sidebar_collapsed, dt, 0.22);
         if self.ui.dj_mixing {
             let target_p = self.ui.dj_mix_progress.clamp(0.0, 1.0);
             if self.dj_mix_visual_prog > target_p + 0.20 {
@@ -3296,7 +3323,8 @@ impl Render for NoctuneApp {
                 if show_left_sidebar {
                     workspace = workspace
                         .child(self.render_sidebar(cx))
-                        .child(left_handle);
+                        .when(self.sidebar_collapse == 0.0, |d| d.child(left_handle))
+                        .when(self.sidebar_collapse > 0.0, |d| d.child(div().w(px(8.)).flex_shrink_0()));
                 }
                 workspace = workspace.child(center_island);
 

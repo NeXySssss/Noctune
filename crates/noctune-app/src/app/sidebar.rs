@@ -10,9 +10,63 @@ use gpui::{
 };
 
 impl NoctuneApp {
+    pub(super) fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.sidebar_collapsed = collapsed;
+        self.core.mutate_settings(|settings| settings.desktop_sidebar_collapsed = collapsed);
+    }
+
+    pub(super) fn sidebar_content_alpha(&self) -> f32 {
+        theme::smoothstep((self.sidebar_collapse - 0.5).abs() * 2.0)
+    }
+
     // ─────────────────────────── Left Sidebar (Spotify 2-Island) ───────────────────────────
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = self.sidebar_collapse >= 0.5;
+        let (sb_w, _, _) = self.effective_pane_widths();
+        let toggle = div().id("sidebar_toggle").size(self.spx(28.0))
+            .rounded_full().cursor_pointer().flex().items_center().justify_center()
+            .bg(theme::bg_row_active()).hover(|s| s.bg(theme::bg_row_hover()))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_sidebar_collapsed(!this.sidebar_collapsed);
+                cx.notify();
+            }))
+            .child(icon(if compact { Icon::Forward } else { Icon::Back },
+                self.s(14.0), theme::text_primary()));
+        let header = div().w_full().flex().items_center()
+            .when(compact, |d| d.justify_center())
+            .when(!compact, |d| d.justify_end().pr_2())
+            .child(toggle);
+        let shell = div().w(px(sb_w)).flex_shrink_0().h_full().overflow_hidden()
+            .flex().flex_col().gap_2().child(header);
+        if compact {
+            let mut rail = div().flex().flex_col().items_center().gap_1()
+                .opacity(self.sidebar_content_alpha());
+            for (id, glyph, page) in [
+                ("rail_home", Icon::Home, Page::Home),
+                ("rail_search", Icon::Search, Page::Search),
+                ("rail_wave", Icon::Wave, Page::Wave),
+                ("rail_ai", Icon::Sliders, Page::AiPlaylist),
+                ("rail_modules", Icon::Star, Page::Modules),
+                ("rail_library", Icon::Library, Page::Collection(CollectionTab::Playlists)),
+            ] {
+                let active = self.page == page;
+                rail = rail.child(div().id(id).size(self.spx(42.0)).rounded(px(9.))
+                    .cursor_pointer().flex().items_center().justify_center()
+                    .when(active, |d| d.bg(theme::bg_row_active()))
+                    .hover(|s| s.bg(theme::bg_row_hover()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate(page.clone(), cx);
+                        if page == Page::Search {
+                            this.active_field = ActiveField::Search;
+                            this.focus_handle.focus(window, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(icon(glyph, self.s(19.), if active { theme::accent_gold() } else { theme::text_secondary() })));
+            }
+            return shell.child(rail);
+        }
         let nav_item = |id: &'static str,
                         ic: Icon,
                         label: &'static str,
@@ -199,20 +253,14 @@ impl NoctuneApp {
                 ))
             });
 
-        let (sb_w, _, _) = self.effective_pane_widths();
         let lib_island = self.render_library_panel(false, cx);
 
         let snow = self.snow_visible;
-        div()
-            .w(px(sb_w))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
+        shell
             .child(
                 div()
                     .relative()
+                    .opacity(self.sidebar_content_alpha())
                     .w_full()
                     .child(top_island)
                     .when(snow, |d| d.child(crate::snow::render_snow_cap(37, 8.0, 10.0))),
@@ -225,6 +273,7 @@ impl NoctuneApp {
                     .w_full()
                     .flex()
                     .flex_col()
+                    .opacity(self.sidebar_content_alpha())
                     .child(lib_island)
                     .when(snow, |d| d.child(crate::snow::render_snow_cap(53, 8.5, 10.0))),
             )

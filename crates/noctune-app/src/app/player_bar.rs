@@ -17,6 +17,29 @@ fn player_tabular_nums() -> FontFeatures {
 use noctune_cache::RepeatMode;
 
 impl NoctuneApp {
+    // Clip the two metadata rows together. Transport controls stay outside this layer.
+    pub(super) fn track_slide(
+        &self, current: impl IntoElement, size: f32, radius: f32,
+    ) -> gpui::Div {
+        let frame = div().relative().flex_1().min_w_0().h(self.spx(size)).overflow_hidden();
+        let row = div().size_full().flex().items_center().child(current);
+        let Some(old) = &self.departing_track else {
+            return frame.child(row);
+        };
+        let t = theme::smoothstep(self.track_swap_anim);
+        let shift = self.s(32.0) * self.track_direction;
+        frame.child(
+            div().absolute().top_0().left(px(-shift * t)).size_full()
+                .flex().items_center().gap_2p5().opacity(1.0 - t)
+                .child(self.cover_img(old.cover_url(100), size, radius))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::white()).child(old.display_title()))
+                    .child(div().truncate().text_xs().text_color(theme::text_secondary())
+                        .child(old.artist_names()))),
+        ).child(row.relative().left(px(shift * (1.0 - t))).opacity(t))
+    }
+
     // ─────────────────────────── Bottom Player Bar (Symmetric 3-Column) ───────────────────────────
 
     pub(super) fn render_player_bar(
@@ -137,8 +160,6 @@ impl NoctuneApp {
         } else {
             None
         };
-        let swap_ease = theme::smoothstep(self.track_swap_anim);
-        let swap_opacity = 0.42 + 0.58 * swap_ease;
         let btn_sz = if compact { 24.0 } else { 26.0 };
         let cover_box_h = if compact { 46.0 } else { 52.0 };
         let btn_radius = if compact { 6.0 } else { 7.0 };
@@ -647,12 +668,11 @@ impl NoctuneApp {
                 extra_uncensor_badge.is_some() || compact || eff_side < 380.0;
             let title_origin_pill = (!badges_on_artist_row).then_some(origin_pill).flatten();
             let artist_origin_pill = badges_on_artist_row.then_some(origin_pill).flatten();
-            div()
+            let metadata = div()
                 .flex_1()
                 .h(self.spx(cover_box_h))
                 .min_w_0()
                 .overflow_hidden()
-                .opacity(swap_opacity)
                 .flex()
                 .items_center()
                 .gap_2p5()
@@ -755,7 +775,8 @@ impl NoctuneApp {
                                     )
                                 }),
                         ),
-                )
+                );
+            self.track_slide(metadata, cover_box_h, if compact { 6.0 } else { 7.0 })
         } else {
             div()
                 .flex_1()

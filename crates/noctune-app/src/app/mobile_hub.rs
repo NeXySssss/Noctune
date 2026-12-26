@@ -1570,7 +1570,7 @@ impl NoctuneApp {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
+                            .child(self.track_slide(
                                 div()
                                     .id("mini_pl_open")
                                     .flex_1()
@@ -1614,7 +1614,8 @@ impl NoctuneApp {
                                                     .child(sub),
                                             ),
                                     ),
-                            )
+                                38.0, 6.0,
+                            ))
                             .child(self.render_devices_button(
                                 "mini_pl_devices".into(),
                                 26.0,

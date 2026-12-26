@@ -692,6 +692,8 @@ pub struct AppSettings {
     pub ios_live_activity: bool,
     pub last_fireworks_year: Option<i32>,
     pub sidebar_width: f32,
+    #[serde(default)]
+    pub desktop_sidebar_collapsed: bool,
     pub right_panel_width: f32,
     pub pinned_items: Vec<String>,
     pub custom_names: HashMap<String, String>,
@@ -848,6 +850,7 @@ impl Default for AppSettings {
             ios_live_activity: true,
             last_fireworks_year: None,
             sidebar_width: 274.0,
+            desktop_sidebar_collapsed: false,
             right_panel_width: 302.0,
             pinned_items: Vec::new(),
             custom_names: HashMap::new(),

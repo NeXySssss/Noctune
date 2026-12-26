@@ -80,7 +80,7 @@ pub(super) fn compute_liquid_glass_geometry(
     ui_scale: f32,
     sidebar_pref_w: f32,
     right_pref_w: f32,
-    manual_sidebar_collapsed: bool,
+    collapse_progress: f32,
     right_slide: f32,
     top_inset: f32,
     win_controls_reserve: f32,
@@ -92,9 +92,10 @@ pub(super) fn compute_liquid_glass_geometry(
     let scale = ui_scale.max(0.5);
     let eff_vw = vw / scale;
     let s = |v: f32| v * scale;
-    let sidebar_collapsed = manual_sidebar_collapsed || eff_vw < LG_COLLAPSE_BREAKPOINT_W;
+    let auto_compact = eff_vw < LG_COLLAPSE_BREAKPOINT_W;
+    let sidebar_collapsed = auto_compact || collapse_progress >= 0.5;
 
-    let mut sidebar_w = if sidebar_collapsed {
+    let mut sidebar_w = if auto_compact {
         s(LG_SIDEBAR_COLLAPSED_W)
     } else {
         s(sidebar_pref_w.clamp(190.0, 400.0))
@@ -111,7 +112,7 @@ pub(super) fn compute_liquid_glass_geometry(
     let min_center = s(340.0).min(vw * 0.42);
     let max_chrome_budget = (vw - min_center - LG_MARGIN * 4.0).max(200.0);
     if sidebar_w + right_w > max_chrome_budget {
-        if sidebar_collapsed {
+        if auto_compact {
             right_w = (max_chrome_budget - sidebar_w).clamp(0.0, right_w);
         } else {
             let ratio = max_chrome_budget / (sidebar_w + right_w).max(1.0);
@@ -123,6 +124,9 @@ pub(super) fn compute_liquid_glass_geometry(
         }
     }
 
+    if !auto_compact {
+        sidebar_w += (s(LG_SIDEBAR_COLLAPSED_W) - sidebar_w) * theme::smoothstep(collapse_progress);
+    }
     let viz_h = if viz_open {
         s(LG_VIZ_H) + LG_VIZ_GAP
     } else {
@@ -233,7 +237,7 @@ impl NoctuneApp {
             self.ui_scale,
             self.sidebar_width,
             self.right_panel_width,
-            self.lg_sidebar_manual_collapsed,
+            self.sidebar_collapse,
             theme::smoothstep(self.right_width_anim),
             self.top_inset(),
             win_controls_reserve,
@@ -465,7 +469,7 @@ impl NoctuneApp {
             .child(canvas_layer)
             .child(sidebar_island);
 
-        if !geom.sidebar_collapsed {
+        if !geom.sidebar_collapsed && self.sidebar_collapse == 0.0 {
             shell = shell.child(self.render_lg_left_resize_handle(&geom, top_inset, cx));
         }
 
@@ -698,7 +702,7 @@ impl NoctuneApp {
                     .items_center()
                     .justify_center()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.lg_sidebar_manual_collapsed = !this.lg_sidebar_manual_collapsed;
+                        this.set_sidebar_collapsed(!this.sidebar_collapsed);
                         cx.notify();
                     }))
                     .child(icon(
@@ -979,8 +983,9 @@ impl NoctuneApp {
             .flex_col()
             .gap_2p5()
             .child(header_row)
-            .child(nav_col)
-            .child(lib_section);
+            .child(nav_col.opacity(self.sidebar_content_alpha()))
+            .child(div().flex().flex_col().flex_1().min_h_0()
+                .opacity(self.sidebar_content_alpha()).child(lib_section));
 
         div()
             .absolute()
@@ -1444,15 +1449,15 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(if active { accent } else { theme::white() })
                                             .child(display_title),
                                     )
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_xs()
                                             .text_color(fg_secondary)
                                             .child(subtitle),
                                     ),
@@ -2601,7 +2606,7 @@ impl NoctuneApp {
             // short titles like "во снах" into "во...".
             let artist_origin_pill = origin_pill;
 
-            div()
+            let metadata = div()
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
@@ -2709,7 +2714,9 @@ impl NoctuneApp {
                                     d.child(self.render_source_pill(badge, false, is_local))
                                 }),
                         ),
-                )
+                );
+            div().flex_1().min_w_0().flex().items_center().gap_2p5()
+                .child(self.track_slide(metadata, art_sz, art_r))
                 .when(!very_narrow, |d| {
                     d.child(
                         div()
@@ -3663,7 +3670,7 @@ mod tests {
             1.0,
             264.0,
             340.0,
-            false,
+            0.0,
             1.0,
             0.0,
             0.0,
@@ -3684,7 +3691,7 @@ mod tests {
             1.0,
             264.0,
             340.0,
-            false,
+            0.0,
             1.0,
             0.0,
             0.0,
@@ -3716,7 +3723,7 @@ mod tests {
             1.50,
             264.0,
             340.0,
-            false,
+            0.0,
             1.0,
             0.0,
             0.0,
@@ -3746,7 +3753,7 @@ mod tests {
             1.50,
             264.0,
             340.0,
-            false,
+            0.0,
             1.0,
             0.0,
             0.0,

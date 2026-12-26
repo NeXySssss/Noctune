@@ -2596,7 +2596,7 @@ impl NoctuneApp {
                                     } else {
                                         274.0
                                     };
-                                this.lg_sidebar_manual_collapsed = false;
+                                this.set_sidebar_collapsed(false);
                                 this.right_panel_width = match mode {
                                     noctune_cache::LayoutMode::Classic => 302.0,
                                     noctune_cache::LayoutMode::LiquidGlass => 340.0,

@@ -337,7 +337,7 @@ mod tests {
                 1.0,
                 264.0,
                 340.0,
-                false,
+                0.0,
                 1.0,
                 0.0,
                 0.0,
@@ -376,7 +376,7 @@ mod tests {
                 1.0,
                 264.0,
                 340.0,
-                false,
+                0.0,
                 1.0,
                 0.0,
                 0.0,
@@ -425,7 +425,7 @@ mod tests {
                 for remote in [false, true] {
                     let clearance = compute_bottom_scroll_clearance(scale, viz, remote);
                     let geom = compute_liquid_glass_geometry(
-                        1280.0, scale, 264.0, 340.0, false, 0.0, 0.0, 0.0, viz, remote,
+                        1280.0, scale, 264.0, 340.0, 0.0, 0.0, 0.0, 0.0, viz, remote,
                         false,
                     );
                     let min_dock_stack = LgViewTokens::BOTTOM_DOCK_MARGIN
