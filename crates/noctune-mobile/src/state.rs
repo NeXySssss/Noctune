@@ -1125,6 +1125,8 @@ pub struct PendingDetailRequest {
 
 pub struct MobileState {
     pub route: NavRoute,
+    pub settings_section: usize,
+    pub settings_query: String,
     pub interface: MobileInterface,
     pub mobile_lg_nav_labels: bool,
     pub lib_sub: LibrarySubTab,
@@ -1236,6 +1238,8 @@ impl Default for MobileState {
         studio.request.track_count = 25;
         Self {
             route: NavRoute::Home,
+            settings_section: 0,
+            settings_query: String::new(),
             interface: MobileInterface::default(),
             mobile_lg_nav_labels: true,
             lib_sub: LibrarySubTab::Likes,

@@ -1435,6 +1435,13 @@ impl App {
                     }
                 }
             }
+            NavRoute::Settings => {
+                if !screens::settings::back(&self.ui, cx, &mut self.state) {
+                    cx.hide_text_ime();
+                    cx.set_key_focus(Area::Empty);
+                    self.navigate_with(cx, NavRoute::Home, pop_transition);
+                }
+            }
             NavRoute::Search => {
                 cx.hide_text_ime();
                 cx.set_key_focus(Area::Empty);

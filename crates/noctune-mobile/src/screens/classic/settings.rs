@@ -109,13 +109,16 @@ script_mod! {
             ClassicScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 18.0} }
         }
 
-        ScrollYView{
+        classic_settings_scroll := ScrollYView{
             width: Fill height: Fill flow: Down
             View{
                 width: Fill height: Fit
                 flow: Down spacing: 6
                 padding: Inset{left: 16 right: 16 top: 8 bottom: 28}
 
+                settings_nav := SettingsNavigator{}
+                section_account := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 account_card := RoundedView{
                     width: Fill height: Fit
                     padding: Inset{left: 12 right: 12 top: 10 bottom: 10}
@@ -192,6 +195,9 @@ script_mod! {
                     }
                 }
 
+                }
+                section_sync := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_sync := ClassicSettingsHeading{text: "Облачная синхронизация"}
                 View{
                     width: Fill height: Fit
@@ -224,6 +230,9 @@ script_mod! {
                     text: "Откройте на компьютере Настройки → Синхронизация → «QR для телефона»."
                 }
 
+                }
+                section_connect := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_connect := ClassicSettingsHeading{text: "NOCTUNE CONNECT"}
                 View{
                     width: Fill height: Fit
@@ -271,6 +280,9 @@ script_mod! {
                     text: "Подключите компьютер и телефон в одну комнату для общего управления."
                 }
 
+                }
+                section_audio := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_audio := ClassicSettingsHeading{text: "Звук"}
                 settings_group_audio := ClassicSettingsGroup{
                     pref_quality := ClassicPreference{ row.name.text: "Качество" row.value.text: "FLAC" press_pad.a11y_name: "Качество" }
@@ -284,6 +296,9 @@ script_mod! {
                     open_eq := ClassicPreference{ row.name.text: "Эквалайзер" row.value.text: "Ровно" press_pad.a11y_name: "Эквалайзер" }
                 }
 
+                }
+                section_uncensor := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_uncensor := ClassicSettingsHeading{text: "Оригинальные и Explicit версии"}
                 settings_group_uncensor := ClassicSettingsGroup{
                     pref_uncensor := ClassicTogglePreference{ row.name.text: "Автоподбор оригиналов" press_pad.a11y_name: "Автоподбор оригинальных и Explicit версий" }
@@ -299,6 +314,9 @@ script_mod! {
                     text: "Выключено (кэш и базы в памяти очищены)."
                 }
 
+                }
+                section_yt := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_yt := ClassicSettingsHeading{text: "YouTube Music"}
                 settings_group_yt := ClassicSettingsGroup{
                     pref_yt_enabled := ClassicTogglePreference{ row.name.text: "YouTube Music" press_pad.a11y_name: "Включить YouTube Music" }
@@ -331,6 +349,9 @@ script_mod! {
                     text: "YT: не проверялось"
                 }
 
+                }
+                section_theme := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_theme := ClassicSettingsHeading{text: "Оформление"}
                 settings_group_theme := ClassicSettingsGroup{
                     pref_interface := ClassicPreference{ row.name.text: "Интерфейс" row.value.width: Fit row.value.text: "Классический" press_pad.a11y_name: "Интерфейс" }
@@ -355,6 +376,9 @@ script_mod! {
                     pref_offset := ClassicPreference{ row.name.text: "Сдвиг текста" row.value.text: "0 мс" press_pad.a11y_name: "Сдвиг текста" }
                 }
 
+                }
+                section_storage := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_storage := ClassicSettingsHeading{text: "Память"}
                 settings_group_storage := ClassicSettingsGroup{
                     pref_offline := ClassicPreference{ row.name.text: "Загрузки" row.value.text: "—" press_pad.a11y_name: "Загрузки" }
@@ -376,6 +400,9 @@ script_mod! {
                 perf_status := ClassicNote{visible: false max_lines: 3 text_overflow: Ellipsis text: ""}
                 device_info := ClassicNote{visible: false max_lines: 3 text_overflow: Ellipsis}
 
+                }
+                section_winter := View{
+                    width: Fill height: Fit flow: Down spacing: 6
                 settings_heading_winter := ClassicSettingsHeading{text: "Зимние эффекты"}
                 settings_group_winter := ClassicSettingsGroup{
                     pref_snow := ClassicTogglePreference{ row.name.text: "Снег" press_pad.a11y_name: "Снег" }
@@ -401,6 +428,7 @@ script_mod! {
                 settings_heading_auto := ClassicSettingsHeading{text: "Android Auto"}
                 auto_note := ClassicNote{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
                 ClassicNote{text: "Noctune  ·  0.9.4"}
+                }
             }
         }
     }
