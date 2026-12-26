@@ -146,46 +146,59 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
 
+    mod.widgets.SettingsTab = mod.widgets.SegChip{
+        width: Fill height: 44
+        idle.width: Fill idle.height: Fill idle.padding: 0
+        idle.draw_bg.border_radius: 12.0
+        idle.base_wrap.visible: false
+        idle.lbl.draw_text.text_style: theme.font_regular{font_size: 9.5}
+        active.width: Fill active.height: Fill active.padding: 0
+        active.draw_bg.border_radius: 12.0
+        active.draw_bg.border_size: 1.0
+        active.base_wrap.visible: false
+        active.indicator_wrap.visible: false
+        active.lbl.draw_text.text_style: theme.font_bold{font_size: 9.5}
+    }
+
     mod.widgets.SettingsNavigator = View{
-        width: Fill height: Fit flow: Down
+        width: Fill height: Fit flow: Down spacing: 8
+        padding: Inset{bottom: 6}
         settings_query := TextField{
-            width: Fill height: 48
+            width: Fill height: 44
+            padding: Inset{left: 14 right: 14}
+            draw_bg.border_radius: 14.0
             input.empty_text: "Поиск по настройкам"
             input.return_key_type: Search
             underline.visible: false
         }
         settings_tabs := View{
-            width: Fill height: Fit flow: Down
+            width: Fill height: Fit flow: Down spacing: 6
             View{
-                width: Fill height: 48 flow: Right align: Center
-                section_tab_0 := SegChip{
+                width: Fill height: 44 flow: Right spacing: 6
+                section_tab_0 := mod.widgets.SettingsTab{
                     idle.lbl.text: "Основное" active.lbl.text: "Основное"
                     press_pad.a11y_name: "Основное"
                 }
-                Filler{}
-                section_tab_1 := SegChip{
+                section_tab_1 := mod.widgets.SettingsTab{
                     idle.lbl.text: "Связь" active.lbl.text: "Связь"
                     press_pad.a11y_name: "Связь"
                 }
-                Filler{}
-                section_tab_2 := SegChip{
+                section_tab_2 := mod.widgets.SettingsTab{
                     idle.lbl.text: "YouTube" active.lbl.text: "YouTube"
                     press_pad.a11y_name: "YouTube"
                 }
             }
             View{
-                width: Fill height: 48 flow: Right align: Center
-                section_tab_3 := SegChip{
-                    idle.lbl.text: "Оформление" active.lbl.text: "Оформление"
-                    press_pad.a11y_name: "Оформление"
+                width: Fill height: 44 flow: Right spacing: 6
+                section_tab_3 := mod.widgets.SettingsTab{
+                    idle.lbl.text: "Дизайн" active.lbl.text: "Дизайн"
+                    press_pad.a11y_name: "Дизайн"
                 }
-                Filler{}
-                section_tab_4 := SegChip{
+                section_tab_4 := mod.widgets.SettingsTab{
                     idle.lbl.text: "Память" active.lbl.text: "Память"
                     press_pad.a11y_name: "Память"
                 }
-                Filler{}
-                section_tab_5 := SegChip{
+                section_tab_5 := mod.widgets.SettingsTab{
                     idle.lbl.text: "Система" active.lbl.text: "Система"
                     press_pad.a11y_name: "Система"
                 }
@@ -992,7 +1005,7 @@ const GROUPS: &[(&[LiveId], usize, &str)] = &[
     (ids!(section_sync), 1, "связь облачная синхронизация webdav ключ e2e"),
     (ids!(section_uncensor), 2, "youtube оригинальные explicit версии цензура"),
     (ids!(section_yt), 2, "youtube music ютуб прокси proxy socks5 http lan импорт авторизация"),
-    (ids!(section_theme), 3, "оформление тема интерфейс цвет акцент фон стекло масштаб подписи текст песен караоке смещение анимации"),
+    (ids!(section_theme), 3, "дизайн оформление тема интерфейс цвет акцент фон стекло масштаб подписи текст песен караоке смещение анимации"),
     (ids!(section_storage), 4, "память кэш кеш хранилище офлайн загрузки устройства данные статистика диагностика fps"),
     (ids!(section_winter), 5, "система зимние эффекты снег гирлянда кот окрас android auto разрешения фон уведомления камера отладка отчёт"),
 ];
@@ -1494,9 +1507,23 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    let surface = if palette.is_liquid_glass {
+        palette.glass_palette().liquid_glass_capsule_bg
+    } else {
+        palette.bg_card
+    };
+    tint(cx, ui.widget(cx, ids!(settings_query)), surface);
     for id in TABS {
         let chip = ui.widget(cx, id);
-        crate::widgets::primitives::apply_seg_palette(cx, chip, palette);
+        tint(cx, chip.widget(cx, ids!(idle)), surface);
+        chip.label(cx, ids!(idle.lbl)).set_text_color(cx, palette.text_secondary);
+        tint_with_border(
+            cx,
+            chip.widget(cx, ids!(active)),
+            srgba(palette.accent_hex, 0.18),
+            srgba(palette.accent_hex, 0.55),
+        );
+        chip.label(cx, ids!(active.lbl)).set_text_color(cx, palette.ivory);
     }
     if crate::screens::is_classic(ui, cx) {
         classic::apply_palette(ui, cx, palette);
