@@ -160,11 +160,13 @@ impl NoctuneApp {
             .when(is_lg, |d| d.pt_2())
             .when(!is_lg, |d| d.pt_6())
             .pb_5()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(theme::with_alpha(accent, 0.13), 0.0),
-                linear_color_stop(rgba(0x00000000), 1.0),
-            ))
+            .when(!is_lg, |d| {
+                d.bg(linear_gradient(
+                    180.0,
+                    linear_color_stop(theme::with_alpha(accent, 0.13), 0.0),
+                    linear_color_stop(rgba(0x00000000), 1.0),
+                ))
+            })
             .flex()
             .flex_col()
             .gap_1p5()

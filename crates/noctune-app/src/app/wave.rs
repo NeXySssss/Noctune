@@ -776,7 +776,10 @@ impl NoctuneApp {
             .child(controls_bar);
 
         let hero_zone = if is_lg {
-            self.lg_hero_band(accent, hero_zone_inner)
+            div()
+                .w_full()
+                .pt(px(self.lg_hero_top_clearance()))
+                .child(hero_zone_inner)
         } else {
             hero_zone_inner
         };
