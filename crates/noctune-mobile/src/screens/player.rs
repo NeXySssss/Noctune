@@ -405,8 +405,14 @@ script_mod! {
                     draw_bg.border_color: #x00000000
                     align: Center
                     clip_x: true
-                    art_current := ArtCard{}
-                    art_neighbor := ArtCard{visible: false}
+                    art_current := View{
+                        width: Fill height: Fill flow: Overlay align: Center
+                        ArtCard{}
+                    }
+                    art_neighbor := View{
+                        visible: false width: Fill height: Fill flow: Overlay align: Center
+                        ArtCard{}
+                    }
                     press_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
                 }
 
@@ -1015,6 +1021,8 @@ fn place_cards(ui: &WidgetRef, cx: &mut Cx, carousel: &CarouselMotion) {
         }
     };
     if carousel.full {
+        // Translate full-width Views, since ArtCard measures a centered square
+        // and cannot be moved through the generic ViewRef API itself.
         pair(ids!(art_current), ids!(art_neighbor), carousel.width);
         pair(
             ids!(caption_current),

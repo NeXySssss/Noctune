@@ -188,8 +188,14 @@ script_mod! {
                     draw_bg.border_color: #x2c2c38
                     align: Center
                     clip_x: true
-                    art_current := ClassicArtCard{}
-                    art_neighbor := ClassicArtCard{visible: false}
+                    art_current := View{
+                        width: Fill height: Fill flow: Overlay align: Center
+                        ClassicArtCard{}
+                    }
+                    art_neighbor := View{
+                        visible: false width: Fill height: Fill flow: Overlay align: Center
+                        ClassicArtCard{}
+                    }
                     press_pad := mod.widgets.TouchPad{pull_player: true swipe_tracks: true}
                 }
 

@@ -452,6 +452,13 @@ public class YmAutoMediaService extends MediaBrowserService {
         result.sendResult(out);
     }
 
+    // Makepad generates the application package at build time.
+    private int ratingIcon(boolean like, boolean selected) {
+        String name = (like ? "noctune_heart" : "noctune_heart_off") + (selected ? "_filled" : "");
+        int icon = getResources().getIdentifier(name, "drawable", getPackageName());
+        return icon != 0 ? icon : (like ? android.R.drawable.ic_input_add : android.R.drawable.ic_delete);
+    }
+
     private void syncPlaybackState() {
         if (session == null) return;
         if (handler != null) {
@@ -514,15 +521,15 @@ public class YmAutoMediaService extends MediaBrowserService {
                         .setState(pbState, posMs, speed);
 
                 pb.addCustomAction(new PlaybackState.CustomAction.Builder(
-                        ACTION_TOGGLE_LIKE,
-                        isLiked ? "Убрать лайк" : "Нравится",
-                        isLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off
+                        ACTION_TOGGLE_DISLIKE,
+                        isDisliked ? "Убрать дизлайк" : "Не нравится",
+                        ratingIcon(false, isDisliked)
                 ).build());
 
                 pb.addCustomAction(new PlaybackState.CustomAction.Builder(
-                        ACTION_TOGGLE_DISLIKE,
-                        isDisliked ? "Убрать дизлайк" : "Не нравится",
-                        isDisliked ? android.R.drawable.ic_menu_revert : android.R.drawable.ic_delete
+                        ACTION_TOGGLE_LIKE,
+                        isLiked ? "Убрать лайк" : "Нравится",
+                        ratingIcon(true, isLiked)
                 ).build());
                 session.setPlaybackState(pb.build());
             }
@@ -668,15 +675,15 @@ public class YmAutoMediaService extends MediaBrowserService {
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setOngoing(shownState != PlaybackState.STATE_PAUSED)
-                .addAction(lastIsLiked ? android.R.drawable.btn_star_big_on : android.R.drawable.btn_star_big_off,
-                        lastIsLiked ? "Убрать лайк" : "Нравится", command("toggle_like", 5))
+                .addAction(ratingIcon(false, lastIsDisliked),
+                        lastIsDisliked ? "Убрать дизлайк" : "Не нравится", command("toggle_dislike", 6))
                 .addAction(android.R.drawable.ic_media_previous, "Назад", command("prev", 1));
         if (shownState == PlaybackState.STATE_PAUSED)
             b.addAction(android.R.drawable.ic_media_play, "Играть", command("play", 2));
         else b.addAction(android.R.drawable.ic_media_pause, "Пауза", command("pause", 3));
         b.addAction(android.R.drawable.ic_media_next, "Далее", command("next", 4))
-                .addAction(lastIsDisliked ? android.R.drawable.ic_menu_revert : android.R.drawable.ic_delete,
-                        lastIsDisliked ? "Убрать дизлайк" : "Не нравится", command("toggle_dislike", 6))
+                .addAction(ratingIcon(true, lastIsLiked),
+                        lastIsLiked ? "Убрать лайк" : "Нравится", command("toggle_like", 5))
                 .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
                         .setShowActionsInCompactView(1, 2, 3));
         if (cachedArt != null) {

@@ -953,12 +953,6 @@ pub(crate) fn handle_actions(
                 core.toggle_play_pause();
                 out.push(UiAction::SyncUi);
             } else {
-                let toast = if core.is_youtube_only() {
-                    "Запускаем Волну YouTube Music"
-                } else {
-                    "Запускаем Мою волну"
-                };
-                out.push(UiAction::ShowToast(toast.into()));
                 runtime::spawn(async move {
                     if core.is_youtube_only() && !core.state.read().wave_active {
                         core.start_wave(

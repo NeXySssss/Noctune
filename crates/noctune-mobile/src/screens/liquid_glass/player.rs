@@ -57,14 +57,7 @@ script_mod! {
         margin: 0
         flow: Overlay
 
-        View{
-            width: Fill height: Fill
-            align: Align{y: 0.0}
-            padding: Inset{left: 14 right: 14}
-            mini_progress := mod.widgets.MiniProgressBar{
-                width: Fill height: 2
-            }
-        }
+        mini_progress := mod.widgets.ProgressFill{}
 
         View{
             width: Fill height: Fill
@@ -542,8 +535,14 @@ script_mod! {
                     draw_bg.border_color: #x00000000
                     align: Center
                     clip_x: true
-                    art_current := mod.widgets.ArtCard{}
-                    art_neighbor := mod.widgets.ArtCard{ visible: false }
+                    art_current := View{
+                        width: Fill height: Fill flow: Overlay align: Center
+                        mod.widgets.ArtCard{}
+                    }
+                    art_neighbor := View{
+                        visible: false width: Fill height: Fill flow: Overlay align: Center
+                        mod.widgets.ArtCard{}
+                    }
                     press_pad := mod.widgets.TouchPad{ pull_player: true swipe_tracks: true }
                 }
 
