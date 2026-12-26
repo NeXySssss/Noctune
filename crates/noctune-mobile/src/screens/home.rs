@@ -75,7 +75,7 @@ script_mod! {
             }
             shortcut_search := TabItem{
                 width: 48 height: 48
-                ClassicIconSearchOn{ width: 22 height: 22 }
+                IconSearchOn{ width: 22 height: 22 }
                 press_pad := TouchPad{ a11y_name: "Поиск" }
             }
         }

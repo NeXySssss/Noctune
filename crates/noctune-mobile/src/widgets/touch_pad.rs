@@ -122,7 +122,7 @@ script_mod! {
         width: Fill
         height: Fill
         radius: 8.0
-        press_feedback: true
+        press_feedback: false
     }
 }
 
