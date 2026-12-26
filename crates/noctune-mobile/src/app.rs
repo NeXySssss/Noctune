@@ -6457,6 +6457,11 @@ impl AppMain for App {
             }
         }
 
+        if self.player_driver.carousel_timeout.is_event(event).is_some() {
+            self.player_driver.carousel_timeout = Timer::empty();
+            screens::player::clear_carousel(&self.ui, cx, &mut self.state, &mut self.player_driver);
+        }
+
         if self.search_timer.is_event(event).is_some() && self.state.route == NavRoute::Search {
             self.submit_search(cx, None);
             self.update_tick_timer(cx);
