@@ -25,7 +25,6 @@ script_mod! {
         ScreenBar{
             padding: Inset{left: 16 right: 24}
             btn_search_back := HeaderIcon{
-                visible: false
                 IconBack{}
                 press_pad.a11y_name: "Назад"
             }
@@ -167,8 +166,7 @@ pub(crate) fn clear(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     state.search_loading_more = false;
     ui.text_input(cx, ids!(search_field.input)).set_text(cx, "");
     ui.view(cx, ids!(btn_search_clear)).set_visible(cx, false);
-    ui.view(cx, ids!(btn_search_back))
-        .set_visible(cx, state.interface == crate::state::MobileInterface::Classic);
+    ui.view(cx, ids!(btn_search_back)).set_visible(cx, true);
     ui.label(cx, ids!(search_status_label)).set_visible(cx, false);
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
@@ -258,8 +256,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let has_text = !input_text.is_empty();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
-    // Monolith / LiquidGlass Search is a root bottom-nav tab: clearing uses `btn_search_clear` (X).
-    ui.view(cx, ids!(btn_search_back)).set_visible(cx, false);
+    // Keep navigation separate from clearing the query.
+    ui.view(cx, ids!(btn_search_back)).set_visible(cx, true);
 
     let (palette, in_progress, has_response, has_entries) = {
         let snap = render_snapshot().read();

@@ -231,41 +231,6 @@ mod dsl {
                                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Главная" }
                             }
 
-                            nav_search := mod.widgets.TabItem{
-                                width: Fill height: 48
-                                idle := View{
-                                    visible: true
-                                    width: Fill height: Fill
-                                    flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                    mod.widgets.ClassicIconSearchOff{ width: 19 height: 19 draw_svg.color: #xc6c2bc }
-                                    caption := mod.widgets.NavCaption{
-                                        text: "Поиск"
-                                        draw_text.color: #xb8b4ae
-                                        draw_text.text_style: theme.font_regular{font_size: 8.25}
-                                    }
-                                }
-                                selected := View{
-                                    visible: false
-                                    width: Fill height: Fill
-                                    align: Center
-                                    pill := RoundedView{
-                                        width: Fill height: 42
-                                        flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                        draw_bg.color: #xffffff22
-                                        draw_bg.border_radius: 10.5
-                                        draw_bg.border_size: 0.5
-                                        draw_bg.border_color: #xffffff26
-                                        mod.widgets.ClassicIconSearchOn{ width: 19 height: 19 }
-                                        caption := mod.widgets.NavCaption{
-                                            text: "Поиск"
-                                            draw_text.color: #xf5f3ee
-                                            draw_text.text_style: theme.font_bold{font_size: 8.25}
-                                        }
-                                    }
-                                }
-                                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Поиск" }
-                            }
-
                             nav_library := mod.widgets.TabItem{
                                 width: Fill height: 48
                                 idle := View{

@@ -223,12 +223,12 @@ fn main() {
         tabs,
         [
             "nav_home",
-            "nav_search",
             "nav_library",
             "nav_jam",
             "nav_settings"
         ]
     );
+    assert!(declared.contains_key("shortcut_search"));
     let mut used = BTreeMap::new();
     for call in ["ids!(", "hit!(", "caption!(", "text_at!(", "tap!(", "tapped_queue!("] {
         for rest in src.split(call).skip(1) {

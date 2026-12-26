@@ -123,8 +123,8 @@ fn classify_nav_transition(
             | NavRoute::Equalizer
             | NavRoute::Queue
             | NavRoute::DjMix
-    ) || (to == NavRoute::Search
-        && state.interface == crate::state::MobileInterface::Classic)
+            | NavRoute::Search
+    )
         || (to == NavRoute::Library
             && (state.opened_playlist.is_some()
                 || state.opened_artist.is_some()
@@ -143,9 +143,7 @@ fn classify_nav_transition(
             | NavRoute::Equalizer
             | NavRoute::Queue
             | NavRoute::DjMix
-    ) || (from == NavRoute::Search
-        && state.interface == crate::state::MobileInterface::Classic
-        && to == NavRoute::Home);
+    ) || (from == NavRoute::Search && to == NavRoute::Home);
     if leaving_child {
         return NavTransition::Pop;
     }
@@ -579,7 +577,6 @@ impl App {
         let captions = self.state.effective_nav_labels(None);
         for id in [
             ids!(nav_home) as &[LiveId],
-            ids!(nav_search),
             ids!(nav_library),
             ids!(nav_jam),
             ids!(nav_settings),
@@ -6662,8 +6659,7 @@ mod tests {
             assert_eq!(app.ui.widget(&mut cx, ids!(main_window)).widget_uid(), window);
             assert_ne!(app.ui.widget(&mut cx, ids!(pref_interface.press_pad)).widget_uid(), WidgetUid(0));
             assert_ne!(app.ui.widget(&mut cx, ids!(pref_reduce_transparency.press_pad)).widget_uid(), WidgetUid(0));
-            assert_eq!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid() != WidgetUid(0), classic);
-            assert_eq!(app.ui.widget(&mut cx, ids!(nav_search)).widget_uid() != WidgetUid(0), !classic);
+            assert_ne!(app.ui.widget(&mut cx, ids!(shortcut_search)).widget_uid(), WidgetUid(0));
             if interface == crate::state::MobileInterface::LiquidGlass {
                 assert_ne!(
                     app.ui.widget(&mut cx, ids!(liquid_glass_deck)).widget_uid(),
@@ -6682,7 +6678,7 @@ mod tests {
         }
         app.navigate(&mut cx, NavRoute::Home);
         for id in [
-            ids!(nav_search.press_pad) as &[LiveId],
+            ids!(shortcut_search.press_pad) as &[LiveId],
             ids!(nav_library.press_pad),
             ids!(shortcut_tree.press_pad),
             ids!(tree_star.press_pad),
@@ -7491,7 +7487,6 @@ mod tests {
         // Root bottom-nav tabs cannot swipe back and switch instantaneously.
         for root in [
             NavRoute::Home,
-            NavRoute::Search,
             NavRoute::Library,
             NavRoute::Jam,
             NavRoute::Settings,
@@ -7501,14 +7496,14 @@ mod tests {
         }
         assert_eq!(
             classify_nav_transition(NavRoute::Home, NavRoute::Search, &st),
-            NavTransition::Instant
+            NavTransition::Push
         );
         assert_eq!(
             classify_nav_transition(NavRoute::Home, NavRoute::Library, &st),
             NavTransition::Instant
         );
 
-        // Classic Search is pushed from Home and swipes back to Home.
+        // Search opens from Home in every layout.
         st.interface = crate::state::MobileInterface::Classic;
         st.route = NavRoute::Search;
         assert_eq!(
@@ -10742,7 +10737,7 @@ mod tests {
         screens::player::finish_slide(&app.ui, &mut cx, &mut app.state, &mut app.player_driver);
 
         // ------------------------------------------------------------------
-        // P0-5: Root Search hides redundant btn_search_back in Monolith/LG, keeps in Classic
+        // Search is opened from Home and has its own Back action in every layout.
         // ------------------------------------------------------------------
         for iface in [
             crate::state::MobileInterface::Monolith,
@@ -10756,8 +10751,8 @@ mod tests {
             app.state.search_query = "Кино".into();
             screens::search::sync(&app.ui, &mut cx, &app.state, None);
             assert!(
-                !app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
-                "P0-5: root Search in {iface:?} must hide redundant btn_search_back"
+                app.ui.view(&mut cx, ids!(btn_search_back)).visible(),
+                "Search in {iface:?} must keep the Back button visible"
             );
             assert!(app.ui.view(&mut cx, ids!(btn_search_clear)).visible());
         }
@@ -10978,13 +10973,12 @@ mod tests {
             );
         }
 
-        // Default LiquidGlass nav labels ON (all 5 dock captions visible), Classic defaults OFF.
+        // Default LiquidGlass nav labels ON (all four dock captions visible), Classic defaults OFF.
         assert!(app.state.mobile_lg_nav_labels);
         assert!(app.state.effective_nav_labels(None));
         app.navigate_with(&mut cx, NavRoute::Home, NavTransition::Instant);
         for nav_id in [
             ids!(nav_home) as &[LiveId],
-            ids!(nav_search),
             ids!(nav_library),
             ids!(nav_jam),
             ids!(nav_settings),
