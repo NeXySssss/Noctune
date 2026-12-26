@@ -423,6 +423,8 @@ pub struct PlayerUiState {
     pub ab_loop_b: Option<f64>,
     pub sleep_timer_end_ts: Option<i64>,
     pub sleep_after_current: bool,
+    /// Completed tracks still needed before the final (non-preloaded) track.
+    pub sleep_extra_tracks: u32,
     pub jam: JamSnapshot,
     pub track_tags: HashMap<String, Vec<String>>,
     pub track_ratings: HashMap<String, u8>,
@@ -445,6 +447,28 @@ pub struct PlayerUiState {
 }
 
 impl PlayerUiState {
+    pub fn sleep_tracks_remaining(&self) -> u32 {
+        if self.sleep_extra_tracks > 0 {
+            self.sleep_extra_tracks.saturating_add(1)
+        } else {
+            u32::from(self.sleep_after_current)
+        }
+    }
+
+    pub(crate) fn finish_sleep_track(&mut self) -> bool {
+        if !self.settings.modules.sleep_timer {
+            self.sleep_extra_tracks = 0;
+            self.sleep_after_current = false;
+            return false;
+        }
+        if self.sleep_extra_tracks > 0 {
+            self.sleep_extra_tracks -= 1;
+            self.sleep_after_current = self.sleep_extra_tracks == 0;
+            return false;
+        }
+        std::mem::take(&mut self.sleep_after_current)
+    }
+
     pub(crate) fn alloc_queue_item_id(&mut self) -> u64 {
         if self.next_queue_item_id == 0 {
             self.next_queue_item_id = 1;

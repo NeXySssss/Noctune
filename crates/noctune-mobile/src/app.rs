@@ -2461,19 +2461,12 @@ impl App {
             }
             ChoiceValue::SleepMenu => {
                 let st = core.state.read();
-                let mut options = vec![ChoiceEntry::new(
-                    ChoiceValue::SleepAfterTrack,
-                    "После этого трека",
-                    st.sleep_after_current,
-                )];
-                options.extend([15, 30, 45, 60].map(|m| {
-                    ChoiceEntry::new(
-                        ChoiceValue::SleepMinutes(Some(m)),
-                        format!("Через {m} мин"),
-                        false,
-                    )
-                }));
-                if st.sleep_after_current || st.sleep_timer_end_ts.is_some() {
+                let count = st.sleep_tracks_remaining();
+                let mut options = vec![
+                    ChoiceEntry::new(ChoiceValue::SleepTimeMenu, "По времени", st.sleep_timer_end_ts.is_some()),
+                    ChoiceEntry::new(ChoiceValue::SleepCountMenu, "По количеству треков", count > 0),
+                ];
+                if count > 0 || st.sleep_timer_end_ts.is_some() {
                     options.push(ChoiceEntry::new(
                         ChoiceValue::SleepMinutes(None),
                         "Выключить таймер",
@@ -2488,6 +2481,31 @@ impl App {
                     options,
                 );
                 return;
+            }
+            ChoiceValue::SleepTimeMenu => {
+                let options = [5, 10, 15, 30, 45, 60, 90, 120].into_iter().map(|m| {
+                    ChoiceEntry::new(ChoiceValue::SleepMinutes(Some(m)), format!("{m} мин"), false)
+                }).collect();
+                self.open_choices_modal(cx, "По времени", "Когда поставить музыку на паузу?", options);
+                return;
+            }
+            ChoiceValue::SleepCountMenu => {
+                let left = core.state.read().sleep_tracks_remaining();
+                let options = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20].into_iter().map(|n| {
+                    ChoiceEntry::new(
+                        ChoiceValue::SleepTracks(n),
+                        crate::state::plural_ru(n as usize, "трек", "трека", "треков"),
+                        n == left,
+                    )
+                }).collect();
+                self.open_choices_modal(cx, "По количеству треков", "Текущий трек считается первым", options);
+                return;
+            }
+            ChoiceValue::SleepTracks(n) => {
+                core.mutate_settings(|s| s.modules.sleep_timer = true);
+                core.set_sleep_tracks(n);
+                let label = crate::state::plural_ru(n as usize, "трек", "трека", "треков");
+                self.show_toast(cx, &format!("Пауза через {label}"));
             }
             ChoiceValue::SleepAfterTrack => {
                 core.mutate_settings(|s| s.modules.sleep_timer = true);

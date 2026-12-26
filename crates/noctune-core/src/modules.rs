@@ -182,6 +182,7 @@ impl PlayerCore {
         {
             let mut st = self.state.write();
             st.sleep_timer_end_ts = end_ts;
+            st.sleep_extra_tracks = 0;
             st.sleep_after_current = false;
         }
         if let Some(orig_vol) = self.sleep_fade_orig_vol.write().take() {
@@ -191,9 +192,15 @@ impl PlayerCore {
 
     /// Toggle "pause after current track finishes" sleep mode.
     pub fn set_sleep_after_current(&self, enabled: bool) {
+        self.set_sleep_tracks(u32::from(enabled));
+    }
+
+    pub fn set_sleep_tracks(&self, tracks: u32) {
+        let enabled = tracks > 0;
         {
             let mut st = self.state.write();
-            st.sleep_after_current = enabled;
+            st.sleep_after_current = tracks == 1;
+            st.sleep_extra_tracks = tracks.saturating_sub(1);
             if enabled {
                 st.sleep_timer_end_ts = None;
             }
@@ -203,7 +210,9 @@ impl PlayerCore {
                 self.audio.send(AudioCommand::SetVolume(orig_vol));
             }
             // Drop any preloaded next track so AudioEngine stops cleanly after the current track.
-            self.clear_preload_sync();
+            if tracks == 1 {
+                self.clear_preload_sync();
+            }
         }
     }
 

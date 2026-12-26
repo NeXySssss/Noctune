@@ -507,14 +507,7 @@ impl PlayerCore {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.report_previous_play(true).await;
 
-            let sleep_after = {
-                let mut st = self.state.write();
-                let v = st.settings.modules.sleep_timer && st.sleep_after_current;
-                if st.sleep_after_current {
-                    st.sleep_after_current = false;
-                }
-                v
-            };
+            let sleep_after = self.state.write().finish_sleep_track();
 
             let preloaded_fallback = self.preloaded_track_meta.read().clone();
             let switched_track = {
@@ -716,14 +709,7 @@ impl PlayerCore {
                 *self.mid_track_recovery.write() = (None, 0);
                 self.report_previous_play(true).await;
             }
-            let sleep_after = {
-                let mut st = self.state.write();
-                let v = st.settings.modules.sleep_timer && st.sleep_after_current;
-                if st.sleep_after_current {
-                    st.sleep_after_current = false;
-                }
-                v
-            };
+            let sleep_after = !snap.last_finished_was_error && self.state.write().finish_sleep_track();
             if sleep_after {
                 self.pause();
                 self.emit(CoreNotification::Toast(
