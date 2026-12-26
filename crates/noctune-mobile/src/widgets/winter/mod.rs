@@ -14,6 +14,7 @@ script_mod! {
     set_type_default() do #(DrawWinter::script_shader(vm)){
         ..mod.draw.DrawQuad
         mode: 0.0
+        glass_scale: 1.0
         glow: 0.0
         tint: #xffffff
         pixel: fn() {
@@ -34,18 +35,32 @@ script_mod! {
                 let wire = 1.0 - smoothstep(0.1, 1.1, abs(self.pos.y * self.rect_size.y - 2.0 - 8.0 * sag * sag))
                 return Pal.premul(vec4(0.32, 0.30, 0.25, 0.86)) * wire
             }
-            let socket = (1.0 - smoothstep(0.12, 0.20, abs(p.x))) * (1.0 - smoothstep(0.15, 0.23, abs(p.y + 0.48)))
-            let metal = vec4(0.35, 0.32, 0.26, 1.0) * socket
-            if self.mode > 4.5 {
-                return metal
+            let socket = (1.0 - smoothstep(0.15, 0.21, abs(p.x))) * (1.0 - smoothstep(0.15, 0.21, abs(p.y + 0.51)))
+            let band = 1.0 - smoothstep(0.015, 0.06, abs(p.y + 0.47))
+            let metal = mix(vec4(0.27, 0.26, 0.29, 1.0), vec4(0.73, 0.65, 0.52, 1.0), band)
+            let q = vec2(p.x, p.y + 0.38) / max(self.glass_scale, 0.1)
+            let capsule = step(2.5, self.mode)
+            let ice = step(3.5, self.mode)
+            let diamond = step(4.5, self.mode)
+            let h = 0.34 + 0.08 * capsule + 0.08 * ice - 0.05 * diamond
+            let w = 0.34 - 0.10 * capsule + 0.05 * ice + 0.08 * diamond
+            let x = abs(q.x) / w
+            let y = q.y / h - 1.0
+            let rounded = length(vec2(x, max(abs(q.y - h) - h + w, 0.0) / w))
+            let drop_shape = max(length(vec2(x, min(y + 0.42, 0.0) * 1.6)), x + (y + 0.42) * 0.704)
+            let gem = max(x + (y + 0.2) / 1.2, max(x - (y + 0.2) * 0.69, -y))
+            let shape = mix(rounded, mix(drop_shape, gem, diamond), ice)
+            let glass = 1.0 - smoothstep(0.86, 1.08, shape)
+            if self.glow < 0.0 {
+                let zig = mix(-0.09, 0.10, clamp((y + 0.2) * 2.8, 0.0, 1.0)) - 0.32 * max(y - 0.16, 0.0) + 0.3 * max(-y - 0.2, 0.0)
+                let crack = 1.0 - smoothstep(0.025, 0.095, abs(q.x - zig))
+                let dull = mix(vec4(0.28, 0.275, 0.31, 1.0), self.tint, 0.12)
+                return mix(mix(dull, vec4(0.14, 0.137, 0.165, 1.0), crack) * glass, metal, socket)
             }
-            let narrow = step(2.5, self.mode)
-            let cone = step(3.5, self.mode)
-            let shape = length(vec2(p.x * (1.0 + narrow * 0.28 + cone * p.y), p.y * (1.0 - narrow * 0.22)))
-            let glass = 1.0 - smoothstep(0.24, 0.34, shape)
             let halo = (1.0 - smoothstep(0.14, 1.0, r)) * 0.52 * self.glow
             let lit = mix(vec4(0.18, 0.18, 0.20, 1.0), self.tint, self.glow)
-            let bulb = mix(self.tint * halo, lit, glass)
+            let shine = (1.0 - smoothstep(0.0, 0.14, length(vec2(q.x + 0.09, q.y - 0.18)))) * self.glow
+            let bulb = mix(self.tint * halo, mix(lit, vec4(1.0, 1.0, 1.0, 1.0), shine), glass)
             return mix(bulb, metal, socket)
         }
     }
@@ -67,6 +82,8 @@ pub struct DrawWinter {
     draw_super: DrawQuad,
     #[live]
     mode: f32,
+    #[live]
+    glass_scale: f32,
     #[live]
     glow: f32,
     #[live]
@@ -100,6 +117,8 @@ pub struct Winter {
     rhythm: Rhythm,
     #[rust]
     broken: u32,
+    #[rust]
+    animations: [f32; 20],
     #[rust]
     cat: cat::RepairCat,
 }
@@ -140,6 +159,10 @@ impl Rhythm {
         }
     }
 }
+
+const BURST: f32 = 0.48;
+const REBOUND: f32 = 0.42;
+const SHAPES: [f32; 8] = [2., 4., 3., 2., 5., 4., 2., 3.];
 
 pub fn bulb_count(width: f64) -> usize {
     ((width / 32.0).floor() as usize).clamp(6, 20)
@@ -217,17 +240,36 @@ impl Winter {
             let t = phase.fract() as f32;
             self.draw_bg.tint =
                 srgb(colors[a]) * (1.0 - t) + srgb(colors[(a + 1) % colors.len()]) * t;
-            self.draw_bg.mode = if self.broken & (1 << i) != 0 {
-                5.0
+            let broken = self.broken & (1 << i) != 0;
+            let left = if reduce_motion { 0.0 } else { self.animations[i] };
+            self.draw_bg.mode = SHAPES[i % SHAPES.len()];
+            self.draw_bg.glass_scale = if broken {
+                0.62
             } else {
-                2.0 + (i % 3) as f32
+                let t = -left / REBOUND;
+                1.0 + 1.04 * t.powi(3) + 0.66 * t.powi(2)
             };
-            self.draw_bg.glow = if reduce_motion {
+            self.draw_bg.glow = if broken {
+                -1.0
+            } else if reduce_motion {
                 self.intensity
             } else {
                 self.intensity * self.rhythm.glow(i % 3)
             };
             self.quad(cx, rect, u * w, sag(u) + 9.0, 13.0);
+            if broken && left > 0.0 {
+                let color = self.draw_bg.tint;
+                let t = 1.0 - f64::from(left / BURST);
+                self.draw_bg.mode = 6.0;
+                for j in 0..12 {
+                    let angle = j as f64 * std::f64::consts::TAU / 12.0;
+                    let reach = (10.0 + 6.0 * (j % 2) as f64) * (1.0 - (1.0 - t).powi(3));
+                    self.draw_bg.tint = if j % 3 == 0 { srgb(0xffffff) } else { color };
+                    self.draw_bg.tint.w = left / BURST;
+                    self.quad(cx, rect, u * w + reach * angle.cos(),
+                        sag(u) + 9.0 + reach * angle.sin() * 0.65 + t * t * 6.0, 1.45 - t);
+                }
+            }
         }
     }
 
@@ -284,7 +326,21 @@ impl Widget for Winter {
                     let i = ((x / rect.size.x * n as f64) as usize).min(n - 1);
                     let u = (i as f64 + 0.5) / n as f64;
                     if (x - u * rect.size.x).hypot(fe.abs.y - rect.pos.y - sag(u) - 9.0) <= 14.0 {
-                        self.broken ^= 1 << i;
+                        let snap = render_snapshot().read();
+                        let duration = if self.broken & (1 << i) != 0 {
+                            if snap.cat_enabled && !snap.reduce_motion {
+                                return;
+                            }
+                            self.broken &= !(1 << i);
+                            REBOUND
+                        } else {
+                            if self.animations[i] > 0.0 && !snap.reduce_motion {
+                                return;
+                            }
+                            self.broken |= 1 << i;
+                            BURST
+                        };
+                        self.animations[i] = if snap.reduce_motion { 0.0 } else { duration };
                         self.area.redraw(cx);
                     }
                 }
@@ -316,14 +372,25 @@ impl Widget for Winter {
 
             if self.bulbs {
                 let width = self.area.rect(cx).size.x;
+                let before = self.broken;
                 if width > 0.0 {
                     self.cat
                         .advance(width as f32, dt as f32, &mut self.broken);
                 }
+                let repaired = before & !self.broken;
+                for (i, left) in self.animations.iter_mut().enumerate() {
+                    *left = if repaired & (1 << i) != 0 {
+                        REBOUND
+                    } else {
+                        (*left - dt as f32).max(0.0)
+                    };
+                }
                 self.rhythm.advance(dt as f32, playing, beat);
                 let target = if playing { 1.0 } else { 0.0 };
                 self.intensity += (target - self.intensity) * (1.0 - (-6.0 * dt as f32).exp());
-                if !playing && self.intensity < 0.005 && !self.cat.active(self.broken) {
+                if !playing && self.intensity < 0.005 && !self.cat.active(self.broken)
+                    && !self.animations.iter().any(|&left| left > 0.0)
+                {
                     self.intensity = 0.0;
                     self.last = 0.0;
                     self.area.redraw(cx);
@@ -366,7 +433,7 @@ impl Widget for Winter {
                 self.running(),
                 playing,
                 self.intensity,
-                self.cat.active(self.broken),
+                self.cat.active(self.broken) || self.animations.iter().any(|&left| left > 0.0),
             )
         {
             self.last = 0.0;
