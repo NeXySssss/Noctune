@@ -47,6 +47,25 @@ script_mod! {
                         monolith_layout := mod.widgets.AppShellRoot{}
                         liquid_glass_layout := mod.widgets.LiquidGlassAppShellRoot{}
                     }
+                    launch_layer := SolidView{
+                        visible: false width: Fill height: Fill align: Center
+                        draw_bg.color: #x08080a
+                        launch_mark := View{
+                            width: Fit height: Fit flow: Right spacing: 12 align: Center
+                            View{
+                                width: Fit height: 38 flow: Right spacing: 3 align: Center
+                                launch_bar_0 := RoundedView{ width: 4 height: 12 draw_bg.border_radius: 2.0 }
+                                launch_bar_1 := RoundedView{ width: 4 height: 25 draw_bg.border_radius: 2.0 }
+                                launch_bar_2 := RoundedView{ width: 4 height: 36 draw_bg.border_radius: 2.0 }
+                                launch_bar_3 := RoundedView{ width: 4 height: 21 draw_bg.border_radius: 2.0 }
+                                launch_bar_4 := RoundedView{ width: 4 height: 14 draw_bg.border_radius: 2.0 }
+                            }
+                            launch_title := Label{
+                                text: "Noctune" padding: 0
+                                draw_text.text_style: theme.font_bold{font_size: 22.0}
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -196,6 +215,12 @@ pub struct App {
     #[rust]
     tick_timer: Timer,
     #[rust]
+    launch_frame: Option<NextFrame>,
+    #[rust]
+    launch_pending: bool,
+    #[rust]
+    launch_start: Option<std::time::Instant>,
+    #[rust]
     tick_cadence: TickCadence,
     #[rust]
     search_timer: Timer,
@@ -236,6 +261,38 @@ impl ScriptHook for App {
 }
 
 impl App {
+    fn paint_launch(&self, cx: &mut Cx, fade: f32) {
+        let palette = &self.state.palette;
+        let layer = self.ui.widget(cx, ids!(launch_layer));
+        let mut bg = palette.bg_outer;
+        let mut ink = palette.text_primary;
+        let mut accent = palette.accent_primary;
+        bg.w = fade;
+        ink.w = fade;
+        accent.w = fade;
+        crate::widgets::tint(cx, layer.clone(), bg);
+        for id in [
+            ids!(launch_bar_0) as &[LiveId], ids!(launch_bar_1), ids!(launch_bar_2),
+            ids!(launch_bar_3), ids!(launch_bar_4),
+        ] {
+            crate::widgets::tint(cx, layer.widget(cx, id), accent);
+        }
+        layer.label(cx, ids!(launch_title)).set_text_color(cx, ink);
+        if let Some(mut mark) = layer.view(cx, ids!(launch_mark)).borrow_mut() {
+            mark.layout.padding.bottom = 14.0 * f64::from(fade);
+        }
+        layer.redraw(cx);
+    }
+
+    fn finish_launch(&mut self, cx: &mut Cx) {
+        if self.launch_pending || self.launch_start.is_some() {
+            self.launch_pending = false;
+            self.launch_start = None;
+            self.launch_frame = None;
+            self.ui.view(cx, ids!(launch_layer)).set_visible(cx, false);
+        }
+    }
+
     fn has_current_track(&self) -> bool {
         runtime::get_core()
             .map(|c| c.state.read().current_track.is_some())
@@ -6029,6 +6086,11 @@ impl MatchEvent for App {
         screens::apply_palette_all(&self.ui, cx, &self.state.palette);
         self.refresh_platform_permissions();
         self.navigate_with(cx, NavRoute::Home, NavTransition::Instant);
+        if !render_snapshot().read().reduce_motion {
+            self.launch_pending = true;
+            self.ui.view(cx, ids!(launch_layer)).set_visible(cx, true);
+            self.paint_launch(cx, 1.0);
+        }
         if self.state.provider_mode.is_youtube_only() {
             self.maybe_prompt_notifications_once();
         }
@@ -6291,6 +6353,17 @@ impl AppMain for App {
     }
 
     fn handle_event(&mut self, cx: &mut Cx, event: &Event) {
+        if let (Some(start), Event::NextFrame(frame)) = (self.launch_start, event) {
+            if self.launch_frame.is_some_and(|id| frame.set.contains(&id)) {
+                let t = (start.elapsed().as_secs_f32() / 0.72).min(1.0);
+                if t >= 1.0 || render_snapshot().read().reduce_motion {
+                    self.finish_launch(cx);
+                } else {
+                    self.paint_launch(cx, 1.0 - t * t * (3.0 - 2.0 * t));
+                    self.launch_frame = Some(cx.new_next_frame());
+                }
+            }
+        }
         if self.state.metrics.enabled && matches!(event, Event::Draw(_)) {
             let y = self
                 .ui
@@ -6433,6 +6506,7 @@ impl AppMain for App {
         }
 
         if matches!(event, Event::Background | Event::Pause) {
+            self.finish_launch(cx);
             self.cancel_active_gestures(cx);
             let had_ime = self.state.ime_height_dp > 0.0;
             self.state.ime_height_dp = 0.0;
@@ -6636,6 +6710,11 @@ impl AppMain for App {
             }
         }
         if matches!(event, Event::Draw(_)) {
+            if self.launch_pending {
+                self.launch_pending = false;
+                self.launch_start = Some(std::time::Instant::now());
+                self.launch_frame = Some(cx.new_next_frame());
+            }
             self.enforce_image_cache_budget(cx);
         }
     }
