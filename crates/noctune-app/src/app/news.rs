@@ -146,14 +146,16 @@ impl NoctuneApp {
         }
         self.news.loading = true;
         self.news.failed = false;
+        let show_prereleases = self.ui.settings.beta_updates_enabled;
         // A test build refreshes the stable target when reopening history
         // rather than keeping an older rollback target for the entire session.
         self.news.stable_rollback = None;
-        let task = self.rt.spawn(async {
+        let task = self.rt.spawn(async move {
             updater::release_history().await.map(|records| {
                 let rollback = updater::stable_rollback_target(&records);
                 let items = records
                     .into_iter()
+                    .filter(|r| show_prereleases || !r.prerelease)
                     .map(|r| Release {
                         tag: r.tag_name,
                         date: release_date(&r.published_at),

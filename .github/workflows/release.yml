@@ -301,7 +301,7 @@ jobs:
 
   ios-arm64:
     needs: create-release
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.platform == 'ios' }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.platform == 'ios') || (github.event_name == 'push' && !contains(github.ref_name, '-')) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -313,9 +313,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: crates/noctune-mobile
-      - name: Check iOS aarch64-apple-ios library build
+      - name: Build installable iOS IPA
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           export BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="--sysroot $(xcrun --sdk iphoneos --show-sdk-path)"
-          NOCTUNE_RELEASE_VERSION="${TAG#v}" cargo build --release --manifest-path crates/noctune-mobile/Cargo.toml --target-dir target --target aarch64-apple-ios -p noctune-mobile --lib
-          ls -lh target/aarch64-apple-ios/release/libnoctune_mobile.rlib
+          export NOCTUNE_RELEASE_VERSION="${TAG#v}"
+          chmod +x scripts/build-ios-ipa.sh
+          ./scripts/build-ios-ipa.sh --adhoc --out "dist/Noctune-iOS-${TAG#v}.ipa"
+      - name: Upload iOS IPA workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: noctune-ios
+          path: dist/Noctune-iOS-*.ipa
+      - name: Publish iOS IPA to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/Noctune-iOS-*.ipa
