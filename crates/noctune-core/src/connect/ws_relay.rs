@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
-const WS_PONG_TIMEOUT: Duration = Duration::from_secs(35);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
+const WS_PONG_TIMEOUT: Duration = Duration::from_secs(22);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
 const PAIR_HTTP_TIMEOUT: Duration = Duration::from_secs(18);
 

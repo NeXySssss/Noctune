@@ -1271,7 +1271,7 @@ impl ConnectActor {
                     backgrounded && (!is_local_playing || self.active_is_remote());
                 if should_sleep {
                     self.enter_device_sleep();
-                } else if !backgrounded && self.sleeping_disconnected {
+                } else if !should_sleep && self.sleeping_disconnected {
                     self.sleeping_disconnected = false;
                     self.reconnect_backoff.reset();
                     self.reconnect_at = None;
@@ -4774,6 +4774,64 @@ mod tests {
 
         engine_a.shutdown();
         engine_b.shutdown();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn set_backgrounded_wakes_sleeping_engine_when_local_playback_resumes() {
+        let relay = noctune_relay::spawn_relay(noctune_relay::RelayConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            public_url: "ws://127.0.0.1:0/v1/ws".to_string(),
+            max_conns_per_ip: 128,
+            handshake_burst: 256,
+            handshake_refill_per_sec: 256.0,
+            ..noctune_relay::RelayConfig::default()
+        })
+        .await
+        .expect("spawn_relay");
+
+        let room = RoomIdentity::generate().expect("room");
+        let mut secrets = ConnectSecretsBlob::new_fresh().expect("secrets");
+        secrets.set_room_secret(room.room_secret());
+        let (engine, mut _events) = ConnectEngine::start_with_options(ConnectEngineOptions {
+            config: ConnectConfig {
+                enabled: true,
+                relay_mode: ConnectRelayMode::Private,
+                private_relay_url: relay.http_url().to_string(),
+                device_name: "iPhone".to_string(),
+                ..Default::default()
+            },
+            secrets,
+            coordinator_pk_override: Some(relay.relay_pk()),
+            persist_to_disk: false,
+            device_kind: Some(DeviceKind::Ios),
+        });
+
+        let wait_connected = |want: bool, label: &'static str| {
+            let eng = &engine;
+            async move {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while eng.snapshot().connected != want {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect(label);
+            }
+        };
+
+        wait_connected(true, "initial connect").await;
+
+        // Background + idle enters DeviceSleep
+        engine.set_backgrounded(true, false);
+        wait_connected(false, "sleeps when backgrounded and idle").await;
+        assert!(engine.snapshot().status_text.contains("Спящий режим"));
+
+        // Resuming local playback while still backgrounded wakes Connect immediately
+        engine.set_backgrounded(true, true);
+        wait_connected(true, "wakes on local playback in background").await;
+
+        engine.shutdown();
         relay.shutdown().await;
     }
 }

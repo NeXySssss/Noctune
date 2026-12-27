@@ -543,7 +543,7 @@ script_mod! {
                 press_pad.a11y_name: "Запустить"
             }
 
-            // M5 bottom links: Сохранить пресет / Моя волна заново
+            // M5 bottom links: Сохранить пресет / Сбросить волну
             wave_bottom_links := View{
                 width: Fill height: Fit
                 margin: Inset{top: 6}
@@ -562,11 +562,11 @@ script_mod! {
                 studio_restart := TabItem{
                     width: Fit height: 48
                     lbl := Label{
-                        padding: 0 text: "Моя волна заново"
+                        padding: 0 text: "Сбросить волну"
                         draw_text.color: #x9c9891
                         draw_text.text_style: theme.font_regular{font_size: 9.0}
                     }
-                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Моя волна заново" }
+                    press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Сбросить волну" }
                 }
             }
 
@@ -1092,9 +1092,9 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(studio_restart.lbl)).set_text(
         cx,
         if uses_yandex {
-            "Моя волна заново"
+            "Сбросить волну"
         } else {
-            "Волна YouTube заново"
+            "Сбросить волну YouTube"
         },
     );
     ui.view(cx, ids!(studio_start.content.start_play_ico))
@@ -1540,15 +1540,21 @@ pub(crate) fn handle_actions(
                 "Воспроизведением управляет ведущий Jam".into(),
             ));
         } else if let Some(core) = core {
-            let wave_title = if core.is_youtube_only() {
-                "Волна YouTube Music"
-            } else {
-                "Моя волна"
-            };
+            state.studio.diversity = 0;
+            state.studio.language = 0;
+            state.studio.mood = 0;
+            state.studio.energy = 0;
+            state.studio.selected.clear();
+            state.studio.query.clear();
+            state.studio.page = 0;
+            state.studio.anchor = false;
+            state.studio.last_wave = None;
+            ui.text_input(cx, ids!(station_query_field.input))
+                .set_text(cx, "");
             runtime::spawn(async move {
-                core.start_wave(vec!["user:onyourwave".into()], wave_title.into())
-                    .await;
+                core.reset_wave_to_default(true).await;
             });
+            out.push(UiAction::ShowToast("Волна сброшена".into()));
             out.push(UiAction::Navigate(NavRoute::Home));
         }
         return out;

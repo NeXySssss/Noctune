@@ -308,7 +308,17 @@ impl PlayerCore {
         track_id: &str,
         quality: AudioQuality,
     ) -> Result<DownloadFileInfo> {
-        match cli.get_file_info(track_id, quality).await {
+        const FILE_INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        let primary_res =
+            match tokio::time::timeout(FILE_INFO_TIMEOUT, cli.get_file_info(track_id, quality)).await
+            {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!(
+                    "get_file_info({track_id}, {quality:?}) timed out after {}s",
+                    FILE_INFO_TIMEOUT.as_secs()
+                )),
+            };
+        match primary_res {
             Ok(info) => Ok(info),
             Err(err) => {
                 let raw = err.to_string();
@@ -322,7 +332,18 @@ impl PlayerCore {
                             "quality_fallback",
                             format!("id={track_id} from={quality:?} to=Standard"),
                         );
-                        return cli.get_file_info(track_id, AudioQuality::Standard).await;
+                        return match tokio::time::timeout(
+                            FILE_INFO_TIMEOUT,
+                            cli.get_file_info(track_id, AudioQuality::Standard),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(anyhow::anyhow!(
+                                "get_file_info({track_id}, Standard) timed out after {}s",
+                                FILE_INFO_TIMEOUT.as_secs()
+                            )),
+                        };
                     }
                 }
                 Err(err)
@@ -1078,8 +1099,21 @@ impl PlayerCore {
             }
         }
 
-        // 2b. Rolling disk stream cache — instant playback & seek in tunnels / dead zones!
-        if !auto_uncensor
+        // 2b. Optional user-configured `list_v2.json` replacement manifest + rolling disk stream cache
+        let active_manifest = self.active_uncensor_manifest();
+        let needs_uncensor_check = auto_uncensor
+            && (track.is_clean_version()
+                || crate::uncensor::has_censorship_disclaimer(&track.disclaimers)
+                || active_manifest
+                    .as_ref()
+                    .is_some_and(|m| m.has_audio_replacement(&track.id))
+                || track.substituted.as_deref().is_some_and(|orig| {
+                    orig.available
+                        && !orig.id.is_empty()
+                        && orig.id != track.id
+                        && (orig.is_explicit() || !track.available)
+                }));
+        if !needs_uncensor_check
             && manual_catalog_id.is_none()
             && let Some(cached) = self.stream_cache.get_exact(&track.id, effective_quality)
         {
@@ -1104,7 +1138,6 @@ impl PlayerCore {
         }
 
         // 3. Optional user-configured `list_v2.json` replacement manifest
-        let active_manifest = self.active_uncensor_manifest();
         let resolved_dur_ms = if track.duration_ms > 0 {
             track.duration_ms
         } else {
@@ -1183,9 +1216,11 @@ impl PlayerCore {
             if mode.uses_youtube()
                 && yt_enabled
                 && yt_settings.auto_fallback
-                && let Ok(res) = self
-                    .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
-                    .await
+                && let Ok(Ok(res)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    self.resolve_yt_fallback_for_track(track, start_playing, cached_dj),
+                )
+                .await
             {
                 return Ok(res);
             }
@@ -1225,9 +1260,11 @@ impl PlayerCore {
                         track,
                     ));
             if yt_fallback_ok
-                && let Ok(res) = self
-                    .resolve_yt_fallback_for_track(track, start_playing, cached_dj)
-                    .await
+                && let Ok(Ok(res)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    self.resolve_yt_fallback_for_track(track, start_playing, cached_dj),
+                )
+                .await
             {
                 return Ok(res);
             }
@@ -1287,9 +1324,11 @@ impl PlayerCore {
                 yt_settings.auto_fallback,
                 track,
             )
-            && let Ok(res) = self
-                .resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone())
-                .await
+            && let Ok(Ok(res)) = tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone()),
+            )
+            .await
         {
             return Ok(res);
         }
@@ -1303,14 +1342,22 @@ impl PlayerCore {
             track,
             resolved_ym_twin_id,
         ) {
-            match self
-                .resolve_yt_uncut_for_track(track, start_playing, cached_dj.clone())
-                .await
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(6),
+                self.resolve_yt_uncut_for_track(track, start_playing, cached_dj.clone()),
+            )
+            .await
             {
-                Ok(res) => return Ok(res),
-                Err(err) => {
+                Ok(Ok(res)) => return Ok(res),
+                Ok(Err(err)) => {
                     tracing::debug!(
                         "YT Uncut lookup skipped for track {} ({err}); using YM catalog",
+                        track.id
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!(
+                        "YT Uncut lookup timed out for track {}; using YM catalog",
                         track.id
                     );
                 }
@@ -1405,9 +1452,11 @@ impl PlayerCore {
                 if is_fatal_unavail
                     && yt_enabled
                     && yt_settings.auto_fallback
-                    && let Ok(res) = self
-                        .resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone())
-                        .await
+                    && let Ok(Ok(res)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        self.resolve_yt_fallback_for_track(track, start_playing, cached_dj.clone()),
+                    )
+                    .await
                 {
                     return Ok(res);
                 }
@@ -1848,6 +1897,13 @@ impl PlayerCore {
             self.request_cover(cover_url);
         }
         if effective_start_playing {
+            if self
+                .app_in_background
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self.playback_target().is_local()
+            {
+                self.connect.set_backgrounded(true, true);
+            }
             noctune_os_media::mobile_bridge::request_playback_service_start();
         }
         // Trigger background Wave refill early so rapid skips never exhaust the queue.
@@ -2722,6 +2778,13 @@ impl PlayerCore {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.audio.send(AudioCommand::SetPlaying(true));
         self.state.write().is_playing = true;
+        if self
+            .app_in_background
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.playback_target().is_local()
+        {
+            self.connect.set_backgrounded(true, true);
+        }
         noctune_os_media::mobile_bridge::request_playback_service_start();
         self.tick_wake.notify_one();
         self.broadcast_jam_state_if_host();

@@ -596,6 +596,7 @@ impl AudioEngine {
         if !matches!(&*state, SinkState::Open(_)) {
             return false;
         }
+        self.shared.keep_session_alive.store(false, Ordering::Release);
         self.shared.playing.store(false, Ordering::Release);
         self.shared.wake_sink();
         self.telemetry.lock().is_playing = false;
@@ -656,10 +657,12 @@ impl AudioEngine {
                         return;
                     }
                     self.shared.stopped.store(false, Ordering::Release);
+                    self.shared.keep_session_alive.store(true, Ordering::Release);
                     self.shared.playing.store(true, Ordering::Release);
                     self.shared.wake_sink();
                     self.telemetry.lock().is_playing = true;
                 } else {
+                    self.shared.keep_session_alive.store(false, Ordering::Release);
                     self.shared.playing.store(false, Ordering::Release);
                     self.shared.wake_sink();
                     self.telemetry.lock().is_playing = false;
@@ -686,6 +689,7 @@ impl AudioEngine {
                         return;
                     }
                     self.shared.stopped.store(false, Ordering::Release);
+                    self.shared.keep_session_alive.store(true, Ordering::Release);
                     tel.is_buffering = true;
                     drop(tel);
                     self.shared.wake_sink();
@@ -695,6 +699,7 @@ impl AudioEngine {
                         return;
                     }
                     self.shared.stopped.store(false, Ordering::Release);
+                    self.shared.keep_session_alive.store(false, Ordering::Release);
                     tel.is_buffering = false;
                 }
                 let _ = self.cmd_tx.send(DecoderCommand { cmd, load_gen });
@@ -719,6 +724,7 @@ impl AudioEngine {
                     self.pending_seek_frames
                         .store(NO_PENDING_SEEK, Ordering::Release);
                     self.shared.stopped.store(true, Ordering::Release);
+                    self.shared.keep_session_alive.store(false, Ordering::Release);
                     self.shared.playing.store(false, Ordering::Release);
                     tel.track_id = None;
                     tel.position_secs = 0.0;
@@ -758,6 +764,8 @@ impl AudioEngine {
     /// Returns the newly assigned load generation for pairing with [`Self::load_track_for_switch`].
     pub fn prepare_track_switch(&self) -> u64 {
         self.active_stream_stalled.store(false, Ordering::Release);
+        self.shared.keep_session_alive.store(true, Ordering::Release);
+        self.shared.wake_sink();
         clear_track_switch_state(
             &self.latest_load_gen,
             &self.has_active_track,
@@ -791,6 +799,7 @@ impl AudioEngine {
                 return false;
             }
             self.shared.stopped.store(false, Ordering::Release);
+            self.shared.keep_session_alive.store(true, Ordering::Release);
             tel.is_buffering = true;
             drop(tel);
             self.shared.wake_sink();
@@ -800,6 +809,7 @@ impl AudioEngine {
                 return false;
             }
             self.shared.stopped.store(false, Ordering::Release);
+            self.shared.keep_session_alive.store(false, Ordering::Release);
             tel.is_buffering = false;
         }
         let _ = self.cmd_tx.send(DecoderCommand {
@@ -2756,6 +2766,9 @@ fn decoder_loop(
                     has_active_track.store(false, Ordering::Release);
                     active_stream_stalled.store(false, Ordering::Release);
                     shared.stopped.store(true, Ordering::Release);
+                    // Keep AVAudioSession alive across track EOF while PlayerCore resolves the next track.
+                    // PlayerCore clears this via AudioCommand::Stop / SetPlaying(false) if playback ends.
+                    shared.keep_session_alive.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
                     let mut t = telemetry.lock();
@@ -2778,6 +2791,8 @@ fn decoder_loop(
                 has_active_track.store(false, Ordering::Release);
                 active_stream_stalled.store(false, Ordering::Release);
                 shared.stopped.store(true, Ordering::Release);
+                // Keep AVAudioSession alive so PlayerCore can recover or advance in background.
+                shared.keep_session_alive.store(true, Ordering::Release);
                 shared.playing.store(false, Ordering::Release);
                 shared.wake_sink();
                 let mut t = telemetry.lock();
@@ -4230,5 +4245,34 @@ mod tests {
             .collect();
         dsp.process_interleaved(&mut pcm);
         assert!(pcm.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn keep_session_alive_tracks_switch_pause_and_stop() {
+        use super::{AudioCommand, AudioEngine, AudioEngineOptions};
+        use std::sync::atomic::Ordering;
+
+        let engine = AudioEngine::new_with_options(AudioEngineOptions {
+            headless: true,
+            ..AudioEngineOptions::default()
+        })
+        .expect("headless AudioEngine");
+
+        assert!(!engine.shared.should_keep_audio_session_active());
+
+        let _gen = engine.prepare_track_switch();
+        assert!(engine.shared.keep_session_alive.load(Ordering::Acquire));
+        assert!(engine.shared.should_keep_audio_session_active());
+
+        engine.send(AudioCommand::SetPlaying(false));
+        assert!(!engine.shared.keep_session_alive.load(Ordering::Acquire));
+        assert!(!engine.shared.should_keep_audio_session_active());
+
+        engine.send(AudioCommand::SetPlaying(true));
+        assert!(engine.shared.keep_session_alive.load(Ordering::Acquire));
+
+        engine.send(AudioCommand::Stop);
+        assert!(!engine.shared.keep_session_alive.load(Ordering::Acquire));
+        assert!(!engine.shared.should_keep_audio_session_active());
     }
 }

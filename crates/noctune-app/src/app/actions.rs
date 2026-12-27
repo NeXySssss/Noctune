@@ -227,7 +227,9 @@ impl NoctuneApp {
             TrackSource::History => self.ui.history_tracks.get(idx).cloned(),
             TrackSource::Offline => self.ui.offline_tracks.get(idx).map(|(t, _)| t.clone()),
             TrackSource::Search => {
-                if let Some(unified) = self.active_unified_search() {
+                if let Some(unified) = self.active_unified_search()
+                    && !unified.tracks.is_empty()
+                {
                     unified
                         .tracks
                         .get(idx)
@@ -3031,7 +3033,9 @@ impl NoctuneApp {
                     .collect()
             }
             TrackSource::Search => {
-                if let Some(unified) = self.active_unified_search() {
+                if let Some(unified) = self.active_unified_search()
+                    && !unified.tracks.is_empty()
+                {
                     unified
                         .tracks
                         .iter()
@@ -3098,7 +3102,8 @@ impl NoctuneApp {
         if shuffle {
             self.play_shuffled(tracks, cx);
         } else {
-            self.play_list(tracks, start_index, cx);
+            let clamped = start_index.min(tracks.len().saturating_sub(1));
+            self.play_list(tracks, clamped, cx);
         }
     }
 

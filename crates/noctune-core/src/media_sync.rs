@@ -1841,18 +1841,26 @@ impl PlayerCore {
         }
     }
 
+    fn is_local_playback_active(&self) -> bool {
+        let st = self.state.read();
+        self.playback_target().is_local()
+            && (st.is_playing
+                || st.is_buffering
+                || self.loading_inflight.load(std::sync::atomic::Ordering::Acquire) > 0)
+    }
+
     pub fn on_mobile_background(&self) {
         self.app_in_background
             .store(true, std::sync::atomic::Ordering::Release);
-        let is_local_playing = self.playback_target().is_local() && self.state.read().is_playing;
-        self.connect.set_backgrounded(true, is_local_playing);
+        let is_local_active = self.is_local_playback_active();
+        self.connect.set_backgrounded(true, is_local_active);
     }
 
     pub fn on_mobile_foreground(&self) {
         self.app_in_background
             .store(false, std::sync::atomic::Ordering::Release);
-        let is_local_playing = self.playback_target().is_local() && self.state.read().is_playing;
-        self.connect.set_backgrounded(false, is_local_playing);
+        let is_local_active = self.is_local_playback_active();
+        self.connect.set_backgrounded(false, is_local_active);
         self.tick_wake.notify_one();
     }
 
@@ -1861,7 +1869,8 @@ impl PlayerCore {
             .app_in_background
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.connect.set_backgrounded(true, false);
+            let is_local_active = self.is_local_playback_active();
+            self.connect.set_backgrounded(true, is_local_active);
         }
     }
 

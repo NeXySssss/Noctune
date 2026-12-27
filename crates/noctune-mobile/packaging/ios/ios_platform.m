@@ -1301,3 +1301,48 @@ void noctune_ios_free_bytes(uint8_t *ptr, size_t len) {
         free(ptr);
     }
 }
+
+static UIBackgroundTaskIdentifier g_bg_task = UIBackgroundTaskInvalid;
+
+void noctune_ios_begin_bg_task(void) {
+    dispatch_block_t work = ^{
+        UIApplication *app = [UIApplication sharedApplication];
+        if (g_bg_task != UIBackgroundTaskInvalid) {
+            UIBackgroundTaskIdentifier prev = g_bg_task;
+            g_bg_task = UIBackgroundTaskInvalid;
+            [app endBackgroundTask:prev];
+        }
+        __block UIBackgroundTaskIdentifier tid = UIBackgroundTaskInvalid;
+        tid = [app beginBackgroundTaskWithName:@"NoctuneBackgroundWork"
+                             expirationHandler:^{
+            if (g_bg_task == tid) {
+                g_bg_task = UIBackgroundTaskInvalid;
+            }
+            if (tid != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:tid];
+                tid = UIBackgroundTaskInvalid;
+            }
+        }];
+        g_bg_task = tid;
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+void noctune_ios_end_bg_task(void) {
+    dispatch_block_t work = ^{
+        if (g_bg_task != UIBackgroundTaskInvalid) {
+            UIBackgroundTaskIdentifier prev = g_bg_task;
+            g_bg_task = UIBackgroundTaskInvalid;
+            [[UIApplication sharedApplication] endBackgroundTask:prev];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}

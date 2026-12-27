@@ -197,7 +197,7 @@ script_mod! {
                 draw_text.color: #xf5f5f7
                 draw_text.text_style: theme.font_bold{font_size: 10.5}
             }
-            studio_restart := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Моя волна заново" }
+            studio_restart := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Сбросить волну" }
             studio_start := ClassicAccentBtn{ width: Fill height: 48 content.label.text: "Запустить микс" }
             studio_status := Label{
                 width: Fill padding: 0 text: ""
@@ -483,9 +483,9 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     caption!(
         studio_restart,
         if uses_yandex {
-            "Моя волна заново"
+            "Сбросить волну"
         } else {
-            "Волна YouTube заново"
+            "Сбросить волну YouTube"
         }
     );
     caption!(

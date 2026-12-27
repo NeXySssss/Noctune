@@ -2024,7 +2024,15 @@ impl NoctuneApp {
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
         let recessed = theme::bg_recessed();
-        let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
+        let has_mix = !self.selected_wave_seeds.is_empty()
+            || self.wave_base_seed.is_some()
+            || self.ui.settings.wave_ai_reduced
+            || self.ui.settings.wave_incognito
+            || !self.ui.settings.wave_allow_explicit
+            || self.ui.settings.wave_child_safe
+            || self.ui.settings.wave_mood_level != 2
+            || self.ui.settings.wave_energy_level != 2
+            || (self.ui.wave_active && self.ui.wave_seeds.as_slice() != ["user:onyourwave"]);
         let mix_count =
             self.selected_wave_seeds.len() + usize::from(self.wave_base_seed.is_some());
 
@@ -2107,10 +2115,19 @@ impl NoctuneApp {
                         this.wave_base_seed = None;
                         this.ui.settings.wave_mood_level = 2;
                         this.ui.settings.wave_energy_level = 2;
-                        this.core.mutate_settings(|s| {
-                            s.wave_mood_level = 2;
-                            s.wave_energy_level = 2;
-                        });
+                        this.ui.settings.wave_ai_reduced = false;
+                        this.ui.settings.wave_incognito = false;
+                        this.ui.settings.wave_allow_explicit = true;
+                        this.ui.settings.wave_child_safe = false;
+                        this.core.set_wave_options(false, false, true, false);
+                        if this.ui.wave_active {
+                            let c = this.core.clone();
+                            this.rt.spawn(async move {
+                                c.reset_wave_to_default(true).await;
+                            });
+                        } else {
+                            this.core.reset_wave_filters_and_saved_session();
+                        }
                         cx.notify();
                     }))
                     .child("Сбросить"),

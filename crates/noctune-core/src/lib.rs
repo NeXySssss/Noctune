@@ -1362,6 +1362,60 @@ impl PlayerCore {
         self.play_current_index_at(true, saved.position_secs).await;
     }
 
+    /// Reset all wave filter settings, clear in-memory rotor/YT wave session state, and delete
+    /// the saved mobile wave snapshot so the next launch starts from clean default "Моя волна".
+    pub fn reset_wave_filters_and_saved_session(&self) -> Option<u64> {
+        *self.rotor.write() = None;
+        *self.yt_wave_state.write() = YtWaveSessionState::default();
+        let uid = {
+            let mut st = self.state.write();
+            st.settings.wave_mood_level = 2;
+            st.settings.wave_energy_level = 2;
+            st.settings.wave_ai_reduced = false;
+            st.settings.wave_incognito = false;
+            st.settings.wave_allow_explicit = true;
+            st.settings.wave_child_safe = false;
+            st.wave_mood_level = 2;
+            st.wave_energy_level = 2;
+            st.wave_ai_reduced = false;
+            st.wave_incognito = false;
+            st.wave_allow_explicit = true;
+            st.wave_child_safe = false;
+            st.wave_seeds.clear();
+            st.wave_session_id = None;
+            st.wave_feedback_count = 0;
+            let _ = st.settings.save();
+            st.account.as_ref().map(|a| a.account.uid).or_else(|| {
+                st.settings
+                    .effective_provider_mode()
+                    .is_youtube_only()
+                    .then_some(0)
+            })
+        };
+        if let Some(uid) = uid {
+            let _ = std::fs::remove_file(saved_queue_path(uid, true));
+        }
+        uid
+    }
+
+    /// Reset Yandex/YouTube Wave filters and persisted mobile wave snapshot, and optionally
+    /// start a fresh default wave (`user:onyourwave`).
+    pub async fn reset_wave_to_default(self: &Arc<Self>, start_immediately: bool) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
+        self.reset_wave_filters_and_saved_session();
+        if start_immediately {
+            let title = if self.is_youtube_only() {
+                "Волна YouTube Music"
+            } else {
+                "Моя волна"
+            };
+            self.start_wave(vec!["user:onyourwave".into()], title.into())
+                .await;
+        }
+    }
+
     async fn restore_playback_after_auth(self: &Arc<Self>) {
         let generation = self.play_generation.load(std::sync::atomic::Ordering::Acquire);
         // Only restore if audio engine hasn't already started playing something else
@@ -1882,6 +1936,82 @@ mod tests {
 
         peer_engine.shutdown();
         relay.shutdown().await;
+        let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[tokio::test]
+    async fn reset_wave_filters_and_saved_session_clears_state_and_file() {
+        let iso = std::env::temp_dir().join(format!(
+            "noctune-wave-reset-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::create_dir_all(&iso);
+        let (core, _rx) = PlayerCore::start_with_options(PlayerCoreOptions {
+            headless_audio: true,
+            isolated_dir: Some(iso.clone()),
+            ..PlayerCoreOptions::default()
+        })
+        .await
+        .expect("isolated PlayerCore");
+
+        let test_uid = 999_888_777_666u64;
+        let wave_path = saved_queue_path(test_uid, true);
+        let _ = std::fs::write(&wave_path, b"{}");
+        {
+            let mut st = core.state.write();
+            st.account = Some(noctune_api::AccountStatus {
+                account: noctune_api::UserAccount {
+                    uid: test_uid,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            st.settings.wave_mood_level = 0;
+            st.settings.wave_energy_level = 4;
+            st.settings.wave_ai_reduced = true;
+            st.settings.wave_incognito = true;
+            st.settings.wave_allow_explicit = false;
+            st.settings.wave_child_safe = true;
+            st.wave_mood_level = 0;
+            st.wave_energy_level = 4;
+            st.wave_ai_reduced = true;
+            st.wave_incognito = true;
+            st.wave_allow_explicit = false;
+            st.wave_child_safe = true;
+            st.wave_seeds = vec!["genre:rock".into()];
+            st.wave_session_id = Some("sid-old".into());
+            st.wave_feedback_count = 7;
+        }
+        *core.rotor.write() = Some(RotorState {
+            session_id: "sid-old".into(),
+            batch_id: None,
+            seeds: vec!["genre:rock".into()],
+            pending_feedbacks: Vec::new(),
+            history_feedbacks: Vec::new(),
+        });
+
+        assert_eq!(core.reset_wave_filters_and_saved_session(), Some(test_uid));
+        assert!(!wave_path.exists());
+        assert!(core.rotor.read().is_none());
+        {
+            let st = core.state.read();
+            assert_eq!(st.settings.wave_mood_level, 2);
+            assert_eq!(st.settings.wave_energy_level, 2);
+            assert!(!st.settings.wave_ai_reduced);
+            assert!(!st.settings.wave_incognito);
+            assert!(st.settings.wave_allow_explicit);
+            assert!(!st.settings.wave_child_safe);
+            assert_eq!(st.wave_mood_level, 2);
+            assert_eq!(st.wave_energy_level, 2);
+            assert!(!st.wave_ai_reduced);
+            assert!(!st.wave_incognito);
+            assert!(st.wave_allow_explicit);
+            assert!(!st.wave_child_safe);
+            assert!(st.wave_seeds.is_empty());
+            assert!(st.wave_session_id.is_none());
+            assert_eq!(st.wave_feedback_count, 0);
+        }
+        let _ = std::fs::remove_file(&wave_path);
         let _ = std::fs::remove_dir_all(&iso);
     }
 }

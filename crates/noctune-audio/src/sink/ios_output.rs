@@ -186,7 +186,7 @@ pub(super) fn start_ios_sink(
             shared.stream_playing.store(false, Ordering::Release);
             let _ = ready_tx.send(Ok(()));
 
-            const IDLE_DEACTIVATE_DELAY: Duration = Duration::from_secs(2);
+            const IDLE_DEACTIVATE_DELAY: Duration = Duration::from_secs(15);
             let mut paused_since: Option<Instant> = Some(Instant::now() - IDLE_DEACTIVATE_DELAY);
 
             loop {
@@ -194,7 +194,7 @@ pub(super) fn start_ios_sink(
                     break;
                 }
 
-                let wants_play = shared.playing.load(Ordering::Acquire);
+                let keep_active = shared.should_keep_audio_session_active();
                 let rebuild = REBUILD_REQUESTED.swap(false, Ordering::AcqRel);
 
                 if rebuild {
@@ -206,7 +206,7 @@ pub(super) fn start_ios_sink(
                             unsafe { noctune_ios_audio_session_sample_rate() }
                         }
                     };
-                    if !wants_play {
+                    if !keep_active {
                         // Drop stale stream while paused without calling AudioOutputUnitStart
                         // against an inactive AVAudioSession; next Play will rebuild cleanly.
                         if stream_slot.is_some() {
@@ -240,27 +240,34 @@ pub(super) fn start_ios_sink(
                     }
                 }
 
-                if wants_play {
+                if keep_active {
                     paused_since = None;
-                    if !session_active {
-                        let hw_rate = unsafe { noctune_ios_audio_session_activate() };
+                    let hw_rate = if !session_active {
                         session_active = true;
-                        if hw_rate != active_rate || stream_slot.is_none() {
-                            stream_slot.take();
-                            shared.stream_playing.store(false, Ordering::Release);
-                            match build_ios_cpal_stream(
-                                cons_holder.clone(),
-                                shared.clone(),
-                                hw_rate,
-                            ) {
-                                Ok((s, rate)) => {
-                                    active_rate = rate;
-                                    stream_slot = Some(s);
-                                }
-                                Err(e) => {
-                                    tracing::warn!("iOS CoreAudio stream start failed: {e:#}");
-                                    active_rate = 0;
-                                }
+                        unsafe { noctune_ios_audio_session_activate() }
+                    } else {
+                        active_rate
+                    };
+                    if (hw_rate != active_rate && hw_rate > 0) || stream_slot.is_none() {
+                        let target_rate = if hw_rate > 0 {
+                            hw_rate
+                        } else {
+                            unsafe { noctune_ios_audio_session_sample_rate() }
+                        };
+                        stream_slot.take();
+                        shared.stream_playing.store(false, Ordering::Release);
+                        match build_ios_cpal_stream(
+                            cons_holder.clone(),
+                            shared.clone(),
+                            target_rate,
+                        ) {
+                            Ok((s, rate)) => {
+                                active_rate = rate;
+                                stream_slot = Some(s);
+                            }
+                            Err(e) => {
+                                tracing::warn!("iOS CoreAudio stream start failed: {e:#}");
+                                active_rate = 0;
                             }
                         }
                     }
@@ -290,7 +297,7 @@ pub(super) fn start_ios_sink(
                         if stop_rx.try_recv().is_ok() {
                             break;
                         }
-                        if !shared.playing.load(Ordering::Acquire)
+                        if !shared.should_keep_audio_session_active()
                             && !REBUILD_REQUESTED.load(Ordering::Acquire)
                         {
                             shared.wait_sink_if_not_signaled(None);

@@ -34,6 +34,8 @@ unsafe extern "C" {
         open_settings_if_denied: bool,
     );
     fn noctune_ios_register_memory_warning(cb: extern "C" fn());
+    fn noctune_ios_begin_bg_task();
+    fn noctune_ios_end_bg_task();
     fn noctune_ios_open_qr_scanner(
         validate_cb: extern "C" fn(*const c_char) -> bool,
         scanned_cb: extern "C" fn(*const c_char),
@@ -207,6 +209,20 @@ pub fn is_live_activity_available() -> bool {
 pub fn init_memory_warning_hook() {
     unsafe {
         noctune_ios_register_memory_warning(on_ios_memory_warning);
+    }
+}
+
+/// Request a short iOS background execution window for audio transitions and Connect handoff.
+pub fn begin_bg_task() {
+    unsafe {
+        noctune_ios_begin_bg_task();
+    }
+}
+
+/// End the active iOS background execution window once the app returns to foreground.
+pub fn end_bg_task() {
+    unsafe {
+        noctune_ios_end_bg_task();
     }
 }
 

@@ -2044,14 +2044,23 @@ pub async fn resolve_original_track(
     }
 
     let query = format!("{} {}", track.artist_names(), base_title(&track.title));
-    let found = match cli.search(&query, "track", 0).await {
-        Ok(resp) => resp
+    let found = match tokio::time::timeout(
+        Duration::from_secs(4),
+        cli.search(&query, "track", 0),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => resp
             .tracks
             .into_iter()
             .flat_map(|bucket| bucket.results)
             .find(|candidate| is_explicit_twin(track, candidate)),
-        Err(err) => {
+        Ok(Err(err)) => {
             tracing::debug!("uncensor search failed for track {}: {err}", track.id);
+            return (track.clone(), None);
+        }
+        Err(_) => {
+            tracing::debug!("uncensor search timed out for track {}", track.id);
             return (track.clone(), None);
         }
     };

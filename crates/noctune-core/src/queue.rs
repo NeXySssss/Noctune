@@ -192,6 +192,32 @@ fn apply_enqueue_next(state: &RwLock<PlayerUiState>, track: Track) -> (bool, Opt
     (moved, delta)
 }
 
+pub(crate) fn resolve_remote_play_context(
+    keep_rotor: bool,
+    current_context: &PlaybackContext,
+    st: &crate::PlayerUiState,
+) -> PlaybackContext {
+    if keep_rotor {
+        PlaybackContext::MyWave {
+            wave_session_id: st.wave_session_id.clone(),
+            seeds: st.wave_seeds.clone(),
+            mood_level: st.wave_mood_level,
+            energy_level: st.wave_energy_level,
+            filters: noctune_connect_proto::WaveFiltersSnapshot {
+                incognito: st.wave_incognito,
+                ai_reduced: st.wave_ai_reduced,
+                allow_explicit: st.wave_allow_explicit,
+                child_safe: st.wave_child_safe,
+                title: st.wave_title.clone(),
+            },
+        }
+    } else if matches!(current_context, PlaybackContext::MyWave { .. }) {
+        PlaybackContext::None
+    } else {
+        current_context.clone()
+    }
+}
+
 impl PlayerCore {
     pub(crate) fn send_remote_play_track_list(
         &self,
@@ -1378,23 +1404,10 @@ impl PlayerCore {
         }
         self.record_user_action();
         if self.playback_target().is_remote() {
-            let ctx = if keep_rotor {
+            let ctx = {
                 let st = self.state.read();
-                PlaybackContext::MyWave {
-                    wave_session_id: st.wave_session_id.clone(),
-                    seeds: st.wave_seeds.clone(),
-                    mood_level: st.wave_mood_level,
-                    energy_level: st.wave_energy_level,
-                    filters: noctune_connect_proto::WaveFiltersSnapshot {
-                        incognito: st.wave_incognito,
-                        ai_reduced: st.wave_ai_reduced,
-                        allow_explicit: st.wave_allow_explicit,
-                        child_safe: st.wave_child_safe,
-                        title: st.wave_title.clone(),
-                    },
-                }
-            } else {
-                self.active_playback_context.read().clone()
+                let cur = self.active_playback_context.read();
+                resolve_remote_play_context(keep_rotor, &cur, &st)
             };
             self.send_remote_play_track_list(&tracks, start_index, false, false, false, ctx);
             return;
@@ -1509,5 +1522,40 @@ mod tests {
             assert_eq!(st.queue_item_ids.len(), 4);
             assert_eq!(st.queue_revision, 3);
         }
+    }
+
+    #[test]
+    fn remote_play_context_does_not_leak_my_wave_when_not_keep_rotor() {
+        let st = PlayerUiState {
+            wave_seeds: vec!["genre:rock".into()],
+            wave_title: "Рок".into(),
+            ..Default::default()
+        };
+
+        let stale_wave = PlaybackContext::MyWave {
+            wave_session_id: Some("sid-1".into()),
+            seeds: vec!["genre:rock".into()],
+            mood_level: 1,
+            energy_level: 3,
+            filters: noctune_connect_proto::WaveFiltersSnapshot::default(),
+        };
+        assert_eq!(
+            resolve_remote_play_context(false, &stale_wave, &st),
+            PlaybackContext::None
+        );
+
+        let album_ctx = PlaybackContext::Album {
+            album_id: "42".into(),
+            title: "Test Album".into(),
+        };
+        assert_eq!(
+            resolve_remote_play_context(false, &album_ctx, &st),
+            album_ctx
+        );
+
+        assert!(matches!(
+            resolve_remote_play_context(true, &album_ctx, &st),
+            PlaybackContext::MyWave { .. }
+        ));
     }
 }

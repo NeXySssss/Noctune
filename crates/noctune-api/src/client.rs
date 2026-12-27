@@ -296,6 +296,9 @@ impl NoctuneApiClient {
                     || err_str.contains("track-download-info-error")
                     || err_str.contains("401")
                     || err_str.contains("403")
+                    || err_str.contains("timed out")
+                    || err_str.contains("error sending request")
+                    || err_str.contains("dns error")
                 {
                     return Err(primary_err);
                 }

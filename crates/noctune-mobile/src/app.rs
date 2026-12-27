@@ -6479,6 +6479,8 @@ impl AppMain for App {
                 }
             }
             if let Some(core) = runtime::get_core() {
+                #[cfg(target_os = "ios")]
+                crate::ios_bridge::end_bg_task();
                 runtime::connect_on_foreground(&core);
                 let st = core.state.read();
                 if dirty {
@@ -6525,7 +6527,11 @@ impl AppMain for App {
             self.update_tick_timer(cx);
             self.trim_image_cache_and_covers(cx, false);
             if let Some(core) = runtime::get_core() {
-                runtime::connect_on_background(&core);
+                if matches!(event, Event::Background) {
+                    #[cfg(target_os = "ios")]
+                    crate::ios_bridge::begin_bg_task();
+                    runtime::connect_on_background(&core);
+                }
                 core.save_session_now();
                 runtime::tokio_rt().spawn_blocking(move || core.trim_on_background());
             }
@@ -9529,13 +9535,13 @@ mod tests {
                 assert!(!app.ui.view(&cx, ids!(room_create)).visible());
                 assert_eq!(
                     app.ui.label(&cx, ids!(studio_restart.label)).text(),
-                    "Волна YouTube заново"
+                    "Сбросить волну YouTube"
                 );
             } else {
                 assert!(!app.ui.view(&cx, ids!(multivibe_card)).visible());
                 assert_eq!(
                     app.ui.label(&cx, ids!(studio_restart.lbl)).text(),
-                    "Волна YouTube заново"
+                    "Сбросить волну YouTube"
                 );
             }
 
@@ -9547,13 +9553,13 @@ mod tests {
                 assert!(app.ui.label(&cx, ids!(rooms_title)).visible());
                 assert_eq!(
                     app.ui.label(&cx, ids!(studio_restart.label)).text(),
-                    "Моя волна заново"
+                    "Сбросить волну"
                 );
             } else {
                 assert!(app.ui.view(&cx, ids!(multivibe_card)).visible());
                 assert_eq!(
                     app.ui.label(&cx, ids!(studio_restart.lbl)).text(),
-                    "Моя волна заново"
+                    "Сбросить волну"
                 );
             }
 

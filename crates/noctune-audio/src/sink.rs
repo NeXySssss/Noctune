@@ -576,6 +576,7 @@ pub struct OutputShared {
     pub dsp: Mutex<DspProcessor>,
     pub playing: AtomicBool,
     pub stopped: AtomicBool,
+    pub keep_session_alive: AtomicBool,
     pub stream_playing: AtomicBool,
     pub flush_requested: AtomicBool,
     pub flush_generation: AtomicU64,
@@ -597,6 +598,10 @@ pub struct OutputShared {
     sink_wake: (Mutex<bool>, Condvar),
 }
 
+pub(crate) fn should_keep_ios_audio_session(wants_play: bool, keep_session_alive: bool) -> bool {
+    wants_play || keep_session_alive
+}
+
 impl OutputShared {
     pub fn new(initial_volume: f32) -> Self {
         let vol = initial_volume.clamp(0.0, 1.0);
@@ -604,6 +609,7 @@ impl OutputShared {
             dsp: Mutex::new(DspProcessor::new(OUTPUT_SAMPLE_RATE, vol)),
             playing: AtomicBool::new(false),
             stopped: AtomicBool::new(true),
+            keep_session_alive: AtomicBool::new(false),
             stream_playing: AtomicBool::new(false),
             flush_requested: AtomicBool::new(false),
             flush_generation: AtomicU64::new(0),
@@ -630,6 +636,13 @@ impl OutputShared {
         let mut signaled = self.sink_wake.0.lock();
         *signaled = true;
         self.sink_wake.1.notify_all();
+    }
+
+    pub fn should_keep_audio_session_active(&self) -> bool {
+        should_keep_ios_audio_session(
+            self.playing.load(Ordering::Acquire),
+            self.keep_session_alive.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn prepare_sink_wait(&self) {
@@ -2561,5 +2574,26 @@ mod tests {
             select_low_latency_cpal_buffer_size(&cpal::SupportedBufferSize::Unknown, 48_000),
             cpal::BufferSize::Default
         );
+    }
+
+    #[test]
+    fn ios_audio_session_keepalive_stays_active_during_track_transitions() {
+        use super::{should_keep_ios_audio_session, OutputShared};
+        use std::sync::atomic::Ordering;
+
+        assert!(!should_keep_ios_audio_session(false, false));
+        assert!(should_keep_ios_audio_session(true, false));
+        assert!(should_keep_ios_audio_session(false, true));
+        assert!(should_keep_ios_audio_session(true, true));
+
+        let shared = OutputShared::new(1.0);
+        assert!(!shared.should_keep_audio_session_active());
+        shared.keep_session_alive.store(true, Ordering::Release);
+        assert!(shared.should_keep_audio_session_active());
+        shared.keep_session_alive.store(false, Ordering::Release);
+        shared.playing.store(true, Ordering::Release);
+        assert!(shared.should_keep_audio_session_active());
+        shared.playing.store(false, Ordering::Release);
+        assert!(!shared.should_keep_audio_session_active());
     }
 }
