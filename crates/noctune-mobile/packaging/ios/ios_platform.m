@@ -1302,20 +1302,23 @@ void noctune_ios_free_bytes(uint8_t *ptr, size_t len) {
     }
 }
 
-static UIBackgroundTaskIdentifier g_bg_task = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier g_bg_task = 0;
+static BOOL g_bg_task_active = NO;
 
 void noctune_ios_begin_bg_task(void) {
     dispatch_block_t work = ^{
         UIApplication *app = [UIApplication sharedApplication];
-        if (g_bg_task != UIBackgroundTaskInvalid) {
+        if (g_bg_task_active && g_bg_task != UIBackgroundTaskInvalid) {
             UIBackgroundTaskIdentifier prev = g_bg_task;
+            g_bg_task_active = NO;
             g_bg_task = UIBackgroundTaskInvalid;
             [app endBackgroundTask:prev];
         }
         __block UIBackgroundTaskIdentifier tid = UIBackgroundTaskInvalid;
         tid = [app beginBackgroundTaskWithName:@"NoctuneBackgroundWork"
                              expirationHandler:^{
-            if (g_bg_task == tid) {
+            if (g_bg_task_active && g_bg_task == tid) {
+                g_bg_task_active = NO;
                 g_bg_task = UIBackgroundTaskInvalid;
             }
             if (tid != UIBackgroundTaskInvalid) {
@@ -1324,6 +1327,7 @@ void noctune_ios_begin_bg_task(void) {
             }
         }];
         g_bg_task = tid;
+        g_bg_task_active = (tid != UIBackgroundTaskInvalid);
     };
     if ([NSThread isMainThread]) {
         work();
@@ -1334,8 +1338,9 @@ void noctune_ios_begin_bg_task(void) {
 
 void noctune_ios_end_bg_task(void) {
     dispatch_block_t work = ^{
-        if (g_bg_task != UIBackgroundTaskInvalid) {
+        if (g_bg_task_active && g_bg_task != UIBackgroundTaskInvalid) {
             UIBackgroundTaskIdentifier prev = g_bg_task;
+            g_bg_task_active = NO;
             g_bg_task = UIBackgroundTaskInvalid;
             [[UIApplication sharedApplication] endBackgroundTask:prev];
         }
