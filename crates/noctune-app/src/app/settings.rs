@@ -3209,6 +3209,7 @@ impl NoctuneApp {
         };
 
         let header = div()
+            .flex_shrink_0()
             .px_5()
             .pt_4()
             .pb_3()
@@ -3277,7 +3278,7 @@ impl NoctuneApp {
         let scrollable_body = div()
             .id("settings_l2_scroll")
             .track_scroll(&self.settings_overlay_scroll)
-            .flex_1()
+            .flex_auto()
             .min_h_0()
             .overflow_y_scroll()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
@@ -3288,9 +3289,14 @@ impl NoctuneApp {
             }))
             .child(div().p_5().child(body));
 
+        // Constrain the column itself. With only a max-height on the outer shell,
+        // a 100% tall child can grow to its content and leave no scroll range.
+        let max_h = (shell_h - 32.0).max(320.0);
         let sheet_inner = div()
             .relative()
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .max_h(px(max_h))
             .flex()
             .flex_col()
             .child(
@@ -3306,6 +3312,7 @@ impl NoctuneApp {
             .child(scrollable_body)
             .child(
                 div()
+                    .flex_shrink_0()
                     .px_5()
                     .py_2p5()
                     .border_t_1()
@@ -3317,7 +3324,6 @@ impl NoctuneApp {
 
         let Layer2Layout::CenteredSheet(w) = layer2_layout(overlay);
         let sheet_w = self.s(w as f32).min((shell_w - 24.0).max(300.0));
-        let max_h = (shell_h - 32.0).max(320.0);
         let sheet_el = self.wrap_settings_shell(
             "settings_l2_sheet",
             sheet_w,

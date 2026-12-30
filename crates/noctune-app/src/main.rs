@@ -61,10 +61,6 @@ fn main() -> anyhow::Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     tune_linux_allocator();
 
-    noctune_core::updater::cleanup_old_binary();
-
-    noctune_core::diagnostics::init_logging(true);
-
     let mut bus_suffix: Option<String> = None;
     let mut enable_tray = true;
     let mut args = std::env::args().skip(1);
@@ -79,6 +75,16 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
     }
+
+    // The DJ worker is a separate process by design. A second player, however,
+    // must not open the same audio device, log file or playback session.
+    #[cfg(windows)]
+    let Some(reopen) = desktop::instance::claim(bus_suffix.as_deref())? else {
+        return Ok(());
+    };
+
+    noctune_core::updater::cleanup_old_binary();
+    noctune_core::diagnostics::init_logging(true);
 
     // Dedicated lightweight 2-thread Tokio runtime ONLY for noctune-core async I/O & MPRIS.
     // Never entered on GPUI's UI thread — zero runtime conflicts, 0% idle CPU, minimal RAM!
@@ -158,6 +164,8 @@ fn main() -> anyhow::Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
+                #[cfg(windows)]
+                desktop::listen_for_reopen(window, cx, reopen);
                 #[cfg(windows)]
                 if enable_tray && let Err(error) = desktop::install_tray(window, cx, core_clone.clone()) {
                     tracing::warn!("Не удалось создать значок в трее: {error:#}");

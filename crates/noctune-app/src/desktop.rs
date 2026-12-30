@@ -1,4 +1,6 @@
 //! Windows caption and notification area for the single player window.
+pub(crate) mod instance;
+
 use gpui::{App, Window, WindowControlArea, div, prelude::*, px, rgb, rgba};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
@@ -144,6 +146,31 @@ fn should_close(window: &impl HasWindowHandle, tray: &TrayIcon, hide: bool) -> b
     !hide || tray.set_tooltip(Some(TOOLTIP)).is_err() || !set_visible(window, false)
 }
 
+fn restore_player(window: &mut Window, _: &mut App) {
+    window.set_tray_hidden(false);
+    if set_visible(window, true) {
+        window.activate_window();
+        window.refresh();
+    }
+}
+
+pub(crate) fn listen_for_reopen(
+    window: &Window,
+    cx: &App,
+    mut requests: tokio::sync::mpsc::Receiver<()>,
+) {
+    // Also works with --no-tray and when Explorer could not create the icon.
+    window
+        .spawn(cx, async move |cx| {
+            while requests.recv().await.is_some() {
+                if cx.update(restore_player).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+}
+
 pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> anyhow::Result<()> {
     let open = MenuItem::new("Открыть", true, None);
     let quit = MenuItem::new("Выйти", true, None);
@@ -188,16 +215,7 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
             while let Some(action) = rx.recv().await {
                 match action {
                     Action::Open => {
-                        if cx
-                            .update(|window, _| {
-                                window.set_tray_hidden(false);
-                                if set_visible(window, true) {
-                                    window.activate_window();
-                                    window.refresh();
-                                }
-                            })
-                            .is_err()
-                        {
+                        if cx.update(restore_player).is_err() {
                             break;
                         }
                     }
