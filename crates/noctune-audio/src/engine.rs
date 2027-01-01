@@ -327,7 +327,8 @@ enum SinkState {
     Unavailable,
 }
 
-// CPAL 0.15 exposes WASAPI HRESULTs only as BackendSpecific error text.
+// CPAL 0.18 reports a busy endpoint as ErrorKind::DeviceBusy, and some WASAPI paths
+// still surface HRESULT 0x8889000A as BackendError message text.
 // A busy default endpoint is retryable; other startup errors are not hidden.
 #[cfg(any(target_os = "windows", all(test, not(target_os = "android"))))]
 fn defer_busy_windows_default_output(
@@ -335,17 +336,13 @@ fn defer_busy_windows_default_output(
     cons: ringbuf::HeapCons<f32>,
     opts: &AudioEngineOptions,
 ) -> Result<(SinkState, Option<String>)> {
-    let backend_error = match err.downcast_ref::<cpal::BuildStreamError>() {
-        Some(cpal::BuildStreamError::BackendSpecific { err }) => Some(err),
-        _ => match err.downcast_ref::<cpal::PlayStreamError>() {
-            Some(cpal::PlayStreamError::BackendSpecific { err }) => Some(err),
-            _ => None,
-        },
-    };
-    let device_in_use = backend_error.is_some_and(|err| {
-        err.description
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|token| token.eq_ignore_ascii_case("0x8889000A"))
+    let device_in_use = err.downcast_ref::<cpal::Error>().is_some_and(|cpal_err| {
+        cpal_err.kind() == cpal::ErrorKind::DeviceBusy
+            || (cpal_err.kind() == cpal::ErrorKind::BackendError
+                && cpal_err.message().is_some_and(|msg| {
+                    msg.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|token| token.eq_ignore_ascii_case("0x8889000A"))
+                }))
     });
     if opts.headless
         || !crate::sink::is_default_device_selector(opts.output_device.as_deref())
@@ -3962,11 +3959,10 @@ mod tests {
         use ringbuf::HeapRb;
 
         let backend_error = |description: &str| {
-            anyhow::Error::new(cpal::BuildStreamError::BackendSpecific {
-                err: cpal::BackendSpecificError {
-                    description: description.into(),
-                },
-            })
+            anyhow::Error::new(cpal::Error::with_message(
+                cpal::ErrorKind::BackendError,
+                description.to_owned(),
+            ))
         };
         let options = |selector: Option<&str>, headless| AudioEngineOptions {
             output_device: selector.map(str::to_owned),
@@ -3990,9 +3986,13 @@ mod tests {
         }
         let (_, cons) = HeapRb::<f32>::new(4).split();
         assert!(defer_busy_windows_default_output(
-            cpal::PlayStreamError::BackendSpecific {
-                err: cpal::BackendSpecificError { description: "(0x8889000a)".into() },
-            }.into(),
+            cpal::Error::with_message(cpal::ErrorKind::BackendError, "(0x8889000a)").into(),
+            cons,
+            &options(None, false),
+        ).is_ok());
+        let (_, cons) = HeapRb::<f32>::new(4).split();
+        assert!(defer_busy_windows_default_output(
+            cpal::Error::new(cpal::ErrorKind::DeviceBusy).into(),
             cons,
             &options(None, false),
         ).is_ok());
