@@ -40,6 +40,8 @@ pub use noctune_ytmusic::{
     YtTrackCategory, YtTransportStatus, decode_yt_auth_qr_uri, detect_installed_browsers,
     encode_yt_auth_qr_uri, parse_flexible_yt_auth, parse_playlist_id as parse_yt_playlist_id,
 };
+pub use noctune_api::init_tls_crypto_provider;
+
 pub use stats::{ListeningStatsReport, TopArtistStat, TopTrackStat};
 pub use sync::{
     generate_nostr_sync_key, generate_yt_auth_e2e_key, CloudSyncStatus, SyncOutcome,
@@ -326,6 +328,7 @@ impl PlayerCore {
     pub async fn start_with_options(
         opts: PlayerCoreOptions,
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<CoreNotification>)> {
+        init_tls_crypto_provider();
         let (connect, connect_rx, isolated_flag) = match opts.connect_override.clone() {
             Some(co) => {
                 let persist = co.persist_to_disk;
@@ -2013,5 +2016,13 @@ mod tests {
         }
         let _ = std::fs::remove_file(&wave_path);
         let _ = std::fs::remove_dir_all(&iso);
+    }
+
+    #[test]
+    fn tls_crypto_provider_installs_and_builds_reqwest_client() {
+        crate::init_tls_crypto_provider();
+        crate::init_tls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        assert!(reqwest::Client::builder().build().is_ok());
     }
 }

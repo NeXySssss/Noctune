@@ -372,6 +372,7 @@ async fn check_via_web_fallback(
     };
 
     if tags.is_empty() && !prerelease {
+        crate::init_tls_crypto_provider();
         let no_redirect = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
@@ -547,6 +548,7 @@ pub fn stable_rollback_target(releases: &[ReleaseNotes]) -> Option<StableRollbac
 
 /// Fetch published release notes and asset metadata. Installation remains a separate action.
 pub async fn release_history() -> Result<Vec<ReleaseNotes>> {
+    crate::init_tls_crypto_provider();
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100");
     let mut releases: Vec<ReleaseNotes> = reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
@@ -577,6 +579,7 @@ pub async fn check_for_prerelease() -> Result<UpdateCheckOutcome> {
 }
 
 async fn check_update_channel(prerelease: bool) -> Result<UpdateCheckOutcome> {
+    crate::init_tls_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent(format!("noctune/{CURRENT_VERSION}"))
@@ -606,6 +609,7 @@ pub async fn download_and_install_update<F>(info: &UpdateInfo, on_progress: F) -
 where
     F: Fn(f32) + Send + Sync + 'static,
 {
+    crate::init_tls_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .user_agent(format!("noctune/{CURRENT_VERSION}"))

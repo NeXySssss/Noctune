@@ -207,6 +207,7 @@ fn yt_http_client(proxy_url: Option<&str>) -> Result<Client> {
     } else {
         Duration::from_secs(45)
     };
+    noctune_api::init_tls_crypto_provider();
     let mut builder = Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(20))
@@ -248,6 +249,7 @@ static STREAM_HTTP: LazyLock<(tokio::runtime::Runtime, Client)> = LazyLock::new(
     } else {
         Duration::from_secs(45)
     };
+    noctune_api::init_tls_crypto_provider();
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(15))

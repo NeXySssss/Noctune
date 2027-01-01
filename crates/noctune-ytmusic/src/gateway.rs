@@ -509,6 +509,8 @@ mod server_impl {
             attempt.follow()
         });
 
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut builder = reqwest::Client::builder()
             .redirect(redirect_policy)
             .connect_timeout(Duration::from_secs(12))

@@ -169,6 +169,7 @@ fn unix_now_secs() -> u64 {
 }
 
 fn oauth_http_client() -> anyhow::Result<reqwest::Client> {
+    crate::init_tls_crypto_provider();
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))

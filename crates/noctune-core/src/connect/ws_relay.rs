@@ -123,6 +123,7 @@ pub struct WsRelayTransport {
 
 impl WsRelayTransport {
     pub fn new(config: ConnectConfig) -> Self {
+        crate::init_tls_crypto_provider();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(PAIR_HTTP_TIMEOUT)

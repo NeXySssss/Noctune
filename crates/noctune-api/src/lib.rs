@@ -4,6 +4,13 @@ pub mod crypto;
 pub mod models;
 pub mod ynison;
 
+/// Installs the process-level `rustls` `ring` `CryptoProvider` if none is registered yet.
+/// Idempotent and safe to call from any entry point (desktop, speaker, mobile, tests).
+pub fn init_tls_crypto_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 pub use auth::{
     auto_discover_token, clear_auth, default_device_name, discover_external_token,
     encode_qr_matrix, exchange_x_token_for_music_token, load_saved_auth, oauth_authorize_url,

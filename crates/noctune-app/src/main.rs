@@ -48,6 +48,7 @@ fn tune_linux_allocator() {
 }
 
 fn main() -> anyhow::Result<()> {
+    noctune_core::init_tls_crypto_provider();
     // Short-lived isolated HTDemucs AI DJ worker subprocess:
     // runs BEFORE GPUI/Vulkan/PipeWire/Tokio init so the OS reclaims 100% of ONNX RAM on exit!
     let raw_args: Vec<String> = std::env::args().collect();

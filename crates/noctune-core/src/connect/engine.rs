@@ -372,6 +372,7 @@ impl ConnectEngine {
     pub fn start_with_options(
         opts: ConnectEngineOptions,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
+        crate::init_tls_crypto_provider();
         let ws = Arc::new(
             WsRelayTransport::new(opts.config.clone())
                 .with_coordinator_pk_override(opts.coordinator_pk_override)

@@ -73,6 +73,7 @@ fn parse_like_revision(val: &serde_json::Value) -> Option<i64> {
 
 impl NoctuneApiClient {
     pub fn new(token: impl Into<String>, uid: u64) -> Result<Self> {
+        crate::init_tls_crypto_provider();
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(12))
             .read_timeout(Duration::from_secs(15))

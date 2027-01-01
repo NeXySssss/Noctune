@@ -286,6 +286,7 @@ impl CacheStore {
         let conn = Connection::open(db_path)?;
         Self::init_schema(&conn)?;
 
+        noctune_api::init_tls_crypto_provider();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()?;
@@ -305,6 +306,7 @@ impl CacheStore {
         let conn = Connection::open_in_memory()?;
         Self::init_schema(&conn)?;
 
+        noctune_api::init_tls_crypto_provider();
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .build()?;

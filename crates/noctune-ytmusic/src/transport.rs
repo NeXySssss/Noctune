@@ -708,6 +708,8 @@ fn status_for_proxy(normalized_proxy: Option<&str>) -> YtTransportStatus {
 }
 
 fn build_direct_client() -> Result<Client> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(12))
@@ -719,6 +721,8 @@ fn build_direct_client() -> Result<Client> {
 }
 
 fn build_proxied_client(normalized_proxy: &str) -> Result<Client> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let proxy = reqwest::Proxy::all(normalized_proxy)
         .map_err(|e| YtMusicError::InvalidProxyUrl(e.to_string()))?;
     Ok(Client::builder()

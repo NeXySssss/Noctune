@@ -226,6 +226,7 @@ fn configure_lite_allocator() {
 fn configure_lite_allocator() {}
 
 fn main() -> Result<()> {
+    noctune_core::init_tls_crypto_provider();
     // Configure glibc arena/mmap/trim thresholds BEFORE Tokio spawns worker threads.
     configure_lite_allocator();
     let mut builder = tokio::runtime::Builder::new_multi_thread();
