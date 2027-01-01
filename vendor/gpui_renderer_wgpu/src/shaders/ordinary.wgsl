@@ -79,6 +79,41 @@ fn continuous_member(local: vec2f, half_size: vec2f, radius: f32, circular: vec3
     return vec3f(normal, dot(delta, n) * radius);
 }
 
+// Algebraic Snell's law refraction over the millkivey/liquid-glass `soft` squircle bevel.
+// h(t) = (1 - (1 - t)^4)^(1/4), zero trig calls, clamped to `depth_px`.
+fn snell_squircle_bend(d_in: f32, bezel: f32, depth_px: f32, gap_px: f32, ior: f32) -> f32 {
+    if bezel <= 0.0 || depth_px <= 0.0 || d_in >= bezel { return 0.0; }
+    let t = clamp(max(d_in, 0.0) / bezel, 0.002, 0.999);
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let u4 = u2 * u2;
+    let one_minus_u4 = max(1.0 - u4, 1e-5);
+    let h = pow(one_minus_u4, 0.25);
+    let dh_dt = (u * u2) / pow(one_minus_u4, 0.75);
+    let slope = dh_dt * (depth_px / bezel);
+    let inv_len = 1.0 / sqrt(1.0 + slope * slope);
+    let sin_a = slope * inv_len;
+    let cos_a = inv_len;
+    let sin_b = sin_a / ior;
+    let cos_b = sqrt(max(1.0 - sin_b * sin_b, 1e-6));
+    let tan_diff = (sin_a * cos_b - cos_a * sin_b) / max(cos_a * cos_b + sin_a * sin_b, 1e-4);
+    return clamp((h * depth_px + gap_px) * tan_diff, 0.0, depth_px);
+}
+
+// Sample backdrop color with optional tangential RGB chromatic dispersion.
+fn sample_dispersed(pos: vec2f, aside: vec2f, uv_scale: vec2f, lod: f32, has_disp: bool) -> vec3f {
+    let uv = clamp(pos / uv_scale, vec2f(0.0), vec2f(1.0));
+    if !has_disp {
+        return textureSampleLevel(backdrop, filtering, uv, lod).rgb;
+    }
+    let uv_r = clamp((pos - aside) / uv_scale, vec2f(0.0), vec2f(1.0));
+    let uv_b = clamp((pos + aside) / uv_scale, vec2f(0.0), vec2f(1.0));
+    let g = textureSampleLevel(backdrop, filtering, uv, lod).g;
+    let r = textureSampleLevel(backdrop, filtering, uv_r, lod).r;
+    let b = textureSampleLevel(backdrop, filtering, uv_b, lod).b;
+    return vec3f(r, g, b);
+}
+
 // SwiftUI Dark Regular at increased contrast compresses the gray ramp
 // independently of color detail. Focus changes the balance of the two samples.
 fn dark_contrast_regular(wide: vec3f, detail: vec3f, w: f32, d: f32, inactive: bool) -> vec3f {
@@ -134,10 +169,8 @@ fn lifted_edge(lit: vec3f, facing: f32, rim: GlassRim) -> vec3f {
     return color * (1.0 - edge * mix(0.65, select(0.38, 0.04, material.dark > 0.5), facing));
 }
 
-// The full, ordinary and prewarmed lifted paths share the measured active
-// contrast response. The inactive material has its own fit.
-fn active_finish(under: vec4f, lit: vec3f, distance: f32, facing: f32,
-                 regular_mix: f32, frosted_mix: f32, mask: f32) -> vec4f {
+fn active_finish_raw(under: vec4f, lit: vec3f, distance: f32, facing: f32,
+                     regular_mix: f32, frosted_mix: f32, mask: f32, apply_sat: bool) -> vec4f {
     var coverage = mask;
     var color = lit;
     if material.increased_contrast > 0.5 {
@@ -151,12 +184,19 @@ fn active_finish(under: vec4f, lit: vec3f, distance: f32, facing: f32,
         color = mix(color, vec3f(1), edge.x * facing * exp(min(distance, 0.0) / (material.scale * edge.y)));
         coverage = saturate(0.5 - distance - edge.z * material.scale);
     }
-    return mix(under, vec4f(saturate(glass_saturation(color) + material.brightness), 1), coverage);
+    let out_rgb = select(color, glass_saturation(color), apply_sat);
+    return mix(under, vec4f(saturate(out_rgb + material.brightness), 1), coverage);
+}
+
+// The full, ordinary and prewarmed lifted paths share the measured active
+// contrast response. The inactive material has its own fit.
+fn active_finish(under: vec4f, lit: vec3f, distance: f32, facing: f32,
+                 regular_mix: f32, frosted_mix: f32, mask: f32) -> vec4f {
+    return active_finish_raw(under, lit, distance, facing, regular_mix, frosted_mix, mask, true);
 }
 
 // Linux CPU adapters use the ordinary path only for active standalone lenses.
-// scripts/ordinary_shader.py strips marked blocks before module creation.
-// Keep shared calibration outside those blocks (including lifted lenses).
+// Keep shared calibration outside fragment (including lifted lenses).
 override ordinary_surface: bool = false;
 
 @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
@@ -167,15 +207,12 @@ override ordinary_surface: bool = false;
     let screen = position.xy - material.center;
     let local = select(screen, screen.yx, vertical);
     let half_size = select(material.half_size, material.half_size.yx, vertical);
-    // Uniform groups carry a half-span. Explicit circles carry the middle shift instead.
     let trio = !ordinary_surface && material.diameters.x > 0.0;
     let offset = vec2f(select(material.center_offset, 0.0, trio), 0);
     var member_half = half_size - offset;
-    // Evaluate the adjacent pair, independent of the total number of tools.
     var relative = local + offset;
     var radius = material.radius;
     var member = glass_member(relative, member_half, radius);
-    // A single lens has no join. Negative spacing requests continuous corners.
     let continuous = material.members == 1.0 && material.spacing < 0.0 && radius > 0.0;
     if continuous {
         member = continuous_member(relative, member_half, radius, member);
@@ -185,30 +222,26 @@ override ordinary_surface: bool = false;
     let group = !ordinary_surface && material.members > 1.0 && material.inactive < 0.5 && material.increased_contrast < 0.5;
     let group_weight = select(0.0, saturate(1.0 - abs(2.0 * material.strength - 1.0)), group);
     let button = !ordinary_surface && (flags & 2u) != 0u && material.inactive < 0.5 && material.increased_contrast < 0.5;
-    // Continuous Regular glass keeps the backdrop hue in the narrow crest.
-    var rim_weight = select(group_weight, 1.0, button);
-    if continuous && material.inactive < 0.5 && material.increased_contrast < 0.5 {
-        rim_weight = saturate(1.0 - abs(2.0 * material.strength - 1.0));
-    }
-    // The outside keyline is strongest on vertical sides. Only the uncovered fraction shows.
-    var coverage = saturate(0.5 - distance);
+    let minify = material.bend < 0.0;
+    let snell_lens = !minify && material.members > 0.0 && material.inactive < 0.5 && material.increased_contrast < 0.5;
+    let coverage = saturate(0.5 - distance);
     var under = original;
-    if rim_weight > 0.0 && distance > -0.5 {
-        var edge = mix(0.49, select(0.14, 0.015, material.dark > 0.5), abs(normal.y));
-        if button && material.dark < 0.5 {
-            edge *= 1.0 - 0.44 * smoothstep(0.55, 0.88, dot(original.rgb, vec3f(0.2126, 0.7152, 0.0722))) * (1.0 - abs(normal.y));
+    // Outer silhouette hairline (`millkivey/liquid-glass` shadeAt) + optional group drop shadow.
+    if distance > -1.0 && material.members > 0.0 && material.increased_contrast < 0.5 && material.inactive < 0.5 {
+        var shadow = 0.0;
+        if distance < 1.5 * material.scale {
+            let d_s = distance / material.scale + 0.2;
+            let shade_amt = select(0.16, 0.26, material.dark > 0.5);
+            shadow = shade_amt * exp(-(d_s / 0.55) * (d_s / 0.55));
         }
-        var shadow = rim_weight * edge * saturate(0.5 + 0.55 * material.scale - distance);
         if group_weight > 0.0 && material.group_shadow > 0.0 && distance > 0.0 {
-            // The lower contour casts downwards even on vertical toolbars.
-            // Leave the narrow keyline intact and fade out by 10 logical points.
             let d = distance / material.scale;
             let lower = smoothstep(0.1, 0.8, normal.y);
             let fade = 1.0 - smoothstep(-2.0, 5.0, d - 5.0 * normal.y);
             let drop_shadow = 0.0125 * material.group_shadow * group_weight * lower * fade * smoothstep(0.0, 1.0, d);
             shadow += (1.0 - shadow) * drop_shadow;
         }
-        under = mix(original, vec4f(0, 0, 0, 1), shadow);
+        under = mix(original, vec4f(0.0, 0.0, 0.0, 1.0), shadow);
     }
     if distance > 0.5 { return under; }
     // Standard material has zero refracting members and no rim or shadow.
@@ -224,63 +257,115 @@ override ordinary_surface: bool = false;
         let face = mix(glass_saturation(blurred), vec3f(material.brightness), material.strength);
         return mix(original, vec4f(saturate(face), 1.0), coverage);
     }
-    let depth = saturate(-distance / max(0.55 * radius, material.scale));
-    var reach = 1 - sqrt(depth * (2 - depth));
-    let capsule = material.members == 1.0 && !button && material.bend > 0.0
-        && radius == min(member_half.x, member_half.y) && material.inactive < 0.5 && material.increased_contrast < 0.5;
-    let capsule_weight = select(0.0, saturate(1.0 - abs(2.0 * material.strength - 1.0)), capsule);
-    if capsule && continuous && material.strength < 0.5 && material.bend > 1.25 * radius {
-        // Clear has a shorter edge ray and a broader transition into the flat face.
-        let limit = 1.25 * radius / material.bend;
-        let t = saturate(-distance * sqrt(limit) / max(0.55 * radius, material.scale));
-        let clear_reach = limit * (1.0 - sqrt(t * (2.0 - t)));
-        reach = mix(clear_reach, reach * radius / material.bend, 2.0 * material.strength);
-    } else if capsule_weight > 0.0 {
-        // At Regular strength a small capsule samples at most one cap radius away.
-        reach *= mix(1.0, min(1.0, radius / material.bend), capsule_weight);
+    let regular_mix = saturate(2.0 * material.strength);
+    let frosted_mix = saturate(2.0 * material.strength - 1.0);
+    let luma = vec3f(0.2126, 0.7152, 0.0722);
+
+    // Active convex lens: exact algebraic Snell + squircle bevel + tangential dispersion + 16-tap Vogel frost.
+    if snell_lens {
+        let d_in = max(-distance, 0.0);
+        let short_half = max(min(member_half.x, member_half.y), material.scale);
+        let bezel = clamp(0.88 * material.bend, 4.0 * material.scale, short_half);
+        // Dual-radius anti-crease direction normal so wide bezels bend smoothly across tight corners.
+        let r_dir = min(max(radius, bezel), min(member_half.x, member_half.y));
+        var refract_normal = normal;
+        if material.members <= 1.0 && !trio && r_dir > radius + 0.25 {
+            let dir_m = glass_member(relative, member_half, r_dir);
+            refract_normal = select(dir_m.xy, dir_m.yx, vertical);
+        }
+        let snell_bend = snell_squircle_bend(d_in, bezel, material.bend, 0.42 * material.bend, 1.5);
+        let pull = select(0.0, 0.025 * smoothstep(0.0, bezel, d_in), button);
+        let sample_at = position.xy - refract_normal * snell_bend - screen * pull;
+
+        // Tangential chromatic dispersion strictly along the curved bezel.
+        let disp_band = max(bezel * 0.92, 2.0 * material.scale);
+        let disp_fade = 1.0 - smoothstep(0.58, 1.0, d_in / disp_band);
+        let disp_px = mix(2.15, 1.35, regular_mix) * material.scale * disp_fade
+                    * saturate(material.bend / max(16.0 * material.scale, 1.0));
+        let tangent = vec2f(-refract_normal.y, refract_normal.x);
+        let aside = tangent * disp_px;
+        let has_disp = disp_px > 0.08;
+
+        // 16-tap Vogel golden-angle spiral Gaussian frost (sharper near the curved bezel rim).
+        let eff_frost = material.frost * mix(0.45, 1.0, smoothstep(0.0, bezel * 0.75, d_in));
+        var color = vec3f(0.0);
+        if eff_frost < 0.45 * material.scale {
+            color = sample_dispersed(sample_at, aside, uv_scale, 0.0, has_disp);
+        } else {
+            let lod = log2(max(1.0, eff_frost * 0.55));
+            let spread = min(1.35 * eff_frost, 1.45 * material.frost);
+            var s = vec2f(spread, 0.0);
+            var w_sum = 0.0;
+            let rot = mat2x2f(vec2f(-0.7374, -0.6755), vec2f(0.6755, -0.7374));
+            for (var i = 0; i < 16; i++) {
+                let t = (f32(i) + 0.5) / 16.0;
+                let w = exp(-2.42 * t);
+                let tap_pos = sample_at + s * sqrt(t);
+                color += sample_dispersed(tap_pos, aside, uv_scale, lod, has_disp) * w;
+                w_sum += w;
+                s = rot * s;
+            }
+            color /= max(w_sum, 1e-5);
+        }
+
+        // Optical vibrancy boost BEFORE adaptive dark/light readability veil.
+        let vibrant = glass_saturation(color);
+        let lum = dot(vibrant, luma);
+        var veiled: vec3f;
+        if material.dark > 0.5 {
+            let bright_bg = smoothstep(0.22, 0.88, lum);
+            let alpha = saturate(mix(0.06, 0.16, regular_mix) + bright_bg * mix(0.26, 0.44, regular_mix) + 0.16 * frosted_mix);
+            let tinted = mix(vibrant, vec3f(0.068, 0.075, 0.102), alpha);
+            veiled = saturate((tinted - 0.5) * 1.04 + 0.5);
+        } else {
+            let dark_bg = 1.0 - smoothstep(0.15, 0.75, lum);
+            let alpha = saturate(mix(0.10, 0.24, regular_mix) + dark_bg * mix(0.14, 0.24, regular_mix) + 0.18 * frosted_mix);
+            veiled = saturate(mix(vibrant, vec3f(0.96, 0.97, 0.995), alpha));
+        }
+
+        // Physical millkivey/liquid-glass directional rim lighting (-22 deg key lamp + exit caustic).
+        let rim = glass_rim(distance);
+        let light_dir = normalize(vec2f(-0.3746, -0.9272));
+        let f_dir = dot(normal, light_dir);
+        let lit_dir = select(0.72, 1.0, f_dir > 0.0) * pow(max(abs(f_dir), 1e-5), 1.6);
+        let e = d_in / (material.scale * max(material.rim_width, 0.5));
+        let re = (e - 0.72) / 0.62;
+        let rg = max(0.0, e - 0.8) / 2.8;
+        let rim_line = exp(-(re * re)) * (0.14 + 0.86 * lit_dir);
+        let rim_glow = exp(-(rg * rg)) * lit_dir;
+        let shine = mix(0.46, 0.34, regular_mix) * rim.highlight;
+        let glow_amt = mix(0.18, 0.13, regular_mix) * rim.halo;
+        let irid = vec3f(1.0 + 0.05 * tangent.x, 1.0, 1.0 - 0.05 * tangent.x);
+        let rim_tint = mix(vec3f(0.75), veiled * 0.55 + 0.45, 0.5);
+        let lit = saturate(veiled + irid * rim_tint * (rim_line * shine + rim_glow * glow_amt));
+        let facing = pow(max(abs(normal.y), 1e-5), 2.4);
+        return active_finish_raw(under, lit, distance, facing, regular_mix, frosted_mix, coverage, false);
     }
-    // Negative bend specifies outward displacement at the edge of a minifying lens.
-    let minify = material.bend < 0.0;
-    let ray = select(normal * reach, screen / max(material.half_size, vec2f(1.0)), minify);
+
+    // Legacy minifying (lifted thumb) and increased-contrast paths.
+    let ray = select(normal * 0.0, screen / max(material.half_size, vec2f(1.0)), minify);
     let sample_at = position.xy - ray * material.bend;
-    // Keep the sharper response of small controls at the default glass strength.
-    var frost = material.frost;
-    let lod = log2(max(frost, 1));
+    let frost = material.frost;
+    let lod = log2(max(frost, 1.0));
     let spread = frost * (1.0 + 0.5 * group_weight);
-    var color = vec3f(0);
-    var energy = 0.0;
+    var color = vec3f(0.0);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let weight = select(1., 2., x == 0) * select(1., 2., y == 0) / 16.;
-            let uv = (sample_at + vec2f(f32(x), f32(y)) * spread) / uv_scale;
-            let tap = textureSampleLevel(backdrop, filtering, uv, lod).rgb;
-            color += weight * tap;
+            let weight = select(1.0, 2.0, x == 0) * select(1.0, 2.0, y == 0) / 16.0;
+            let uv = clamp((sample_at + vec2f(f32(x), f32(y)) * spread) / uv_scale, vec2f(0.0), vec2f(1.0));
+            color += weight * textureSampleLevel(backdrop, filtering, uv, lod).rgb;
         }
     }
     let rim = glass_rim(distance);
-    var facing = pow(abs(normal.y), 2.4);
-    let regular_mix = saturate(2.0 * material.strength);
-    let frosted_mix = saturate(2.0 * material.strength - 1.0);
-    var strength = mix(1., 0.58 - 0.06 * normal.y, regular_mix);
-    let luma = vec3f(0.2126, 0.7152, 0.0722);
+    let facing = pow(abs(normal.y), 2.4);
+    var strength = mix(1.0, 0.58 - 0.06 * normal.y, regular_mix);
     var clear = saturate(1.04 * color - 0.15 * dot(color, luma) + 0.16);
-    let clear_rim = !button && !group && !minify && material.increased_contrast < 0.5 && regular_mix < 1.0;
-    if clear_rim {
-        // The SwiftUI gray ramp retains more contrast than the colored chart.
-        let chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-        clear = mix(clear, saturate(0.955 * color + 0.126), 1.0 - smoothstep(0.025, 0.18, chroma));
-    }
     if minify {
         clear = 0.90 * color + select(0.0, 0.092, material.dark > 0.5);
         strength *= 0.20;
     }
-    if regular_mix > 0. {
-        // Broaden fine strokes over light and dark paper without softening colored boundaries.
-        let range = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-        let tone = dot(color, luma);
-        let neutral = (1.0 - smoothstep(0.04, 0.16, range)) * smoothstep(0.10, 0.22, abs(tone - 0.5));
-        var detail_lod = 0.5 + group_weight * neutral * (log2(max(material.scale, 1.0)) - 0.25);
-        let detail = textureSampleLevel(backdrop, filtering, sample_at / uv_scale, detail_lod).rgb;
+    if regular_mix > 0.0 {
+        let detail = textureSampleLevel(backdrop, filtering, clamp(sample_at / uv_scale, vec2f(0.0), vec2f(1.0)), 0.5).rgb;
         var regular: vec3f;
         var frosted: vec3f;
         if material.dark > 0.5 {
@@ -305,88 +390,8 @@ override ordinary_surface: bool = false;
     } else {
         color = clear;
     }
-    if !continuous && capsule_weight > 0.0 {
-        // Keep the hue of the face in the outer two points of the reflection.
-        rim_weight = capsule_weight * (1.0 - smoothstep(1.0, 2.0, rim.inset));
-    }
-    let face_color = color;
-    color *= 1.0 - 0.06 * (1.0 - rim_weight) * (1.0 - facing) * rim.line;
+    color *= 1.0 - 0.06 * (1.0 - facing) * rim.line;
     var lit = mix(color, vec3f(1), strength * facing * rim.light);
-    // Preserve the hue of the Clear reflection before the contrast transform.
-    // Fade back to the existing halo inside the outer two points.
-    if (material.increased_contrast > 0.5 && !minify && regular_mix < 1.0) {
-        let inset = max(-distance / material.scale, 0.0);
-        let crest = facing * saturate(2.0 * (1.05 - inset));
-        let halo = 0.25 * facing * facing * exp(-0.5 * inset);
-        let reflection = face_color + (0.02 + 0.40 * face_color) * crest + halo;
-        let weight = (1.0 - regular_mix) * saturate(2.0 * (1.75 - inset));
-        lit = mix(lit, reflection, weight);
-    } else if clear_rim {
-        // The Clear crest follows the hue beneath it. Its broad halo peaks at mid-gray.
-        let n = abs(normal.y);
-        let n2 = n * n;
-        let n8 = n2 * n2 * n2 * n2;
-        // The reflection sits slightly farther inside near the shoulders of the curve.
-        let shift = 0.53 * smoothstep(0.84, 0.99, n) * (1.0 - smoothstep(0.99, 1.0, n));
-        let inset = rim.inset - shift;
-        let crest = 0.5 * n2 * (1.0 + n8) * saturate(2.0 * (1.05 - inset));
-        let peak = (vec3f(0.315) + 0.565 * face_color) * crest;
-        let halo = (vec3f(0.064) + 0.47 * min(face_color, vec3f(1.0) - face_color)) * n8 * exp(-max(inset, 0.0) / 2.0);
-        lit = mix(saturate(face_color + max(peak * rim.highlight, halo * rim.halo)), lit, regular_mix);
-        coverage = saturate(0.5 - distance - shift * material.scale * (1.0 - regular_mix));
-        let shadow = 0.57 * (1.0 - n) * (1.0 - n) * (1.0 - regular_mix);
-        under = mix(original, vec4f(0, 0, 0, 1), shadow);
-    }
-    // In light high contrast the Regular reflection follows the face tint
-    // and fades quickly around the shoulders. Crossfade the outer two
-    // points, including the white highlight in active_finish.
-    if material.increased_contrast > 0.5 && material.dark < 0.5 && !minify {
-        let weight = regular_mix * (1.0 - frosted_mix) * saturate(4.0 * (2.0 - rim.inset));
-        let inset = max(rim.inset, 0.0);
-        let crest = (0.125 + 0.22 * face_color) * saturate(2.0 * (1.12 - inset));
-        let halo = (0.03 + 0.175 * face_color) * exp(-0.5 * inset);
-        let reflection = face_color + facing * facing * facing * (crest + halo);
-        lit = mix(lit, reflection, weight);
-        facing *= 1.0 - weight;
-    }
-    if rim_weight > 0.0 {
-        // The narrow reflection preserves the underlying hue. Its halo is more directional.
-        let inset = max(rim.inset, 0.0);
-        var peak = select(0.245, 0.36 - 0.025 * normal.y, material.dark > 0.5);
-        if button { peak = select(0.31, 0.47, material.dark > 0.5); }
-        var reflection = peak * normal.y * normal.y * saturate(2.5 * (1.10 - inset));
-        var halo = select(0.11, 0.16, material.dark > 0.5) * facing * facing * exp(-inset / 3.0);
-        var tint = select(color, mix(color, vec3f(0.42), 0.28), material.dark > 0.5 && !button);
-        if continuous {
-            // Short shoulders spread the neutral crest over the first point.
-            // At 1x the first pixel integrates the full width of the crest.
-            let chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-            let gray = 1.0 - smoothstep(0.015, 0.105, chroma);
-            let roundness = 1.0 - smoothstep(1.0, 1.55, max(member_half.x, member_half.y) / radius);
-            let coarse = saturate(2.0 - material.scale);
-            let level = select(-0.020, 0.009, material.dark > 0.5);
-            let compact = select(0.0, gray * roundness, material.dark > 0.5);
-            // Keep a partially covered shoulder visible beside the dark keyline.
-            coverage += 0.42 * coarse * compact * coverage * (1.0 - coverage);
-            let n2 = normal.y * normal.y;
-            color += vec3f(gray * level - compact * 0.008 * saturate(2.5 - inset));
-            tint = mix(tint, color, gray);
-            peak = select(0.35, 0.58, material.dark > 0.5);
-            let neutral_peak = select(0.37 - 0.13 * roundness, 0.54 - 0.13 * roundness, material.dark > 0.5);
-            peak = mix(peak, neutral_peak * (1.0 - 0.17 * coarse * (1.0 - roundness)), gray);
-            reflection = peak * normal.y * normal.y * saturate(2.0 * (1.05 + 0.11 * gray * roundness - inset));
-            reflection *= mix(1.0, n2, compact);
-            halo = select(0.095, 0.21, material.dark > 0.5) * facing * facing * exp(-inset / 2.1) * mix(1.0, n2, compact);
-        }
-        if button && material.dark > 0.5 {
-            // A neutral reflection stays visible on charcoal. Colored faces carry
-            // their hue into the crest, which falls away inside the first point.
-            let chroma = max(color.r, max(color.g, color.b)) - min(color.r, min(color.g, color.b));
-            tint = mix(vec3f(0.55), color, smoothstep(0.04, 0.24, chroma));
-            reflection = peak * normal.y * normal.y * saturate(2.0 * (1.04 - inset));
-        }
-        lit = mix(lit, saturate(color + tint * max(reflection * rim.highlight, halo * rim.halo)), rim_weight);
-    }
     if minify {
         lit = lifted_edge(lit, facing, rim);
     }

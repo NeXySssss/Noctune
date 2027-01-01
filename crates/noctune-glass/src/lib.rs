@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod concentric;
+pub mod optics;
 pub mod profile;
 pub mod scope;
 pub mod surface;
@@ -8,6 +9,10 @@ pub mod surface;
 pub use concentric::{GlassTokens, inner_pixels, inner_radius, outer_pixels, outer_radius};
 pub use gpui::{GlassFinish, GlassGroupEdge, GlassLens};
 pub use noctune_cache::GlassMaterialMode;
+pub use optics::{
+    GLASS_IOR, dispersion_falloff, outer_hairline, rim_light_intensity, snell_bend_px,
+    squircle_height, squircle_slope,
+};
 pub use profile::{GlassMaterialProfile, GlassParams, composite_over, wcag_contrast_ratio};
 pub use scope::{
     GlassScope, GlassScopeGuard, nested_glass_prevented_count, reset_nested_glass_prevented_count,

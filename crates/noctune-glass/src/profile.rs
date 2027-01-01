@@ -109,17 +109,17 @@ impl GlassMaterialProfile {
         match self {
             Self::Clear => GlassParams {
                 radius: px(20.0),
-                frost: px(10.0),
-                bend: px(20.0),
-                strength: 0.38,
-                brightness: -0.05,
+                frost: px(1.5),
+                bend: px(26.0),
+                strength: 0.28,
+                brightness: 0.0,
                 center_offset: Pixels::ZERO,
                 members: 1,
                 finish: GlassFinish {
-                    rim_width: 0.92,
-                    highlight: 1.0,
-                    halo: 0.34,
-                    saturation: 1.32,
+                    rim_width: 1.0,
+                    highlight: 1.15,
+                    halo: 0.32,
+                    saturation: 1.48,
                 },
                 group_edge: GlassGroupEdge::new(0.28, 0.34).with_diffusion(0.28),
                 // Deep neutral scrim (#101116 @ 0.78 dark / #F4F5F8 @ 0.80 light) keeps
@@ -136,17 +136,17 @@ impl GlassMaterialProfile {
             },
             Self::Regular => GlassParams {
                 radius: px(20.0),
-                frost: px(18.0),
-                bend: px(16.0),
-                strength: 0.48,
-                brightness: -0.08,
+                frost: px(5.5),
+                bend: px(22.0),
+                strength: 0.44,
+                brightness: -0.02,
                 center_offset: Pixels::ZERO,
                 members: 1,
                 finish: GlassFinish {
-                    rim_width: 0.88,
-                    highlight: 0.90,
-                    halo: 0.28,
-                    saturation: 1.24,
+                    rim_width: 1.0,
+                    highlight: 1.0,
+                    halo: 0.26,
+                    saturation: 1.38,
                 },
                 group_edge: GlassGroupEdge::new(0.40, 0.44).with_diffusion(0.36),
                 // Calibrated directly from docs/LIQUID_GLASS.md §3:
@@ -282,10 +282,10 @@ impl GlassParams {
         }
         let is_clear = self.scrim_alpha_dark <= 0.80;
         let (hex, alpha) = match (dark_mode, is_clear) {
-            (true, true) => (0x10_121A, 0.24),
-            (true, false) => (0x16_1822, 0.38),
-            (false, true) => (0xFA_FBFE, 0.30),
-            (false, false) => (0xF6_F7FB, 0.46),
+            (true, true) => (0x0C_0E15, 0.12),
+            (true, false) => (0x12_141C, 0.22),
+            (false, true) => (0xFA_FBFE, 0.16),
+            (false, false) => (0xF6_F7FB, 0.28),
         };
         let mut rgba = rgb(hex);
         rgba.a = alpha;
@@ -293,32 +293,31 @@ impl GlassParams {
     }
 
     /// Vertical internal specular sheen stops (`top_sheen`, `bottom_shade`) that give live
-    /// GPU glass curved physical lens thickness.
+    /// GPU glass curved physical lens thickness without masking the shader's directional rim.
     #[must_use]
     pub fn gpu_sheen_colors(&self, dark_mode: bool) -> (Hsla, Hsla) {
         let is_clear = self.scrim_alpha_dark <= 0.80;
         if dark_mode {
-            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.12 } else { 0.085 });
-            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.08 } else { 0.12 });
+            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.05 } else { 0.04 });
+            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.04 } else { 0.05 });
             (top, bottom)
         } else {
-            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.34 } else { 0.24 });
-            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.04 } else { 0.06 });
+            let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.18 } else { 0.14 });
+            let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.03 } else { 0.04 });
             (top, bottom)
         }
     }
 
-    /// Crisp optical hairline border color painted *after* the translucent glass body so
-    /// specular glass edges remain luminous instead of getting buried under a scrim.
+    /// Whisper-subtle optical hairline painted *after* the translucent glass body so the
+    /// shader's directional rim + exit caustic + outer hairline shine unobstructed.
     #[must_use]
     pub fn gpu_optical_rim_color(&self, dark_mode: bool, increased_contrast: bool) -> Hsla {
-        let is_clear = self.scrim_alpha_dark <= 0.80;
         if dark_mode {
-            let base = if is_clear { 0.17 } else { 0.13 };
-            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.12 } else { base })
+            let base = 0.05;
+            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.14 } else { base })
         } else {
-            let base = if is_clear { 0.38 } else { 0.28 };
-            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.12 } else { base })
+            let base = 0.12;
+            hsla(0.0, 0.0, 1.0, if increased_contrast { base + 0.14 } else { base })
         }
     }
 
@@ -553,12 +552,12 @@ mod tests {
         assert!(f32::from(clear.lens(px(20.0)).spacing) < 0.0);
         assert!(f32::from(regular.lens(px(20.0)).spacing) < 0.0);
 
-        // Live GPU glass body stays genuinely translucent so real refraction shines through.
+        // Live GPU glass body stays genuinely translucent so real Snell refraction shines through.
         let clear_body = clear.gpu_body_color(true, false);
         let regular_body = regular.gpu_body_color(true, false);
         assert!(clear_body.a < regular_body.a);
-        assert!(clear_body.a <= 0.30);
-        assert!(regular_body.a <= 0.45);
+        assert!(clear_body.a <= 0.15);
+        assert!(regular_body.a <= 0.25);
 
         // Increased contrast cleanly restores high-opacity accessibility scrim.
         let regular_hc = regular.gpu_body_color(true, true);

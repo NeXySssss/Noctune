@@ -103,6 +103,45 @@ static float3 continuous_member_sdf(float2 local, float2 half_size,
   return float3(normal, dot(delta, n) * radius);
 }
 
+// Algebraic Snell's law refraction over the millkivey/liquid-glass `soft` squircle bevel.
+static float snell_squircle_bend(float d_in, float bezel, float depth_px,
+                                 float gap_px, float ior) {
+  if (bezel <= 0.0 || depth_px <= 0.0 || d_in >= bezel) {
+    return 0.0;
+  }
+  float t = clamp(max(d_in, 0.0) / bezel, 0.002, 0.999);
+  float u = 1.0 - t;
+  float u2 = u * u;
+  float u4 = u2 * u2;
+  float one_minus_u4 = max(1.0 - u4, 1e-5);
+  float h = pow(one_minus_u4, 0.25);
+  float dh_dt = (u * u2) / pow(one_minus_u4, 0.75);
+  float slope = dh_dt * (depth_px / bezel);
+  float inv_len = 1.0 / sqrt(1.0 + slope * slope);
+  float sin_a = slope * inv_len;
+  float cos_a = inv_len;
+  float sin_b = sin_a / ior;
+  float cos_b = sqrt(max(1.0 - sin_b * sin_b, 1e-6));
+  float tan_diff = (sin_a * cos_b - cos_a * sin_b) /
+                   max(cos_a * cos_b + sin_a * sin_b, 1e-4);
+  return clamp((h * depth_px + gap_px) * tan_diff, 0.0, depth_px);
+}
+
+static float3 sample_dispersed(texture2d<float> backdrop, sampler filtering,
+                               float2 pos, float2 aside, float2 uv_scale,
+                               float lod, bool has_disp) {
+  float2 uv = clamp(pos / uv_scale, float2(0.0), float2(1.0));
+  if (!has_disp) {
+    return backdrop.sample(filtering, uv, level(lod)).rgb;
+  }
+  float2 uv_r = clamp((pos - aside) / uv_scale, float2(0.0), float2(1.0));
+  float2 uv_b = clamp((pos + aside) / uv_scale, float2(0.0), float2(1.0));
+  float g = backdrop.sample(filtering, uv, level(lod)).g;
+  float r = backdrop.sample(filtering, uv_r, level(lod)).r;
+  float b = backdrop.sample(filtering, uv_b, level(lod)).b;
+  return float3(r, g, b);
+}
+
 static float3 dark_contrast_regular_curve(float3 wide, float3 detail, float w,
                                           float d, bool inactive) {
   float curve = 0.040 * d + 0.358 + (0.339 - 0.145 * w) * w;
@@ -162,6 +201,7 @@ static float3 glass_lifted_edge(float3 lit, float facing, GlassRim rim,
 static float4 glass_active_finish(float4 under, float3 lit, float distance,
                                   float facing, float regular_mix,
                                   float frosted_mix, float mask,
+                                  bool apply_sat,
                                   constant GlassMaterial &material) {
   float coverage = mask;
   float3 color = lit;
@@ -188,12 +228,10 @@ static float4 glass_active_finish(float4 under, float3 lit, float distance,
                     exp(min(distance, 0.0) / (material.scale * edge.y)));
     coverage = saturate(0.5 - distance - edge.z * material.scale);
   }
-  return mix(
-      under,
-      float4(saturate(glass_apply_saturation(color, material) +
-                      material.brightness),
-             1.0),
-      coverage);
+  float3 out_rgb =
+      apply_sat ? glass_apply_saturation(color, material) : color;
+  return mix(under, float4(saturate(out_rgb + material.brightness), 1.0),
+             coverage);
 }
 
 fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
@@ -248,8 +286,8 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
         glass_member_sdf(relative - float2(pitch, 0.0), other_half, other_radius);
     radius = mix(radius, other_radius,
                  smoothstep(-material.scale, material.scale, member.z - other.z));
-    float facing = saturate(0.5 - 0.5 * dot(member.xy, other.xy));
-    float span = material.spacing * facing;
+    float facing_join = saturate(0.5 - 0.5 * dot(member.xy, other.xy));
+    float span = material.spacing * facing_join;
     float h = saturate(1.0 - abs(member.z - other.z) / max(span, 1e-5));
     distance = min(member.z, other.z) - 0.25 * span * h * h;
     float2 gradient = float2(dfdx(distance), dfdy(distance));
@@ -263,48 +301,20 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
       group ? saturate(1.0 - abs(2.0 * material.strength - 1.0)) : 0.0;
   bool button = (flags & 2u) != 0u && material.inactive < 0.5 &&
                 material.increased_contrast < 0.5;
-  float rim_weight = button ? 1.0 : group_weight;
-  if (continuous && material.inactive < 0.5 &&
-      material.increased_contrast < 0.5) {
-    rim_weight = saturate(1.0 - abs(2.0 * material.strength - 1.0));
-  }
+  bool minify = material.bend < 0.0;
+  bool snell_lens = !minify && material.members > 0.0 &&
+                    material.inactive < 0.5 &&
+                    material.increased_contrast < 0.5;
   float coverage = saturate(0.5 - distance);
   float4 under = original;
   float shadow = 0.0;
-  if (rim_weight > 0.0 && distance > -0.5) {
-    float edge = mix(0.49, material.dark > 0.5 ? 0.015 : 0.14, abs(normal.y));
-    if (button && material.dark < 0.5) {
-      edge *= 1.0 -
-              0.44 *
-                  smoothstep(0.55, 0.88,
-                             dot(original.rgb, float3(0.2126, 0.7152, 0.0722))) *
-                  (1.0 - abs(normal.y));
-    }
-    shadow =
-        rim_weight * edge * saturate(0.5 + 0.55 * material.scale - distance);
-    if (button && abs(normal.y) < 0.75) {
-      float3 filtered =
-          backdrop
-              .sample(filtering, pixel / uv_scale,
-                      level(log2(max(1.0, material.scale))))
-              .rgb;
-      float3 weights = float3(0.2126, 0.7152, 0.0722);
-      float level_v = dot(filtered, weights);
-      float raw = dot(original.rgb, weights);
-      float transmission =
-          min(0.30 + 0.46 * level_v,
-              material.dark > 0.5 ? (0.66 - 0.19 * level_v) : 1.0);
-      float shade = 1.0 - saturate(level_v * transmission / max(raw, 0.001));
-      float chroma = max(filtered.r, max(filtered.g, filtered.b)) -
-                     min(filtered.r, min(filtered.g, filtered.b));
-      float falloff =
-          saturate(1.0 + (0.5 - distance) / (0.53 * material.scale));
-      float side = (1.0 - smoothstep(0.30, 0.75, abs(normal.y))) *
-                   (1.0 - smoothstep(0.02, 0.09, chroma));
-      float amount = smoothstep(0.0, 0.35,
-                                min(material.strength, 1.0 - material.strength));
-      shadow = mix(shadow, shade * falloff * (1.0 - 0.80 * abs(normal.y)),
-                   amount * side);
+  // Outer silhouette hairline (`millkivey/liquid-glass` shadeAt) + optional group drop shadow.
+  if (distance > -1.0 && material.members > 0.0 &&
+      material.increased_contrast < 0.5 && material.inactive < 0.5) {
+    if (distance < 1.5 * material.scale) {
+      float d_s = distance / material.scale + 0.2;
+      float shade_amt = material.dark > 0.5 ? 0.26 : 0.16;
+      shadow = shade_amt * exp(-(d_s / 0.55) * (d_s / 0.55));
     }
     if (group_weight > 0.0 && material.group_shadow > 0.0 && distance > 0.0) {
       float d = distance / material.scale;
@@ -337,109 +347,147 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
                       float3(material.brightness), material.strength);
     return mix(original, float4(saturate(face), 1.0), coverage);
   }
-  float depth = saturate(-distance / max(0.55 * radius, material.scale));
-  float reach = 1.0 - sqrt(depth * (2.0 - depth));
-  if (group_weight > 0.0) {
-    float r = trio ? 0.5 * min(diameters.x, min(diameters.y, diameters.z))
-                   : radius;
-    float t = saturate(-distance / max(0.48 * r, material.scale));
-    float bend = min(1.0, 1.07 * r / (45.0 * material.scale));
-    if (material.group_falloff > 0.0 && material.bend > 0.0) {
-      float largest = 0.5 * max(diameters.x, max(diameters.y, diameters.z));
-      float spread = clamp(largest / max(r, material.scale) - 1.0, 0.0, 0.8);
-      float tip = spread * (1.0 - smoothstep(0.0, 0.08, t));
-      float shoulder =
-          smoothstep(0.07, 0.16, t) * (1.0 - smoothstep(0.18, 0.48, t));
-      bend = min(1.0,
-                 bend * (1.0 + material.group_falloff *
-                                   (0.20 * tip - 0.04 * shoulder)));
+
+  float regular_mix = saturate(2.0 * material.strength);
+  float frosted_mix = saturate(2.0 * material.strength - 1.0);
+  float3 luma = float3(0.2126, 0.7152, 0.0722);
+
+  // Active convex lens: exact algebraic Snell + squircle bevel + tangential dispersion + 16-tap Vogel frost.
+  if (snell_lens) {
+    float d_in = max(-distance, 0.0);
+    float short_half = max(min(member_half.x, member_half.y), material.scale);
+    float bezel = clamp(0.88 * material.bend, 4.0 * material.scale, short_half);
+    float r_dir = min(max(radius, bezel), min(member_half.x, member_half.y));
+    float2 refract_normal = normal;
+    if (material.members <= 1.0 && !trio && r_dir > radius + 0.25) {
+      float3 dir_m = glass_member_sdf(relative, member_half, r_dir);
+      refract_normal = vertical ? dir_m.yx : dir_m.xy;
     }
-    reach = mix(reach, bend * (1.0 - sqrt(t * (2.0 - t))), group_weight);
+    float snell_bend =
+        snell_squircle_bend(d_in, bezel, material.bend, 0.42 * material.bend, 1.5);
+    float pull = button ? (0.025 * smoothstep(0.0, bezel, d_in)) : 0.0;
+    float2 sample_at = pixel - refract_normal * snell_bend - screen * pull;
+
+    float disp_band = max(bezel * 0.92, 2.0 * material.scale);
+    float disp_fade = 1.0 - smoothstep(0.58, 1.0, d_in / disp_band);
+    float disp_px = mix(2.15, 1.35, regular_mix) * material.scale * disp_fade *
+                    saturate(material.bend / max(16.0 * material.scale, 1.0));
+    float2 tangent = float2(-refract_normal.y, refract_normal.x);
+    float2 aside = tangent * disp_px;
+    bool has_disp = disp_px > 0.08;
+
+    float eff_frost =
+        material.frost * mix(0.45, 1.0, smoothstep(0.0, bezel * 0.75, d_in));
+    float3 color = float3(0.0);
+    if (eff_frost < 0.45 * material.scale) {
+      color = sample_dispersed(backdrop, filtering, sample_at, aside, uv_scale,
+                               0.0, has_disp);
+    } else {
+      float lod = log2(max(1.0, eff_frost * 0.55));
+      float spread = min(1.35 * eff_frost, 1.45 * material.frost);
+      float2 s = float2(spread, 0.0);
+      float w_sum = 0.0;
+      float2x2 rot = float2x2(float2(-0.7374, -0.6755), float2(0.6755, -0.7374));
+      for (int i = 0; i < 16; i++) {
+        float t = (float(i) + 0.5) / 16.0;
+        float w = exp(-2.42 * t);
+        float2 tap_pos = sample_at + s * sqrt(t);
+        color += sample_dispersed(backdrop, filtering, tap_pos, aside, uv_scale,
+                                  lod, has_disp) *
+                 w;
+        w_sum += w;
+        s = rot * s;
+      }
+      color /= max(w_sum, 1e-5);
+    }
+
+    float3 vibrant = glass_apply_saturation(color, material);
+    float lum = dot(vibrant, luma);
+    float3 veiled;
+    if (material.dark > 0.5) {
+      float bright_bg = smoothstep(0.22, 0.88, lum);
+      float alpha = saturate(mix(0.06, 0.16, regular_mix) +
+                             bright_bg * mix(0.26, 0.44, regular_mix) +
+                             0.16 * frosted_mix);
+      float3 tinted = mix(vibrant, float3(0.068, 0.075, 0.102), alpha);
+      veiled = saturate((tinted - 0.5) * 1.04 + 0.5);
+    } else {
+      float dark_bg = 1.0 - smoothstep(0.15, 0.75, lum);
+      float alpha = saturate(mix(0.10, 0.24, regular_mix) +
+                             dark_bg * mix(0.14, 0.24, regular_mix) +
+                             0.18 * frosted_mix);
+      veiled = saturate(mix(vibrant, float3(0.96, 0.97, 0.995), alpha));
+    }
+
+    GlassRim rim = compute_glass_rim(distance, material);
+    float2 light_dir = normalize(float2(-0.3746, -0.9272));
+    float f_dir = dot(normal, light_dir);
+    float lit_dir = (f_dir > 0.0 ? 1.0 : 0.72) * pow(max(abs(f_dir), 1e-5), 1.6);
+    float e = d_in / (material.scale * max(material.rim_width, 0.5));
+    float re = (e - 0.72) / 0.62;
+    float rg = max(0.0, e - 0.8) / 2.8;
+    float rim_line = exp(-(re * re)) * (0.14 + 0.86 * lit_dir);
+    float rim_glow = exp(-(rg * rg)) * lit_dir;
+    float shine = mix(0.46, 0.34, regular_mix) * rim.highlight;
+    float glow_amt = mix(0.18, 0.13, regular_mix) * rim.halo;
+    float3 irid =
+        float3(1.0 + 0.05 * tangent.x, 1.0, 1.0 - 0.05 * tangent.x);
+    float3 rim_tint = mix(float3(0.75), veiled * 0.55 + 0.45, 0.5);
+    float3 lit =
+        saturate(veiled + irid * rim_tint * (rim_line * shine + rim_glow * glow_amt));
+    float facing = pow(max(abs(normal.y), 1e-5), 2.4);
+    return glass_active_finish(under, lit, distance, facing, regular_mix,
+                               frosted_mix, coverage, false, material);
   }
-  if (button) {
-    float r = min(half_size.x, half_size.y);
-    float t = saturate(-distance / max(0.49 * r, material.scale));
-    reach = min(1.0, r / (45.0 * material.scale)) * (1.0 - sqrt(t * (2.0 - t)));
-  }
-  bool capsule = material.members == 1.0 && !button && material.bend > 0.0 &&
-                 radius == min(member_half.x, member_half.y) &&
-                 material.inactive < 0.5 && material.increased_contrast < 0.5;
-  float capsule_weight =
-      capsule ? saturate(1.0 - abs(2.0 * material.strength - 1.0)) : 0.0;
-  if (capsule && continuous && material.strength < 0.5 &&
-      material.bend > 1.25 * radius) {
-    float limit = 1.25 * radius / material.bend;
-    float t =
-        saturate(-distance * sqrt(limit) / max(0.55 * radius, material.scale));
-    float clear_reach = limit * (1.0 - sqrt(t * (2.0 - t)));
-    reach = mix(clear_reach, reach * radius / material.bend,
-                2.0 * material.strength);
-  } else if (capsule_weight > 0.0) {
-    reach *= mix(1.0, min(1.0, radius / material.bend), capsule_weight);
-  }
-  bool minify = material.bend < 0.0;
+
+  // Legacy minifying (lifted thumb), inactive, and increased-contrast paths.
   float2 ray = minify ? (screen / max(material.half_size, float2(1.0)))
-                      : (normal * reach);
+                      : float2(0.0);
   float2 sample_at = pixel - ray * material.bend;
   float frost = material.frost;
-  if (button) {
-    float amount = 1.0 - 0.91 * (1.0 - saturate(2.0 * material.strength - 1.0));
-    frost = max(0.45 * material.scale, frost * amount);
-    if (material.dark < 0.5) {
-      frost = max(frost,
-                  0.75 * material.scale * saturate(material.strength / 0.35));
-    }
-  }
   float lod = log2(max(frost, 1.0));
   float spread = frost * (1.0 + 0.5 * group_weight);
   float3 color = float3(0.0);
-  float energy = 0.0;
-  float3 chroma_luma = float3(0.0);
   for (int y = -1; y <= 1; y++) {
     for (int x = -1; x <= 1; x++) {
       float weight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0) / 16.0;
-      float2 uv = (sample_at + float2(float(x), float(y)) * spread) / uv_scale;
-      float3 tap = backdrop.sample(filtering, uv, level(lod)).rgb;
-      color += weight * tap;
-      if (group) {
-        float3 chroma = tap - dot(tap, float3(1.0 / 3.0));
-        energy += weight * dot(chroma, chroma);
-        chroma_luma += weight * chroma * dot(tap, float3(0.2126, 0.7152, 0.0722));
-      }
+      float2 uv =
+          clamp((sample_at + float2(float(x), float(y)) * spread) / uv_scale,
+                float2(0.0), float2(1.0));
+      color += weight * backdrop.sample(filtering, uv, level(lod)).rgb;
     }
   }
   if (material.inactive > 0.5) {
-    float3 luma = float3(0.2126, 0.7152, 0.0722);
     float3 detail =
         backdrop
-            .sample(filtering, sample_at / uv_scale,
+            .sample(filtering,
+                    clamp(sample_at / uv_scale, float2(0.0), float2(1.0)),
                     level(log2(max(4.0 * material.scale, 1.0))))
             .rgb;
     float w = dot(color, luma);
     float d = dot(detail, luma);
-    float3 clear;
-    float3 regular;
-    float3 frosted;
+    float3 clear_i;
+    float3 regular_i;
+    float3 frosted_i;
     if (material.dark > 0.5) {
-      clear = 0.935 * color - 0.259 * w + 0.110;
+      clear_i = 0.935 * color - 0.259 * w + 0.110;
       if (material.increased_contrast > 0.5) {
-        regular = dark_contrast_regular_curve(color, detail, w, d, true);
+        regular_i = dark_contrast_regular_curve(color, detail, w, d, true);
       } else {
-        regular = 0.074 * detail + 1.013 * color + 0.026 * d -
-                  (0.125 + 0.421 * w) * w + 0.090;
+        regular_i = 0.074 * detail + 1.013 * color + 0.026 * d -
+                    (0.125 + 0.421 * w) * w + 0.090;
       }
-      frosted = 0.078 * detail + 0.712 * color - 0.018 * d -
-                (0.358 + 0.160 * w) * w + 0.146;
+      frosted_i = 0.078 * detail + 0.712 * color - 0.018 * d -
+                  (0.358 + 0.160 * w) * w + 0.146;
     } else {
-      clear = 0.888 * color - 0.246 * w + 0.292;
-      regular = 0.357 * detail + 0.781 * color - 0.222 * d -
-                (0.358 + 0.046 * w) * w + 0.405;
-      frosted = 0.161 * detail + 0.557 * color - 0.087 * d -
-                (0.388 + 0.022 * w) * w + 0.678;
+      clear_i = 0.888 * color - 0.246 * w + 0.292;
+      regular_i = 0.357 * detail + 0.781 * color - 0.222 * d -
+                  (0.358 + 0.046 * w) * w + 0.405;
+      frosted_i = 0.161 * detail + 0.557 * color - 0.087 * d -
+                  (0.388 + 0.022 * w) * w + 0.678;
     }
-    color = mix(
-        mix(saturate(clear), saturate(regular), saturate(2.0 * material.strength)),
-        saturate(frosted), saturate(2.0 * material.strength - 1.0));
+    color = mix(mix(saturate(clear_i), saturate(regular_i), regular_mix),
+                saturate(frosted_i), frosted_mix);
     if (material.increased_contrast > 0.5) {
       float2 regular_fit = material.dark > 0.5
                                ? float2(0.3263, -1.38 / 255.0)
@@ -447,9 +495,8 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
       float2 frosted_fit = material.dark > 0.5
                                ? float2(0.1520, 20.33 / 255.0)
                                : float2(0.1696, 198.99 / 255.0);
-      float2 fit = mix(mix(float2(1.0, 0.0), regular_fit,
-                           saturate(2.0 * material.strength)),
-                       frosted_fit, saturate(2.0 * material.strength - 1.0));
+      float2 fit = mix(mix(float2(1.0, 0.0), regular_fit, regular_mix),
+                       frosted_fit, frosted_mix);
       color = saturate(color * fit.x + fit.y);
     }
     return mix(
@@ -457,54 +504,24 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
         float4(saturate(glass_apply_saturation(color, material) +
                         material.brightness),
                1.0),
-        saturate(0.5 - distance));
+        coverage);
   }
 
   GlassRim rim = compute_glass_rim(distance, material);
   float facing = pow(abs(normal.y), 2.4);
-  float regular_mix = saturate(2.0 * material.strength);
-  float frosted_mix = saturate(2.0 * material.strength - 1.0);
   float strength = mix(1.0, 0.58 - 0.06 * normal.y, regular_mix);
-  float3 luma = float3(0.2126, 0.7152, 0.0722);
   float3 clear = saturate(1.04 * color - 0.15 * dot(color, luma) + 0.16);
-  bool clear_rim = !button && !group && !minify &&
-                   material.increased_contrast < 0.5 && regular_mix < 1.0;
-  if (clear_rim) {
-    float chroma = max(color.r, max(color.g, color.b)) -
-                   min(color.r, min(color.g, color.b));
-    clear = mix(clear, saturate(0.955 * color + 0.126),
-                1.0 - smoothstep(0.025, 0.18, chroma));
-  }
   if (minify) {
     clear = 0.90 * color + (material.dark > 0.5 ? 0.092 : 0.0);
     strength *= 0.20;
   }
   if (regular_mix > 0.0) {
-    float range = max(color.r, max(color.g, color.b)) -
-                  min(color.r, min(color.g, color.b));
-    float tone = dot(color, luma);
-    float neutral = (1.0 - smoothstep(0.04, 0.16, range)) *
-                    smoothstep(0.10, 0.22, abs(tone - 0.5));
-    float detail_lod =
-        0.5 + group_weight * neutral * (log2(max(material.scale, 1.0)) - 0.25);
-    float group_face =
-        group_weight * smoothstep(2.0, 3.0, -distance / material.scale);
-    float point_lod = log2(max(material.scale, 1.0));
-    detail_lod = mix(detail_lod, max(detail_lod, point_lod), group_face);
-    if (group_weight > 0.0 && material.bend > 0.0 &&
-        (material.group_filter > 0.0 || material.group_diffusion > 0.0)) {
-      float edge =
-          group_weight * (1.0 - smoothstep(0.3, 2.0, -distance / material.scale));
-      float r_ray = saturate(material.bend / max(radius, material.scale));
-      detail_lod = mix(detail_lod, max(detail_lod, point_lod + 0.6),
-                       edge * r_ray * material.group_diffusion);
-      detail_lod = mix(detail_lod, 1.25 + point_lod, edge * material.group_filter);
-    }
-    if (button && material.dark < 0.5) {
-      detail_lod = log2(max(material.scale, 1.0));
-    }
     float3 detail =
-        backdrop.sample(filtering, sample_at / uv_scale, level(detail_lod)).rgb;
+        backdrop
+            .sample(filtering,
+                    clamp(sample_at / uv_scale, float2(0.0), float2(1.0)),
+                    level(0.5))
+            .rgb;
     float3 regular;
     float3 frosted;
     if (material.dark > 0.5) {
@@ -530,365 +547,15 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
                          0.089 * dot(detail, luma) - 0.353 * dot(color, luma) +
                          0.704);
     }
-    if (button) {
-      float quiet = 1.0 - smoothstep(0.09, 0.22, range);
-      float shift = material.dark > 0.5 ? (0.08 * max(tone - 0.5, 0.0))
-                                        : (0.15 * (0.52 - tone));
-      if (shift < 0.0) {
-        shift *= smoothstep(0.8, 2.0, -distance / material.scale);
-      }
-      regular = saturate(regular + quiet * shift);
-      if (material.dark < 0.5) {
-        float vivid = smoothstep(0.43, 0.64, range) *
-                      (1.0 - smoothstep(0.42, 0.76, tone));
-        float dim = smoothstep(0.08, 0.22, range) *
-                    (1.0 - smoothstep(0.18, 0.43, tone));
-        regular = saturate(regular + max(vivid, dim) *
-                                         (0.090 + 0.27 * (color - tone)));
-        float level_width = log2(max(4.0 * material.scale, 1.0));
-        float2 span = float2(4.0, 3.0) * material.scale;
-        float3 low =
-            backdrop
-                .sample(filtering, (sample_at - span) / uv_scale,
-                        level(level_width))
-                .rgb;
-        float3 high =
-            backdrop
-                .sample(filtering, (sample_at + span) / uv_scale,
-                        level(level_width))
-                .rgb;
-        float3 field = 0.5 * (low + high);
-        float value = dot(field, luma);
-        float chroma = max(field.r, max(field.g, field.b)) -
-                       min(field.r, min(field.g, field.b));
-        float shadow = (1.0 - smoothstep(0.09, 0.22, value)) *
-                       smoothstep(0.045, 0.11, chroma) *
-                       (1.0 - smoothstep(0.15, 0.26, chroma));
-        float textured =
-            smoothstep(0.00001, 0.00055, dot(high - low, high - low));
-        float mid = smoothstep(0.21, 0.34, value) *
-                    (1.0 - smoothstep(0.61, 0.78, value));
-        float interior = smoothstep(0.8, 2.4, -distance / material.scale);
-        regular = saturate(
-            regular + interior * (shadow * (0.062 + 1.25 * (field - value)) +
-                                  (0.043 + 0.085 * (field - value)) * mid *
-                                      textured));
-      }
-      float2 center_px = material.center - u.snapshot_origin;
-      float2 arm = float2(0.70 * half_size.x, 0.0);
-      float broad =
-          log2(max(1.0, min(8.0 * material.scale, 0.60 * half_size.y)));
-      float3 a = backdrop
-                     .sample(filtering, (center_px - arm) / uv_scale, level(broad))
-                     .rgb;
-      float3 b =
-          backdrop.sample(filtering, center_px / uv_scale, level(broad)).rgb;
-      float3 c = backdrop
-                     .sample(filtering, (center_px + arm) / uv_scale, level(broad))
-                     .rgb;
-      float3 levels = float3(dot(a, luma), dot(b, luma), dot(c, luma));
-      float contrast = max(levels.x, max(levels.y, levels.z)) -
-                       min(levels.x, min(levels.y, levels.z));
-      float3 field = (a + b + c) / 3.0;
-      float chroma = max(field.r, max(field.g, field.b)) -
-                     min(field.r, min(field.g, field.b));
-      float weight = smoothstep(0.18, 0.48, contrast) *
-                     (1.0 - smoothstep(0.06, 0.17, chroma));
-      float3 spread_rgb =
-          max(abs(a - a.yzx), max(abs(b - b.yzx), abs(c - c.yzx)));
-      weight *= 1.0 - smoothstep(0.12, 0.20,
-                                 max(spread_rgb.x,
-                                     max(spread_rgb.y, spread_rgb.z)));
-      float inside = smoothstep(1.0, 2.6, -distance / material.scale);
-      float bias = material.dark > 0.5 ? (-0.042 * tone) : (0.058 - 0.024 * tone);
-      float saturation =
-          max(spread_rgb.x, max(spread_rgb.y, spread_rgb.z));
-      float gray = (1.0 - smoothstep(0.006, 0.045, saturation)) *
-                   smoothstep(0.025, 0.14, contrast);
-      float midtones = smoothstep(0.365, 0.735, tone) *
-                       (1.0 - smoothstep(0.79, 1.0, tone));
-      float neutral_bias =
-          material.dark > 0.5
-              ? (-0.118 * midtones - 0.019 * tone)
-              : (0.104 * (1.0 - smoothstep(0.025, 0.40, tone)) + 0.007 -
-                 0.015 * midtones);
-      float correction = mix(weight * bias, neutral_bias, gray);
-      regular = saturate(regular + mix(inside, 1.0, gray) * correction);
-      float flank =
-          gray * abs(normal.x) * (1.0 - smoothstep(0.6, 2.4, -distance / material.scale));
-      float soft_lod =
-          log2(max(1.0, (material.dark > 0.5 ? 8.0 : 2.5) * material.scale));
-      float soft =
-          dot(backdrop.sample(filtering, sample_at / uv_scale, level(soft_lod))
-                  .rgb,
-              luma);
-      float inset = -distance / material.scale;
-      float sharp = smoothstep(0.0, 1.25, inset);
-      float fine = dot(detail, luma);
-      float3 left_s =
-          backdrop
-              .sample(filtering, (center_px - 0.5 * arm) / uv_scale, level(broad))
-              .rgb;
-      float3 right_s =
-          backdrop
-              .sample(filtering, (center_px + 0.5 * arm) / uv_scale, level(broad))
-              .rgb;
-      float3 spread_inner =
-          max(abs(left_s - left_s.yzx), abs(right_s - right_s.yzx));
-      float chromatic = max(
-          saturation, max(spread_inner.x, max(spread_inner.y, spread_inner.z)));
-      float low_v = min(
-          min(levels.x, levels.y),
-          min(levels.z, min(dot(left_s, luma), dot(right_s, luma))));
-      float high_v = max(
-          max(levels.x, levels.y),
-          max(levels.z, max(dot(left_s, luma), dot(right_s, luma))));
-      float exposure = dot((a + b + c + left_s + right_s) * 0.2, luma);
-      float neutral_field =
-          1.0 - smoothstep(0.006, 0.045, max(chromatic, range));
-      float bright = smoothstep(0.39, 0.47, exposure) *
-                     smoothstep(0.19, 0.27, low_v) *
-                     smoothstep(0.54, 0.63, high_v) *
-                     smoothstep(0.055, 0.15, high_v - low_v) * neutral_field;
-      float response =
-          material.dark > 0.5
-              ? (0.076 + tone * (1.35 + tone * (-1.176 + 0.386 * tone)) +
-                 0.40 * (fine - tone))
-              : (0.83 + tone * (-0.32 + 0.51 * tone) + 0.38 * (fine - tone));
-      regular = mix(regular, float3(response) + (regular - dot(regular, luma)),
-                    bright * inside);
-      float edge_tone =
-          material.dark > 0.5
-              ? (0.19 + 0.23 * soft + 0.15 * (1.0 - sharp) +
-                 mix(0.08, 0.32, sharp) * fine)
-              : (0.76 + 0.15 * soft + mix(-0.20, 0.07, sharp) * fine);
-      float broad_bias =
-          material.dark > 0.5
-              ? (0.68 * (0.12 + 0.62 * soft - dot(regular, luma)))
-              : (0.36 * (soft - tone));
-      regular = saturate(
-          regular +
-          flank * mix(float3(broad_bias), float3(edge_tone) - regular, 0.65));
-      float shoulder = smoothstep(0.13, 0.84, inset);
-      float glint =
-          material.dark > 0.5
-              ? (0.385 - 0.108 * shoulder + (0.205 + 0.18 * shoulder) * fine)
-              : (0.815 - 0.12 * shoulder + (-0.07 + 0.25 * shoulder) * fine);
-      float field_light = smoothstep(0.18, 0.40, exposure) *
-                          smoothstep(0.095, 0.23, high_v - low_v) *
-                          neutral_field;
-      float reflectance =
-          field_light * abs(normal.x) * (1.0 - smoothstep(0.8, 1.9, inset));
-      regular = mix(regular, float3(glint), reflectance);
-      if (reflectance > 0.0 && inset < 1.30 && material.bend > 0.0) {
-        float outward = min(
-            material.bend,
-            max(0.0, min(half_size.x, half_size.y) + 5.0 * distance));
-        float3 reflected =
-            backdrop
-                .sample(filtering, (pixel + normal * outward) / uv_scale,
-                        level(broad))
-                .rgb;
-        float gain =
-            (material.dark > 0.5 ? 0.30 : 0.43) * saturate(1.0 - inset / 1.30);
-        regular += float3((dot(reflected, luma) - 0.43) * gain * reflectance *
-                          rim.highlight);
-      }
-      coverage = saturate(coverage -
-                          0.10 * regular_mix * (1.0 - frosted_mix) *
-                              reflectance * (1.0 - smoothstep(0.05, 0.35, inset)));
-      coverage = saturate(coverage -
-                          0.078 * regular_mix * (1.0 - frosted_mix) * flank *
-                              (1.0 - smoothstep(0.10, 0.40, inset)));
-    }
-    if (group) {
-      float interior = saturate(-distance / (12.0 * material.scale));
-      float3 chroma = regular - dot(regular, luma);
-      float3 correction =
-          material.dark > 0.5
-              ? (0.03 * chroma + (-1.25 + 3.0 * interior) / 255.0)
-              : (0.12 * chroma + (-7.0 + 3.0 * interior) / 255.0);
-      float3 contrast = detail - color;
-      float amount = smoothstep(0.0025, 0.04, dot(contrast, contrast));
-      float d = dot(detail, luma);
-      float w = dot(color, luma);
-      float3 textured =
-          material.dark > 0.5
-              ? (0.72 * detail - 0.30 * d - 0.07 * color + 0.14 * w + 0.228)
-              : (0.61 * detail - 0.39 * d + 0.58 * color - 0.22 * w + 0.453);
-      float3 rich =
-          material.dark > 0.5
-              ? (0.48 * detail - 0.12 * d + 0.62 * color - 0.30 * w + 0.126)
-              : (1.04 * detail - 0.56 * d + 0.17 * color - 0.03 * w + 0.438);
-      float3 mean_chroma = color - dot(color, float3(1.0 / 3.0));
-      float variance = energy - dot(mean_chroma, mean_chroma);
-      float uniform_hue = 1.0 - smoothstep(0.008, 0.026, variance);
-      textured = mix(textured, rich, uniform_hue * smoothstep(0.22, 0.35, range));
-      amount = mix(amount, smoothstep(0.0002, 0.005, dot(contrast, contrast)),
-                   neutral);
-      float ink = material.dark > 0.5 ? (0.42 * d + 0.185) : (0.32 * d + 0.69);
-      textured =
-          mix(textured, ink + 0.7 * (detail - d) + 0.4 * (color - w), neutral);
-      regular = saturate(mix(regular + correction, textured, amount));
-      if (material.dark > 0.5) {
-        float dim = 1.0 - smoothstep(0.28, 0.42, w);
-        float texture_weight =
-            uniform_hue * smoothstep(0.0002, 0.002, variance);
-        float gain = dim * texture_weight * smoothstep(0.10, 0.22, range) *
-                     (1.0 - smoothstep(0.28, 0.40, range));
-        regular = saturate(regular + gain * (0.32 * mean_chroma - 0.018));
-      }
-      float3 delta_chroma = contrast - dot(contrast, float3(1.0 / 3.0));
-      float isolated =
-          uniform_hue * (1.0 - neutral) *
-          smoothstep(0.007, 0.055, dot(delta_chroma, delta_chroma));
-      float polarity = 0.54 * smoothstep(0.08, 0.32, d - w) -
-                       0.27 * smoothstep(0.08, 0.32, w - d);
-      regular = saturate(regular + (material.dark > 0.5 ? -1.0 : 1.0) *
-                                       isolated * polarity *
-                                       (contrast - 0.68 * (d - w)));
-      float3 covariance = chroma_luma - mean_chroma * w;
-      float muted = uniform_hue * (1.0 - smoothstep(0.06, 0.26, range));
-      float3 tint = (material.dark > 0.5 ? -6.0 : 4.0) * muted * covariance;
-      regular =
-          saturate(regular + group_face * clamp(tint, float3(-0.08), float3(0.08)));
-      float extent = material.group_diffusion > 0.0 ? 2.0 : 1.1;
-      if (group_weight > 0.0 && rim.inset < extent && material.bend > 0.0 &&
-          rim.highlight > 0.0) {
-        float outward = min(material.bend, 0.70 * radius);
-        float broad = log2(max(1.0, 8.0 * material.scale));
-        float3 reflected =
-            backdrop
-                .sample(filtering, (pixel + normal * outward) / uv_scale,
-                        level(broad))
-                .rgb;
-        float3 delta = reflected - detail;
-        float level_v = dot(delta, luma);
-        float gain = material.dark > 0.5 ? 0.21 : (0.16 - 0.09 * neutral);
-        float agreement = 1.0 - smoothstep(0.003, 0.012, variance);
-        float3 diffuse = -0.10 * (regular - dot(regular, luma));
-        float3 response =
-            mix(diffuse, gain * level_v + 0.34 * (delta - level_v), agreement);
-        float amount_r = saturate(material.bend / max(radius, material.scale));
-        float weight_r = (1.0 - smoothstep(0.2, 1.1, rim.inset)) *
-                         rim.highlight * amount_r;
-        float3 reflection = weight_r * response;
-        if (material.group_diffusion > 0.0) {
-          float3 bounce = reflected - color;
-          float light = dot(bounce, luma);
-          float3 fill = material.dark > 0.5
-                            ? (0.10 * bounce)
-                            : (0.14 * light + 0.17 * (bounce - light));
-          float shoulder = (1.0 - smoothstep(0.0, 2.0, rim.inset)) * agreement *
-                           (1.0 - neutral);
-          float ink_v =
-              neutral * smoothstep(0.0, 0.02, abs(w - d) + abs(level_v));
-          float crest = ink_v * (material.dark > 0.5 ? 0.036 : -0.004) *
-                        (1.0 - smoothstep(0.3, 0.9, rim.inset));
-          reflection += material.group_diffusion * rim.highlight * amount_r *
-                        (shoulder * fill + crest);
-        }
-        regular = saturate(regular + reflection);
-      }
-    }
     color = mix(mix(clear, regular, regular_mix), frosted, frosted_mix);
   } else {
     color = clear;
   }
-  if (!continuous && capsule_weight > 0.0) {
-    rim_weight = capsule_weight * (1.0 - smoothstep(1.0, 2.0, rim.inset));
-  }
-  float3 face_color = color;
-  color *= 1.0 - 0.06 * (1.0 - rim_weight) * (1.0 - facing) * rim.line;
+  color *= 1.0 - 0.06 * (1.0 - facing) * rim.line;
   float3 lit = mix(color, float3(1.0), strength * facing * rim.light);
-  if (material.increased_contrast > 0.5 && !minify && regular_mix < 1.0) {
-    float inset = max(-distance / material.scale, 0.0);
-    float crest = facing * saturate(2.0 * (1.05 - inset));
-    float halo = 0.25 * facing * facing * exp(-0.5 * inset);
-    float3 reflection = face_color + (0.02 + 0.40 * face_color) * crest + halo;
-    float weight = (1.0 - regular_mix) * saturate(2.0 * (1.75 - inset));
-    lit = mix(lit, reflection, weight);
-  } else if (clear_rim) {
-    float n = abs(normal.y);
-    float n2 = n * n;
-    float n8 = n2 * n2 * n2 * n2;
-    float shift = 0.53 * smoothstep(0.84, 0.99, n) * (1.0 - smoothstep(0.99, 1.0, n));
-    float inset = rim.inset - shift;
-    float crest = 0.5 * n2 * (1.0 + n8) * saturate(2.0 * (1.05 - inset));
-    float3 peak = (float3(0.315) + 0.565 * face_color) * crest;
-    float3 halo =
-        (float3(0.064) + 0.47 * min(face_color, float3(1.0) - face_color)) *
-        n8 * exp(-max(inset, 0.0) / 2.0);
-    lit = mix(saturate(face_color + max(peak * rim.highlight, halo * rim.halo)),
-              lit, regular_mix);
-    coverage =
-        saturate(0.5 - distance - shift * material.scale * (1.0 - regular_mix));
-    float shadow = 0.57 * (1.0 - n) * (1.0 - n) * (1.0 - regular_mix);
-    under = mix(original, float4(0.0, 0.0, 0.0, 1.0), shadow);
-  }
-  if (material.increased_contrast > 0.5 && material.dark < 0.5 && !minify) {
-    float weight = regular_mix * (1.0 - frosted_mix) *
-                   saturate(4.0 * (2.0 - rim.inset));
-    float inset = max(rim.inset, 0.0);
-    float3 crest = (0.125 + 0.22 * face_color) * saturate(2.0 * (1.12 - inset));
-    float3 halo = (0.03 + 0.175 * face_color) * exp(-0.5 * inset);
-    float3 reflection = face_color + facing * facing * facing * (crest + halo);
-    lit = mix(lit, reflection, weight);
-    facing *= 1.0 - weight;
-  }
-  if (rim_weight > 0.0) {
-    float inset = max(rim.inset, 0.0);
-    float peak =
-        material.dark > 0.5 ? (0.36 - 0.025 * normal.y) : 0.245;
-    if (button) {
-      peak = material.dark > 0.5 ? 0.47 : 0.31;
-    }
-    float reflection =
-        peak * normal.y * normal.y * saturate(2.5 * (1.10 - inset));
-    float halo = (material.dark > 0.5 ? 0.16 : 0.11) * facing * facing *
-                 exp(-inset / 3.0);
-    float3 tint = (material.dark > 0.5 && !button)
-                      ? mix(color, float3(0.42), 0.28)
-                      : color;
-    if (continuous) {
-      float chroma = max(color.r, max(color.g, color.b)) -
-                     min(color.r, min(color.g, color.b));
-      float gray = 1.0 - smoothstep(0.015, 0.105, chroma);
-      float roundness =
-          1.0 - smoothstep(1.0, 1.55, max(member_half.x, member_half.y) / radius);
-      float coarse = saturate(2.0 - material.scale);
-      float level_v = material.dark > 0.5 ? 0.009 : -0.020;
-      float compact = material.dark > 0.5 ? (gray * roundness) : 0.0;
-      coverage += 0.42 * coarse * compact * coverage * (1.0 - coverage);
-      float n2 = normal.y * normal.y;
-      color += float3(gray * level_v - compact * 0.008 * saturate(2.5 - inset));
-      tint = mix(tint, color, gray);
-      peak = material.dark > 0.5 ? 0.58 : 0.35;
-      float neutral_peak = material.dark > 0.5 ? (0.54 - 0.13 * roundness)
-                                               : (0.37 - 0.13 * roundness);
-      peak = mix(peak, neutral_peak * (1.0 - 0.17 * coarse * (1.0 - roundness)),
-                 gray);
-      reflection =
-          peak * normal.y * normal.y *
-          saturate(2.0 * (1.05 + 0.11 * gray * roundness - inset));
-      reflection *= mix(1.0, n2, compact);
-      halo = (material.dark > 0.5 ? 0.21 : 0.095) * facing * facing *
-             exp(-inset / 2.1) * mix(1.0, n2, compact);
-    }
-    if (button && material.dark > 0.5) {
-      float chroma = max(color.r, max(color.g, color.b)) -
-                     min(color.r, min(color.g, color.b));
-      tint = mix(float3(0.55), color, smoothstep(0.04, 0.24, chroma));
-      reflection = peak * normal.y * normal.y * saturate(2.0 * (1.04 - inset));
-    }
-    lit = mix(
-        lit,
-        saturate(color + tint * max(reflection * rim.highlight, halo * rim.halo)),
-        rim_weight);
-  }
   if (minify) {
     lit = glass_lifted_edge(lit, facing, rim, material);
   }
   return glass_active_finish(under, lit, distance, facing, regular_mix,
-                             frosted_mix, coverage, material);
+                             frosted_mix, coverage, true, material);
 }

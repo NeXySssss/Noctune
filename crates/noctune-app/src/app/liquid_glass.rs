@@ -428,7 +428,7 @@ impl NoctuneApp {
                     .h(px(geom.top_scrim_h))
                     .bg(linear_gradient(
                         180.0,
-                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.36), 0.0),
+                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.24), 0.0),
                         linear_color_stop(rgba(0x00000000), 1.0),
                     )),
             )
@@ -442,7 +442,7 @@ impl NoctuneApp {
                     .bg(linear_gradient(
                         180.0,
                         linear_color_stop(rgba(0x00000000), 0.0),
-                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.40), 1.0),
+                        linear_color_stop(theme::with_alpha(theme::bg_outer(), 0.26), 1.0),
                     )),
             );
 

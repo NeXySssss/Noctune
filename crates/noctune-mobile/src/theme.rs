@@ -423,23 +423,23 @@ impl ThemePalette {
         // dark & colorful covers so blurred artwork refracts and glows softly through the glass,
         // while smooth adaptive boost over pure #FFFFFF preserves WCAG AA (>= 4.5:1 / primary >= 7.0:1).
         let regular_tint_hex = mix_hex(island_hex, 0x0a0d16, 0.62);
-        let regular_tint_alpha = 0.52_f32;
-        let regular_adaptive_boost = 0.22_f32;
+        let regular_tint_alpha = 0.34_f32;
+        let regular_adaptive_boost = 0.42_f32;
         let sheet_tint_hex = mix_hex(island_hex, 0x0b0e18, 0.58);
-        let sheet_tint_alpha = 0.60_f32;
-        let sheet_adaptive_boost = 0.16_f32;
+        let sheet_tint_alpha = 0.46_f32;
+        let sheet_adaptive_boost = 0.32_f32;
         let clear_scrim_hex = 0x0a0d16;
-        let clear_scrim_alpha = 0.28_f32;
-        let clear_adaptive_boost = 0.20_f32;
-        let clear_rim_top_alpha = 0.30_f32;
-        let clear_border_alpha = 0.16_f32;
+        let clear_scrim_alpha = 0.16_f32;
+        let clear_adaptive_boost = 0.36_f32;
+        let clear_rim_top_alpha = 0.38_f32;
+        let clear_border_alpha = 0.14_f32;
         let solid_bg_hex = mix_hex(island_hex, 0xffffff, 0.05);
         let solid_border_hex = mix_hex(solid_bg_hex, 0xffffff, 0.14);
         let worst_regular_alpha = (regular_tint_alpha + regular_adaptive_boost).clamp(0.0, 0.92);
         let worst_regular_bg = composite_srgb(regular_tint_hex, worst_regular_alpha, 0xffffff);
         let inactive_caption_hex = ensure_contrast_aa(0xc6c2bc, worst_regular_bg, 4.6);
-        let rim_top_alpha = 0.22_f32;
-        let rim_bottom_alpha = 0.05_f32;
+        let rim_top_alpha = 0.30_f32;
+        let rim_bottom_alpha = 0.16_f32;
 
         MobileGlassPalette {
             regular_tint_hex,
@@ -699,14 +699,14 @@ mod tests {
                 assert!(p.is_liquid_glass);
                 assert_ne!(p.bg_outer_hex, 0x000000);
                 assert_ne!(p.bg_outer_hex, 0x08080a);
-                // Spec ranges for iOS 26 Liquid Glass alphas, Fresnel rims, and inner tokens.
-                assert!((0.48..=0.56).contains(&glass.regular_tint_alpha));
-                assert!((0.56..=0.64).contains(&glass.sheet_tint_alpha));
-                assert!((0.24..=0.32).contains(&glass.clear_scrim_alpha));
-                assert!((0.18..=0.26).contains(&glass.rim_top_alpha));
-                assert!((0.04..=0.07).contains(&glass.rim_bottom_alpha));
-                assert!((0.26..=0.34).contains(&glass.clear_rim_top_alpha));
-                assert!((0.14..=0.18).contains(&glass.clear_border_alpha));
+                // Spec ranges for millkivey/liquid-glass optical alphas, directional rims, and inner tokens.
+                assert!((0.30..=0.38).contains(&glass.regular_tint_alpha));
+                assert!((0.42..=0.50).contains(&glass.sheet_tint_alpha));
+                assert!((0.12..=0.20).contains(&glass.clear_scrim_alpha));
+                assert!((0.26..=0.34).contains(&glass.rim_top_alpha));
+                assert!((0.12..=0.20).contains(&glass.rim_bottom_alpha));
+                assert!((0.34..=0.42).contains(&glass.clear_rim_top_alpha));
+                assert!((0.12..=0.16).contains(&glass.clear_border_alpha));
                 assert!(glass.glass_inner_card_bg.w > 0.05 && glass.glass_inner_card_bg.w < 0.15);
                 assert!(glass.glass_inner_card_border.w > 0.10 && glass.glass_inner_card_border.w < 0.20);
                 assert!(glass.liquid_glass_capsule_bg.w > 0.05 && glass.liquid_glass_capsule_bg.w < 0.16);

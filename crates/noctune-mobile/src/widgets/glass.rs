@@ -94,8 +94,12 @@ pub struct GlassOpticalParams {
     pub edge_blur_level: f32,
     /// Edge lensing band width inside the rounded boundary, in logical dp.
     pub lensing_width: f32,
-    /// Peak outward optical displacement at the edge boundary, in logical dp.
+    /// Peak glass thickness / Snell refraction scale at the edge boundary, in logical dp.
     pub lensing_strength: f32,
+    /// Tangential RGB chromatic dispersion at the curved rim, in logical dp.
+    pub dispersion: f32,
+    /// Optical color saturation multiplier applied before the readability scrim (`1.0` = neutral).
+    pub saturation: f32,
     /// Base readability tint/scrim color (sRGB, straight alpha = 1.0).
     pub tint_color: Vec4f,
     /// Base tint/scrim density over dark/typical backdrops (`0.0..=1.0`).
@@ -144,16 +148,18 @@ impl GlassMaterialRole {
     pub const fn params(self) -> GlassOpticalParams {
         match self {
             Self::Regular => GlassOpticalParams {
-                blur_level: 3.4,
-                edge_blur_level: 0.75,
-                lensing_width: 9.0,
-                lensing_strength: 3.2,
+                blur_level: 1.85,
+                edge_blur_level: 0.30,
+                lensing_width: 14.0,
+                lensing_strength: 12.0,
+                dispersion: 1.1,
+                saturation: 1.38,
                 tint_color: srgb(0x0d101b),
-                tint_alpha: 0.52,
-                adaptive_scrim_boost: 0.22,
-                rim_top_alpha: 0.22,
-                rim_bottom_alpha: 0.05,
-                rim_width: 1.35,
+                tint_alpha: 0.34,
+                adaptive_scrim_boost: 0.42,
+                rim_top_alpha: 0.30,
+                rim_bottom_alpha: 0.16,
+                rim_width: 1.25,
                 inner_shadow_alpha: 0.08,
                 inner_shadow_band: 2.5,
                 seal_alpha: 0.10,
@@ -171,16 +177,18 @@ impl GlassMaterialRole {
                 opaque: false,
             },
             Self::Sheet => GlassOpticalParams {
-                blur_level: 3.8,
-                edge_blur_level: 1.0,
-                lensing_width: 8.5,
-                lensing_strength: 2.2,
+                blur_level: 2.50,
+                edge_blur_level: 0.50,
+                lensing_width: 12.0,
+                lensing_strength: 9.5,
+                dispersion: 0.7,
+                saturation: 1.28,
                 tint_color: srgb(0x0d101b),
-                tint_alpha: 0.60,
-                adaptive_scrim_boost: 0.16,
-                rim_top_alpha: 0.24,
-                rim_bottom_alpha: 0.05,
-                rim_width: 1.35,
+                tint_alpha: 0.46,
+                adaptive_scrim_boost: 0.32,
+                rim_top_alpha: 0.28,
+                rim_bottom_alpha: 0.14,
+                rim_width: 1.25,
                 inner_shadow_alpha: 0.08,
                 inner_shadow_band: 2.5,
                 seal_alpha: 0.10,
@@ -198,19 +206,21 @@ impl GlassMaterialRole {
                 opaque: false,
             },
             Self::Clear => GlassOpticalParams {
-                blur_level: 1.6,
-                edge_blur_level: 0.4,
-                lensing_width: 7.5,
-                lensing_strength: 2.8,
+                blur_level: 0.65,
+                edge_blur_level: 0.10,
+                lensing_width: 12.0,
+                lensing_strength: 14.0,
+                dispersion: 1.5,
+                saturation: 1.48,
                 tint_color: srgb(0x0a0d16),
-                tint_alpha: 0.28,
-                adaptive_scrim_boost: 0.20,
-                rim_top_alpha: 0.30,
-                rim_bottom_alpha: 0.06,
-                rim_width: 1.35,
+                tint_alpha: 0.16,
+                adaptive_scrim_boost: 0.36,
+                rim_top_alpha: 0.38,
+                rim_bottom_alpha: 0.20,
+                rim_width: 1.25,
                 inner_shadow_alpha: 0.06,
                 inner_shadow_band: 2.0,
-                seal_alpha: 0.16,
+                seal_alpha: 0.14,
                 seal_width: 0.5,
                 shadow_color: Vec4f {
                     x: 0.0,
@@ -229,6 +239,8 @@ impl GlassMaterialRole {
                 edge_blur_level: 0.0,
                 lensing_width: 0.0,
                 lensing_strength: 0.0,
+                dispersion: 0.0,
+                saturation: 1.0,
                 tint_color: srgb(0x141418),
                 tint_alpha: 1.0,
                 adaptive_scrim_boost: 0.0,
@@ -444,11 +456,13 @@ script_mod! {
             source_size: uniform(vec2(1.0, 1.0))
             source_y_flip: uniform(0.0)
 
-            // Regular profile defaults (pyramid levels 0..6, edge lensing in logical dp)
-            blur_level: uniform(3.4)
-            edge_blur_level: uniform(0.75)
-            lensing_width: uniform(9.0)
-            lensing_strength: uniform(3.2)
+            // Regular profile defaults (pyramid levels 0..6, Snell squircle lensing in logical dp)
+            blur_level: uniform(1.85)
+            edge_blur_level: uniform(0.30)
+            lensing_width: uniform(14.0)
+            lensing_strength: uniform(12.0)
+            dispersion: uniform(1.1)
+            saturation: uniform(1.38)
 
             // 1.0 = opaque Solid fallback (zero lens/blur, zero texture fetches)
             opaque_surface: uniform(0.0)
@@ -465,8 +479,8 @@ script_mod! {
 
             // Dark-adaptive readability scrim for live glass
             tint_color: uniform(#x0d101b)
-            tint_alpha: uniform(0.52)
-            adaptive_scrim_boost: uniform(0.22)
+            tint_alpha: uniform(0.34)
+            adaptive_scrim_boost: uniform(0.42)
 
             // Opaque Solid / fallback surface + crisp hairline border
             solid_color: uniform(#x141418)
@@ -477,10 +491,10 @@ script_mod! {
             border_alpha: uniform(0.10)
             border_width: uniform(0.5)
 
-            // Directional top-lit Fresnel rim
-            rim_top_alpha: uniform(0.22)
-            rim_bottom_alpha: uniform(0.05)
-            rim_width: uniform(1.35)
+            // Directional key-lit + opposing exit-caustic rim
+            rim_top_alpha: uniform(0.30)
+            rim_bottom_alpha: uniform(0.16)
+            rim_width: uniform(1.25)
 
             // Faint lower inner shadow for glass thickness
             inner_shadow_alpha: uniform(0.08)
@@ -683,26 +697,53 @@ script_mod! {
 
                 if live_glass > 0.5 {
                     let normal = self.rounded_edge_normal(sdf.shape)
-                    let band_cap = max(short_side * 0.22, 1.0)
-                    let band = min(max(self.lensing_width, 1.0), band_cap)
-                    // Quadratic smoothstep decay to exactly 0.0 inside `band` so interior text
-                    // suffers zero optical distortion.
+                    let band_cap = max(short_side * 0.32, 2.0)
+                    let band = min(max(self.lensing_width, 2.0), band_cap)
+                    let depth_px = self.lensing_strength * (band / max(self.lensing_width, 1.0)) * (1.0 - 0.15 * press)
                     let edge_t = 1.0 - smoothstep(0.0, band, depth)
-                    let edge = edge_t * edge_t
-                    let strength = self.lensing_strength
-                        * (band / max(self.lensing_width, 1.0))
-                        * (1.0 - 0.15 * press)
+
+                    // Exact algebraic Snell's law refraction over millkivey `soft` squircle bevel.
+                    let t_s = clamp(depth / band, 0.002, 0.999)
+                    let u_s = 1.0 - t_s
+                    let u2 = u_s * u_s
+                    let one_minus_u4 = max(1.0 - u2 * u2, 0.00001)
+                    let h_s = pow(one_minus_u4, 0.25)
+                    let dh_dt = (u_s * u2) / pow(one_minus_u4, 0.75)
+                    let slope = dh_dt * (depth_px / band)
+                    let inv_len = 1.0 / sqrt(1.0 + slope * slope)
+                    let sin_a = slope * inv_len
+                    let cos_a = inv_len
+                    let sin_b = sin_a / 1.5
+                    let cos_b = sqrt(max(1.0 - sin_b * sin_b, 0.000001))
+                    let tan_diff = (sin_a * cos_b - cos_a * sin_b) / max(cos_a * cos_b + sin_a * sin_b, 0.0001)
+                    let snell_bend = clamp((h_s * depth_px + 0.35 * depth_px) * tan_diff, 0.0, depth_px) * step(depth, band)
 
                     let src = max(self.source_size, vec2(1.0, 1.0))
                     let screen_pos = self.rect_pos2 + vp
-                    let displaced = screen_pos + normal * (edge * strength)
+                    // Inward refraction along the negative outward normal.
+                    let displaced = screen_pos - normal * snell_bend
                     let q = clamp(displaced / src, vec2(0.0, 0.0), vec2(1.0, 1.0))
-                    let level = mix(self.blur_level, self.edge_blur_level, edge)
+                    let level = mix(self.blur_level, self.edge_blur_level, edge_t * edge_t)
                     let sampled = self.sample_blur(level, q)
 
-                    // Dark-adaptive readability scrim: stays translucent over dark/colorful covers
-                    // and smoothly boosts over bright/white covers to maintain >= 4.5:1 contrast.
-                    let bg_luma = dot(sampled.rgb, vec3(0.2126, 0.7152, 0.0722))
+                    // Tangential RGB chromatic dispersion along the curved bezel.
+                    let disp_fade = 1.0 - smoothstep(0.55, 1.0, depth / band)
+                    let mut refracted_rgb = sampled.rgb
+                    if disp_fade > 0.02 && self.dispersion > 0.01 {
+                        let tangent = vec2(-normal.y, normal.x)
+                        let d_uv = tangent * (self.dispersion * disp_fade) / src
+                        let sr = self.sample_blur(self.edge_blur_level, clamp(q - d_uv, vec2(0.0, 0.0), vec2(1.0, 1.0))).r
+                        let sb = self.sample_blur(self.edge_blur_level, clamp(q + d_uv, vec2(0.0, 0.0), vec2(1.0, 1.0))).b
+                        refracted_rgb = vec3(sr, sampled.g, sb)
+                    }
+
+                    // Optical color vibrancy boost BEFORE dark-adaptive readability scrim.
+                    let raw_luma = dot(refracted_rgb, vec3(0.2126, 0.7152, 0.0722))
+                    let vibrant_rgb = clamp(mix(vec3(raw_luma, raw_luma, raw_luma), refracted_rgb, max(self.saturation, 0.0)), vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0))
+
+                    // Dark-adaptive readability scrim: stays crystal-clear over dark/colorful covers
+                    // and smoothly boosts over bright/white covers to maintain >= 4.5:1 / >= 7.0:1 contrast.
+                    let bg_luma = dot(vibrant_rgb, vec3(0.2126, 0.7152, 0.0722))
                     let tint_luma = dot(self.tint_color.rgb, vec3(0.2126, 0.7152, 0.0722))
                     let dark_tint_mask = 1.0 - smoothstep(0.25, 0.45, tint_luma)
                     let bright_bg = smoothstep(0.22, 0.92, bg_luma)
@@ -711,19 +752,22 @@ script_mod! {
                         0.0,
                         0.92
                     )
-                    let material = mix(sampled.rgb, self.tint_color.rgb, eff_tint_alpha)
+                    let material = mix(vibrant_rgb, self.tint_color.rgb, eff_tint_alpha)
 
-                    // Faint lower inner shadow + directional top-lit / bottom-bounce Fresnel rim
+                    // Faint lower inner shadow + directional key (-20 deg) & opposing exit-caustic rim (`millkivey` lightAt)
                     let inner_shadow = (1.0 - smoothstep(0.0, max(self.inner_shadow_band, 0.01), depth))
                         * (0.20 + 0.80 * max(normal.y, 0.0))
                         * self.inner_shadow_alpha
-                    let top_facing = pow(max(dot(normal, normalize(vec2(-0.14, -1.0))), 0.0), 1.15)
-                    let bottom_facing = pow(max(dot(normal, normalize(vec2(0.14, 1.0))), 0.0), 1.35)
-                    let rim_mask = 1.0 - smoothstep(0.0, max(self.rim_width, 0.01), depth)
-                    let rim = rim_mask * (
-                        top_facing * (self.rim_top_alpha + 0.04 * press)
-                        + bottom_facing * self.rim_bottom_alpha
-                    )
+                    let f_dir = dot(normal, normalize(vec2(-0.34, -0.94)))
+                    let top_dir = pow(max(f_dir, 0.00001), 1.6)
+                    let bot_dir = pow(max(-f_dir, 0.00001), 1.6)
+                    let e_rim = depth / max(self.rim_width, 0.5)
+                    let re = (e_rim - 0.72) / 0.62
+                    let rg = max(e_rim - 0.8, 0.0) / 2.8
+                    let rim_line = exp(-(re * re))
+                    let rim_glow = exp(-(rg * rg)) * 0.30
+                    let rim = rim_line * (top_dir * (self.rim_top_alpha + 0.05 * press) + bot_dir * self.rim_bottom_alpha + 0.04)
+                        + rim_glow * (top_dir * self.rim_top_alpha + bot_dir * self.rim_bottom_alpha)
                     let shaded = mix(
                         material * (1.0 - inner_shadow),
                         vec3(1.0, 1.0, 1.0),
@@ -776,16 +820,18 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 14.0
-            blur_level: 3.4
-            edge_blur_level: 0.75
-            lensing_width: 9.0
-            lensing_strength: 3.2
+            blur_level: 1.85
+            edge_blur_level: 0.30
+            lensing_width: 14.0
+            lensing_strength: 12.0
+            dispersion: 1.1
+            saturation: 1.38
             tint_color: #x0d101b
-            tint_alpha: 0.52
-            adaptive_scrim_boost: 0.22
-            rim_top_alpha: 0.22
-            rim_bottom_alpha: 0.05
-            rim_width: 1.35
+            tint_alpha: 0.34
+            adaptive_scrim_boost: 0.42
+            rim_top_alpha: 0.30
+            rim_bottom_alpha: 0.16
+            rim_width: 1.25
             inner_shadow_alpha: 0.08
             inner_shadow_band: 2.5
             border_alpha: 0.10
@@ -806,16 +852,18 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 12.0
-            blur_level: 3.8
-            edge_blur_level: 1.0
-            lensing_width: 8.5
-            lensing_strength: 2.2
+            blur_level: 2.50
+            edge_blur_level: 0.50
+            lensing_width: 12.0
+            lensing_strength: 9.5
+            dispersion: 0.7
+            saturation: 1.28
             tint_color: #x0d101b
-            tint_alpha: 0.60
-            adaptive_scrim_boost: 0.16
-            rim_top_alpha: 0.24
-            rim_bottom_alpha: 0.05
-            rim_width: 1.35
+            tint_alpha: 0.46
+            adaptive_scrim_boost: 0.32
+            rim_top_alpha: 0.28
+            rim_bottom_alpha: 0.14
+            rim_width: 1.25
             inner_shadow_alpha: 0.08
             inner_shadow_band: 2.5
             border_alpha: 0.10
@@ -827,8 +875,8 @@ script_mod! {
         }
     }
 
-    // Compact control pill over rich full-bleed cover/backdrop (`Clear` role: lighter blur,
-    // crisp edge lensing, crystal-clear Fresnel rim 0.30 & seal 0.16 for bright icons).
+    // Compact control pill over rich full-bleed cover/backdrop (`Clear` role: crystal-clear
+    // Snell lensing, subtle chromatic dispersion, directional rim 0.38 & seal 0.14).
     mod.widgets.LiquidGlassClearPill = mod.widgets.NoctuneGlassPane{
         width: Fit
         height: 44
@@ -837,19 +885,21 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 11.0
-            blur_level: 1.6
-            edge_blur_level: 0.4
-            lensing_width: 7.5
-            lensing_strength: 2.8
+            blur_level: 0.65
+            edge_blur_level: 0.10
+            lensing_width: 12.0
+            lensing_strength: 14.0
+            dispersion: 1.5
+            saturation: 1.48
             tint_color: #x0a0d16
-            tint_alpha: 0.28
-            adaptive_scrim_boost: 0.20
-            rim_top_alpha: 0.30
-            rim_bottom_alpha: 0.06
-            rim_width: 1.35
+            tint_alpha: 0.16
+            adaptive_scrim_boost: 0.36
+            rim_top_alpha: 0.38
+            rim_bottom_alpha: 0.20
+            rim_width: 1.25
             inner_shadow_alpha: 0.06
             inner_shadow_band: 2.0
-            border_alpha: 0.16
+            border_alpha: 0.14
             border_width: 0.5
             shadow_color: #x0000003d
             shadow_radius: 12.0
@@ -865,16 +915,18 @@ script_mod! {
         sample_backdrop: true
         draw_bg +: {
             corner_radius: 13.0
-            blur_level: 3.4
-            edge_blur_level: 0.75
-            lensing_width: 9.0
-            lensing_strength: 3.2
+            blur_level: 1.85
+            edge_blur_level: 0.30
+            lensing_width: 14.0
+            lensing_strength: 12.0
+            dispersion: 1.1
+            saturation: 1.38
             tint_color: #x0d101b
-            tint_alpha: 0.52
-            adaptive_scrim_boost: 0.22
-            rim_top_alpha: 0.22
-            rim_bottom_alpha: 0.05
-            rim_width: 1.35
+            tint_alpha: 0.34
+            adaptive_scrim_boost: 0.42
+            rim_top_alpha: 0.30
+            rim_bottom_alpha: 0.16
+            rim_width: 1.25
             inner_shadow_alpha: 0.08
             inner_shadow_band: 2.5
             border_alpha: 0.10
@@ -1076,6 +1128,8 @@ impl NoctuneGlassPane {
         self.set_uniform_1(cx, live_id!(edge_blur_level), params.edge_blur_level);
         self.set_uniform_1(cx, live_id!(lensing_width), params.lensing_width);
         self.set_uniform_1(cx, live_id!(lensing_strength), params.lensing_strength);
+        self.set_uniform_1(cx, live_id!(dispersion), params.dispersion);
+        self.set_uniform_1(cx, live_id!(saturation), params.saturation);
         self.set_uniform_4(cx, live_id!(tint_color), params.tint_color);
         self.set_uniform_1(cx, live_id!(tint_alpha), params.tint_alpha);
         self.set_uniform_1(
@@ -1862,48 +1916,53 @@ mod tests {
         let clear = GlassMaterialRole::Clear.params();
         let solid = GlassMaterialRole::Solid.params();
 
-        // Regular: iOS 26 frosted diffusion blur (3.4), visible lensing (3.2dp), translucent tint (0.52 + 0.20),
-        // directional Fresnel rim (0.22 top, 0.05 bottom)
+        // Regular: crystal squircle Snell lensing (14dp band, 12dp depth, 1.1dp dispersion,
+        // 1.38 saturation, 1.85/0.30 blur, 0.34+0.42 adaptive scrim, 0.30/0.16 directional rim)
         assert!(!regular.opaque);
-        assert!((3.2..=3.6).contains(&regular.blur_level));
-        assert!((0.65..=0.85).contains(&regular.edge_blur_level));
+        assert!((1.6..=2.1).contains(&regular.blur_level));
+        assert!((0.2..=0.4).contains(&regular.edge_blur_level));
         assert!(regular.edge_blur_level < regular.blur_level);
-        assert!((8.0..=10.0).contains(&regular.lensing_width));
-        assert!((2.8..=3.6).contains(&regular.lensing_strength));
-        assert!((0.48..=0.56).contains(&regular.tint_alpha));
-        assert!((0.18..=0.26).contains(&regular.rim_top_alpha));
-        assert!((0.04..=0.07).contains(&regular.rim_bottom_alpha));
-        assert!(regular.rim_top_alpha > regular.rim_bottom_alpha * 2.0);
+        assert!((12.0..=16.0).contains(&regular.lensing_width));
+        assert!((10.0..=14.0).contains(&regular.lensing_strength));
+        assert!((0.8..=1.4).contains(&regular.dispersion));
+        assert!((1.25..=1.5).contains(&regular.saturation));
+        assert!((0.30..=0.38).contains(&regular.tint_alpha));
+        assert!((0.26..=0.34).contains(&regular.rim_top_alpha));
+        assert!((0.12..=0.20).contains(&regular.rim_bottom_alpha));
+        assert!(regular.rim_top_alpha > regular.rim_bottom_alpha);
         assert!((regular.seal_width - 0.5).abs() < 1e-4);
 
-        // Sheet: balanced iOS 26 frosted sheet (blur 3.8, edge 1.0, tint 0.60 + 0.16 — never opaque brick!)
+        // Sheet: balanced frosted sheet (blur 2.50, edge 0.50, tint 0.46 + 0.32)
         assert!(!sheet.opaque);
         assert!(sheet.blur_level >= regular.blur_level);
-        assert!((3.6..=4.0).contains(&sheet.blur_level));
-        assert!((0.9..=1.2).contains(&sheet.edge_blur_level));
-        assert!((0.56..=0.64).contains(&sheet.tint_alpha));
-        assert!((0.14..=0.18).contains(&sheet.adaptive_scrim_boost));
-        assert!((0.20..=0.28).contains(&sheet.rim_top_alpha));
-        assert!((0.04..=0.07).contains(&sheet.rim_bottom_alpha));
+        assert!((2.2..=2.8).contains(&sheet.blur_level));
+        assert!((0.4..=0.65).contains(&sheet.edge_blur_level));
+        assert!((0.42..=0.50).contains(&sheet.tint_alpha));
+        assert!((0.28..=0.36).contains(&sheet.adaptive_scrim_boost));
+        assert!((0.24..=0.32).contains(&sheet.rim_top_alpha));
+        assert!((0.10..=0.18).contains(&sheet.rim_bottom_alpha));
 
-        // Clear: crystal control pill over full-bleed cover (blur 1.6, tint 0.28 + 0.20, rim 0.30 / seal 0.16)
+        // Clear: crystal control pill over full-bleed cover (blur 0.65, tint 0.16 + 0.36, rim 0.38 / seal 0.14)
         assert!(!clear.opaque);
         assert!(clear.blur_level < regular.blur_level);
-        assert!((1.4..=1.8).contains(&clear.blur_level));
-        assert!((0.3..=0.5).contains(&clear.edge_blur_level));
-        assert!((6.5..=9.0).contains(&clear.lensing_width));
-        assert!((2.4..=3.2).contains(&clear.lensing_strength));
-        assert!((0.24..=0.32).contains(&clear.tint_alpha));
-        assert!((0.26..=0.34).contains(&clear.rim_top_alpha));
-        assert!((0.04..=0.08).contains(&clear.rim_bottom_alpha));
-        assert!((0.14..=0.18).contains(&clear.seal_alpha));
-        assert!(clear.rim_top_alpha > clear.rim_bottom_alpha * 2.0);
+        assert!((0.5..=0.8).contains(&clear.blur_level));
+        assert!((0.05..=0.2).contains(&clear.edge_blur_level));
+        assert!((10.0..=14.0).contains(&clear.lensing_width));
+        assert!((12.0..=16.0).contains(&clear.lensing_strength));
+        assert!((1.2..=1.8).contains(&clear.dispersion));
+        assert!((0.12..=0.20).contains(&clear.tint_alpha));
+        assert!((0.34..=0.42).contains(&clear.rim_top_alpha));
+        assert!((0.16..=0.24).contains(&clear.rim_bottom_alpha));
+        assert!((0.12..=0.16).contains(&clear.seal_alpha));
+        assert!(clear.rim_top_alpha > clear.rim_bottom_alpha);
 
-        // Solid: opaque fallback, zero optical displacement, zero blur, zero Fresnel rim
+        // Solid: opaque fallback, zero optical displacement, zero blur, zero dispersion, zero rim
         assert!(solid.opaque);
         assert_eq!(solid.lensing_strength, 0.0);
         assert_eq!(solid.lensing_width, 0.0);
         assert_eq!(solid.blur_level, 0.0);
+        assert_eq!(solid.dispersion, 0.0);
+        assert_eq!(solid.saturation, 1.0);
         assert_eq!(solid.rim_top_alpha, 0.0);
         assert_eq!(solid.rim_bottom_alpha, 0.0);
         assert!(solid.seal_alpha > regular.seal_alpha);
@@ -1921,27 +1980,27 @@ mod tests {
         let sheet = GlassMaterialRole::Sheet.params();
         let clear = GlassMaterialRole::Clear.params();
 
-        // Dark-adaptive scrim stays lushly translucent over dark art and ramps up over pure white
+        // Dark-adaptive scrim stays crystal-clear over dark art and ramps up over pure white
         let reg_dark_alpha = effective_scrim_alpha(&regular, DARK_COVER);
         let reg_white_alpha = effective_scrim_alpha(&regular, WHITE_COVER);
         assert!(
-            (reg_dark_alpha - 0.52).abs() < 0.02,
-            "Regular over dark art should stay visibly translucent (~0.52), got {reg_dark_alpha}"
+            (reg_dark_alpha - 0.34).abs() < 0.02,
+            "Regular over dark art should stay visibly translucent (~0.34), got {reg_dark_alpha}"
         );
         assert!(
-            reg_white_alpha > reg_dark_alpha + 0.15,
+            reg_white_alpha > reg_dark_alpha + 0.35,
             "Regular over pure white should boost scrim density: dark={reg_dark_alpha}, white={reg_white_alpha}"
         );
 
         let sheet_dark_alpha = effective_scrim_alpha(&sheet, DARK_COVER);
         let sheet_white_alpha = effective_scrim_alpha(&sheet, WHITE_COVER);
-        assert!((sheet_dark_alpha - 0.60).abs() < 0.02);
-        assert!((sheet_white_alpha - 0.76).abs() < 0.02);
+        assert!((sheet_dark_alpha - 0.46).abs() < 0.02);
+        assert!((sheet_white_alpha - 0.78).abs() < 0.02);
 
         let clear_dark_alpha = effective_scrim_alpha(&clear, DARK_COVER);
         let clear_white_alpha = effective_scrim_alpha(&clear, WHITE_COVER);
-        assert!((clear_dark_alpha - 0.28).abs() < 0.02);
-        assert!(clear_white_alpha > clear_dark_alpha + 0.15);
+        assert!((clear_dark_alpha - 0.16).abs() < 0.02);
+        assert!(clear_white_alpha > clear_dark_alpha + 0.30);
 
         // Regular guarantees >= 4.5:1 for primary, secondary, and inactive dock captions even over #FFFFFF
         let reg_primary = worst_case_glass_contrast(GlassMaterialRole::Regular, TEXT_PRIMARY);
@@ -2071,6 +2130,8 @@ mod tests {
                 live_id!(edge_blur_level),
                 live_id!(lensing_width),
                 live_id!(lensing_strength),
+                live_id!(dispersion),
+                live_id!(saturation),
                 live_id!(opaque_surface),
                 live_id!(press_amount),
                 live_id!(corner_radius),

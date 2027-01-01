@@ -815,29 +815,18 @@ fn paint_glass_chrome_and_children(
                     transparent_black(),
                     BorderStyle::Solid,
                 ));
-                // Layer 5: Specular top meniscus catch + bottom glass thickness inset shadows.
-                let is_clear = params.scrim_alpha_dark <= 0.80;
+                // Layer 5: Subtle meniscus catch + bottom glass thickness inset shadows
+                // complementing the shader's directional rim and exit caustic.
                 inset_shadows.push(BoxShadow {
-                    color: hsla(
-                        0.0,
-                        0.0,
-                        1.0,
-                        if dark_mode {
-                            if is_clear { 0.24 } else { 0.17 }
-                        } else if is_clear {
-                            0.55
-                        } else {
-                            0.42
-                        },
-                    )
-                    .opacity(chrome_opacity),
+                    color: hsla(0.0, 0.0, 1.0, if dark_mode { 0.10 } else { 0.24 })
+                        .opacity(chrome_opacity),
                     offset: point(px(0.0), px(1.0)),
                     blur_radius: px(1.5),
                     spread_radius: px(0.0),
                     inset: true,
                 });
                 inset_shadows.push(BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.22 } else { 0.07 })
+                    color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.07 } else { 0.18 })
                         .opacity(chrome_opacity),
                     offset: point(px(0.0), px(-1.0)),
                     blur_radius: px(2.0),
