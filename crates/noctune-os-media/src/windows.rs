@@ -310,7 +310,7 @@ fn smtc_thread_main(
                 if let Some(a) = args.as_ref()
                     && let Ok(ts) = a.RequestedPlaybackPosition()
                 {
-                    let pos_us = (ts.Duration / TICKS_PER_MICROSECOND).max(0);
+                    let pos_us = (ts.duration / TICKS_PER_MICROSECOND).max(0);
                     let _ = tx_pos.send(MediaEvent::SetPositionUs(pos_us));
                 }
                 Ok(())
@@ -535,16 +535,16 @@ fn apply_timeline(smtc: &SystemMediaTransportControls, position_us: i64, duratio
     let pos_ticks = pos_us.saturating_mul(TICKS_PER_MICROSECOND);
 
     if let Ok(timeline) = SystemMediaTransportControlsTimelineProperties::new() {
-        let _ = timeline.SetStartTime(TimeSpan { Duration: 0 });
-        let _ = timeline.SetMinSeekTime(TimeSpan { Duration: 0 });
+        let _ = timeline.SetStartTime(TimeSpan { duration: 0 });
+        let _ = timeline.SetMinSeekTime(TimeSpan { duration: 0 });
         let _ = timeline.SetEndTime(TimeSpan {
-            Duration: dur_ticks,
+            duration: dur_ticks,
         });
         let _ = timeline.SetMaxSeekTime(TimeSpan {
-            Duration: dur_ticks,
+            duration: dur_ticks,
         });
         let _ = timeline.SetPosition(TimeSpan {
-            Duration: pos_ticks,
+            duration: pos_ticks,
         });
         let _ = smtc.UpdateTimelineProperties(&timeline);
     }

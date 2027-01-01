@@ -3650,7 +3650,7 @@ mod tests {
         ) -> BoxFuture<'_, std::result::Result<RoomAssignment, TransportConnectError>> {
             let expected_room = self.room_id;
             Box::pin(async move {
-                let relay_sk = k256::schnorr::SigningKey::from_bytes(&[7u8; 32])
+                let relay_sk = k256::schnorr::SigningKey::from_slice(&[7u8; 32])
                     .map_err(|e| TransportConnectError::Transient(e.to_string()))?;
                 let relay_pk = PubKey32(relay_sk.verifying_key().to_bytes().into());
                 sign_room_assignment_with_key(

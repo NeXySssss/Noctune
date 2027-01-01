@@ -4,9 +4,10 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use ksni::TrayMethods;
 use noctune_cache::RepeatMode;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 struct SharedMedia {
     state: RwLock<MediaStateSnapshot>,
@@ -90,8 +91,8 @@ struct MediaPlayer2Player {
     shared: Arc<SharedMedia>,
 }
 
-fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
-    let mut map: HashMap<String, OwnedValue> = HashMap::new();
+fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedVariant> {
+    let mut map: HashMap<String, OwnedVariant> = HashMap::new();
     let (obj_prefix, raw_id) = if let Some(yt_id) = st.track_id.strip_prefix("yt:") {
         ("/com/noctune/youtube/track", yt_id)
     } else {
@@ -108,27 +109,27 @@ fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
     };
     if let Ok(p) = ObjectPath::try_from(obj_path) {
         let owned_p: OwnedObjectPath = p.into();
-        if let Ok(v) = OwnedValue::try_from(Value::from(owned_p)) {
+        if let Ok(v) = OwnedVariant::try_from(Variant::from(owned_p)) {
             map.insert("mpris:trackid".into(), v);
         }
     }
     if st.duration_us > 0 {
-        map.insert("mpris:length".into(), OwnedValue::from(st.duration_us));
+        map.insert("mpris:length".into(), OwnedVariant::from(st.duration_us));
     }
     if !st.art_url.is_empty()
-        && let Ok(v) = OwnedValue::try_from(Value::from(st.art_url.clone())) {
+        && let Ok(v) = OwnedVariant::try_from(Variant::from(st.art_url.clone())) {
             map.insert("mpris:artUrl".into(), v);
         }
     if !st.title.is_empty()
-        && let Ok(v) = OwnedValue::try_from(Value::from(st.title.clone())) {
+        && let Ok(v) = OwnedVariant::try_from(Variant::from(st.title.clone())) {
             map.insert("xesam:title".into(), v);
         }
     if !st.artists.is_empty()
-        && let Ok(v) = OwnedValue::try_from(Value::from(st.artists.clone())) {
+        && let Ok(v) = OwnedVariant::try_from(Variant::from(st.artists.clone())) {
             map.insert("xesam:artist".into(), v);
         }
     if !st.album.is_empty()
-        && let Ok(v) = OwnedValue::try_from(Value::from(st.album.clone())) {
+        && let Ok(v) = OwnedVariant::try_from(Variant::from(st.album.clone())) {
             map.insert("xesam:album".into(), v);
         }
     let resolved_url = if !st.track_url.is_empty() {
@@ -141,11 +142,11 @@ fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedValue> {
             .map(|vid| format!("https://music.youtube.com/watch?v={vid}"))
     };
     if let Some(url) = resolved_url
-        && let Ok(v) = OwnedValue::try_from(Value::from(url))
+        && let Ok(v) = OwnedVariant::try_from(Variant::from(url))
     {
         map.insert("xesam:url".into(), v);
     }
-    if let Ok(v) = OwnedValue::try_from(Value::from(st.origin.badge_str())) {
+    if let Ok(v) = OwnedVariant::try_from(Variant::from(st.origin.badge_str())) {
         map.insert("noctune:origin".into(), v);
     }
     map
@@ -228,7 +229,7 @@ impl MediaPlayer2Player {
     }
 
     #[zbus(property)]
-    async fn metadata(&self) -> HashMap<String, OwnedValue> {
+    async fn metadata(&self) -> HashMap<String, OwnedVariant> {
         let st = self.shared.state.read();
         build_metadata_map(&st)
     }
@@ -416,82 +417,69 @@ impl OsMediaController {
             shared: shared.clone(),
         };
 
-        let conn = match zbus::connection::Builder::session() {
-            Ok(b) => match b
-                .serve_at("/org/mpris/MediaPlayer2", root)
-                .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
-            {
-                Ok(b) => match b.build().await {
-                    Ok(c) => {
-                        // Claim without AllowReplacement / ReplaceExisting so another stray process
-                        // can never evict the running desktop player from org.mpris.MediaPlayer2.yandexmusic.
-                        let flags = zbus::fdo::RequestNameFlags::DoNotQueue.into();
-                        let claimed = match c
-                            .request_name_with_flags(primary_bus_name.as_str(), flags)
-                            .await
-                        {
-                            Ok(
-                                zbus::fdo::RequestNameReply::PrimaryOwner
-                                | zbus::fdo::RequestNameReply::AlreadyOwner,
-                            ) => {
-                                tracing::info!("Registered MPRIS bus: {primary_bus_name}");
-                                true
-                            }
-                            Ok(reply) => {
-                                tracing::warn!(
-                                    "MPRIS bus {primary_bus_name} already owned ({reply:?}), falling back to instance name"
-                                );
-                                false
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Could not claim MPRIS bus {primary_bus_name}: {e}, falling back to instance name"
-                                );
-                                false
-                            }
-                        };
-
-                        if claimed {
-                            Some(c)
-                        } else {
-                            let fallback =
-                                format!("{primary_bus_name}.instance{}", std::process::id());
-                            match c.request_name_with_flags(fallback.as_str(), flags).await {
-                                Ok(
-                                    zbus::fdo::RequestNameReply::PrimaryOwner
-                                    | zbus::fdo::RequestNameReply::AlreadyOwner,
-                                ) => {
-                                    tracing::info!("Registered fallback MPRIS bus: {fallback}");
-                                    bus_name = fallback;
-                                    Some(c)
-                                }
-                                Ok(reply) => {
-                                    tracing::warn!(
-                                        "Could not claim fallback MPRIS bus {fallback}: {reply:?}"
-                                    );
-                                    None
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Could not claim fallback MPRIS bus {fallback}: {e}"
-                                    );
-                                    None
-                                }
-                            }
-                        }
+        let conn = match zbus::connection::Builder::session()
+            .serve_at("/org/mpris/MediaPlayer2", root)
+            .serve_at("/org/mpris/MediaPlayer2", player)
+            .build()
+            .await
+        {
+            Ok(c) => {
+                // Claim without AllowReplacement / ReplaceExisting so another stray process
+                // can never evict the running desktop player from org.mpris.MediaPlayer2.yandexmusic.
+                let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE;
+                let claimed = match c
+                    .request_name_with_flags(primary_bus_name.as_str(), flags)
+                    .await
+                {
+                    Ok(
+                        zbus::fdo::RequestNameReply::PrimaryOwner
+                        | zbus::fdo::RequestNameReply::AlreadyOwner,
+                    ) => {
+                        tracing::info!("Registered MPRIS bus: {primary_bus_name}");
+                        true
+                    }
+                    Ok(reply) => {
+                        tracing::warn!(
+                            "MPRIS bus {primary_bus_name} already owned ({reply:?}), falling back to instance name"
+                        );
+                        false
                     }
                     Err(e) => {
-                        tracing::warn!("Could not connect to Session D-Bus for MPRIS: {e}");
-                        None
+                        tracing::warn!(
+                            "Could not claim MPRIS bus {primary_bus_name}: {e}, falling back to instance name"
+                        );
+                        false
                     }
-                },
-                Err(e) => {
-                    tracing::warn!("Failed to attach MPRIS interfaces: {e}");
-                    None
+                };
+
+                if claimed {
+                    Some(c)
+                } else {
+                    let fallback = format!("{primary_bus_name}.instance{}", std::process::id());
+                    match c.request_name_with_flags(fallback.as_str(), flags).await {
+                        Ok(
+                            zbus::fdo::RequestNameReply::PrimaryOwner
+                            | zbus::fdo::RequestNameReply::AlreadyOwner,
+                        ) => {
+                            tracing::info!("Registered fallback MPRIS bus: {fallback}");
+                            bus_name = fallback;
+                            Some(c)
+                        }
+                        Ok(reply) => {
+                            tracing::warn!(
+                                "Could not claim fallback MPRIS bus {fallback}: {reply:?}"
+                            );
+                            None
+                        }
+                        Err(e) => {
+                            tracing::warn!("Could not claim fallback MPRIS bus {fallback}: {e}");
+                            None
+                        }
+                    }
                 }
-            },
+            }
             Err(e) => {
-                tracing::warn!("Session D-Bus unavailable: {e}");
+                tracing::warn!("Could not connect to Session D-Bus for MPRIS: {e}");
                 None
             }
         };
@@ -500,10 +488,13 @@ impl OsMediaController {
             let tray = NoctuneTray {
                 shared: shared.clone(),
             };
-            let service = ksni::TrayService::new(tray);
-            let handle = service.handle();
-            service.spawn();
-            Some(handle)
+            match tray.assume_sni_available(true).spawn().await {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    tracing::warn!("Could not register Linux system tray (SNI): {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -577,10 +568,11 @@ impl OsMediaController {
                 }
             }
 
-        if (meta_changed || status_changed) && self.tray_handle.is_some()
-            && let Some(ref th) = self.tray_handle {
-                th.update(|_| {});
-            }
+        if (meta_changed || status_changed)
+            && let Some(ref th) = self.tray_handle
+        {
+            th.update(|_| {}).await;
+        }
     }
 
     pub async fn emit_seeked(&self, position_us: i64) {

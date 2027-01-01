@@ -2,8 +2,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use k256::elliptic_curve::rand_core::RngCore;
-use rand::rngs::OsRng;
+use k256::elliptic_curve::rand_core::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -174,12 +173,12 @@ impl PairingBundle {
         };
         let plaintext = Zeroizing::new(serde_json::to_vec(&wire)?);
         let mut nonce = [0u8; 24];
-        OsRng.fill_bytes(&mut nonce);
+        crate::crypto::os_rng().fill_bytes(&mut nonce);
 
         let cipher = XChaCha20Poly1305::new(ke.into());
         let ct = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &plaintext,
                     aad: transcript,
@@ -200,7 +199,7 @@ impl PairingBundle {
         let plaintext = Zeroizing::new(
             cipher
                 .decrypt(
-                    XNonce::from_slice(nonce),
+                    &XNonce::from(*nonce),
                     Payload {
                         msg: ciphertext,
                         aad: transcript,

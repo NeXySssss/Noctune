@@ -11,7 +11,7 @@ use crate::{CoreNotification, PlayerCore};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD as BASE64_URL};
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use chrono::{Datelike, TimeZone, Utc};
 use flate2::Compression;
@@ -19,7 +19,7 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use k256::elliptic_curve::rand_core::RngCore;
+use k256::elliptic_curve::rand_core::{Rng, UnwrapErr};
 use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -270,18 +270,18 @@ fn merge_yt_auth(
 /// Stored strictly in `0600` `sync_config.json` and transferred only via Sync QR/pairing URI.
 pub fn generate_yt_auth_e2e_key() -> String {
     let mut secret = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *secret);
+    UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut *secret);
     format!("{YT_AUTH_KEY_PREFIX}{}", BASE64_URL.encode(*secret))
 }
 
 /// RFC 5869 HKDF-SHA256 (Extract + single-block Expand = 32 bytes) into a zeroizing buffer.
 fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
-    let mut extract = <HmacSha256 as Mac>::new_from_slice(salt)
+    let mut extract = HmacSha256::new_from_slice(salt)
         .map_err(|_| anyhow!("HKDF extract init failed"))?;
     extract.update(ikm);
     let prk = Zeroizing::new(extract.finalize().into_bytes());
 
-    let mut expand = <HmacSha256 as Mac>::new_from_slice(&prk)
+    let mut expand = HmacSha256::new_from_slice(&prk)
         .map_err(|_| anyhow!("HKDF expand init failed"))?;
     expand.update(info);
     expand.update(&[0x01]);
@@ -334,11 +334,11 @@ fn derive_yt_auth_key_for_config(cfg: &CloudSyncConfig) -> Result<Zeroizing<[u8;
 fn seal_yt_auth_envelope(payload: &SyncedYtAuth, key: &Zeroizing<[u8; 32]>) -> Result<Vec<u8>> {
     let gz = Zeroizing::new(gzip_encode_json(payload)?);
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&**key));
+    UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce_bytes);
+    let cipher = ChaCha20Poly1305::new(&Key::from(**key));
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            &Nonce::from(nonce_bytes),
             Payload {
                 msg: gz.as_slice(),
                 aad: YT_AUTH_AAD,
@@ -360,11 +360,14 @@ fn open_yt_auth_envelope(envelope: &[u8], key: &Zeroizing<[u8; 32]>) -> Result<S
     }
     let rest = &envelope[YT_AUTH_ENVELOPE_MAGIC.len()..];
     let (nonce_bytes, ciphertext) = rest.split_at(12);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&**key));
+    let nonce_arr: [u8; 12] = nonce_bytes
+        .try_into()
+        .map_err(|_| anyhow!("Неверный формат зашифрованной сессии YouTube Music"))?;
+    let cipher = ChaCha20Poly1305::new(&Key::from(**key));
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                &Nonce::from(nonce_arr),
                 Payload {
                     msg: ciphertext,
                     aad: YT_AUTH_AAD,
@@ -1157,7 +1160,7 @@ impl WebDavClient {
 /// Generates a fresh 256-bit Sync Key formatted as `NSYNC1-<base64url>`.
 pub fn generate_nostr_sync_key() -> String {
     let mut secret = [0u8; 32];
-    OsRng.fill_bytes(&mut secret);
+    UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut secret);
     format!("{NOSTR_SYNC_KEY_PREFIX}{}", BASE64_URL.encode(secret))
 }
 
@@ -1212,11 +1215,11 @@ impl SyncCrypto {
 
     fn seal_slot(&self, d_tag: &str, plaintext: &[u8]) -> Result<NostrEvent> {
         let mut nonce_bytes = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce_bytes);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.aead_key));
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce_bytes);
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.aead_key));
         let ciphertext = cipher
             .encrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad: d_tag.as_bytes(),
@@ -1241,10 +1244,10 @@ impl SyncCrypto {
         let id = hex::encode(id_bytes);
 
         let mut aux_rand = [0u8; 32];
-        OsRng.fill_bytes(&mut aux_rand);
+        UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut aux_rand);
         let sig = self
             .signing_key
-            .sign_prehash_with_aux_rand(&id_bytes, &aux_rand)
+            .sign_raw(&id_bytes, &aux_rand)
             .map_err(|_| anyhow!("Ошибка подписи данных"))?;
 
         Ok(NostrEvent {
@@ -1274,7 +1277,7 @@ impl SyncCrypto {
         }
         let pk_bytes = hex::decode(&ev.pubkey).ok()?;
         let sig_bytes = hex::decode(&ev.sig).ok()?;
-        let vk = VerifyingKey::from_bytes(&pk_bytes).ok()?;
+        let vk = VerifyingKey::from_slice(&pk_bytes).ok()?;
         let sig = Signature::try_from(sig_bytes.as_slice()).ok()?;
         vk.verify_raw(&id_bytes, &sig).ok()?;
 
@@ -1283,10 +1286,11 @@ impl SyncCrypto {
             return None;
         }
         let (nonce_bytes, ciphertext) = blob.split_at(12);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.aead_key));
+        let nonce_arr: [u8; 12] = nonce_bytes.try_into().ok()?;
+        let cipher = ChaCha20Poly1305::new(&Key::from(self.aead_key));
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(nonce_bytes),
+                &Nonce::from(nonce_arr),
                 Payload {
                     msg: ciphertext,
                     aad: d_tag.as_bytes(),

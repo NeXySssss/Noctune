@@ -63,14 +63,14 @@ impl RoomAssignment {
 mod tests {
     use super::*;
     use crate::crypto::{RoomIdentity, sign_room_assignment_with_key};
+    use k256::elliptic_curve::Generate;
     use k256::schnorr::SigningKey;
-    use rand::rngs::OsRng;
 
     #[test]
     fn room_assignment_verify_official_and_tofu_and_reject_tamper() {
-        let coord_sk = SigningKey::random(&mut OsRng);
+        let coord_sk = SigningKey::generate_from_rng(&mut crate::crypto::os_rng());
         let coord_pk = PubKey32(coord_sk.verifying_key().to_bytes().into());
-        let relay_sk = SigningKey::random(&mut OsRng);
+        let relay_sk = SigningKey::generate_from_rng(&mut crate::crypto::os_rng());
         let relay_pk = PubKey32(relay_sk.verifying_key().to_bytes().into());
         let room = RoomIdentity::generate().unwrap();
 
@@ -88,7 +88,7 @@ mod tests {
         assert!(assignment.verify_with_now(Some(coord_pk), 1_500_000).is_ok());
         assert!(assignment.verify_with_now(Some(coord_pk), 2_000_001).is_err());
 
-        let wrong_coord = PubKey32(SigningKey::random(&mut OsRng).verifying_key().to_bytes().into());
+        let wrong_coord = PubKey32(SigningKey::generate_from_rng(&mut crate::crypto::os_rng()).verifying_key().to_bytes().into());
         assert!(assignment.verify(Some(wrong_coord)).is_err());
 
         // Self-signed TOFU mode

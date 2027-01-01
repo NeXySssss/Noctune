@@ -4,8 +4,9 @@ use noctune_connect_proto::{
     generate_spake2_code, normalize_spake2_code, validate_sec1_compressed_point,
 };
 use parking_lot::Mutex;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::Rng;
+use rand::rngs::SysRng;
+use rand::rand_core::UnwrapErr;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -191,7 +192,7 @@ impl PairingManager {
         }
 
         let mut host_token = [0u8; 16];
-        OsRng.fill_bytes(&mut host_token);
+        UnwrapErr(SysRng).fill_bytes(&mut host_token);
         let host_token_hex = encode_hex(&host_token);
 
         slots.insert(
@@ -307,7 +308,7 @@ impl PairingManager {
         }
 
         let mut join_token = [0u8; 16];
-        OsRng.fill_bytes(&mut join_token);
+        UnwrapErr(SysRng).fill_bytes(&mut join_token);
         slot.p_b = Some(pake_msg);
         slot.join_token = Some(join_token);
 

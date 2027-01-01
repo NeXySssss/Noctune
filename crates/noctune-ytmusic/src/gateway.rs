@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::str::FromStr;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -22,12 +22,12 @@ type HmacSha256 = Hmac<Sha256>;
 /// Derive the 64-char lowercase hex Bearer token for `YtLanGatewayServer` using RFC 5869 HKDF-SHA256
 /// from a Connect v2 room `GroupKey`.
 pub fn derive_yt_gateway_token(group_key: &[u8; 32]) -> Result<Zeroizing<String>> {
-    let mut extractor = <HmacSha256 as Mac>::new_from_slice(HKDF_SALT)
+    let mut extractor = HmacSha256::new_from_slice(HKDF_SALT)
         .map_err(|_| YtMusicError::Unauthorized("HKDF extract init failed".to_string()))?;
     extractor.update(group_key);
     let prk = Zeroizing::new(<[u8; 32]>::from(extractor.finalize().into_bytes()));
 
-    let mut expander = <HmacSha256 as Mac>::new_from_slice(prk.as_slice())
+    let mut expander = HmacSha256::new_from_slice(prk.as_slice())
         .map_err(|_| YtMusicError::Unauthorized("HKDF expand init failed".to_string()))?;
     expander.update(HKDF_INFO);
     expander.update(&[1u8]);
