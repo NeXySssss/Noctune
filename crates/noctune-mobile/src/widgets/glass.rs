@@ -649,8 +649,9 @@ script_mod! {
                 let short_side = min(self.sdf_rect_size.x, self.sdf_rect_size.y)
                 let max_half_r = max(short_side * 0.25, 0.5)
                 let r_top = clamp(self.corner_radius, 0.5, max_half_r)
+                let has_bot_r = step(0.0, self.bottom_corner_radius)
+                let r_bot = mix(r_top, clamp(self.bottom_corner_radius, 0.0, max_half_r), has_bot_r)
                 if self.bottom_corner_radius >= 0.0 {
-                    let r_bot = clamp(self.bottom_corner_radius, 0.0, max_half_r)
                     sdf.box_all(
                         self.sdf_rect_pos.x
                         self.sdf_rect_pos.y
@@ -676,12 +677,16 @@ script_mod! {
                     let sigma = mix(self.shadow_radius * 0.5, self.shadow_sigma, step(0.001, self.shadow_sigma))
                     let lower = self.sdf_rect_pos + self.shadow_offset
                     let upper = self.sdf_rect_pos + self.sdf_rect_size + self.shadow_offset
+                    let safe_sigma = max(sigma, 0.5)
+                    let mid_y = (lower.y + upper.y) * 0.5
+                    let bot_t = smoothstep(mid_y - safe_sigma, mid_y + safe_sigma, vp.y)
+                    let shadow_r = mix(r_top, r_bot, bot_t) * 2.0
                     let v = GaussShadow.rounded_box_shadow(
                         lower
                         upper
                         vp
-                        max(sigma, 0.5)
-                        r_top * 2.0
+                        safe_sigma
+                        shadow_r
                     )
                     sdf.clear(vec4(
                         self.shadow_color.rgb
@@ -784,8 +789,8 @@ script_mod! {
                 } else if parent_glass > 0.5 {
                     // Translucent optical glass over sibling overlay artwork (`sample_backdrop: false`)
                     let normal = self.rounded_edge_normal(sdf.shape)
-                    let top_facing = pow(max(dot(normal, normalize(vec2(-0.14, -1.0))), 0.0), 1.15)
-                    let bottom_facing = pow(max(dot(normal, normalize(vec2(0.14, 1.0))), 0.0), 1.35)
+                    let top_facing = pow(max(dot(normal, normalize(vec2(-0.14, -1.0))), 0.00001), 1.15)
+                    let bottom_facing = pow(max(dot(normal, normalize(vec2(0.14, 1.0))), 0.00001), 1.35)
                     let rim_mask = 1.0 - smoothstep(0.0, max(self.rim_width, 0.01), depth)
                     let rim = rim_mask * (
                         top_facing * (self.rim_top_alpha + 0.04 * press)

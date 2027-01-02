@@ -13,7 +13,6 @@ script_mod! {
         ClassicScreenBar{
             padding: Inset{left: 12 right: 16}
             btn_search_back := ClassicHeaderIcon{
-                visible: false
                 ClassicIconBack{}
                 press_pad.a11y_name: "Назад"
             }
@@ -86,10 +85,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let has_text = !input_text.is_empty();
     ui.view(cx, ids!(btn_search_clear))
         .set_visible(cx, has_text);
-    ui.view(cx, ids!(btn_search_back)).set_visible(
-        cx,
-        has_text || state.search_resp.is_some() || state.unified_search.is_some(),
-    );
+    // Classic Search is pushed from Home: always keep its Back button visible.
+    ui.view(cx, ids!(btn_search_back)).set_visible(cx, true);
 
     let (in_progress, has_response, has_entries) = {
         let snap = render_snapshot().read();
@@ -130,6 +127,19 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_input,
         palette.border_subtle,
     );
+    let mut input = ui.widget(cx, ids!(search_field.input));
+    script_apply_eval!(cx, input, {
+        draw_text +: {
+            color: #(palette.text_primary),
+            color_hover: #(palette.text_primary),
+            color_focus: #(palette.text_primary),
+            color_down: #(palette.text_primary),
+            color_empty: #(palette.text_muted),
+            color_empty_hover: #(palette.text_muted),
+            color_empty_focus: #(palette.text_muted),
+        }
+        draw_cursor +: { color: #(palette.accent_primary) }
+    });
     for id in [
         ids!(filter_0),
         ids!(filter_1),

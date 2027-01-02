@@ -97,6 +97,37 @@ script_mod! {
         }
     }
 
+    mod.widgets.LiquidGlassRailItem = mod.widgets.TabItem{
+        width: Fill height: 48
+        idle := View{
+            visible: true width: Fill height: Fill align: Center
+            caption := Label{
+                width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
+                text: ""
+                draw_text.color: #xb8b4ae
+                draw_text.text_style: theme.font_regular{font_size: 8.75}
+            }
+        }
+        selected := View{
+            visible: false width: Fill height: Fill align: Center
+            pill := RoundedView{
+                width: Fill height: 42
+                align: Center
+                draw_bg.color: #xffffff22
+                draw_bg.border_radius: 10.5
+                draw_bg.border_size: 0.5
+                draw_bg.border_color: #xffffff26
+                caption := Label{
+                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
+                    text: ""
+                    draw_text.color: #xf5f3ee
+                    draw_text.text_style: theme.font_bold{font_size: 8.75}
+                }
+            }
+        }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 }
+    }
+
     // Floating `PlayerRail` capsule shared across Now Playing, Lyrics, Queue, DJ, and Equalizer.
     // On `NowPlayingOverlay`, `np_rail` overrides `overlay_under: true, sample_backdrop: true`
     // to refract the player's ambient backdrop live; on `Queue`/`DJ`/`EQ` pages it renders inline
@@ -111,155 +142,30 @@ script_mod! {
         overlay_under: false
         sample_backdrop: false
 
-        rail_player := mod.widgets.TabItem{
-            width: Fill height: 48
-            idle := View{
-                visible: true width: Fill height: Fill align: Center
-                caption := Label{
-                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                    text: "Плеер"
-                    draw_text.color: #xb8b4ae
-                    draw_text.text_style: theme.font_regular{font_size: 8.75}
-                }
-            }
-            selected := View{
-                visible: false width: Fill height: Fill align: Center
-                pill := RoundedView{
-                    width: Fill height: 42
-                    align: Center
-                    draw_bg.color: #xffffff22
-                    draw_bg.border_radius: 10.5
-                    draw_bg.border_size: 0.5
-                    draw_bg.border_color: #xffffff26
-                    caption := Label{
-                        width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                        text: "Плеер"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 8.75}
-                    }
-                }
-            }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Плеер" }
+        rail_player := mod.widgets.LiquidGlassRailItem{
+            idle.caption.text: "Плеер"
+            selected.pill.caption.text: "Плеер"
+            press_pad.a11y_name: "Плеер"
         }
-        rail_lyrics := mod.widgets.TabItem{
-            width: Fill height: 48
-            idle := View{
-                visible: true width: Fill height: Fill align: Center
-                caption := Label{
-                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                    text: "Текст"
-                    draw_text.color: #xb8b4ae
-                    draw_text.text_style: theme.font_regular{font_size: 8.75}
-                }
-            }
-            selected := View{
-                visible: false width: Fill height: Fill align: Center
-                pill := RoundedView{
-                    width: Fill height: 42
-                    align: Center
-                    draw_bg.color: #xffffff22
-                    draw_bg.border_radius: 10.5
-                    draw_bg.border_size: 0.5
-                    draw_bg.border_color: #xffffff26
-                    caption := Label{
-                        width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                        text: "Текст"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 8.75}
-                    }
-                }
-            }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Текст" }
+        rail_lyrics := mod.widgets.LiquidGlassRailItem{
+            idle.caption.text: "Текст"
+            selected.pill.caption.text: "Текст"
+            press_pad.a11y_name: "Текст"
         }
-        rail_queue := mod.widgets.TabItem{
-            width: Fill height: 48
-            idle := View{
-                visible: true width: Fill height: Fill align: Center
-                caption := Label{
-                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                    text: "Очередь"
-                    draw_text.color: #xb8b4ae
-                    draw_text.text_style: theme.font_regular{font_size: 8.75}
-                }
-            }
-            selected := View{
-                visible: false width: Fill height: Fill align: Center
-                pill := RoundedView{
-                    width: Fill height: 42
-                    align: Center
-                    draw_bg.color: #xffffff22
-                    draw_bg.border_radius: 10.5
-                    draw_bg.border_size: 0.5
-                    draw_bg.border_color: #xffffff26
-                    caption := Label{
-                        width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                        text: "Очередь"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 8.75}
-                    }
-                }
-            }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Очередь" }
+        rail_queue := mod.widgets.LiquidGlassRailItem{
+            idle.caption.text: "Очередь"
+            selected.pill.caption.text: "Очередь"
+            press_pad.a11y_name: "Очередь"
         }
-        rail_dj := mod.widgets.TabItem{
-            width: Fill height: 48
-            idle := View{
-                visible: true width: Fill height: Fill align: Center
-                caption := Label{
-                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                    text: "DJ"
-                    draw_text.color: #xb8b4ae
-                    draw_text.text_style: theme.font_regular{font_size: 8.75}
-                }
-            }
-            selected := View{
-                visible: false width: Fill height: Fill align: Center
-                pill := RoundedView{
-                    width: Fill height: 42
-                    align: Center
-                    draw_bg.color: #xffffff22
-                    draw_bg.border_radius: 10.5
-                    draw_bg.border_size: 0.5
-                    draw_bg.border_color: #xffffff26
-                    caption := Label{
-                        width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                        text: "DJ"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 8.75}
-                    }
-                }
-            }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "DJ-сведение" }
+        rail_dj := mod.widgets.LiquidGlassRailItem{
+            idle.caption.text: "DJ"
+            selected.pill.caption.text: "DJ"
+            press_pad.a11y_name: "DJ-сведение"
         }
-        rail_eq := mod.widgets.TabItem{
-            width: Fill height: 48
-            idle := View{
-                visible: true width: Fill height: Fill align: Center
-                caption := Label{
-                    width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                    text: "EQ"
-                    draw_text.color: #xb8b4ae
-                    draw_text.text_style: theme.font_regular{font_size: 8.75}
-                }
-            }
-            selected := View{
-                visible: false width: Fill height: Fill align: Center
-                pill := RoundedView{
-                    width: Fill height: 42
-                    align: Center
-                    draw_bg.color: #xffffff22
-                    draw_bg.border_radius: 10.5
-                    draw_bg.border_size: 0.5
-                    draw_bg.border_color: #xffffff26
-                    caption := Label{
-                        width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5}
-                        text: "EQ"
-                        draw_text.color: #xf5f3ee
-                        draw_text.text_style: theme.font_bold{font_size: 8.75}
-                    }
-                }
-            }
-            press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Эквалайзер" }
+        rail_eq := mod.widgets.LiquidGlassRailItem{
+            idle.caption.text: "EQ"
+            selected.pill.caption.text: "EQ"
+            press_pad.a11y_name: "Эквалайзер"
         }
     }
 
@@ -627,7 +533,7 @@ script_mod! {
                     flow: Right spacing: 2
                     align: Align{y: 0.5}
                     caption_clip := View{
-                        width: Fill height: 112 flow: Overlay clip_x: true clip_y: true
+                        width: Fill height: Fit flow: Overlay clip_x: true clip_y: false
                         align: Align{y: 0.5}
                         caption_current := mod.widgets.CaptionCard{}
                         caption_neighbor := mod.widgets.CaptionCard{ visible: false }

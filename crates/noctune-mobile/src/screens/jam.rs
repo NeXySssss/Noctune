@@ -123,6 +123,7 @@ script_mod! {
                             border_radius: 0.0
                             accent: #xff6b2c
                             bg: #x111114
+                            progress: 0.54
                             pixel: fn() {
                                 let w = max(self.rect_size.x, 1.0)
                                 let h = max(self.rect_size.y, 1.0)
@@ -146,7 +147,7 @@ script_mod! {
                                 let top = (h - bh) * 0.5
                                 let in_y = step(top, py) * step(py, top + bh)
                                 let bar_mask = bar_on * in_y
-                                let active = step(idx, 22.5)
+                                let active = step(idx + 0.5, clamp(self.progress, 0.0, 1.0) * count)
                                 let unplayed = mix(self.bg.rgb, vec3(1.0, 1.0, 1.0), 0.14)
                                 let bar_col = mix(unplayed, self.accent.rgb, active)
                                 let col = mix(self.bg.rgb, bar_col, bar_mask)
@@ -258,21 +259,39 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         classic::sync(ui, cx, state, core);
         return;
     }
-    let (jam, enabled) = if let Some(core) = core {
+    let (jam, enabled, progress) = if let Some(core) = core {
         let st = core.state.read();
-        (st.jam.clone(), st.settings.modules.jam_enabled)
+        let frac = if st.duration_secs.is_finite()
+            && st.duration_secs > 0.0
+            && st.position_secs.is_finite()
+        {
+            (st.position_secs / st.duration_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (st.jam.clone(), st.settings.modules.jam_enabled, frac)
     } else {
-        (JamSnapshot::default(), true)
+        (JamSnapshot::default(), true, 0.54)
     };
 
     let active = jam.role != JamRole::Off;
     ui.view(cx, ids!(jam_live)).set_visible(cx, active);
-    ui.view(cx, ids!(jam_lobby)).set_visible(cx, enabled);
+    ui.view(cx, ids!(jam_lobby))
+        .set_visible(cx, enabled && !active);
     ui.view(cx, ids!(jam_host_wrap))
         .set_visible(cx, enabled && !active);
     ui.view(cx, ids!(jam_mod_div))
-        .set_visible(cx, enabled || active);
+        .set_visible(cx, enabled && !active);
     set_switch_visual(ui, cx, ids!(btn_enable_jam), enabled);
+
+    if active {
+        let mut wave = ui.widget(cx, ids!(jam_wave_art));
+        script_apply_eval!(cx, wave, {
+            draw_bg +: {
+                progress: #(progress)
+            }
+        });
+    }
 
     let role_lbl = ui.label(cx, ids!(jam_role));
     match jam.role {
@@ -464,9 +483,12 @@ pub(crate) fn handle_actions(
     ui: &WidgetRef,
     cx: &mut Cx,
     actions: &Actions,
-    _state: &mut MobileState,
+    state: &mut MobileState,
 ) -> Vec<UiAction> {
     let mut out = Vec::new();
+    if state.route != NavRoute::Jam {
+        return out;
+    }
     let core = runtime::get_core();
 
     if tapped(ui.widget(cx, ids!(btn_enable_jam)), actions, cx) {
@@ -484,8 +506,12 @@ pub(crate) fn handle_actions(
 
     if tapped(ui.widget(cx, ids!(btn_host)), actions, cx) {
         if let Some(core) = core {
-            let _ = core.start_jam_host();
-            out.push(UiAction::SyncUi);
+            if let Some(code) = core.start_jam_host() {
+                if !code.is_empty() {
+                    out.push(UiAction::ShowToast(format!("Комната создана: {code}")));
+                }
+                out.push(UiAction::SyncUi);
+            }
         }
         return out;
     }
@@ -521,6 +547,8 @@ pub(crate) fn handle_actions(
             cx.set_key_focus(Area::Empty);
             cx.hide_text_ime();
             core.join_jam_room(code);
+            ui.text_input(cx, ids!(jam_code_input.input))
+                .set_text(cx, "");
             out.push(UiAction::SyncUi);
         }
         return out;

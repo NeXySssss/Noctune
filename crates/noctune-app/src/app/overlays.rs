@@ -10,8 +10,192 @@ use gpui::{
 use noctune_api::{Album, Artist, Playlist, Track};
 use noctune_cache::CanonicalLinkKind;
 use noctune_core::YtTrackCategory;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+const OVERLAY_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct HybridMenuMetaCache {
+    core_ptr: usize,
+    kind: u64,
+    x_bits: u32,
+    y_bits: u32,
+    fetched_at: Instant,
+    is_editable: bool,
+    source_yt_playlist_id: Option<String>,
+}
+
+struct YtPinnedVidCache {
+    core_ptr: usize,
+    ym_track_id: String,
+    fetched_at: Instant,
+    pinned_vid: Option<String>,
+}
+
+thread_local! {
+    static HYBRID_MENU_META_CACHE: RefCell<Option<HybridMenuMetaCache>> =
+        const { RefCell::new(None) };
+    static YT_PINNED_VID_CACHE: RefCell<Option<YtPinnedVidCache>> =
+        const { RefCell::new(None) };
+}
+
+fn invalidate_hybrid_menu_meta_cache() {
+    HYBRID_MENU_META_CACHE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn set_cached_yt_pinned_vid(core_ptr: usize, ym_track_id: String, pinned_vid: Option<String>) {
+    YT_PINNED_VID_CACHE.with(|slot| {
+        *slot.borrow_mut() = Some(YtPinnedVidCache {
+            core_ptr,
+            ym_track_id,
+            fetched_at: Instant::now(),
+            pinned_vid,
+        });
+    });
+}
+
+fn invalidate_yt_pinned_vid_cache() {
+    YT_PINNED_VID_CACHE.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn is_single_http_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://"))
+        && !s.chars().any(char::is_whitespace)
+}
+
+fn is_yt_playlist_id_token(s: &str) -> bool {
+    let has_prefix = s.starts_with("VL")
+        || s.starts_with("PL")
+        || s.starts_with("RD")
+        || s.starts_with("OLAK");
+    has_prefix
+        && s.len() >= 12
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn yt_playlist_url_from_source(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_single_http_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let pid = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+    if !pid.is_empty()
+        && pid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(format!("https://music.youtube.com/playlist?list={pid}"))
+    } else {
+        None
+    }
+}
+
+fn yt_playlist_url_from_description(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_single_http_url(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    if is_yt_playlist_id_token(trimmed) {
+        let pid = trimmed.strip_prefix("VL").unwrap_or(trimmed);
+        return (!pid.is_empty())
+            .then(|| format!("https://music.youtube.com/playlist?list={pid}"));
+    }
+    None
+}
 
 impl NoctuneApp {
+    fn cached_hybrid_menu_meta(&self, kind: u64, x: f32, y: f32) -> (bool, Option<String>) {
+        let core_ptr = std::sync::Arc::as_ptr(&self.core) as usize;
+        let x_bits = x.to_bits();
+        let y_bits = y.to_bits();
+        let now = Instant::now();
+        if let Some(hit) = HYBRID_MENU_META_CACHE.with(|slot| {
+            let guard = slot.borrow();
+            guard.as_ref().and_then(|c| {
+                (c.core_ptr == core_ptr
+                    && c.kind == kind
+                    && c.x_bits == x_bits
+                    && c.y_bits == y_bits
+                    && now.duration_since(c.fetched_at) < OVERLAY_CACHE_TTL)
+                    .then(|| (c.is_editable, c.source_yt_playlist_id.clone()))
+            })
+        }) {
+            return hit;
+        }
+        let rec = self.core.cache().get_hybrid_playlist_by_kind(kind);
+        let is_editable = rec.is_some();
+        let source_yt_playlist_id = rec.and_then(|r| r.source_yt_playlist_id);
+        HYBRID_MENU_META_CACHE.with(|slot| {
+            *slot.borrow_mut() = Some(HybridMenuMetaCache {
+                core_ptr,
+                kind,
+                x_bits,
+                y_bits,
+                fetched_at: now,
+                is_editable,
+                source_yt_playlist_id: source_yt_playlist_id.clone(),
+            });
+        });
+        (is_editable, source_yt_playlist_id)
+    }
+
+    fn cached_yt_pinned_vid(&self, ym_track_id: &str) -> Option<String> {
+        let core_ptr = std::sync::Arc::as_ptr(&self.core) as usize;
+        let now = Instant::now();
+        if let Some(hit) = YT_PINNED_VID_CACHE.with(|slot| {
+            let guard = slot.borrow();
+            guard.as_ref().and_then(|c| {
+                (c.core_ptr == core_ptr
+                    && c.ym_track_id == ym_track_id
+                    && now.duration_since(c.fetched_at) < OVERLAY_CACHE_TTL)
+                    .then(|| c.pinned_vid.clone())
+            })
+        }) {
+            return hit;
+        }
+        let pinned_vid = self
+            .core
+            .cache()
+            .get_canonical_link_for_ym(ym_track_id, Some(CanonicalLinkKind::Manual))
+            .map(|l| l.yt_video_id);
+        set_cached_yt_pinned_vid(core_ptr, ym_track_id.to_string(), pinned_vid.clone());
+        pinned_vid
+    }
+
+    fn render_folder_remove_btn(
+        &self,
+        idx: usize,
+        key_rm: String,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("fpop_rm_{idx}")))
+            .p_1()
+            .rounded_full()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(0xffffff22)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.ui.settings.remove_item_from_folders(&key_rm);
+                this.core.mutate_settings(|s| {
+                    s.remove_item_from_folders(&key_rm);
+                });
+                this.show_toast("Убрано из папки");
+                cx.notify();
+            }))
+            .child(icon(Icon::Close, self.s(12.0), theme::text_muted()))
+    }
     fn resolve_album_for_menu(
         &self,
         album_id: &str,
@@ -271,11 +455,12 @@ impl NoctuneApp {
         if removable_playlist_kind.is_some() {
             base_h += 32.0;
         }
-        if self.ui.jam.role == noctune_core::JamRole::Guest {
-            base_h += 32.0;
+        let is_jam_guest = self.ui.jam.role == noctune_core::JamRole::Guest;
+        if is_jam_guest {
+            base_h -= 32.0;
         }
         let min_top = self.top_inset() + 8.0;
-        let est_h = self.s(base_h);
+        let est_h = base_h;
         let left_x = menu
             .x
             .min((self.viewport_w - menu_w - 12.0).max(8.0))
@@ -432,33 +617,35 @@ impl NoctuneApp {
                     ))
                 },
             )
-            .child(item_row(
-                "ctx_next",
-                Icon::Queue,
-                "Играть следующим",
-                false,
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.context_menu = None;
-                    let c = this.core.clone();
-                    let t = tr1.clone();
-                    this.rt.spawn(async move {
-                        c.enqueue_next(t).await;
-                    });
-                    cx.notify();
-                })),
-            ))
-            .child(item_row(
-                "ctx_tail",
-                Icon::Queue,
-                "В конец очереди",
-                false,
-                Box::new(cx.listener(move |this, _, _, cx| {
-                    this.context_menu = None;
-                    this.core.enqueue_tail(tr_tail.clone());
-                    cx.notify();
-                })),
-            ))
-            .when(self.ui.jam.role == noctune_core::JamRole::Guest, |d| {
+            .when(!is_jam_guest, |d| {
+                d.child(item_row(
+                    "ctx_next",
+                    Icon::Queue,
+                    "Играть следующим",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        let c = this.core.clone();
+                        let t = tr1.clone();
+                        this.rt.spawn(async move {
+                            c.enqueue_next(t).await;
+                        });
+                        cx.notify();
+                    })),
+                ))
+                .child(item_row(
+                    "ctx_tail",
+                    Icon::Queue,
+                    "В конец очереди",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.core.enqueue_tail(tr_tail.clone());
+                        cx.notify();
+                    })),
+                ))
+            })
+            .when(is_jam_guest, |d| {
                 d.child(item_row(
                     "ctx_jam_add",
                     Icon::Link,
@@ -970,8 +1157,12 @@ impl NoctuneApp {
             Some((o.parse::<u64>().ok()?, k.parse::<u64>().ok()?))
         });
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid);
+        let hybrid_meta = parsed_pl
+            .filter(|&(owner, _)| owner == 0)
+            .map(|(_, kind)| self.cached_hybrid_menu_meta(kind, menu.x, menu.y));
         let own_deletable_pl = parsed_pl.filter(|&(owner, kind)| {
-            (my_uid == Some(owner) && kind != 3) || self.is_editable_local_playlist(owner, kind)
+            (my_uid == Some(owner) && kind != 3)
+                || (owner == 0 && hybrid_meta.as_ref().is_some_and(|(ed, _)| *ed))
         });
         let lib_toggle_saved: Option<bool> = if let Some(ref alb_id) = parsed_alb_id {
             Some(self.ui.liked_albums.iter().any(|a| a.id == *alb_id))
@@ -1000,10 +1191,9 @@ impl NoctuneApp {
             }
         } else if let Some((owner, kind)) = parsed_pl {
             if owner == 0 {
-                self.core
-                    .cache()
-                    .get_hybrid_playlist_by_kind(kind)
-                    .and_then(|rec| rec.source_yt_playlist_id)
+                hybrid_meta
+                    .and_then(|(_, src)| src)
+                    .and_then(|raw| yt_playlist_url_from_source(&raw))
                     .or_else(|| {
                         let pl = self.resolve_playlist_for_menu(
                             owner,
@@ -1013,28 +1203,7 @@ impl NoctuneApp {
                         );
                         pl.description
                             .as_deref()
-                            .map(str::trim)
-                            .filter(|s| {
-                                s.starts_with("http://")
-                                    || s.starts_with("https://")
-                                    || s.starts_with("VL")
-                                    || s.starts_with("PL")
-                                    || s.starts_with("RD")
-                                    || s.starts_with("OLAK")
-                            })
-                            .map(str::to_string)
-                    })
-                    .and_then(|raw| {
-                        let trimmed = raw.trim();
-                        if trimmed.is_empty() {
-                            return None;
-                        }
-                        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-                            return Some(trimmed.to_string());
-                        }
-                        let pid = trimmed.strip_prefix("VL").unwrap_or(trimmed);
-                        (!pid.is_empty())
-                            .then(|| format!("https://music.youtube.com/playlist?list={pid}"))
+                            .and_then(yt_playlist_url_from_description)
                     })
             } else {
                 Some(format!(
@@ -1516,6 +1685,7 @@ impl NoctuneApp {
                             if this.confirm_delete_playlist == Some((owner, kind)) {
                                 this.confirm_delete_playlist = None;
                                 this.lib_context_menu = None;
+                                invalidate_hybrid_menu_meta_cache();
                                 let c = this.core.clone();
                                 this.rt.spawn(async move {
                                     c.delete_playlist(kind).await;
@@ -1621,7 +1791,7 @@ impl NoctuneApp {
             .min((self.viewport_h - max_h - 90.0).max(min_top))
             .max(min_top);
 
-        let rows_max_h = (self.viewport_h - top_y - 110.0).clamp(140.0, self.s(340.0));
+        let rows_max_h = (self.viewport_h - top_y - 110.0).clamp(80.0, self.s(340.0).max(80.0));
         let mut rows_inner = div()
             .w_full()
             .min_h_full()
@@ -1638,11 +1808,11 @@ impl NoctuneApp {
         let mut shown = 0usize;
         for (idx, item_key) in folder.items.iter().enumerate() {
             if let Some(alb_id) = item_key.strip_prefix("alb:") {
+                shown += 1;
+                let k = item_key.clone();
+                let k_rm = k.clone();
                 if let Some(alb) = self.ui.liked_albums.iter().find(|a| a.id == alb_id) {
-                    shown += 1;
                     let aid = alb.id.clone();
-                    let k = item_key.clone();
-                    let k_rm = k.clone();
                     let disp = self.item_display_name(&k, &alb.title);
                     let sub = alb.artist_names();
                     let orig = alb.title.clone();
@@ -1703,132 +1873,224 @@ impl NoctuneApp {
                                             .child(format!("Альбом • {sub}")),
                                     ),
                             )
+                            .child(self.render_folder_remove_btn(idx, k_rm, cx)),
+                    );
+                } else {
+                    let aid = alb_id.to_string();
+                    let disp = self.item_display_name(&k, &format!("Альбом {alb_id}"));
+                    rows_inner = rows_inner.child(
+                        div()
+                            .id(SharedString::from(format!("fpop_item_{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .p_1p5()
+                            .rounded(px(7.))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_popover = None;
+                                this.navigate(Page::Album(aid.clone()), cx);
+                            }))
+                            .child(self.cover_img(None, 40.0, 6.0))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("fpop_rm_{idx}")))
-                                    .p_1()
-                                    .rounded_full()
-                                    .hover(|s| s.bg(rgba(0xffffff22)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let key_m = k_rm.clone();
-                                        this.ui.settings.remove_item_from_folders(&key_m);
-                                        this.core.mutate_settings(|s| {
-                                            s.remove_item_from_folders(&key_m);
-                                        });
-                                        this.show_toast("Убрано из папки");
-                                        cx.notify();
-                                    }))
-                                    .child(icon(Icon::Close, self.s(12.0), theme::text_muted())),
-                            ),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .child(disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Альбом • не в медиатеке"),
+                                    ),
+                            )
+                            .child(self.render_folder_remove_btn(idx, k_rm, cx)),
                     );
                 }
             } else if let Some(rest) = item_key.strip_prefix("pl:")
                 && let Some((o_str, k_str)) = rest.split_once(':')
-                    && let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>())
-                        && let Some(pl) = self
-                            .ui
-                            .playlists
-                            .iter()
-                            .find(|p| p.owner_uid() == owner && p.kind == kind)
-                        {
-                            shown += 1;
-                            let k = item_key.clone();
-                            let k_rm = k.clone();
-                            let disp = self.item_display_name(&k, &pl.title);
-                            let sub = if owner == 0 && pl.track_count == 0 {
-                                "YouTube Music".to_string()
-                            } else {
-                                format!("Плейлист • {}", pl.track_count)
-                            };
-                            let orig = pl.title.clone();
-                            let cov = pl.cover_url(300);
-                            let wave_seed = format!("playlist:{owner}_{kind}");
+                && let (Ok(owner), Ok(kind)) = (o_str.parse::<u64>(), k_str.parse::<u64>())
+            {
+                shown += 1;
+                let k = item_key.clone();
+                let k_rm = k.clone();
+                if let Some(pl) = self
+                    .ui
+                    .playlists
+                    .iter()
+                    .find(|p| p.owner_uid() == owner && p.kind == kind)
+                {
+                    let disp = self.item_display_name(&k, &pl.title);
+                    let sub = if owner == 0 && pl.track_count == 0 {
+                        "YouTube Music".to_string()
+                    } else {
+                        format!("Плейлист • {}", pl.track_count)
+                    };
+                    let orig = pl.title.clone();
+                    let cov = pl.cover_url(300);
+                    let wave_seed = format!("playlist:{owner}_{kind}");
 
-                            rows_inner = rows_inner.child(
+                    rows_inner = rows_inner.child(
+                        div()
+                            .id(SharedString::from(format!("fpop_item_{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .p_1p5()
+                            .rounded(px(7.))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_popover = None;
+                                this.navigate(
+                                    Page::Playlist {
+                                        owner_uid: owner,
+                                        kind,
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.lib_context_menu = Some(LibraryContextMenu {
+                                        key: k.clone(),
+                                        original_title: orig.clone(),
+                                        cover_url: cov.clone(),
+                                        is_album: false,
+                                        wave_seed: wave_seed.clone(),
+                                        x: f32::from(ev.position.x),
+                                        y: f32::from(ev.position.y),
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.cover_img(pl.cover_url(100), 40.0, 6.0))
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("fpop_item_{idx}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .p_1p5()
-                                    .rounded(px(7.))
-                                    .hover(|s| s.bg(rgba(0xffffff14)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.folder_popover = None;
-                                        this.navigate(
-                                            Page::Playlist {
-                                                owner_uid: owner,
-                                                kind,
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            this.lib_context_menu = Some(LibraryContextMenu {
-                                                key: k.clone(),
-                                                original_title: orig.clone(),
-                                                cover_url: cov.clone(),
-                                                is_album: false,
-                                                wave_seed: wave_seed.clone(),
-                                                x: f32::from(ev.position.x),
-                                                y: f32::from(ev.position.y),
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(self.cover_img(pl.cover_url(100), 40.0, 6.0))
+                                    .flex_col()
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .flex()
-                                            .flex_col()
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme::white())
-                                                    .child(disp),
-                                            )
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(sub),
-                                            ),
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::white())
+                                            .child(disp),
                                     )
                                     .child(
                                         div()
-                                            .id(SharedString::from(format!("fpop_rm_{idx}")))
-                                            .p_1()
-                                            .rounded_full()
-                                            .hover(|s| s.bg(rgba(0xffffff22)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let key_m = k_rm.clone();
-                                                this.ui.settings.remove_item_from_folders(&key_m);
-                                                this.core.mutate_settings(|s| {
-                                                    s.remove_item_from_folders(&key_m);
-                                                });
-                                                this.show_toast("Убрано из папки");
-                                                cx.notify();
-                                            }))
-                                            .child(icon(
-                                                Icon::Close,
-                                                self.s(12.0),
-                                                theme::text_muted(),
-                                            )),
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .child(sub),
                                     ),
-                            );
-                        }
+                            )
+                            .child(self.render_folder_remove_btn(idx, k_rm, cx)),
+                    );
+                } else {
+                    let disp = self.item_display_name(&k, &format!("Плейлист #{kind}"));
+                    rows_inner = rows_inner.child(
+                        div()
+                            .id(SharedString::from(format!("fpop_item_{idx}")))
+                            .flex()
+                            .items_center()
+                            .gap_2p5()
+                            .p_1p5()
+                            .rounded(px(7.))
+                            .hover(|s| s.bg(rgba(0xffffff14)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.folder_popover = None;
+                                this.navigate(
+                                    Page::Playlist {
+                                        owner_uid: owner,
+                                        kind,
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(self.cover_img(None, 40.0, 6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .child(disp),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child("Плейлист • не в медиатеке"),
+                                    ),
+                            )
+                            .child(self.render_folder_remove_btn(idx, k_rm, cx)),
+                    );
+                }
+            } else {
+                shown += 1;
+                let k_rm = item_key.clone();
+                rows_inner = rows_inner.child(
+                    div()
+                        .id(SharedString::from(format!("fpop_item_{idx}")))
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .p_1p5()
+                        .rounded(px(7.))
+                        .child(self.cover_img(None, 40.0, 6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme::text_secondary())
+                                        .child(item_key.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(theme::text_muted())
+                                        .child("Недоступный элемент"),
+                                ),
+                        )
+                        .child(self.render_folder_remove_btn(idx, k_rm, cx)),
+                );
+            }
         }
 
         if shown == 0 {
@@ -2498,7 +2760,10 @@ impl NoctuneApp {
     }
 
     pub(super) fn render_input_modal(&self, modal: &InputModal, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_local_override = matches!(modal, InputModal::SetLocalAudioOverride { .. });
+        let override_track_id = match modal {
+            InputModal::SetLocalAudioOverride { track_id, .. } => Some(track_id.clone()),
+            _ => None,
+        };
         let (title, subtitle, placeholder, action_label): (
             &'static str,
             Option<String>,
@@ -2588,6 +2853,7 @@ impl NoctuneApp {
             .flex_col()
             .gap_4()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -2646,7 +2912,7 @@ impl NoctuneApp {
                             .items_center()
                             .justify_end()
                             .gap_2()
-                            .when(is_local_override, |d| {
+                            .when_some(override_track_id, |d, expected_tid| {
                                 d.child(
                                     div()
                                         .id("modal_pick_file_btn")
@@ -2665,7 +2931,8 @@ impl NoctuneApp {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::white())
                                         .whitespace_nowrap()
-                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                        .on_click(cx.listener(move |_this, _, _, cx| {
+                                            let expected_tid = expected_tid.clone();
                                             let rx = cx.prompt_for_paths(PathPromptOptions {
                                                 files: true,
                                                 directories: false,
@@ -2681,6 +2948,14 @@ impl NoctuneApp {
                                                             paths.into_iter().next()
                                                         {
                                                             let _ = this.update(cx, |this, cx| {
+                                                                let still_matching = matches!(
+                                                                    &this.input_modal,
+                                                                    Some(InputModal::SetLocalAudioOverride { track_id, .. })
+                                                                        if track_id == &expected_tid
+                                                                );
+                                                                if !still_matching {
+                                                                    return;
+                                                                }
                                                                 this.modal_input = path
                                                                     .to_string_lossy()
                                                                     .to_string();
@@ -2692,6 +2967,14 @@ impl NoctuneApp {
                                                     }
                                                     Ok(Err(e)) => {
                                                         let _ = this.update(cx, |this, cx| {
+                                                            let still_matching = matches!(
+                                                                &this.input_modal,
+                                                                Some(InputModal::SetLocalAudioOverride { track_id, .. })
+                                                                    if track_id == &expected_tid
+                                                            );
+                                                            if !still_matching {
+                                                                return;
+                                                            }
                                                             this.show_toast(format!(
                                                                 "Не удалось открыть выбор файла: {e}"
                                                             ));
@@ -2764,6 +3047,16 @@ impl NoctuneApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.input_modal = None;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
                     this.input_modal = None;
                     this.active_field = ActiveField::None;
                     cx.notify();
@@ -2779,7 +3072,11 @@ impl NoctuneApp {
 
     pub(super) fn render_playlist_picker(&self, track: &Track, cx: &mut Context<Self>) -> impl IntoElement {
         let my_uid = self.ui.account.as_ref().map(|a| a.account.uid).unwrap_or(0);
-        let list_max_h = (self.viewport_h - 180.0).clamp(160.0, 360.0);
+        let list_max_h = if self.viewport_h.is_finite() {
+            (self.viewport_h - 180.0).clamp(80.0, 360.0)
+        } else {
+            360.0
+        };
         let mut list_inner = div()
             .w_full()
             .min_h_full()
@@ -3006,7 +3303,7 @@ impl NoctuneApp {
                                 }
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                            .child(icon(Icon::Close, self.s(15.0), theme::text_secondary())),
                     ),
             )
             .child(create_row)
@@ -3049,7 +3346,7 @@ impl NoctuneApp {
             )
             .child(
                 div()
-                    .w(px(440.))
+                    .w(self.spx(440.))
                     .max_w(px((self.viewport_w - 32.0).max(280.0)))
                     .child(self.wrap_glass_overlay("lg_picker_glass", 18.0, picker_card)),
             )
@@ -3061,17 +3358,18 @@ impl NoctuneApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_ym_base = !modal.track.is_youtube();
-        let pinned_link = if is_ym_base {
-            self.core
-                .cache()
-                .get_canonical_link_for_ym(&modal.track.id, Some(CanonicalLinkKind::Manual))
+        let pinned_vid = if is_ym_base {
+            self.cached_yt_pinned_vid(&modal.track.id)
         } else {
             None
         };
-        let pinned_vid = pinned_link.as_ref().map(|l| l.yt_video_id.clone());
         let ym_id_base = modal.track.id.clone();
         let retry_track = modal.track.clone();
-        let list_max_h = (self.viewport_h - 240.0).clamp(180.0, 440.0);
+        let list_max_h = if self.viewport_h.is_finite() {
+            (self.viewport_h - 240.0).clamp(80.0, 440.0)
+        } else {
+            320.0
+        };
 
         let body: gpui::AnyElement = if modal.loading {
             div()
@@ -3120,6 +3418,7 @@ impl NoctuneApp {
                             "yt_ver_retry",
                             "Повторить",
                             cx.listener(move |this, _, _, cx| {
+                                invalidate_yt_pinned_vid_cache();
                                 this.open_yt_versions(tr_retry.clone(), cx);
                             }),
                         )),
@@ -3143,6 +3442,7 @@ impl NoctuneApp {
                     "yt_ver_empty_retry",
                     "Повторить поиск",
                     cx.listener(move |this, _, _, cx| {
+                        invalidate_yt_pinned_vid_cache();
                         this.open_yt_versions(tr_retry.clone(), cx);
                     }),
                 ))
@@ -3295,6 +3595,7 @@ impl NoctuneApp {
                                         .text_color(theme::text_on_accent())
                                         .whitespace_nowrap()
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            invalidate_yt_pinned_vid_cache();
                                             this.play_yt_version(v_play.clone(), cx);
                                         }))
                                         .child(icon(Icon::Play, self.s(11.0), theme::text_on_accent()))
@@ -3352,9 +3653,21 @@ impl NoctuneApp {
                                             })
                                             .whitespace_nowrap()
                                             .on_click(cx.listener(move |this, _, _, cx| {
+                                                let core_ptr =
+                                                    std::sync::Arc::as_ptr(&this.core) as usize;
                                                 if is_pinned {
+                                                    set_cached_yt_pinned_vid(
+                                                        core_ptr,
+                                                        ym_id_pin.clone(),
+                                                        None,
+                                                    );
                                                     this.unpin_yt_version(ym_id_pin.clone(), cx);
                                                 } else {
+                                                    set_cached_yt_pinned_vid(
+                                                        core_ptr,
+                                                        ym_id_pin.clone(),
+                                                        Some(v_pin.video_id.clone()),
+                                                    );
                                                     this.pin_yt_version(
                                                         ym_id_pin.clone(),
                                                         v_pin.clone(),
@@ -3447,12 +3760,13 @@ impl NoctuneApp {
                             .hover(|s| s.bg(theme::bg_row_hover()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                invalidate_yt_pinned_vid_cache();
                                 this.close_yt_versions(cx);
                             }))
-                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                            .child(icon(Icon::Close, self.s(15.0), theme::text_secondary())),
                     ),
             )
-            .when_some(pinned_link, |d, link| {
+            .when_some(pinned_vid, |d, vid| {
                 d.child(
                     div()
                         .px_3()
@@ -3473,15 +3787,14 @@ impl NoctuneApp {
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme::accent_gold())
-                                .child(format!(
-                                    "Закреплена YT-версия (ID: {})",
-                                    link.yt_video_id
-                                )),
+                                .child(format!("Закреплена YT-версия (ID: {vid})")),
                         )
                         .child(self.action_chip(
                             "yt_ver_unpin_hdr",
                             "Открепить",
                             cx.listener(move |this, _, _, cx| {
+                                let core_ptr = std::sync::Arc::as_ptr(&this.core) as usize;
+                                set_cached_yt_pinned_vid(core_ptr, ym_id_unpin.clone(), None);
                                 this.unpin_yt_version(ym_id_unpin.clone(), cx);
                             }),
                         )),
@@ -3504,6 +3817,7 @@ impl NoctuneApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
+                    invalidate_yt_pinned_vid_cache();
                     this.close_yt_versions(cx);
                 }),
             )
@@ -3511,6 +3825,7 @@ impl NoctuneApp {
                 MouseButton::Right,
                 cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
+                    invalidate_yt_pinned_vid_cache();
                     this.close_yt_versions(cx);
                 }),
             )
@@ -3591,7 +3906,7 @@ impl NoctuneApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_yt_playlist_import(cx);
                             }))
-                            .child(icon(Icon::Close, 15.0, theme::text_secondary())),
+                            .child(icon(Icon::Close, self.s(15.0), theme::text_secondary())),
                     ),
             )
             .child(self.render_input_box(
@@ -3660,8 +3975,8 @@ impl NoctuneApp {
                             })
                             .when(!busy, |d| {
                                 d.hover(|s| s.bg(theme::accent_gold_hover()))
+                                    .cursor_pointer()
                             })
-                            .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(if busy {

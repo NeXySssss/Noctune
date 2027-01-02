@@ -200,8 +200,8 @@ float4 active_finish_raw(float4 under, float3 lit, float distance_v, float facin
 
 float4 fragment(FragmentInput_fragment fragmentinput_fragment) : SV_Target0 {
     float4 position = float4(fragmentinput_fragment.position_1.xyz, 1.0 / fragmentinput_fragment.position_1.w);
-    float2 screen_px = position.xy;
     position.xy -= snapshot_origin;
+    float2 screen_px = position.xy;
     uint tex_w = 0;
     uint tex_h = 0;
     backdrop.GetDimensions(tex_w, tex_h);

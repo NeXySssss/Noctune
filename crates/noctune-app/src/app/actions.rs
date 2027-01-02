@@ -3,13 +3,127 @@ use super::NoctuneApp;
 use crate::garland::{CatRage, cat_rage_shows_recovery};
 use crate::theme;
 use gpui::{Context, Hsla, KeyDownEvent, Pixels, Window};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use noctune_api::{
-    parse_token_input, Album, Playlist, Track,
+    parse_token_input, Album, Pager, Playlist, SearchBucket, Track,
 };
 use noctune_core::{updater, CoreNotification};
+
+static YT_AUTH_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PIP_OPENING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static LAST_OPEN_SETTINGS_SYNC_CFG: RefCell<Option<(usize, noctune_cache::CloudSyncConfig)>> =
+        const { RefCell::new(None) };
+}
+
+fn next_yt_auth_epoch() -> u64 {
+    YT_AUTH_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+fn current_yt_auth_epoch() -> u64 {
+    YT_AUTH_EPOCH.load(Ordering::Acquire)
+}
+
+struct PipOpeningGuard;
+
+impl Drop for PipOpeningGuard {
+    fn drop(&mut self) {
+        PIP_OPENING.store(false, Ordering::Release);
+    }
+}
+
+fn sync_config_editable_eq(
+    a: &noctune_cache::CloudSyncConfig,
+    b: &noctune_cache::CloudSyncConfig,
+) -> bool {
+    a.backend == b.backend
+        && a.auto_sync == b.auto_sync
+        && a.sync_profile == b.sync_profile
+        && a.sync_yt_auth == b.sync_yt_auth
+        && a.webdav_url == b.webdav_url
+        && a.webdav_username == b.webdav_username
+        && a.webdav_password == b.webdav_password
+        && a.webdav_remote_dir == b.webdav_remote_dir
+        && a.nostr_sync_key == b.nostr_sync_key
+}
+
+fn record_synced_cloud_config(core_key: usize, cfg: &noctune_cache::CloudSyncConfig) {
+    LAST_OPEN_SETTINGS_SYNC_CFG.with(|slot| {
+        *slot.borrow_mut() = Some((core_key, cfg.clone()));
+    });
+}
+
+fn is_remote_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn allows_text_input_modifiers(control: bool, platform: bool, alt: bool) -> bool {
+    let is_alt_gr = control && alt && !platform;
+    let is_shortcut_mod = (control || platform || alt) && !is_alt_gr;
+    !is_shortcut_mod
+}
+
+fn merge_search_bucket<T, K: Eq + std::hash::Hash>(
+    dest: &mut Option<SearchBucket<T>>,
+    next: Option<SearchBucket<T>>,
+    key_fn: impl Fn(&T) -> K,
+    mut on_added: impl FnMut(&T),
+) -> usize {
+    let Some(next) = next else {
+        return 0;
+    };
+    let bucket = dest.get_or_insert_with(|| SearchBucket {
+        total: 0,
+        per_page: 0,
+        results: Vec::new(),
+    });
+    bucket.total = next.total.max(bucket.total);
+    if next.per_page > 0 {
+        bucket.per_page = next.per_page;
+    }
+    let mut existing: HashSet<K> = bucket.results.iter().map(&key_fn).collect();
+    let mut added = 0usize;
+    for item in next.results {
+        if existing.insert(key_fn(&item)) {
+            on_added(&item);
+            bucket.results.push(item);
+            added += 1;
+        }
+    }
+    added
+}
+
+fn merge_artist_albums_page(
+    dest: &mut Vec<Album>,
+    albums: Vec<Album>,
+    pager: &mut Pager,
+    page: u32,
+    prefetch_covers: &mut Vec<String>,
+) {
+    let mut existing: HashSet<String> = dest.iter().map(|a| a.id.clone()).collect();
+    let mut added = 0usize;
+    for alb in albums {
+        if alb.id.is_empty() || existing.insert(alb.id.clone()) {
+            if prefetch_covers.len() < 16
+                && let Some(u) = alb.cover_url(200)
+            {
+                prefetch_covers.push(u);
+            }
+            dest.push(alb);
+            added += 1;
+        }
+    }
+    if added == 0 && page > 0 {
+        pager.total = u32::try_from(dest.len()).unwrap_or(u32::MAX);
+    }
+}
 
 const LANDING_TTL: Duration = Duration::from_secs(10 * 60);
 const ARTIST_TTL: Duration = Duration::from_secs(5 * 60);
@@ -207,25 +321,22 @@ impl NoctuneApp {
     pub(super) fn track_at_source(&self, source: TrackSource, idx: usize) -> Option<Track> {
         match source {
             TrackSource::LikedAll => self.ui.liked_tracks.get(idx).cloned(),
-            TrackSource::LikedFiltered => {
-                let q = self.likes_filter.to_lowercase();
-                if q.is_empty() {
-                    self.ui.liked_tracks.get(idx).cloned()
-                } else {
-                    self.ui
-                        .liked_tracks
-                        .iter()
-                        .filter(|t| {
-                            t.display_title().to_lowercase().contains(&q)
-                                || t.artist_names().to_lowercase().contains(&q)
-                                || t.album_title().to_lowercase().contains(&q)
-                        })
-                        .nth(idx)
-                        .cloned()
-                }
-            }
+            TrackSource::LikedFiltered => self
+                .ui
+                .liked_tracks
+                .iter()
+                .filter(|t| self.matches_track_filter(t, &self.likes_filter, true))
+                .nth(idx)
+                .cloned(),
             TrackSource::History => self.ui.history_tracks.get(idx).cloned(),
-            TrackSource::Offline => self.ui.offline_tracks.get(idx).map(|(t, _)| t.clone()),
+            TrackSource::Offline => self
+                .ui
+                .offline_tracks
+                .iter()
+                .map(|(t, _)| t)
+                .filter(|t| self.matches_track_filter(t, &self.offline_filter, false))
+                .nth(idx)
+                .cloned(),
             TrackSource::Search => {
                 if let Some(unified) = self.active_unified_search()
                     && !unified.tracks.is_empty()
@@ -254,7 +365,13 @@ impl NoctuneApp {
             TrackSource::Playlist => self
                 .playlist_detail
                 .as_ref()
-                .and_then(|p| p.tracks.iter().filter_map(|e| e.track.as_ref()).nth(idx))
+                .and_then(|p| {
+                    p.tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true))
+                        .nth(idx)
+                })
                 .cloned(),
             TrackSource::HomeChart(bi) => match self.landing_blocks.get(bi) {
                 Some(HomeBlock::Chart { tracks, .. }) => tracks.get(idx).cloned(),
@@ -565,6 +682,7 @@ impl NoctuneApp {
                 self.auth_busy = false;
                 self.auth_error = err;
                 self.token_input.clear();
+                self.profile_refreshing = false;
                 self.page = Page::Home;
                 self.back_stack.clear();
                 self.forward_stack.clear();
@@ -573,6 +691,30 @@ impl NoctuneApp {
                 self.landing_fetched_at = None;
                 self.landing_refreshing = false;
                 self.landing_error = None;
+                self.wave_settings = None;
+                self.rotor_stations.clear();
+                self.rotor_dashboard.clear();
+                self.rotor_last_wave = None;
+                self.rotor_catalog_loaded = false;
+                self.yt_wave_sections.clear();
+                self.yt_wave_mixes.clear();
+                self.yt_wave_hub_loaded = false;
+                self.yt_wave_hub_loading = false;
+                self.yt_wave_active_category = None;
+                self.yt_wave_category_shelves.clear();
+                self.yt_wave_category_loading = false;
+                self.yt_wave_category_error = None;
+                self.wave_base_seed = None;
+                self.selected_wave_seeds.clear();
+                self.active_wave_preset_id = None;
+                self.active_wave_seeds.clear();
+                self.active_wave_title.clear();
+                self.active_wave_subtitle.clear();
+                self.active_wave_cover = None;
+                self.holiday_tree_artists.clear();
+                self.holiday_tree_loaded = false;
+                self.holiday_tree_synced_after_auth = false;
+                self.holiday_tree_hover = None;
                 self.artist_detail = None;
                 self.artist_fetched_at = None;
                 self.artist_refreshing = false;
@@ -583,12 +725,28 @@ impl NoctuneApp {
                 self.artist_popular_loading = false;
                 self.album_detail = None;
                 self.playlist_detail = None;
+                self.playlist_rename_input.clear();
                 self.detail_loading = false;
                 self.detail_error = None;
+                self.likes_filter.clear();
+                self.playlist_filter.clear();
+                self.offline_filter.clear();
+                self.track_tag_filter = None;
+                self.combine_pl_a = None;
+                self.combine_pl_b = None;
+                self.creating_playlist = false;
+                self.new_playlist_name.clear();
+                self.playlist_picker_track = None;
+                self.playlist_picker_new_name.clear();
+                self.input_modal = None;
+                self.modal_input.clear();
                 self.search_result = None;
                 self.unified_search = None;
+                self.ui.unified_search = None;
+                self.core.state.write().unified_search = None;
                 self.search_page = 0;
                 self.search_exhausted = false;
+                self.search_loading = false;
                 self.search_loading_more = false;
                 self.search_error = None;
                 self.search_query.clear();
@@ -598,15 +756,43 @@ impl NoctuneApp {
                 self.yt_import_error = None;
                 self.yt_check_busy = false;
                 self.stats_report = None;
+                self.stats_loading = false;
                 self.stats_resolved_tracks.clear();
+                self.track_credits.clear();
+                self.track_credits_id = None;
+                self.track_credits_loading = false;
                 self.ai_pl_result = None;
                 self.ai_pl_saved_playlist = None;
+                self.ai_pl_pinned_track_ids.clear();
+                self.ai_pl_pinned_seeds.clear();
+                self.ai_pl_generating = false;
+                self.ai_pl_saving = false;
+                self.ai_pl_error = None;
+                self.ai_pl_title_input.clear();
+                self.ai_pl_title_dirty = false;
+                self.ai_pl_params_dirty = false;
                 self.lyrics = None;
                 self.lyrics_track_id = None;
                 self.lyrics_error = None;
+                self.lyrics_translations.clear();
+                self.lyrics_translations_track_id = None;
+                self.lyrics_translating = false;
+                self.lyrics_layouts = Default::default();
+                self.toast_undo = None;
+                self.toast_text = None;
+                self.toast_ttl_secs = 0.0;
+                self.confirm_delete_playlist = None;
+                self.confirm_delete_preset = None;
+                self.confirm_exit_multivibe = None;
+                self.confirm_delete_folder = None;
+                self.confirm_logout = false;
+                self.confirm_yt_logout = false;
                 self.fullscreen = false;
                 self.power_bar_open = false;
                 self.close_all_popovers();
+                if self.pip_window.is_some() {
+                    self.sync_pip_snapshot();
+                }
                 if self.auth_provider_mode.is_youtube_only() {
                     let cur = self.ui.settings.effective_provider_mode();
                     self.auth_provider_mode = if cur.is_youtube_only() {
@@ -901,7 +1087,16 @@ impl NoctuneApp {
                 }
                 self.search_result = Some(sr);
             }
-            CoreNotification::SearchFailed { error: err, .. } => {
+            CoreNotification::SearchFailed {
+                query, error: err, ..
+            } => {
+                let cur_q = self.search_query.trim();
+                let resp_q = query.trim();
+                if cur_q.is_empty()
+                    || (!resp_q.is_empty() && resp_q.to_lowercase() != cur_q.to_lowercase())
+                {
+                    return;
+                }
                 self.search_loading = false;
                 self.search_loading_more = false;
                 self.search_error = Some(err);
@@ -912,92 +1107,60 @@ impl NoctuneApp {
                 page,
                 response,
             } => {
-                self.search_loading_more = false;
-                if self.search_query.trim() == query && self.search_tab.api_type() == kind {
+                if self.search_query.trim().to_lowercase() == query.trim().to_lowercase()
+                    && self.search_tab.api_type() == kind
+                {
+                    self.search_loading_more = false;
                     let mut prefetch_tracks_list = Vec::new();
                     let mut prefetch_covers = Vec::new();
                     let mut added_count = 0usize;
                     if let Some(ref mut cur) = self.search_result {
-                        if let Some(next) = response.tracks {
-                            let bucket = cur.tracks.get_or_insert_default();
-                            bucket.total = next.total.max(bucket.total);
-                            if next.per_page > 0 {
-                                bucket.per_page = next.per_page;
-                            }
-                            let mut existing: HashSet<String> =
-                                bucket.results.iter().map(|t| t.id.clone()).collect();
-                            let added: Vec<Track> = next
-                                .results
-                                .into_iter()
-                                .filter(|t| existing.insert(t.id.clone()))
-                                .collect();
-                            added_count += added.len();
-                            prefetch_tracks_list.extend(added.iter().take(12).cloned());
-                            bucket.results.extend(added);
-                        }
-                        if let Some(next) = response.artists {
-                            let bucket = cur.artists.get_or_insert_default();
-                            bucket.total = next.total.max(bucket.total);
-                            if next.per_page > 0 {
-                                bucket.per_page = next.per_page;
-                            }
-                            let mut existing: HashSet<String> =
-                                bucket.results.iter().map(|a| a.id.clone()).collect();
-                            for a in next.results {
-                                if existing.insert(a.id.clone()) {
-                                    if prefetch_covers.len() < 16
-                                        && let Some(u) = a.cover_url(200)
-                                    {
-                                        prefetch_covers.push(u);
-                                    }
-                                    bucket.results.push(a);
-                                    added_count += 1;
+                        added_count += merge_search_bucket(
+                            &mut cur.tracks,
+                            response.tracks,
+                            |t| t.id.clone(),
+                            |t| {
+                                if prefetch_tracks_list.len() < 12 {
+                                    prefetch_tracks_list.push(t.clone());
                                 }
-                            }
-                        }
-                        if let Some(next) = response.albums {
-                            let bucket = cur.albums.get_or_insert_default();
-                            bucket.total = next.total.max(bucket.total);
-                            if next.per_page > 0 {
-                                bucket.per_page = next.per_page;
-                            }
-                            let mut existing: HashSet<String> =
-                                bucket.results.iter().map(|a| a.id.clone()).collect();
-                            for a in next.results {
-                                if existing.insert(a.id.clone()) {
-                                    if prefetch_covers.len() < 16
-                                        && let Some(u) = a.cover_url(200)
-                                    {
-                                        prefetch_covers.push(u);
-                                    }
-                                    bucket.results.push(a);
-                                    added_count += 1;
+                            },
+                        );
+                        added_count += merge_search_bucket(
+                            &mut cur.artists,
+                            response.artists,
+                            |a| a.id.clone(),
+                            |a| {
+                                if prefetch_covers.len() < 16
+                                    && let Some(u) = a.cover_url(200)
+                                {
+                                    prefetch_covers.push(u);
                                 }
-                            }
-                        }
-                        if let Some(next) = response.playlists {
-                            let bucket = cur.playlists.get_or_insert_default();
-                            bucket.total = next.total.max(bucket.total);
-                            if next.per_page > 0 {
-                                bucket.per_page = next.per_page;
-                            }
-                            let mut existing: HashSet<(u64, u64)> = bucket
-                                .results
-                                .iter()
-                                .map(|p| (p.owner_uid(), p.kind))
-                                .collect();
-                            for p in next.results {
-                                if existing.insert((p.owner_uid(), p.kind)) {
-                                    if prefetch_covers.len() < 16
-                                        && let Some(u) = p.cover_url(200)
-                                    {
-                                        prefetch_covers.push(u);
-                                    }
-                                    bucket.results.push(p);
-                                    added_count += 1;
+                            },
+                        );
+                        added_count += merge_search_bucket(
+                            &mut cur.albums,
+                            response.albums,
+                            |a| a.id.clone(),
+                            |a| {
+                                if prefetch_covers.len() < 16
+                                    && let Some(u) = a.cover_url(200)
+                                {
+                                    prefetch_covers.push(u);
                                 }
-                            }
-                        }
+                            },
+                        );
+                        added_count += merge_search_bucket(
+                            &mut cur.playlists,
+                            response.playlists,
+                            |p| (p.owner_uid(), p.kind),
+                            |p| {
+                                if prefetch_covers.len() < 16
+                                    && let Some(u) = p.cover_url(200)
+                                {
+                                    prefetch_covers.push(u);
+                                }
+                            },
+                        );
                     } else {
                         added_count = 1;
                         self.search_result = Some(response);
@@ -1112,46 +1275,23 @@ impl NoctuneApp {
                         if page == 0 {
                             self.artist_popular_albums.clear();
                         }
-                        let mut existing: HashSet<String> = self
-                            .artist_popular_albums
-                            .iter()
-                            .map(|a| a.id.clone())
-                            .collect();
-                        let mut added = 0usize;
-                        for alb in albums {
-                            if alb.id.is_empty() || existing.insert(alb.id.clone()) {
-                                if prefetch_covers.len() < 16
-                                    && let Some(u) = alb.cover_url(200)
-                                {
-                                    prefetch_covers.push(u);
-                                }
-                                self.artist_popular_albums.push(alb);
-                                added += 1;
-                            }
-                        }
-                        if added == 0 && page > 0 {
-                            pager.total = self.artist_popular_albums.len() as u32;
-                        }
+                        merge_artist_albums_page(
+                            &mut self.artist_popular_albums,
+                            albums,
+                            &mut pager,
+                            page,
+                            &mut prefetch_covers,
+                        );
                         self.artist_popular_pager = Some(pager);
                     } else {
                         self.artist_albums_loading = false;
-                        let mut existing: HashSet<String> =
-                            cur.albums.iter().map(|a| a.id.clone()).collect();
-                        let mut added = 0usize;
-                        for alb in albums {
-                            if alb.id.is_empty() || existing.insert(alb.id.clone()) {
-                                if prefetch_covers.len() < 16
-                                    && let Some(u) = alb.cover_url(200)
-                                {
-                                    prefetch_covers.push(u);
-                                }
-                                cur.albums.push(alb);
-                                added += 1;
-                            }
-                        }
-                        if added == 0 && page > 0 {
-                            pager.total = cur.albums.len() as u32;
-                        }
+                        merge_artist_albums_page(
+                            &mut cur.albums,
+                            albums,
+                            &mut pager,
+                            page,
+                            &mut prefetch_covers,
+                        );
                         cur.albums_pager = Some(pager);
                     }
                 }
@@ -1262,6 +1402,8 @@ impl NoctuneApp {
                         self.rt.spawn(async move {
                             c.translate_lyrics(tid, lines).await;
                         });
+                    } else {
+                        self.lyrics_translating = false;
                     }
                     if self.pip_window.is_some() {
                         self.sync_pip_snapshot();
@@ -1272,14 +1414,15 @@ impl NoctuneApp {
                 if self.lyrics_track_id.as_deref() == Some(track_id.as_str()) {
                     self.lyrics = None;
                     self.lyrics_error = Some(error);
+                    self.lyrics_translating = false;
                     if self.pip_window.is_some() {
                         self.sync_pip_snapshot();
                     }
                 }
             }
             CoreNotification::TrackCreditsLoaded { track_id, credits } => {
-                self.track_credits_loading = false;
                 if self.ui.current_track.as_ref().map(|t| t.id.as_str()) == Some(track_id.as_str()) {
+                    self.track_credits_loading = false;
                     self.track_credits_id = Some(track_id);
                     self.track_credits = credits;
                 }
@@ -1292,8 +1435,11 @@ impl NoctuneApp {
                     self.lyrics_translations_track_id = Some(track_id);
                     self.lyrics_translations = translations;
                     self.lyrics_layouts = Default::default();
+                    self.lyrics_translating = false;
+                    if self.pip_window.is_some() {
+                        self.sync_pip_snapshot();
+                    }
                 }
-                self.lyrics_translating = false;
             }
             CoreNotification::LyricsTranslationFailed => {
                 self.lyrics_translating = false;
@@ -1844,14 +1990,26 @@ impl NoctuneApp {
         }
         self.sync_connect_inputs_from_snapshot();
         let sync_cfg = self.core.cloud_sync_config();
-        if !matches!(
+        let sync_field_focused = matches!(
             self.active_field,
             ActiveField::SyncWebDavUrl
                 | ActiveField::SyncWebDavUser
                 | ActiveField::SyncWebDavPass
                 | ActiveField::SyncWebDavDir
                 | ActiveField::SyncNostrKey
-        ) {
+        );
+        let core_key = Arc::as_ptr(&self.core) as usize;
+        let cfg_changed = LAST_OPEN_SETTINGS_SYNC_CFG.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let changed = guard.as_ref().is_none_or(|(k, prev)| {
+                *k != core_key || !sync_config_editable_eq(prev, &sync_cfg)
+            });
+            if changed && !sync_field_focused {
+                *guard = Some((core_key, sync_cfg.clone()));
+            }
+            changed
+        });
+        if cfg_changed && !sync_field_focused {
             self.sync_backend = sync_cfg.backend;
             self.sync_auto = sync_cfg.auto_sync;
             self.sync_profile = sync_cfg.sync_profile;
@@ -1945,9 +2103,8 @@ impl NoctuneApp {
 
     pub(super) fn go_forward(&mut self, cx: &mut Context<Self>) {
         if self.settings_open {
-            self.settings_open = false;
-            self.settings_overlay = None;
-            self.cache_scan = None;
+            self.close_settings(cx);
+            return;
         }
         if let Some(next) = self.forward_stack.pop() {
             let cur = self.snapshot_history_entry();
@@ -2135,6 +2292,32 @@ impl NoctuneApp {
         cx.notify();
     }
 
+    fn finish_yt_login_result(
+        &mut self,
+        res: Result<noctune_core::YtAccountInfo, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.yt_auth_busy = false;
+        self.ui.settings.yt_music = self.core.state.read().settings.yt_music.clone();
+        match res {
+            Ok(info) => {
+                self.yt_auth_error = None;
+                self.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
+                self.yt_auth_show_manual = false;
+                self.yt_cookie_buf.clear();
+                self.request_cover(self.active_profile_avatar_url());
+                if self.auth_required && self.auth_provider_mode.is_youtube_only() {
+                    self.set_provider_mode(noctune_core::MusicProviderMode::YoutubeOnly, cx);
+                }
+            }
+            Err(err) => {
+                self.yt_auth_status_msg = None;
+                self.yt_auth_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn yt_login_from_browser(
         &mut self,
         browser: Option<noctune_core::BrowserKind>,
@@ -2143,6 +2326,7 @@ impl NoctuneApp {
         if self.yt_auth_busy {
             return;
         }
+        let epoch = next_yt_auth_epoch();
         let target_label = browser.map_or("браузерах", |b| b.label());
         self.yt_auth_busy = true;
         self.yt_auth_error = None;
@@ -2158,28 +2342,10 @@ impl NoctuneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.yt_auth_busy = false;
-                    this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
-                    match res {
-                        Ok(info) => {
-                            this.yt_auth_error = None;
-                            this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
-                            this.yt_auth_show_manual = false;
-                            this.yt_cookie_buf.clear();
-                            this.request_cover(this.active_profile_avatar_url());
-                            if this.auth_required && this.auth_provider_mode.is_youtube_only() {
-                                this.set_provider_mode(
-                                    noctune_core::MusicProviderMode::YoutubeOnly,
-                                    cx,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            this.yt_auth_status_msg = None;
-                            this.yt_auth_error = Some(err);
-                        }
+                    if current_yt_auth_epoch() != epoch {
+                        return;
                     }
-                    cx.notify();
+                    this.finish_yt_login_result(res, cx);
                 });
             }
         })
@@ -2191,6 +2357,7 @@ impl NoctuneApp {
         if self.yt_auth_busy {
             return;
         }
+        let epoch = next_yt_auth_epoch();
         self.yt_auth_busy = true;
         self.yt_auth_error = None;
         self.yt_auth_status_msg = Some("Проверяю сессию YouTube Music…".to_string());
@@ -2203,6 +2370,9 @@ impl NoctuneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| {
+                    if current_yt_auth_epoch() != epoch {
+                        return;
+                    }
                     this.yt_auth_busy = false;
                     this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
                     match res {
@@ -2228,6 +2398,7 @@ impl NoctuneApp {
         if self.yt_library_sync_busy {
             return;
         }
+        let epoch = current_yt_auth_epoch();
         self.yt_library_sync_busy = true;
         self.yt_auth_error = None;
         self.yt_auth_status_msg =
@@ -2242,6 +2413,10 @@ impl NoctuneApp {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| {
                     this.yt_library_sync_busy = false;
+                    if current_yt_auth_epoch() != epoch {
+                        cx.notify();
+                        return;
+                    }
                     match res {
                         Ok(cnt) => {
                             this.yt_auth_error = None;
@@ -2271,6 +2446,7 @@ impl NoctuneApp {
         if self.yt_auth_busy {
             return;
         }
+        let epoch = next_yt_auth_epoch();
         self.yt_auth_busy = true;
         self.yt_auth_error = None;
         self.yt_auth_status_msg = Some("Проверяю данные входа YouTube Music…".to_string());
@@ -2286,28 +2462,10 @@ impl NoctuneApp {
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.yt_auth_busy = false;
-                    this.ui.settings.yt_music = this.core.state.read().settings.yt_music.clone();
-                    match res {
-                        Ok(info) => {
-                            this.yt_auth_error = None;
-                            this.yt_auth_status_msg = Some(format!("Подключён: {}", info.name));
-                            this.yt_auth_show_manual = false;
-                            this.yt_cookie_buf.clear();
-                            this.request_cover(this.active_profile_avatar_url());
-                            if this.auth_required && this.auth_provider_mode.is_youtube_only() {
-                                this.set_provider_mode(
-                                    noctune_core::MusicProviderMode::YoutubeOnly,
-                                    cx,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            this.yt_auth_status_msg = None;
-                            this.yt_auth_error = Some(err);
-                        }
+                    if current_yt_auth_epoch() != epoch {
+                        return;
                     }
-                    cx.notify();
+                    this.finish_yt_login_result(res, cx);
                 });
             }
         })
@@ -2316,6 +2474,7 @@ impl NoctuneApp {
     }
 
     pub(crate) fn clear_yt_cookies(&mut self, cx: &mut Context<Self>) {
+        let _ = next_yt_auth_epoch();
         self.confirm_yt_logout = false;
         self.yt_cookie_buf.clear();
         self.yt_auth_busy = false;
@@ -2345,6 +2504,8 @@ impl NoctuneApp {
         if q.is_empty() {
             self.search_result = None;
             self.unified_search = None;
+            self.ui.unified_search = None;
+            self.core.state.write().unified_search = None;
             self.search_error = None;
             self.search_loading = false;
             cx.notify();
@@ -2359,6 +2520,8 @@ impl NoctuneApp {
         self.search_exhausted = false;
         self.search_error = None;
         self.unified_search = None;
+        self.ui.unified_search = None;
+        self.core.state.write().unified_search = None;
         let kind = self.search_tab.api_type().to_string();
         let c = self.core.clone();
         self.rt.spawn(async move { c.search_page(q, kind, 0).await });
@@ -2547,6 +2710,19 @@ impl NoctuneApp {
                             .then_some(kind)
                     });
                 if let Some(kind) = own_pl_kind {
+                    let has_alias = self
+                        .core
+                        .state
+                        .read()
+                        .settings
+                        .custom_names
+                        .contains_key(&key);
+                    if has_alias {
+                        self.ui.settings.custom_names.remove(&key);
+                        self.core.mutate_settings(|s| {
+                            s.custom_names.remove(&key);
+                        });
+                    }
                     if !value.is_empty() && value != original_title {
                         let c = self.core.clone();
                         self.rt.spawn(async move { c.rename_playlist(kind, value).await });
@@ -2700,6 +2876,12 @@ impl NoctuneApp {
                 return;
             }
         }
+        if PIP_OPENING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         self.ensure_lyrics_for_current();
         self.sync_pip_snapshot();
         let task = crate::lyrics_pip::open_pip_lyrics_window(
@@ -2709,11 +2891,25 @@ impl NoctuneApp {
             cx,
         );
         cx.spawn(async move |this, cx| {
+            let _guard = PipOpeningGuard;
             if let Ok(handle) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.pip_window = Some(handle);
-                    cx.notify();
-                });
+                let dup_handle = this
+                    .update(cx, |this, cx| {
+                        if this.pip_window.is_some() {
+                            Some(handle)
+                        } else {
+                            this.pip_window = Some(handle);
+                            cx.notify();
+                            None
+                        }
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(h) = dup_handle {
+                    let _ = h.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
             }
         })
         .detach();
@@ -2754,12 +2950,15 @@ impl NoctuneApp {
 
     pub(super) fn ensure_credits_for_current(&mut self) {
         if !self.ui.settings.modules.dj_info_credits {
+            self.track_credits_loading = false;
             return;
         }
         let Some(tid) = self.ui.current_track.as_ref().map(|t| t.id.clone()) else {
+            self.track_credits_loading = false;
             return;
         };
         if tid.starts_with("generative:") || tid.starts_with(noctune_api::YT_ID_PREFIX) {
+            self.track_credits_loading = false;
             return;
         }
         if self.track_credits_id.as_deref() == Some(tid.as_str()) {
@@ -2992,46 +3191,22 @@ impl NoctuneApp {
     pub(super) fn tracks_for_source(&self, source: TrackSource) -> Vec<Track> {
         match source {
             TrackSource::LikedAll => self.ui.liked_tracks.clone(),
-            TrackSource::LikedFiltered => {
-                let q = self.likes_filter.to_lowercase();
-                if q.is_empty() {
-                    self.ui.liked_tracks.clone()
-                } else {
-                    self.ui
-                        .liked_tracks
-                        .iter()
-                        .filter(|t| {
-                            t.display_title().to_lowercase().contains(&q)
-                                || t.artist_names().to_lowercase().contains(&q)
-                                || t.album_title().to_lowercase().contains(&q)
-                                || self
-                                    .ui
-                                    .track_tags
-                                    .get(&t.id)
-                                    .is_some_and(|tags| {
-                                        tags.iter().any(|tg| tg.to_lowercase().contains(&q))
-                                    })
-                        })
-                        .cloned()
-                        .collect()
-                }
-            }
+            TrackSource::LikedFiltered => self
+                .ui
+                .liked_tracks
+                .iter()
+                .filter(|t| self.matches_track_filter(t, &self.likes_filter, true))
+                .cloned()
+                .collect(),
             TrackSource::History => self.ui.history_tracks.clone(),
-            TrackSource::Offline => {
-                let q = self.offline_filter.trim().to_lowercase();
-                self.ui
-                    .offline_tracks
-                    .iter()
-                    .map(|(t, _)| t)
-                    .filter(|t| {
-                        q.is_empty()
-                            || t.display_title().to_lowercase().contains(&q)
-                            || t.artist_names().to_lowercase().contains(&q)
-                            || t.album_title().to_lowercase().contains(&q)
-                    })
-                    .cloned()
-                    .collect()
-            }
+            TrackSource::Offline => self
+                .ui
+                .offline_tracks
+                .iter()
+                .map(|(t, _)| t)
+                .filter(|t| self.matches_track_filter(t, &self.offline_filter, false))
+                .cloned()
+                .collect(),
             TrackSource::Search => {
                 if let Some(unified) = self.active_unified_search()
                     && !unified.tracks.is_empty()
@@ -3059,28 +3234,18 @@ impl NoctuneApp {
                 .as_ref()
                 .map(|a| a.all_tracks())
                 .unwrap_or_default(),
-            TrackSource::Playlist => {
-                let q = self.playlist_filter.trim().to_lowercase();
-                self.playlist_detail
-                    .as_ref()
-                    .map(|p| {
-                        p.tracks
-                            .iter()
-                            .filter_map(|e| e.track.as_ref())
-                            .filter(|t| {
-                                q.is_empty()
-                                    || t.display_title().to_lowercase().contains(&q)
-                                    || t.artist_names().to_lowercase().contains(&q)
-                                    || t.album_title().to_lowercase().contains(&q)
-                                    || self.ui.track_tags.get(&t.id).is_some_and(|tags| {
-                                        tags.iter().any(|tg| tg.to_lowercase().contains(&q))
-                                    })
-                            })
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
+            TrackSource::Playlist => self
+                .playlist_detail
+                .as_ref()
+                .map(|p| {
+                    p.tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
             TrackSource::HomeChart(bi) => match self.landing_blocks.get(bi) {
                 Some(HomeBlock::Chart { tracks, .. }) => tracks.clone(),
                 _ => Vec::new(),
@@ -3260,6 +3425,7 @@ impl NoctuneApp {
             && (key == "k" || key == "л")
             && self.ui.settings.modules.power_bar
             && !self.auth_required
+            && !self.has_blocking_modal()
         {
             self.power_bar_open = !self.power_bar_open;
             if self.power_bar_open {
@@ -3267,8 +3433,6 @@ impl NoctuneApp {
                 self.power_bar_selected = 0;
                 self.power_bar_scroll.scroll_to_item(0);
                 self.close_all_popovers();
-                self.input_modal = None;
-                self.playlist_picker_track = None;
                 self.active_field = ActiveField::PowerBar;
                 self.input_select_all = false;
             } else if self.active_field == ActiveField::PowerBar {
@@ -3279,11 +3443,14 @@ impl NoctuneApp {
             return;
         }
         // Ctrl+F -> focus search bar (in Settings without open overlay, focuses SettingsSearch!)
-        if cmd && !ks.modifiers.alt && (key == "f" || key == "а") && !self.auth_required {
+        if cmd
+            && !ks.modifiers.alt
+            && (key == "f" || key == "а")
+            && !self.auth_required
+            && !self.has_blocking_modal()
+        {
             self.power_bar_open = false;
             self.power_bar_query.clear();
-            self.input_modal = None;
-            self.playlist_picker_track = None;
             self.close_all_popovers();
             self.fullscreen = false;
             if self.settings_open && self.settings_overlay.is_none() {
@@ -3317,9 +3484,9 @@ impl NoctuneApp {
         // Alt+Left / Alt+Right and macOS Cmd+[ / Cmd+] browser-style history navigation
         let can_nav_keys = !self.auth_required
             && !self.settings_open
+            && !self.power_bar_open
             && self.active_field == ActiveField::None
-            && self.input_modal.is_none()
-            && self.playlist_picker_track.is_none();
+            && !self.has_blocking_modal();
         if can_nav_keys {
             let nav_back = (ks.modifiers.alt && !cmd && key == "left")
                 || (cmd && !ks.modifiers.alt && (key == "[" || key == "х"));
@@ -3411,9 +3578,10 @@ impl NoctuneApp {
         }
         if key == "f11"
             && !self.auth_required
-            && self.input_modal.is_none()
-            && self.yt_versions_modal.is_none()
-            && !self.yt_import_modal_open
+            && self.active_field == ActiveField::None
+            && !self.power_bar_open
+            && !self.has_blocking_modal()
+            && !self.has_open_menu_or_popover()
             && !self.settings_open
         {
             self.fullscreen = !self.fullscreen;
@@ -3434,22 +3602,32 @@ impl NoctuneApp {
             if cmd && !ks.modifiers.alt {
                 match key {
                     "a" | "ф" => {
-                        self.input_select_all = !self.active_text_mut().is_empty();
+                        let has_text = self.try_active_text_mut().is_some_and(|s| !s.is_empty());
+                        self.input_select_all = has_text;
                         cx.notify();
                         return;
                     }
                     "c" | "с" => {
-                        let txt = self.active_text_mut().clone();
-                        if !txt.is_empty() {
+                        if let Some(s) = self.try_active_text_mut()
+                            && !s.is_empty()
+                        {
+                            let txt = s.clone();
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
                         }
                         return;
                     }
                     "x" | "ч" => {
-                        let txt = self.active_text_mut().clone();
-                        if !txt.is_empty() {
+                        let cut = self.try_active_text_mut().and_then(|s| {
+                            if s.is_empty() {
+                                None
+                            } else {
+                                let txt = s.clone();
+                                s.clear();
+                                Some(txt)
+                            }
+                        });
+                        if let Some(txt) = cut {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
-                            self.active_text_mut().clear();
                             self.input_select_all = false;
                             self.on_active_input_edited();
                             cx.notify();
@@ -3465,34 +3643,39 @@ impl NoctuneApp {
                                 .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
                                 .filter(|c| !c.is_control())
                                 .collect();
-                            if self.input_select_all {
-                                self.active_text_mut().clear();
+                            let clear_all = self.input_select_all;
+                            if let Some(s) = self.try_active_text_mut() {
+                                if clear_all {
+                                    s.clear();
+                                }
+                                s.push_str(&clean);
                                 self.input_select_all = false;
+                                self.on_active_input_edited();
+                                cx.notify();
                             }
-                            self.active_text_mut().push_str(&clean);
-                            self.on_active_input_edited();
-                            cx.notify();
                         }
                         return;
                     }
                     "backspace" => {
-                        if self.input_select_all {
-                            self.active_text_mut().clear();
-                            self.input_select_all = false;
-                        } else {
-                            let s = self.active_text_mut();
-                            while s.ends_with(char::is_whitespace) {
-                                s.pop();
-                            }
-                            while let Some(c) = s.chars().last() {
-                                if c.is_whitespace() {
-                                    break;
+                        let clear_all = self.input_select_all;
+                        if let Some(s) = self.try_active_text_mut() {
+                            if clear_all {
+                                s.clear();
+                            } else {
+                                while s.ends_with(char::is_whitespace) {
+                                    s.pop();
                                 }
-                                s.pop();
+                                while let Some(c) = s.chars().last() {
+                                    if c.is_whitespace() {
+                                        break;
+                                    }
+                                    s.pop();
+                                }
                             }
+                            self.input_select_all = false;
+                            self.on_active_input_edited();
+                            cx.notify();
                         }
-                        self.on_active_input_edited();
-                        cx.notify();
                         return;
                     }
                     _ => {}
@@ -3506,14 +3689,17 @@ impl NoctuneApp {
                     self.power_bar_move_selection(1, cx);
                 }
                 "backspace" | "delete" => {
-                    if self.input_select_all {
-                        self.active_text_mut().clear();
+                    let clear_all = self.input_select_all;
+                    if let Some(s) = self.try_active_text_mut() {
+                        if clear_all {
+                            s.clear();
+                        } else {
+                            s.pop();
+                        }
                         self.input_select_all = false;
-                    } else {
-                        self.active_text_mut().pop();
+                        self.on_active_input_edited();
+                        cx.notify();
                     }
-                    self.on_active_input_edited();
-                    cx.notify();
                 }
                 "enter" => {
                     self.input_select_all = false;
@@ -3613,8 +3799,7 @@ impl NoctuneApp {
                             let u = self.module_uncensor_manifest_input.trim().to_string();
                             self.active_field = ActiveField::None;
                             if !u.is_empty() {
-                                let is_remote =
-                                    u.starts_with("http://") || u.starts_with("https://");
+                                let is_remote = is_remote_http_url(&u);
                                 if is_remote && !self.ui.settings.modules.uncensor_external_warn_acked
                                 {
                                     self.pending_uncensor_manifest = Some((truncate(&u, 32), u));
@@ -3663,34 +3848,24 @@ impl NoctuneApp {
                     }
                 }
                 _ => {
-                    if !cmd
-                        && !ks.modifiers.alt
-                        && let Some(ref ch) = ks.key_char
+                    if allows_text_input_modifiers(
+                        ks.modifiers.control,
+                        ks.modifiers.platform,
+                        ks.modifiers.alt,
+                    ) && let Some(ref ch) = ks.key_char
+                        && !ch.is_empty()
                         && !ch.chars().any(|c| c.is_control())
                     {
-                        if self.input_select_all {
-                            self.active_text_mut().clear();
+                        let clear_all = self.input_select_all;
+                        if let Some(s) = self.try_active_text_mut() {
+                            if clear_all {
+                                s.clear();
+                            }
+                            s.push_str(ch);
                             self.input_select_all = false;
+                            self.on_active_input_edited();
+                            cx.notify();
                         }
-                        self.active_text_mut().push_str(ch);
-                        if self.active_field == ActiveField::PowerBar {
-                            self.power_bar_selected = 0;
-                            self.power_bar_scroll.scroll_to_item(0);
-                        }
-                        if self.active_field == ActiveField::AiPlaylistTitle {
-                            self.ai_pl_title_dirty = true;
-                        }
-                        if matches!(
-                            self.active_field,
-                            ActiveField::LikesFilter
-                                | ActiveField::PlaylistFilter
-                                | ActiveField::OfflineFilter
-                        ) {
-                            self.center_scroll.reset();
-                        } else if self.active_field == ActiveField::SettingsSearch {
-                            self.settings_scroll.reset();
-                        }
-                        cx.notify();
                     }
                 }
             }
@@ -3698,16 +3873,9 @@ impl NoctuneApp {
         }
 
         // Global playback shortcuts only when no modifiers, no auth screen, and no blocking modal/menu
-        let modal_blocking = self.input_modal.is_some()
-            || self.yt_versions_modal.is_some()
-            || self.yt_import_modal_open
-            || self.playlist_picker_track.is_some()
-            || self.context_menu.is_some()
-            || self.lib_context_menu.is_some()
-            || self.artist_context_menu.is_some()
-            || self.folder_context_menu.is_some()
-            || self.folder_popover.is_some()
-            || self.connect_popover.is_some()
+        let modal_blocking = self.has_blocking_modal()
+            || self.has_open_menu_or_popover()
+            || self.power_bar_open
             || self.settings_open;
         if !self.auth_required && !cmd && !ks.modifiers.alt && !modal_blocking {
             match key {
@@ -3767,6 +3935,24 @@ impl NoctuneApp {
         }
     }
 
+    fn has_blocking_modal(&self) -> bool {
+        self.news.open
+            || self.yt_versions_modal.is_some()
+            || self.yt_import_modal_open
+            || self.input_modal.is_some()
+            || self.playlist_picker_track.is_some()
+            || self.pending_uncensor_manifest.is_some()
+    }
+
+    fn has_open_menu_or_popover(&self) -> bool {
+        self.context_menu.is_some()
+            || self.lib_context_menu.is_some()
+            || self.artist_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.folder_popover.is_some()
+            || self.connect_popover.is_some()
+    }
+
     fn focusable_fields_for_current_view(&self) -> Vec<ActiveField> {
         if self.connect_popover.is_some() {
             return vec![
@@ -3821,7 +4007,19 @@ impl NoctuneApp {
                 fields.push(ActiveField::NewPlaylist);
             }
             Page::Collection(CollectionTab::Offline) => fields.push(ActiveField::OfflineFilter),
-            Page::Playlist { .. } => fields.push(ActiveField::PlaylistFilter),
+            Page::Playlist { owner_uid, kind } => {
+                let is_mine = self
+                    .ui
+                    .account
+                    .as_ref()
+                    .is_some_and(|a| a.account.uid == owner_uid);
+                let can_edit = self.playlist_detail.is_some()
+                    && ((is_mine && kind != 3) || self.is_editable_local_playlist(owner_uid, kind));
+                if can_edit {
+                    fields.push(ActiveField::RenamePlaylist);
+                }
+                fields.push(ActiveField::PlaylistFilter);
+            }
             Page::Wave => {
                 fields.push(ActiveField::WaveStationSearch);
                 if !self.is_youtube_only() {
@@ -3861,6 +4059,10 @@ impl NoctuneApp {
     ) {
         self.focus_handle.focus(window, cx);
         self.input_select_all = false;
+        if self.news.open || self.pending_uncensor_manifest.is_some() {
+            cx.notify();
+            return;
+        }
         if self.power_bar_open {
             self.power_bar_move_selection(if reverse { -1 } else { 1 }, cx);
             return;
@@ -3881,6 +4083,15 @@ impl NoctuneApp {
             return;
         }
         if self.yt_versions_modal.is_some() {
+            cx.notify();
+            return;
+        }
+        if self.context_menu.is_some()
+            || self.lib_context_menu.is_some()
+            || self.artist_context_menu.is_some()
+            || self.folder_context_menu.is_some()
+            || self.folder_popover.is_some()
+        {
             cx.notify();
             return;
         }
@@ -3914,6 +4125,16 @@ impl NoctuneApp {
         }
     }
 
+    pub(super) fn try_active_text_mut(&mut self) -> Option<&mut String> {
+        if self.active_field == ActiveField::None {
+            None
+        } else {
+            Some(self.active_text_mut())
+        }
+    }
+
+    /// Prefer [`Self::try_active_text_mut`] for new callers so `ActiveField::None`
+    /// cannot silently mutate `search_query`.
     pub(super) fn active_text_mut(&mut self) -> &mut String {
         match self.active_field {
             ActiveField::Search => &mut self.search_query,
@@ -3988,6 +4209,7 @@ impl NoctuneApp {
             return;
         }
         let saved = self.core.cloud_sync_config();
+        record_synced_cloud_config(Arc::as_ptr(&self.core) as usize, &saved);
         if self.sync_yt_auth {
             if saved.is_configured() {
                 if saved.backend == noctune_cache::CloudSyncBackend::WebDav {
@@ -4027,6 +4249,8 @@ impl NoctuneApp {
         self.sync_nostr_key = cfg.nostr_sync_key.clone();
         match self.core.save_cloud_sync_config(cfg) {
             Ok(()) => {
+                let saved = self.core.cloud_sync_config();
+                record_synced_cloud_config(Arc::as_ptr(&self.core) as usize, &saved);
                 self.show_toast("Синхронизация подключена — обновляю данные…");
                 let c = self.core.clone();
                 self.rt.spawn(async move {
@@ -4076,8 +4300,9 @@ fn cycle_focus_field(
 mod tests {
     use super::{
         ActiveField, COVER_PATH_CAP, COVER_PATH_EVICT_BATCH, RageKeyAction,
-        classify_cat_rage_key, cycle_focus_field, evict_oldest_cover_paths,
-        should_notify_update_toast,
+        allows_text_input_modifiers, classify_cat_rage_key, cycle_focus_field,
+        evict_oldest_cover_paths, is_remote_http_url, merge_search_bucket,
+        should_notify_update_toast, sync_config_editable_eq,
     };
     use crate::garland::CatRage;
     use gpui::rgb;
@@ -4235,5 +4460,63 @@ mod tests {
             cycle_focus_field(ActiveField::LikesFilter, &fields, true),
             ActiveField::None
         );
+    }
+
+    #[test]
+    fn text_input_modifiers_allow_alt_gr_but_block_shortcuts() {
+        assert!(allows_text_input_modifiers(false, false, false));
+        assert!(allows_text_input_modifiers(true, false, true));
+        assert!(!allows_text_input_modifiers(true, false, false));
+        assert!(!allows_text_input_modifiers(false, true, false));
+        assert!(!allows_text_input_modifiers(false, false, true));
+        assert!(!allows_text_input_modifiers(true, true, true));
+        assert!(!allows_text_input_modifiers(false, true, true));
+    }
+
+    #[test]
+    fn remote_http_url_check_is_case_insensitive() {
+        assert!(is_remote_http_url("http://example.com/a.json"));
+        assert!(is_remote_http_url("HTTPS://example.com/a.json"));
+        assert!(is_remote_http_url("Http://example.com/a.json"));
+        assert!(!is_remote_http_url("file:///tmp/a.json"));
+        assert!(!is_remote_http_url("/tmp/a.json"));
+    }
+
+    #[test]
+    fn sync_config_editable_eq_ignores_sync_metadata() {
+        let mut a = noctune_cache::CloudSyncConfig::default();
+        let mut b = a.clone();
+        b.last_sync_ts = Some(12345);
+        b.last_sync_summary = "synced".into();
+        assert!(sync_config_editable_eq(&a, &b));
+        a.webdav_url = "https://dav.example.com".into();
+        assert!(!sync_config_editable_eq(&a, &b));
+    }
+
+    #[test]
+    fn merge_search_bucket_deduplicates_and_updates_counts() {
+        let mut dest = Some(noctune_api::SearchBucket {
+            total: 2,
+            per_page: 10,
+            results: vec!["a".to_string(), "b".to_string()],
+        });
+        let next = Some(noctune_api::SearchBucket {
+            total: 5,
+            per_page: 20,
+            results: vec!["b".to_string(), "c".to_string()],
+        });
+        let mut seen = Vec::new();
+        let added = merge_search_bucket(
+            &mut dest,
+            next,
+            |s| s.clone(),
+            |s| seen.push(s.clone()),
+        );
+        assert_eq!(added, 1);
+        assert_eq!(seen, vec!["c".to_string()]);
+        let bucket = dest.expect("bucket must remain present");
+        assert_eq!(bucket.total, 5);
+        assert_eq!(bucket.per_page, 20);
+        assert_eq!(bucket.results, vec!["a", "b", "c"]);
     }
 }

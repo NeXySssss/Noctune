@@ -1,4 +1,3 @@
-#[cfg(any(not(target_os = "android"), test))]
 use super::{render_audio_block, render_engine_frames};
 #[cfg(target_os = "android")]
 use super::{render_audio_block_blocking, render_engine_frames_blocking};
@@ -134,46 +133,43 @@ impl CpalOutput {
     }
 }
 
-#[cfg(target_os = "android")]
 fn render_block(
     cons: &mut HeapCons<f32>,
     shared: &OutputShared,
     data: &mut [f32],
-    _blocking: bool,
+    blocking: bool,
 ) {
-    render_audio_block_blocking(cons, shared, data);
+    #[cfg(target_os = "android")]
+    if blocking {
+        render_audio_block_blocking(cons, shared, data);
+    } else {
+        render_audio_block(cons, shared, data);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = blocking;
+        render_audio_block(cons, shared, data);
+    }
 }
 
-#[cfg(not(target_os = "android"))]
-fn render_block(
-    cons: &mut HeapCons<f32>,
-    shared: &OutputShared,
-    data: &mut [f32],
-    _blocking: bool,
-) {
-    render_audio_block(cons, shared, data);
-}
-
-#[cfg(target_os = "android")]
 fn render_frames(
     cons: &mut HeapCons<f32>,
     shared: &OutputShared,
     stereo: &mut [f32],
     flushed: bool,
-    _blocking: bool,
+    blocking: bool,
 ) {
-    render_engine_frames_blocking(cons, shared, stereo, flushed);
-}
-
-#[cfg(not(target_os = "android"))]
-fn render_frames(
-    cons: &mut HeapCons<f32>,
-    shared: &OutputShared,
-    stereo: &mut [f32],
-    flushed: bool,
-    _blocking: bool,
-) {
-    render_engine_frames(cons, shared, stereo, flushed);
+    #[cfg(target_os = "android")]
+    if blocking {
+        render_engine_frames_blocking(cons, shared, stereo, flushed);
+    } else {
+        render_engine_frames(cons, shared, stereo, flushed);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = blocking;
+        render_engine_frames(cons, shared, stereo, flushed);
+    }
 }
 
 fn write_frame(dst: &mut [f32], l: f32, r: f32) {
@@ -196,12 +192,13 @@ impl DeviceRate {
         frames: usize,
         blocking: bool,
     ) -> rubato::ResampleResult<()> {
+        // Resize before consuming `flush_requested` so a filter error cannot drop a pending flush.
+        self.filter.set_chunk_size(frames)?;
         // Reset the filter and the engine on the same seek/track-change boundary.
         let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
         if flushed {
             self.filter.reset();
         }
-        self.filter.set_chunk_size(frames)?;
         // The filter carries fractional phase across callbacks. Count source frames
         // and run DSP in the engine's 48 kHz clock, never in the device clock.
         let in_frames = self.filter.input_frames_next();

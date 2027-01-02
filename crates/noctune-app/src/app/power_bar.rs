@@ -4,8 +4,21 @@ use crate::icons::{Icon, icon};
 use crate::theme;
 use crate::widgets::soft_card_shadow;
 use gpui::{Context, FontWeight, MouseButton, SharedString, div, prelude::*, px, rgba};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
-use noctune_core::CoreNotification;
+use std::hash::{Hash, Hasher};
+use noctune_core::{CoreNotification, TrackPlaceholderExt};
+
+struct PowerBarCache {
+    key: u64,
+    query: String,
+    items: Vec<PowerBarItem>,
+}
+
+thread_local! {
+    static POWER_BAR_CACHE: RefCell<Option<PowerBarCache>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone)]
 pub(super) enum PowerAction {
@@ -95,12 +108,21 @@ fn fuzzy_match_score(haystack_lower: &str, query_lower: &str, allow_subseq: bool
     None
 }
 
-fn score_str(haystack: &str, query_lower: &str, allow_subseq: bool) -> u8 {
-    if haystack.is_empty() {
-        0
-    } else {
-        fuzzy_match_score(&haystack.to_lowercase(), query_lower, allow_subseq).unwrap_or(0)
+fn push_lowercase(buf: &mut String, s: &str) {
+    for ch in s.chars() {
+        for lc in ch.to_lowercase() {
+            buf.push(lc);
+        }
     }
+}
+
+fn score_str_buf(haystack: &str, query_lower: &str, allow_subseq: bool, buf: &mut String) -> u8 {
+    if haystack.is_empty() {
+        return 0;
+    }
+    buf.clear();
+    push_lowercase(buf, haystack);
+    fuzzy_match_score(buf, query_lower, allow_subseq).unwrap_or(0)
 }
 
 fn push_top(out: &mut Vec<PowerBarItem>, mut matched: Vec<(u8, PowerBarItem)>, limit: usize) {
@@ -129,10 +151,142 @@ impl NoctuneApp {
         self.power_bar_selected = 0;
         self.active_field = ActiveField::None;
         self.input_select_all = false;
+        POWER_BAR_CACHE.with(|cell| {
+            cell.borrow_mut().take();
+        });
+    }
+
+    fn power_bar_cache_key(&self, raw_query: &str) -> u64 {
+        let mut h = DefaultHasher::new();
+        raw_query.hash(&mut h);
+        (self.provider_mode() as u8).hash(&mut h);
+        self.ui.is_playing.hash(&mut h);
+        self.ui
+            .current_track
+            .as_ref()
+            .map(|t| (t.id.as_str(), t.title.as_str(), t.is_placeholder()))
+            .hash(&mut h);
+        self.ui.ab_loop_a.map(f64::to_bits).hash(&mut h);
+        self.ui.ab_loop_b.map(f64::to_bits).hash(&mut h);
+        self.ui.shuffle.hash(&mut h);
+        self.ui.smart_shuffle.hash(&mut h);
+        let m = &self.ui.settings.modules;
+        (
+            m.listening_stats,
+            m.pip_lyrics,
+            m.ab_loop,
+            m.sleep_timer,
+            m.bookmarks_enabled,
+            m.speed_pitch,
+            m.jam_enabled,
+        )
+            .hash(&mut h);
+        self.ui.sleep_timer_end_ts.is_some().hash(&mut h);
+        self.ui.sleep_after_current.hash(&mut h);
+        self.ui.playback_speed.to_bits().hash(&mut h);
+        self.ui.pitch_semitones.to_bits().hash(&mut h);
+        if m.bookmarks_enabled && self.ui.current_track.is_some() {
+            let secs = if self.live_pos_secs.is_finite() {
+                self.live_pos_secs as i64
+            } else {
+                0
+            };
+            secs.hash(&mut h);
+        }
+        if raw_query.is_empty() {
+            return h.finish();
+        }
+        self.ui.queue_revision.hash(&mut h);
+        self.ui.liked_tracks.len().hash(&mut h);
+        for t in &self.ui.liked_tracks {
+            t.id.hash(&mut h);
+            t.title.hash(&mut h);
+        }
+        self.ui.history_tracks.len().hash(&mut h);
+        for t in &self.ui.history_tracks {
+            t.id.hash(&mut h);
+            t.title.hash(&mut h);
+        }
+        self.ui.queue.len().hash(&mut h);
+        for t in &self.ui.queue {
+            t.id.hash(&mut h);
+            t.title.hash(&mut h);
+            t.duration_ms.hash(&mut h);
+            t.artists.len().hash(&mut h);
+        }
+        self.ui.playlists.len().hash(&mut h);
+        for pl in &self.ui.playlists {
+            pl.owner_uid().hash(&mut h);
+            pl.kind.hash(&mut h);
+            pl.title.hash(&mut h);
+            pl.track_count.hash(&mut h);
+        }
+        self.ui.liked_albums.len().hash(&mut h);
+        for alb in &self.ui.liked_albums {
+            alb.id.hash(&mut h);
+            alb.title.hash(&mut h);
+        }
+        self.ui.liked_artists.len().hash(&mut h);
+        for art in &self.ui.liked_artists {
+            art.id.hash(&mut h);
+            art.name.hash(&mut h);
+        }
+        self.rotor_stations.len().hash(&mut h);
+        for st in &self.rotor_stations {
+            st.station.id.item_type.hash(&mut h);
+            st.station.id.tag.hash(&mut h);
+            st.station.name.hash(&mut h);
+        }
+        self.ui.track_tags.len().hash(&mut h);
+        let mut tags_acc = 0u64;
+        for (k, v) in &self.ui.track_tags {
+            let mut eh = DefaultHasher::new();
+            k.hash(&mut eh);
+            v.hash(&mut eh);
+            tags_acc ^= eh.finish();
+        }
+        tags_acc.hash(&mut h);
+        self.ui.settings.custom_names.len().hash(&mut h);
+        let mut names_acc = 0u64;
+        for (k, v) in &self.ui.settings.custom_names {
+            let mut eh = DefaultHasher::new();
+            k.hash(&mut eh);
+            v.hash(&mut eh);
+            names_acc ^= eh.finish();
+        }
+        names_acc.hash(&mut h);
+        h.finish()
+    }
+
+    fn with_power_bar_items<R>(&self, f: impl FnOnce(&[PowerBarItem]) -> R) -> R {
+        let raw_query = self.power_bar_query.trim();
+        let key = self.power_bar_cache_key(raw_query);
+        POWER_BAR_CACHE.with(|cell| {
+            {
+                let cache = cell.borrow();
+                if let Some(ref entry) = *cache
+                    && entry.key == key
+                    && entry.query == raw_query
+                {
+                    return f(&entry.items);
+                }
+            }
+            let items = self.compute_power_bar_items(raw_query);
+            let result = f(&items);
+            *cell.borrow_mut() = Some(PowerBarCache {
+                key,
+                query: raw_query.to_string(),
+                items,
+            });
+            result
+        })
     }
 
     pub(super) fn power_bar_items(&self) -> Vec<PowerBarItem> {
-        let raw_query = self.power_bar_query.trim();
+        self.with_power_bar_items(|items| items.to_vec())
+    }
+
+    fn compute_power_bar_items(&self, raw_query: &str) -> Vec<PowerBarItem> {
         let query = raw_query.to_lowercase();
 
         let (play_title, play_icon) = if self.ui.is_playing { ("Пауза", Icon::Pause) } else { ("Воспроизвести", Icon::Play) };
@@ -246,13 +400,15 @@ impl NoctuneApp {
         }
 
         let mut items = Vec::with_capacity(14);
+        let mut lc_buf = String::with_capacity(128);
 
         let mut matched_cmds = Vec::new();
         for (enabled, _, title, _, kw, sub, ic, act) in commands {
             if !enabled {
                 continue;
             }
-            let best = score_str(title, &query, true).max(fuzzy_match_score(kw, &query, false).unwrap_or(0));
+            let best = score_str_buf(title, &query, true, &mut lc_buf)
+                .max(fuzzy_match_score(kw, &query, false).unwrap_or(0));
             if best > 0 {
                 matched_cmds.push((best, PowerBarItem::new(ic, title, sub, "Команда", act)));
             }
@@ -263,25 +419,35 @@ impl NoctuneApp {
         let mut seen_tracks = HashSet::new();
         let mut matched_tracks = Vec::new();
         for track in self.ui.liked_tracks.iter().chain(&self.ui.history_tracks).chain(&self.ui.queue) {
-            if track.id.is_empty() || !seen_tracks.insert(track.id.as_str()) {
+            if track.id.is_empty()
+                || track.is_placeholder()
+                || !seen_tracks.insert(track.id.as_str())
+            {
                 continue;
             }
             let (title, artists, album) = (track.display_title(), track.artist_names(), track.album_title());
             let tags = self.ui.track_tags.get(&track.id);
-            let mut best = score_str(&title, &query, false).max(score_str(&artists, &query, false));
+            let mut best = score_str_buf(&title, &query, false, &mut lc_buf)
+                .max(score_str_buf(&artists, &query, false, &mut lc_buf));
             if !album.is_empty() {
-                let s = score_str(&album, &query, false);
+                let s = score_str_buf(&album, &query, false, &mut lc_buf);
                 if s > 0 {
                     best = best.max(s.saturating_sub(1).max(1));
                 }
             }
             if let Some(tag_list) = tags {
                 for tg in tag_list {
-                    best = best.max(score_str(tg, tag_query, false));
+                    best = best.max(score_str_buf(tg, tag_query, false, &mut lc_buf));
                 }
             }
             if best == 0 {
-                best = score_str(&format!("{title} {artists} {album}"), &query, false);
+                lc_buf.clear();
+                push_lowercase(&mut lc_buf, &title);
+                lc_buf.push(' ');
+                push_lowercase(&mut lc_buf, &artists);
+                lc_buf.push(' ');
+                push_lowercase(&mut lc_buf, &album);
+                best = fuzzy_match_score(&lc_buf, &query, false).unwrap_or(0);
             }
             if best > 0 {
                 let sub = if let Some(tag_list) = tags.filter(|t| !t.is_empty()) {
@@ -301,11 +467,16 @@ impl NoctuneApp {
         for pl in &self.ui.playlists {
             let owner = pl.owner_uid();
             let display = self.item_display_name(&playlist_key(owner, pl.kind), &pl.title);
-            let mut best = score_str(&display, &query, false);
+            let mut best = score_str_buf(&display, &query, false, &mut lc_buf);
             if pl.title != display {
-                best = best.max(score_str(&pl.title, &query, false));
+                best = best.max(score_str_buf(&pl.title, &query, false, &mut lc_buf));
             }
-            if best == 0 && pl.description.as_deref().is_some_and(|d| score_str(d, &query, false) > 0) {
+            if best == 0
+                && pl
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| score_str_buf(d, &query, false, &mut lc_buf) > 0)
+            {
                 best = 1;
             }
             if best > 0 {
@@ -328,12 +499,17 @@ impl NoctuneApp {
         for alb in &self.ui.liked_albums {
             let display = self.item_display_name(&album_key(&alb.id), &alb.title);
             let artists = alb.artist_names();
-            let mut best = score_str(&display, &query, false).max(score_str(&artists, &query, false));
+            let mut best = score_str_buf(&display, &query, false, &mut lc_buf)
+                .max(score_str_buf(&artists, &query, false, &mut lc_buf));
             if alb.title != display {
-                best = best.max(score_str(&alb.title, &query, false));
+                best = best.max(score_str_buf(&alb.title, &query, false, &mut lc_buf));
             }
             if best == 0 {
-                best = score_str(&format!("{display} {artists}"), &query, false);
+                lc_buf.clear();
+                push_lowercase(&mut lc_buf, &display);
+                lc_buf.push(' ');
+                push_lowercase(&mut lc_buf, &artists);
+                best = fuzzy_match_score(&lc_buf, &query, false).unwrap_or(0);
             }
             if best > 0 {
                 let sub = match (artists.is_empty(), alb.year) {
@@ -349,9 +525,18 @@ impl NoctuneApp {
 
         let mut matched_artists = Vec::new();
         for art in &self.ui.liked_artists {
-            let mut best = score_str(&art.name, &query, false);
-            if best == 0 && !art.genres.is_empty() && score_str(&art.genres.join(" "), &query, false) > 0 {
-                best = 1;
+            let mut best = score_str_buf(&art.name, &query, false, &mut lc_buf);
+            if best == 0 && !art.genres.is_empty() {
+                lc_buf.clear();
+                for (i, g) in art.genres.iter().enumerate() {
+                    if i > 0 {
+                        lc_buf.push(' ');
+                    }
+                    push_lowercase(&mut lc_buf, g);
+                }
+                if fuzzy_match_score(&lc_buf, &query, false).is_some() {
+                    best = 1;
+                }
             }
             if best > 0 {
                 let sub = if art.genres.is_empty() {
@@ -371,12 +556,19 @@ impl NoctuneApp {
             if seed.is_empty() || !seen_seeds.insert(seed.clone()) {
                 continue;
             }
-            let mut best = score_str(&st.station.name, &query, false).max(score_str(&st.station.id.tag, &query, false));
+            let mut best = score_str_buf(&st.station.name, &query, false, &mut lc_buf)
+                .max(score_str_buf(&st.station.id.tag, &query, false, &mut lc_buf));
             if best == 0
-                && let Some(ref rup) = st.rup_title {
-                    best = score_str(rup, &query, false);
-                }
-            if best == 0 && st.rup_description.as_deref().is_some_and(|d| score_str(d, &query, false) > 0) {
+                && let Some(ref rup) = st.rup_title
+            {
+                best = score_str_buf(rup, &query, false, &mut lc_buf);
+            }
+            if best == 0
+                && st
+                    .rup_description
+                    .as_deref()
+                    .is_some_and(|d| score_str_buf(d, &query, false, &mut lc_buf) > 0)
+            {
                 best = 1;
             }
             if best > 0 {
@@ -512,10 +704,6 @@ impl NoctuneApp {
                 cx.notify();
             }
             PowerAction::StartJamHost => {
-                if !self.ui.settings.modules.jam_enabled {
-                    self.ui.settings.modules.jam_enabled = true;
-                    self.core.mutate_modules(|m| m.jam_enabled = true);
-                }
                 if let Some(code) = self.core.start_jam_host() {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.clone()));
                     self.show_toast(format!("Jam-комната {code} создана и скопирована"));
@@ -527,7 +715,7 @@ impl NoctuneApp {
     }
 
     pub(super) fn power_bar_move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let count = self.power_bar_items().len();
+        let count = self.with_power_bar_items(|items| items.len());
         self.power_bar_selected = if count == 0 {
             0
         } else {
@@ -540,16 +728,20 @@ impl NoctuneApp {
     }
 
     pub(super) fn power_bar_confirm(&mut self, cx: &mut Context<Self>) {
-        let items = self.power_bar_items();
-        if items.is_empty() {
+        let action = self.with_power_bar_items(|items| {
+            if items.is_empty() {
+                None
+            } else {
+                let idx = self.power_bar_selected.min(items.len() - 1);
+                items.get(idx).map(|item| item.action.clone())
+            }
+        });
+        let Some(action) = action else {
             self.close_power_bar();
             cx.notify();
             return;
-        }
-        let idx = self.power_bar_selected.min(items.len() - 1);
-        if let Some(item) = items.into_iter().nth(idx) {
-            self.execute_power_action(item.action, cx);
-        }
+        };
+        self.execute_power_action(action, cx);
     }
 
     pub(super) fn render_power_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -652,10 +844,13 @@ impl NoctuneApp {
                 d.child(
                     div().id("power_bar_clear").p_1().rounded(px(6.)).cursor_pointer().hover(|s| s.bg(rgba(0xffffff14)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
+                            this.focus_handle.focus(window, cx);
                             this.power_bar_query.clear();
                             this.power_bar_selected = 0;
+                            this.power_bar_scroll.scroll_to_item(0);
+                            this.active_field = ActiveField::PowerBar;
                             this.input_select_all = false;
                             cx.notify();
                         }))

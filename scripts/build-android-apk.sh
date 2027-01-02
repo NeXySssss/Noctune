@@ -31,7 +31,18 @@ if [[ -z "$SDK_DIR" || ! -d "$SDK_DIR" ]]; then
   exit 1
 fi
 
-# Auto-detect Android NDK clang sysroot so `rquickjs-sys` bindgen can cross-compile on Linux.
+# Auto-detect Android NDK clang sysroot so `rquickjs-sys` bindgen can cross-compile on Linux/macOS.
+HOST_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+HOST_ARCH="$(uname -m)"
+NDK_PREBUILT_CANDIDATES=()
+case "${HOST_OS}-${HOST_ARCH}" in
+  linux-x86_64) NDK_PREBUILT_CANDIDATES=("linux-x86_64") ;;
+  linux-aarch64|linux-arm64) NDK_PREBUILT_CANDIDATES=("linux-aarch64" "linux-arm64" "linux-x86_64") ;;
+  darwin-arm64|darwin-aarch64) NDK_PREBUILT_CANDIDATES=("darwin-arm64" "darwin-x86_64") ;;
+  darwin-x86_64) NDK_PREBUILT_CANDIDATES=("darwin-x86_64") ;;
+  *) NDK_PREBUILT_CANDIDATES=("${HOST_OS}-${HOST_ARCH}" "${HOST_OS}-*") ;;
+esac
+
 NDK_SYSROOT=""
 for ndk_base in \
   "${ANDROID_NDK_HOME:-}" \
@@ -40,11 +51,18 @@ for ndk_base in \
   "$HOME/.makepad"/android_*/ndk \
   "$HOME/Android/Sdk/ndk"; do
   [[ -n "$ndk_base" && -d "$ndk_base" ]] || continue
-  if [[ -d "$ndk_base/toolchains/llvm/prebuilt/linux-x86_64/sysroot" ]]; then
-    NDK_SYSROOT="$ndk_base/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+  for prebuilt in "${NDK_PREBUILT_CANDIDATES[@]}"; do
+    for sysroot_cand in "$ndk_base/toolchains/llvm/prebuilt"/$prebuilt/sysroot; do
+      if [[ -d "$sysroot_cand" ]]; then
+        NDK_SYSROOT="$sysroot_cand"
+        break 2
+      fi
+    done
+  done
+  if [[ -n "$NDK_SYSROOT" ]]; then
     break
   fi
-  found="$(find "$ndk_base" -maxdepth 6 -path '*/toolchains/llvm/prebuilt/linux-x86_64/sysroot' -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+  found="$(find "$ndk_base" -maxdepth 6 -path "*/toolchains/llvm/prebuilt/${HOST_OS}-*/sysroot" -type d 2>/dev/null | sort -V | tail -n 1 || true)"
   if [[ -n "$found" ]]; then
     NDK_SYSROOT="$found"
     break
@@ -98,9 +116,24 @@ echo "==> Base Makepad APK: $RAW_APK"
 
 ANDROID_JAR="$(find "$SDK_DIR/platforms" -name 'android.jar' | sort -V | tail -n 1)"
 BUILD_TOOLS="$(find "$SDK_DIR/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+if [[ -z "$ANDROID_JAR" || ! -f "$ANDROID_JAR" ]]; then
+  echo "ERROR: android.jar not found under $SDK_DIR/platforms" >&2
+  exit 1
+fi
+if [[ -z "$BUILD_TOOLS" || ! -d "$BUILD_TOOLS" ]]; then
+  echo "ERROR: Android build-tools directory not found under $SDK_DIR/build-tools" >&2
+  exit 1
+fi
 D8_JAR="$BUILD_TOOLS/lib/d8.jar"
 ZIPALIGN="$BUILD_TOOLS/zipalign"
-APKSIGNER="$BUILD_TOOLS/apksigner"
+if [[ ! -f "$D8_JAR" ]]; then
+  echo "ERROR: d8.jar not found at $D8_JAR" >&2
+  exit 1
+fi
+if [[ ! -x "$ZIPALIGN" ]]; then
+  echo "ERROR: zipalign not found or not executable at $ZIPALIGN" >&2
+  exit 1
+fi
 JAVA_HOME_BIN="${SDK_DIR}/openjdk/bin"
 if [[ -x "$JAVA_HOME_BIN/javac" ]]; then
   JAVAC="$JAVA_HOME_BIN/javac"
@@ -111,6 +144,12 @@ else
   JAVA="$(command -v java)"
   KEYTOOL="$(command -v keytool)"
 fi
+for tool in "$JAVAC" "$JAVA" "$KEYTOOL"; do
+  if [[ -z "$tool" || ! -x "$tool" ]]; then
+    echo "ERROR: Required Java tool not found or not executable: ${tool:-<empty>}" >&2
+    exit 1
+  fi
+done
 
 echo "==> [2/4] Compiling pure-SDK Android Java helpers (Auto, Permissions, QR Camera)..."
 WORK_DIR="$ROOT_DIR/target/makepad-android-apk/noctune_mobile/auto-merge"
@@ -130,7 +169,15 @@ done < <(find "$ROOT_DIR/crates/noctune-mobile/resources/android/java" -name '*.
   "${JAVA_SOURCES[@]}"
 
 echo "==> [3/4] Merging YmAutoMediaService into classes.dex via d8..."
-unzip -q -o "$RAW_APK" classes.dex -d "$WORK_DIR/apk"
+unzip -q -o "$RAW_APK" 'classes*.dex' -d "$WORK_DIR/apk"
+EXISTING_DEXES=()
+while IFS= read -r -d '' f; do
+  EXISTING_DEXES+=("$f")
+done < <(find "$WORK_DIR/apk" -maxdepth 1 -name 'classes*.dex' -print0 | sort -z -V)
+if [[ ${#EXISTING_DEXES[@]} -eq 0 ]]; then
+  echo "ERROR: No classes*.dex found in $RAW_APK" >&2
+  exit 1
+fi
 CLASS_FILES=()
 while IFS= read -r -d '' f; do
   CLASS_FILES+=("$f")
@@ -140,24 +187,40 @@ done < <(find "$WORK_DIR/classes" -name '*.class' -print0)
   --min-api 28 \
   --classpath "$ANDROID_JAR" \
   --output "$WORK_DIR/dex" \
-  "$WORK_DIR/apk/classes.dex" \
+  "${EXISTING_DEXES[@]}" \
   "${CLASS_FILES[@]}"
 
 echo "==> [4/4] Repacking, zipaligning, and signing APK..."
-python3 - "$RAW_APK" "$WORK_DIR/dex/classes.dex" "$WORK_DIR/repacked.apk" <<'PYEOF'
-import sys, zipfile
+python3 - "$RAW_APK" "$WORK_DIR/dex" "$WORK_DIR/repacked.apk" <<'PYEOF'
+import re, sys, zipfile
+from pathlib import Path
 
-src_apk, new_dex, dst_apk = sys.argv[1], sys.argv[2], sys.argv[3]
+src_apk, dex_dir, dst_apk = sys.argv[1], Path(sys.argv[2]), sys.argv[3]
+dex_re = re.compile(r"^classes\d*\.dex$")
+dex_files = sorted(
+    (p for p in dex_dir.iterdir() if p.is_file() and dex_re.match(p.name)),
+    key=lambda p: (0 if p.name == "classes.dex" else int(p.name[len("classes"):-len(".dex")])),
+)
+if not dex_files:
+    raise SystemExit(f"ERROR: d8 produced no classes*.dex files under {dex_dir}")
+
 with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(dst_apk, "w") as zout:
     for item in zin.infolist():
-        if item.filename.startswith("META-INF/") or item.filename == "classes.dex":
+        if item.filename.startswith("META-INF/") or dex_re.match(item.filename):
             continue
         data = zin.read(item.filename)
         info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
         info.compress_type = item.compress_type
+        info.create_system = item.create_system
+        info.create_version = item.create_version
+        info.extract_version = item.extract_version
+        info.flag_bits = item.flag_bits & ~0x08
+        info.internal_attr = item.internal_attr
         info.external_attr = item.external_attr
+        info.extra = item.extra
         zout.writestr(info, data, compress_type=item.compress_type)
-    zout.write(new_dex, "classes.dex", compress_type=zipfile.ZIP_DEFLATED)
+    for dex in dex_files:
+        zout.write(dex, dex.name, compress_type=zipfile.ZIP_DEFLATED)
 PYEOF
 
 "$ZIPALIGN" -p -f 4 "$WORK_DIR/repacked.apk" "$WORK_DIR/aligned.apk"
@@ -165,20 +228,22 @@ PYEOF
 if [[ -n "${ANDROID_KEYSTORE_PATH:-}" && -f "$ANDROID_KEYSTORE_PATH" ]]; then
   KEYSTORE="$ANDROID_KEYSTORE_PATH"
   KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
+  KEY_PASS="${ANDROID_KEY_PASS:-$KS_PASS}"
   KS_ALIAS="${ANDROID_KEY_ALIAS:-ymrust}"
 else
   KEYSTORE="$HOME/.android/ym-rust-dev.keystore"
   mkdir -p "$(dirname "$KEYSTORE")"
   KS_PASS="android"
+  KEY_PASS="android"
   KS_ALIAS="ymrust"
   if [[ ! -f "$KEYSTORE" ]]; then
-    "$KEYTOOL" -genkeypair -v \
+    NOCTUNE_KS_PASS="$KS_PASS" NOCTUNE_KEY_PASS="$KEY_PASS" "$KEYTOOL" -genkeypair -v \
       -keystore "$KEYSTORE" \
-      -storepass "$KS_PASS" \
-      -keypass "$KS_PASS" \
+      -storepass:env NOCTUNE_KS_PASS \
+      -keypass:env NOCTUNE_KEY_PASS \
       -alias "$KS_ALIAS" \
       -keyalg RSA -keysize 2048 -validity 10000 \
-      -dname "CN=YM-Rust,O=NeXySssss,C=RU" >/dev/null 2>&1
+      -dname "CN=YM-Rust,O=NeXySssss,C=RU" >/dev/null
   fi
 fi
 
@@ -191,10 +256,10 @@ else
   exit 1
 fi
 
-"${APKSIGNER_CMD[@]}" sign \
+NOCTUNE_KS_PASS="$KS_PASS" NOCTUNE_KEY_PASS="$KEY_PASS" "${APKSIGNER_CMD[@]}" sign \
   --ks "$KEYSTORE" \
-  --ks-pass "pass:$KS_PASS" \
-  --key-pass "pass:$KS_PASS" \
+  --ks-pass "env:NOCTUNE_KS_PASS" \
+  --key-pass "env:NOCTUNE_KEY_PASS" \
   --ks-key-alias "$KS_ALIAS" \
   --out "$OUT_APK" \
   "$WORK_DIR/aligned.apk"

@@ -9,7 +9,6 @@ use noctune_api::{
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginMethod {
@@ -98,22 +97,6 @@ pub fn save_auth_to(data_dir: Option<&Path>, auth: &StoredAuth) -> Result<()> {
     }
 }
 
-fn resolve_device_id(data_dir: Option<&Path>) -> String {
-    let Some(dir) = data_dir else {
-        return stable_device_id();
-    };
-    let path = SpeakerPaths::resolve(Some(dir)).device_id_file;
-    if let Ok(raw) = std::fs::read_to_string(&path) {
-        let trimmed = raw.trim();
-        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return trimmed.to_ascii_lowercase();
-        }
-    }
-    let id = Uuid::new_v4().simple().to_string();
-    let _ = write_private_file(&path, id.as_bytes());
-    id
-}
-
 async fn verify_and_save_auth(
     oauth: OAuthTokenResponse,
     x_token: Option<String>,
@@ -196,6 +179,7 @@ async fn run_device_code_flow(
     resp: DeviceCodeResponse,
     ascii: bool,
     data_dir: Option<&Path>,
+    device_id: String,
 ) -> Result<StoredAuth> {
     let full_url = resp.verification_url_complete();
     let mut msg = String::new();
@@ -221,8 +205,7 @@ async fn run_device_code_flow(
                 interval = (interval + Duration::from_secs(5)).min(Duration::from_secs(30));
             }
             DevicePollResult::Authorized(oauth) => {
-                let dev_id = resolve_device_id(data_dir);
-                return verify_and_save_auth(oauth, None, Some(dev_id), data_dir).await;
+                return verify_and_save_auth(oauth, None, Some(device_id), data_dir).await;
             }
             DevicePollResult::Expired => bail!("Device OAuth code expired; retry login"),
             DevicePollResult::Denied => bail!("Device OAuth authorization denied"),
@@ -241,19 +224,22 @@ pub async fn login(method: LoginMethod, data_dir: Option<&Path>) -> Result<Store
             run_magic_qr_session(session, ascii, data_dir).await
         }
         LoginMethod::DeviceCode { ascii } => {
+            // Ensure global device_id matches what `request_device_code` sends to Yandex OAuth.
+            let device_id = stable_device_id();
             let resp = request_device_code(None)
                 .await
                 .context("failed requesting Yandex Device OAuth code")?;
-            run_device_code_flow(resp, ascii, data_dir).await
+            run_device_code_flow(resp, ascii, data_dir, device_id).await
         }
         LoginMethod::Auto { ascii } => match start_magic_qr().await {
             Ok(session) => run_magic_qr_session(session, ascii, data_dir).await,
             Err(err) => {
                 eprintln!("Magic QR unavailable ({err}); falling back to Device OAuth...");
+                let device_id = stable_device_id();
                 let resp = request_device_code(None)
                     .await
                     .context("failed requesting Yandex Device OAuth code")?;
-                run_device_code_flow(resp, ascii, data_dir).await
+                run_device_code_flow(resp, ascii, data_dir, device_id).await
             }
         },
     }
@@ -262,6 +248,7 @@ pub async fn login(method: LoginMethod, data_dir: Option<&Path>) -> Result<Store
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn qr_terminal_rendering_produces_compact_utf8_and_ascii() {

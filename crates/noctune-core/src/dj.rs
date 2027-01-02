@@ -113,10 +113,14 @@ impl PlayerCore {
     /// Background pre-renderer for the REAL HTDemucs 4-Stem + Signalsmith Stretch AI DJ engine!
     /// Separates the transition windows of Deck A and Deck B into 4 stems (`vocals`, `drums`, `bass`, `other`),
     /// locks beat grids, prevents vocal clash, and arms the pre-rendered PCM inside `AudioEngine`.
-    pub(super) fn maybe_spawn_neural_dj_render(self: &Arc<Self>, forced_trigger_secs: Option<f64>) {
+    /// Returns `true` when a render task was actually scheduled.
+    pub(super) fn maybe_spawn_neural_dj_render(
+        self: &Arc<Self>,
+        forced_trigger_secs: Option<f64>,
+    ) -> bool {
         let mut st = self.state.write();
         if forced_trigger_secs.is_none() && (!st.dj_enabled || !st.is_playing) {
-            return;
+            return false;
         }
 
         if !is_neural_dj_allowed_on_host() {
@@ -126,7 +130,7 @@ impl PlayerCore {
             } else {
                 st.dj_neural_status = "✓ DSP-режим".into();
             }
-            return;
+            return false;
         }
 
         // Hold the deck snapshot through reservation so a preload reset cannot
@@ -134,15 +138,15 @@ impl PlayerCore {
         let active = self.active_track_req.read();
         let next = self.next_track_req.read();
         let (Some(req_a), Some(req_b)) = (active.as_ref(), next.as_ref()) else {
-            return;
+            return false;
         };
         if req_a.track_id == req_b.track_id {
-            return;
+            return false;
         }
         if forced_trigger_secs.is_none() {
             let inf = self.dj_inflight.read();
             if inf.contains(&req_a.track_id) || inf.contains(&req_b.track_id) {
-                return;
+                return false;
             }
         }
 
@@ -151,7 +155,7 @@ impl PlayerCore {
             .neural_worker
             .reserve(pair.clone(), forced_trigger_secs.is_some())
         else {
-            return;
+            return false;
         };
         st.dj_neural_status.clear();
         let norm_enabled = st.settings.normalization;
@@ -178,6 +182,7 @@ impl PlayerCore {
             forced_trigger_secs,
         };
 
+        let is_forced = forced_trigger_secs.is_some();
         let me = self.clone();
         self.rt_handle.spawn(async move {
             let result = me
@@ -190,29 +195,39 @@ impl PlayerCore {
                 })
                 .await;
 
-            let mut st = me.state.write();
-            let active = me.active_track_req.read();
-            let next = me.next_track_req.read();
-            me.neural_worker.finish(id, || {
-                if active.as_ref().is_none_or(|r| r.track_id != pair.0)
-                    || next.as_ref().is_none_or(|r| r.track_id != pair.1)
-                {
-                    return false;
-                }
-                match result {
-                    Ok(transition) => {
-                        me.audio
-                            .send(AudioCommand::SetPreRenderedTransition(transition));
-                        true
+            let mut should_fallback_mix_now = false;
+            {
+                let mut st = me.state.write();
+                let active = me.active_track_req.read();
+                let next = me.next_track_req.read();
+                me.neural_worker.finish(id, || {
+                    if active.as_ref().is_none_or(|r| r.track_id != pair.0)
+                        || next.as_ref().is_none_or(|r| r.track_id != pair.1)
+                    {
+                        return false;
                     }
-                    Err(e) => {
-                        tracing::warn!("Neural DJ render failed, using DSP: {e:#}");
-                        st.dj_neural_status = format!("DSP-резерв ({e})");
-                        false
+                    match result {
+                        Ok(transition) => {
+                            me.audio
+                                .send(AudioCommand::SetPreRenderedTransition(transition));
+                            true
+                        }
+                        Err(e) => {
+                            tracing::warn!("Neural DJ render failed, using DSP: {e:#}");
+                            st.dj_neural_status = format!("DSP-резерв ({e})");
+                            if is_forced {
+                                should_fallback_mix_now = true;
+                            }
+                            false
+                        }
                     }
-                }
-            });
+                });
+            }
+            if should_fallback_mix_now {
+                me.audio.send(AudioCommand::TriggerDjMixNow);
+            }
         });
+        true
     }
 
     /// Configure the real-time stratum-dsp Club AI DJ automix engine.
@@ -230,7 +245,11 @@ impl PlayerCore {
                 enabled,
                 style: style.as_str_id().to_string(),
                 set_mode: set_mode.as_str_id().to_string(),
-                transition_secs: transition_secs.clamp(4.0, 16.0),
+                transition_secs: if transition_secs.is_finite() {
+                    transition_secs.clamp(4.0, 16.0)
+                } else {
+                    8.0
+                },
                 beatmatch,
             });
             return;
@@ -247,7 +266,11 @@ impl PlayerCore {
         transition_secs: f32,
         beatmatch: bool,
     ) {
-        let secs = transition_secs.clamp(4.0, 16.0);
+        let secs = if transition_secs.is_finite() {
+            transition_secs.clamp(4.0, 16.0)
+        } else {
+            8.0
+        };
         let cfg = DjConfig {
             enabled,
             style,
@@ -284,10 +307,19 @@ impl PlayerCore {
                     .map(|r| r.track_id != tr.id)
                     .unwrap_or(true);
                 if (need_active || !self.state.read().dj_analyses.contains_key(&tr.id))
-                    && let Ok((req, _, _)) = self.resolve_track_request(&tr, true).await {
+                    && let Ok((req, _, _)) = self.resolve_track_request(&tr, true).await
+                {
+                    let still_current = self
+                        .state
+                        .read()
+                        .current_track
+                        .as_ref()
+                        .is_some_and(|c| c.id == tr.id);
+                    if still_current {
                         *self.active_track_req.write() = Some(req.clone());
                         self.spawn_dj_analyze(&req);
                     }
+                }
             }
             self.clear_preload_sync();
             self.maybe_preload_next().await;
@@ -348,26 +380,49 @@ impl PlayerCore {
                 .map(|r| r.track_id != cur.id)
                 .unwrap_or(true);
             if need_a
-                && let Ok((req, _, _)) = self.resolve_track_request(cur, true).await {
+                && let Ok((req, _, _)) = self.resolve_track_request(cur, true).await
+            {
+                let still_current = self
+                    .state
+                    .read()
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|c| c.id == cur.id);
+                if still_current {
                     *self.active_track_req.write() = Some(req.clone());
                     self.spawn_dj_analyze(&req);
                 }
+            }
         }
 
         // Ensure Deck B is loaded before firing!
         if self.preloaded_track_id.read().as_deref() != Some(next.id.as_str()) {
             self.clear_preload_sync();
-            *self.preloaded_track_id.write() = Some(next.id.clone());
-            *self.preloaded_track_meta.write() = Some(next.clone());
             if let Some(u) = next.cover_url(200) {
                 self.request_cover(u);
             }
             if let Ok((req, _, _)) = self.resolve_track_request(&next, true).await {
+                let still_next = {
+                    let st = self.state.read();
+                    let next_id = if st.queue_index + 1 < st.queue.len() {
+                        st.queue.get(st.queue_index + 1).map(|t| t.id.as_str())
+                    } else if !st.queue.is_empty() && st.repeat == RepeatMode::Playlist {
+                        st.queue.first().map(|t| t.id.as_str())
+                    } else {
+                        None
+                    };
+                    next_id == Some(next.id.as_str())
+                };
+                if !still_next {
+                    return;
+                }
                 {
-                    let expected = self.preloaded_track_id.read();
-                    if expected.as_deref() != Some(next.id.as_str()) {
+                    let mut pre_id = self.preloaded_track_id.write();
+                    if pre_id.is_some() && pre_id.as_deref() != Some(next.id.as_str()) {
                         return;
                     }
+                    *pre_id = Some(next.id.clone());
+                    *self.preloaded_track_meta.write() = Some(next.clone());
                     *self.next_track_req.write() = Some(req.clone());
                 }
                 self.spawn_dj_analyze(&req);
@@ -381,13 +436,15 @@ impl PlayerCore {
         let snap = self.audio.snapshot();
         if is_neural_dj_allowed_on_host()
             && is_neural_model_ready()
+            && snap.duration_secs.is_finite()
+            && snap.position_secs.is_finite()
             && snap.duration_secs > 15.0
             && (snap.duration_secs - snap.position_secs) > 13.0
+            && self.maybe_spawn_neural_dj_render(Some(snap.position_secs + 5.5))
         {
             self.emit(CoreNotification::Toast(
                 "⚡ AI DJ: разделяю 4 стема, сведу через ~5 сек...".into(),
             ));
-            self.maybe_spawn_neural_dj_render(Some(snap.position_secs + 5.5));
             return;
         }
 
@@ -397,13 +454,20 @@ impl PlayerCore {
     /// Analyze upcoming tracks with `stratum-dsp` (BPM + Camelot key) and reorder the queue into
     /// a harmonically smooth DJ set!
     pub async fn sort_queue_for_dj_mix(self: &Arc<Self>) {
-        let (cur_track, upcoming) = {
+        struct DjSortingGuard<'a>(&'a PlayerCore);
+        impl Drop for DjSortingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.state.write().dj_sorting = false;
+            }
+        }
+
+        let (cur_track, upcoming, initial_queue_revision, initial_queue_index) = {
             let mut st = self.state.write();
             if st.dj_sorting {
                 return;
             }
-            let start = st.queue_index + 1;
-            if start + 1 >= st.queue.len() {
+            let start = st.queue_index.saturating_add(1);
+            if start.saturating_add(1) >= st.queue.len() {
                 self.emit(CoreNotification::Toast(
                     "В очереди мало треков для DJ-сортировки".into(),
                 ));
@@ -412,8 +476,9 @@ impl PlayerCore {
             st.dj_sorting = true;
             let cur = st.current_track.clone();
             let batch: Vec<Track> = st.queue[start..].iter().take(12).cloned().collect();
-            (cur, batch)
+            (cur, batch, st.queue_revision, st.queue_index)
         };
+        let sorting_guard = DjSortingGuard(self);
 
         self.emit(CoreNotification::Toast(format!(
             "AI DJ: анализирую BPM и тональность {} треков...",
@@ -449,35 +514,49 @@ impl PlayerCore {
             }
         }
 
-        let ordered_count = {
+        let (ordered_count, stale_queue) = {
             let mut st = self.state.write();
-            st.ensure_queue_item_ids_sync();
-            st.dj_sorting = false;
-            let start = st.queue_index + 1;
-            let batch_len = st.queue.len().saturating_sub(start).min(12);
-            if batch_len >= 2 {
-                let anchor = st
-                    .current_track
-                    .as_ref()
-                    .and_then(|c| st.dj_analyses.get(&c.id))
-                    .cloned();
-                let slice_analyses: Vec<Option<TrackDjAnalysis>> = st.queue[start..start + batch_len]
-                    .iter()
-                    .map(|t| st.dj_analyses.get(&t.id).cloned())
-                    .collect();
-                let order = plan_dj_mix_order(&slice_analyses, anchor.as_ref());
-                let old_slice: Vec<Track> = st.queue[start..start + batch_len].to_vec();
-                let old_ids: Vec<u64> = st.queue_item_ids[start..start + batch_len].to_vec();
-                for (dst, src_idx) in order.into_iter().enumerate() {
-                    st.queue[start + dst] = old_slice[src_idx].clone();
-                    st.queue_item_ids[start + dst] = old_ids[src_idx];
-                }
-                st.queue_revision = st.queue_revision.wrapping_add(1);
-                batch_len
+            if st.queue_revision != initial_queue_revision || st.queue_index != initial_queue_index
+            {
+                (0, true)
             } else {
-                0
+                st.ensure_queue_item_ids_sync();
+                let start = st.queue_index.saturating_add(1);
+                let batch_len = st.queue.len().saturating_sub(start).min(12);
+                if batch_len >= 2 {
+                    let anchor = st
+                        .current_track
+                        .as_ref()
+                        .and_then(|c| st.dj_analyses.get(&c.id))
+                        .cloned();
+                    let slice_analyses: Vec<Option<TrackDjAnalysis>> = st.queue
+                        [start..start + batch_len]
+                        .iter()
+                        .map(|t| st.dj_analyses.get(&t.id).cloned())
+                        .collect();
+                    let order = plan_dj_mix_order(&slice_analyses, anchor.as_ref());
+                    let old_slice: Vec<Track> = st.queue[start..start + batch_len].to_vec();
+                    let old_ids: Vec<u64> = st.queue_item_ids[start..start + batch_len].to_vec();
+                    for (dst, src_idx) in order.into_iter().enumerate() {
+                        if let (Some(tr), Some(&qid)) =
+                            (old_slice.get(src_idx), old_ids.get(src_idx))
+                        {
+                            st.queue[start + dst] = tr.clone();
+                            st.queue_item_ids[start + dst] = qid;
+                        }
+                    }
+                    st.queue_revision = st.queue_revision.wrapping_add(1);
+                    (batch_len, false)
+                } else {
+                    (0, false)
+                }
             }
         };
+        drop(sorting_guard);
+
+        if stale_queue {
+            return;
+        }
 
         self.publish_connect_queue_manifest();
         self.clear_preload_sync();

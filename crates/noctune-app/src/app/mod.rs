@@ -104,7 +104,7 @@ impl PlayerWindow {
                 cx.stop_propagation();
                 if last_hud_toggle.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
                     last_hud_toggle = Some(Instant::now());
-                    player_hud.update(cx, |app, cx| app.toggle_debug_hud(window, cx));
+                    player_hud.update(cx, |app, cx| app.toggle_debug_hud_synced(window, cx));
                 }
             }
         })
@@ -164,7 +164,7 @@ impl Render for PlayerWindow {
             None => (self.snow_start.elapsed().as_secs_f32() / 0.72).min(1.0),
         };
         let root = root.when(launch < 1.0, |d| {
-            if visible || self.glass_launch.is_none() {
+            if visible {
                 window.request_animation_frame();
             }
             let fade = 1.0 - theme::smoothstep(launch);
@@ -190,6 +190,8 @@ impl Render for PlayerWindow {
 
 pub struct NoctuneApp {
     debug_hud: Option<gpui::Entity<debug_hud::DebugHud>>,
+    debug_hud_open_shadow: bool,
+    pending_debug_hud_sync: Option<bool>,
     core: Arc<PlayerCore>,
     rt: Arc<tokio::runtime::Runtime>,
     ui: PlayerUiState,
@@ -328,6 +330,7 @@ pub struct NoctuneApp {
     cover_ambients: HashMap<String, Hsla>,
     sampling_ambients: HashSet<String>,
     requested_covers: RefCell<HashSet<String>>,
+    requested_cover_at: RefCell<HashMap<String, (Instant, u8)>>,
     pending_covers: RefCell<Vec<String>>,
 
     // UI Scaling & Resizable Panel Layout
@@ -587,6 +590,8 @@ impl NoctuneApp {
         core.set_spectrum_ui_active(lights_visible || init_viz_dock);
         let mut app = Self {
             debug_hud: None,
+            debug_hud_open_shadow: false,
+            pending_debug_hud_sync: None,
             core: core.clone(),
             rt: rt.clone(),
             ui,
@@ -712,6 +717,7 @@ impl NoctuneApp {
             cover_ambients: HashMap::new(),
             sampling_ambients: HashSet::new(),
             requested_covers: RefCell::new(HashSet::new()),
+            requested_cover_at: RefCell::new(HashMap::new()),
             pending_covers: RefCell::new(Vec::new()),
             scale_preview: None,
             eq_expanded: false,
@@ -894,6 +900,9 @@ impl NoctuneApp {
         let init_layout_mode = app.ui.settings.layout_mode;
         app.sync_window_background_appearance(init_layout_mode, window);
 
+        if app.ui.settings.modules.debug_hud {
+            app.toggle_debug_hud_synced(window, cx);
+        }
         if app.ui.settings.stream_widget_enabled {
             app.set_stream_widget_enabled(true, cx);
         }
@@ -967,15 +976,15 @@ impl NoctuneApp {
 
         // Lightweight background Core Sync Loop (80ms) — strictly for notifications & audio telemetry.
         // All animations & smooth scrolling run at NATIVE MONITOR VSYNC HZ via `window.request_animation_frame()`!
+        let mut last_playing = app.ui.is_playing;
+        let mut last_track_id: Option<String> = app.ui.current_track.as_ref().map(|t| t.id.clone());
+        let mut last_vol_pct = volume_to_pct(app.ui.volume);
+        let mut last_queue_len = app.ui.queue.len();
+        let mut last_queue_rev = app.ui.queue_revision;
         cx.spawn(async move |this, cx| {
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut last_tick = Instant::now();
             let mut last_calendar_check = Instant::now();
-            let mut last_playing = false;
-            let mut last_track_id: Option<String> = None;
-            let mut last_vol_pct = 0u32;
-            let mut last_queue_len = 0usize;
-            let mut last_queue_rev = 0u64;
             let mut passive_tick_count: u32 = 0;
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
             let mut trim_accum = 0.0f32;
@@ -1012,12 +1021,13 @@ impl NoctuneApp {
                     // CoverReady / TrackCreditsLoaded always observe the new `current_track` & `account`.
                     let snap = this.core.state.read();
                     let cur_id = snap.current_track.as_ref().map(|t| t.id.clone());
-                    let vol_pct = (snap.volume * 100.0).round() as u32;
+                    let vol_pct = volume_to_pct(snap.volume);
                     let qlen = snap.queue.len();
                     let qrev = snap.queue_revision;
                     let playing = snap.is_playing;
 
                     let track_changed = cur_id != last_track_id;
+                    let current_track_updated = snap.current_track != this.ui.current_track;
                     if track_changed {
                         this.departing_track = this.ui.current_track.clone()
                             .filter(|old| cur_id.as_ref().is_some_and(|id| id != &old.id));
@@ -1052,7 +1062,12 @@ impl NoctuneApp {
                     let mut connect_changed = false;
                     if library_changed {
                         let prev_unified = this.unified_search.clone();
+                        let debug_hud_changed =
+                            snap.settings.modules.debug_hud != this.ui.settings.modules.debug_hud;
                         this.ui = snap.clone();
+                        if debug_hud_changed {
+                            this.pending_debug_hud_sync = Some(this.ui.settings.modules.debug_hud);
+                        }
                         if !this.ui.yt_transport_status_text.is_empty() {
                             this.yt_status_text = this.ui.yt_transport_status_text.clone();
                         }
@@ -1075,6 +1090,7 @@ impl NoctuneApp {
                         dirty = true;
                     } else if playing != last_playing
                         || track_changed
+                        || current_track_updated
                         || wave_params_changed
                         || vol_pct != last_vol_pct
                         || queue_changed
@@ -1100,9 +1116,14 @@ impl NoctuneApp {
                         || snap.wave_active != this.ui.wave_active
                         || snap.wave_generative_active != this.ui.wave_generative_active
                         || snap.wave_feedback_count != this.ui.wave_feedback_count
+                        || snap.wave_incognito != this.ui.wave_incognito
+                        || snap.wave_ai_reduced != this.ui.wave_ai_reduced
                         || snap.wave_title != this.ui.wave_title
+                        || snap.wave_seeds != this.ui.wave_seeds
                         || snap.wave_session_id != this.ui.wave_session_id
+                        || snap.multivibe_rooms != this.ui.multivibe_rooms
                         || snap.quality_badge != this.ui.quality_badge
+                        || (snap.duration_secs - this.ui.duration_secs).abs() > 0.05
                         || (snap.playback_speed - this.ui.playback_speed).abs() > 0.005
                         || (snap.pitch_semitones - this.ui.pitch_semitones).abs() > 0.05
                         || snap.ab_loop_a != this.ui.ab_loop_a
@@ -1111,13 +1132,19 @@ impl NoctuneApp {
                         || snap.sleep_after_current != this.ui.sleep_after_current
                         || snap.jam != this.ui.jam
                         || snap.connect != this.ui.connect
+                        || snap.track_tags != this.ui.track_tags
+                        || snap.track_ratings != this.ui.track_ratings
+                        || snap.offline_tracks != this.ui.offline_tracks
                         || snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge
                         || snap.uncensor_manifest_count != this.ui.uncensor_manifest_count
+                        || snap.uncensor_manifest_albums_count != this.ui.uncensor_manifest_albums_count
+                        || snap.uncensor_manifest_lyrics_count != this.ui.uncensor_manifest_lyrics_count
                         || snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses
                         || snap.cloud_sync != this.ui.cloud_sync
                         || snap.current_playback_origin != this.ui.current_playback_origin
                         || snap.yt_transport_status != this.ui.yt_transport_status
                         || snap.yt_transport_status_text != this.ui.yt_transport_status_text
+                        || snap.settings.modules != this.ui.settings.modules
                         || snap.settings.provider_mode != this.ui.settings.provider_mode
                         || snap.settings.yt_music != this.ui.settings.yt_music
                         || snap.unified_search.as_ref().map(|u| {
@@ -1198,11 +1225,22 @@ impl NoctuneApp {
                             this.ui.connect = snap.connect.clone();
                             connect_changed = true;
                         }
+                        if snap.track_tags != this.ui.track_tags {
+                            this.ui.track_tags = snap.track_tags.clone();
+                        }
+                        if snap.track_ratings != this.ui.track_ratings {
+                            this.ui.track_ratings = snap.track_ratings.clone();
+                        }
+                        if snap.offline_tracks != this.ui.offline_tracks {
+                            this.ui.offline_tracks = snap.offline_tracks.clone();
+                        }
                         if snap.current_track_uncensor_badge != this.ui.current_track_uncensor_badge {
                             this.ui.current_track_uncensor_badge =
                                 snap.current_track_uncensor_badge.clone();
                         }
                         this.ui.uncensor_manifest_count = snap.uncensor_manifest_count;
+                        this.ui.uncensor_manifest_albums_count = snap.uncensor_manifest_albums_count;
+                        this.ui.uncensor_manifest_lyrics_count = snap.uncensor_manifest_lyrics_count;
                         if snap.uncensor_manifest_statuses != this.ui.uncensor_manifest_statuses {
                             this.ui.uncensor_manifest_statuses =
                                 snap.uncensor_manifest_statuses.clone();
@@ -1217,6 +1255,12 @@ impl NoctuneApp {
                             if !snap.yt_transport_status_text.is_empty() {
                                 this.yt_status_text = snap.yt_transport_status_text.clone();
                             }
+                        }
+                        if snap.settings.modules != this.ui.settings.modules {
+                            if snap.settings.modules.debug_hud != this.ui.settings.modules.debug_hud {
+                                this.pending_debug_hud_sync = Some(snap.settings.modules.debug_hud);
+                            }
+                            this.ui.settings.modules = snap.settings.modules.clone();
                         }
                         if snap.settings.provider_mode != this.ui.settings.provider_mode {
                             this.ui.settings.provider_mode = snap.settings.provider_mode;
@@ -1239,7 +1283,7 @@ impl NoctuneApp {
                                 this.unified_search = snap.unified_search.clone();
                             }
                         }
-                        if track_changed {
+                        if current_track_updated {
                             this.ui.current_track = snap.current_track.clone();
                         }
                         if queue_changed {
@@ -1283,6 +1327,33 @@ impl NoctuneApp {
                         dirty |= this.refresh_holiday_event();
                         if this.settings_open && this.ui.connect.spake2_code.is_some() {
                             dirty = true;
+                        }
+                        if this.ui.sleep_timer_end_ts.is_some() && !this.ui.sleep_after_current {
+                            dirty = true;
+                        }
+                        let mut req = this.requested_covers.borrow_mut();
+                        let mut times = this.requested_cover_at.borrow_mut();
+                        if req.is_empty() {
+                            times.clear();
+                        } else {
+                            times.retain(|u, _| !this.cover_paths.contains_key(u));
+                            req.retain(|u| {
+                                if this.cover_paths.contains_key(u) {
+                                    return true;
+                                }
+                                match times.get(u) {
+                                    Some(&(at, attempts)) => {
+                                        now.duration_since(at) < cover_retry_cooldown(attempts)
+                                    }
+                                    None => {
+                                        times.insert(u.clone(), (now, 0));
+                                        true
+                                    }
+                                }
+                            });
+                            if times.len() > 512 {
+                                times.retain(|u, _| req.contains(u));
+                            }
                         }
                     }
 
@@ -1391,6 +1462,34 @@ impl NoctuneApp {
             app.load_news(format!("v{}", updater::CURRENT_VERSION), cx);
         }
         app
+    }
+
+    pub(super) fn toggle_debug_hud_synced(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_debug_hud(window, cx);
+        let enabled = self.debug_hud.is_some();
+        self.debug_hud_open_shadow = enabled;
+        if self.ui.settings.modules.debug_hud != enabled {
+            self.ui.settings.modules.debug_hud = enabled;
+            self.core.mutate_modules(move |c| c.debug_hud = enabled);
+        }
+    }
+
+    fn reconcile_debug_hud_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(want) = self.pending_debug_hud_sync.take() {
+            if self.debug_hud.is_some() != want {
+                self.toggle_debug_hud(window, cx);
+            }
+            self.debug_hud_open_shadow = self.debug_hud.is_some();
+            return;
+        }
+        let actual = self.debug_hud.is_some();
+        if actual != self.debug_hud_open_shadow {
+            self.debug_hud_open_shadow = actual;
+            if self.ui.settings.modules.debug_hud != actual {
+                self.ui.settings.modules.debug_hud = actual;
+                self.core.mutate_modules(move |c| c.debug_hud = actual);
+            }
+        }
     }
 
     fn set_stream_widget_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
@@ -1503,23 +1602,48 @@ impl NoctuneApp {
 
     // Expanding moves the pointer over the center, but shrinking moves it over the
     // inspector. Its occluding hitbox blocks the root div's bubble-phase handlers.
-    // Capture move/up at window level for the whole drag, regardless of hit testing.
+    // Capture move/up at window level for panel resize, scrollbar drag, and scale preview.
     fn panel_resize_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let on_move = cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+            let left_down = ev.pressed_button == Some(MouseButton::Left);
             if let Some(drag) = this.dragging_resize {
-                if ev.pressed_button == Some(MouseButton::Left) {
+                if left_down {
                     this.resize_panel_to(drag, f32::from(ev.position.x), cx);
                 } else {
                     this.finish_panel_resize(cx);
                 }
             }
+            if let Some((start, travel)) = this.scroll_drag {
+                if left_down && travel.is_finite() && travel > 0.0 {
+                    let ratio = ((f32::from(ev.position.y) - start) / travel).clamp(0., 1.);
+                    let max = f32::from(this.center_scroll.max_offset().y).max(0.0);
+                    this.center_scroll.set_y(-ratio * max);
+                    cx.notify();
+                } else {
+                    this.scroll_drag = None;
+                    cx.notify();
+                }
+            }
+            if !left_down
+                && let Some(scale) = this.scale_preview.take()
+            {
+                this.set_ui_scale(scale, cx);
+                cx.notify();
+            }
         });
         let on_up = cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
-            if ev.button == MouseButton::Left
-                && let Some(drag) = this.dragging_resize
-            {
-                this.resize_panel_to(drag, f32::from(ev.position.x), cx);
-                this.finish_panel_resize(cx);
+            if ev.button == MouseButton::Left {
+                if let Some(drag) = this.dragging_resize {
+                    this.resize_panel_to(drag, f32::from(ev.position.x), cx);
+                    this.finish_panel_resize(cx);
+                }
+                if this.scroll_drag.take().is_some() {
+                    cx.notify();
+                }
+                if let Some(scale) = this.scale_preview.take() {
+                    this.set_ui_scale(scale, cx);
+                    cx.notify();
+                }
             }
         });
         canvas(
@@ -1670,9 +1794,9 @@ impl NoctuneApp {
         // Child 0 in lyrics scroll container is the top spacer/intro block, so line `i` is child `i + 1`!
         let target_child = focus.index.map(|i| i + 1).unwrap_or(0);
         let handle = if fs_visible {
-            &self.fs_lyrics_scroll
+            &mut self.fs_lyrics_scroll
         } else {
-            &self.lyrics_scroll
+            &mut self.lyrics_scroll
         };
 
         let Some(item_bounds) = handle.bounds_for_item(target_child) else {
@@ -1702,9 +1826,13 @@ impl NoctuneApp {
             let delta = target_y - cur_y;
             let limit = (800.0 + 6.0 * delta.abs()) * dt;
             let next_y = cur_y + delta.clamp(-limit, limit);
-            handle.set_offset(point(px(0.), px(next_y)));
+            handle.set_y(next_y);
             true
         } else {
+            if handle.active_y {
+                handle.target_y = cur_y.min(0.0);
+                handle.active_y = false;
+            }
             false
         }
     }
@@ -1755,38 +1883,78 @@ impl NoctuneApp {
 
     // ─────────────────────────── Artwork Helper ───────────────────────────
 
-    fn cover_img(&self, url: Option<String>, size_px: f32, radius_px: f32) -> gpui::Div {
+    fn queue_cover_if_needed(&self, url: &str) {
+        let now = Instant::now();
+        let should_queue = {
+            let mut req = self.requested_covers.borrow_mut();
+            let mut times = self.requested_cover_at.borrow_mut();
+            if req.insert(url.to_string()) {
+                let entry = times.entry(url.to_string()).or_insert((now, 0));
+                entry.0 = now;
+                entry.1 = entry.1.saturating_add(1);
+                true
+            } else if let Some((at, attempts)) = times.get_mut(url) {
+                if now.duration_since(*at) >= cover_retry_cooldown(*attempts) {
+                    *at = now;
+                    *attempts = attempts.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                times.insert(url.to_string(), (now, 1));
+                false
+            }
+        };
+        if should_queue {
+            self.pending_covers.borrow_mut().push(url.to_string());
+        }
+    }
+
+    fn cover_path_or_queue(&self, url: Option<&str>) -> Option<PathBuf> {
+        let u = url?;
+        if let Some(path) = self.cover_paths.get(u) {
+            return Some(path.clone());
+        }
+        self.queue_cover_if_needed(u);
+        None
+    }
+
+    fn cover_img_with_corners(
+        &self,
+        url: Option<String>,
+        size_px: f32,
+        radius_px: f32,
+        left_only: bool,
+    ) -> gpui::Div {
         let sz = self.s(size_px);
         let rad = self.s(radius_px);
-        let box_div = div()
-            .size(px(sz))
-            .flex_shrink_0()
-            .rounded(px(rad))
+        let round = |d: gpui::Div| if left_only { d.rounded_l(px(rad)) } else { d.rounded(px(rad)) };
+        let box_div = round(div().size(px(sz)).flex_shrink_0())
             .overflow_hidden()
             .bg(theme::bg_card_hover())
             .flex()
             .items_center()
             .justify_center();
 
-        if let Some(ref u) = url {
-            if let Some(path) = self.cover_paths.get(u) {
-                return box_div.child(
-                    img(path.clone())
-                        .size(px(sz))
-                        .rounded(px(rad))
-                        .object_fit(ObjectFit::Cover),
-                );
-            }
-            // Auto-fetch any rendered cover that isn't cached yet (fixes missing covers >30!)
-            if self.requested_covers.borrow_mut().insert(u.clone()) {
-                self.pending_covers.borrow_mut().push(u.clone());
-            }
+        if let Some(path) = self.cover_path_or_queue(url.as_deref()) {
+            let image = img(path).size(px(sz)).object_fit(ObjectFit::Cover);
+            let image = if left_only {
+                image.rounded_l(px(rad))
+            } else {
+                image.rounded(px(rad))
+            };
+            return box_div.child(image);
         }
         box_div.child(icon(
             Icon::Note,
             (sz * 0.36).max(14.0),
             theme::text_muted(),
         ))
+    }
+
+    fn cover_img(&self, url: Option<String>, size_px: f32, radius_px: f32) -> gpui::Div {
+        self.cover_img_with_corners(url, size_px, radius_px, false)
     }
 
     fn user_avatar_el(&self, size_px: f32) -> gpui::Div {
@@ -1819,18 +1987,13 @@ impl NoctuneApp {
             .items_center()
             .justify_center();
 
-        if let Some(ref u) = url {
-            if let Some(path) = self.cover_paths.get(u) {
-                return base.bg(theme::bg_card_hover()).child(
-                    img(path.clone())
-                        .size(px(sz))
-                        .rounded(px(rad))
-                        .object_fit(ObjectFit::Cover),
-                );
-            }
-            if self.requested_covers.borrow_mut().insert(u.clone()) {
-                self.pending_covers.borrow_mut().push(u.clone());
-            }
+        if let Some(path) = self.cover_path_or_queue(url.as_deref()) {
+            return base.bg(theme::bg_card_hover()).child(
+                img(path)
+                    .size(px(sz))
+                    .rounded(px(rad))
+                    .object_fit(ObjectFit::Cover),
+            );
         }
 
         let (bg, fg) = if is_yt_only {
@@ -1847,36 +2010,7 @@ impl NoctuneApp {
     }
 
     fn cover_img_left_rounded(&self, url: Option<String>, size_px: f32, radius_px: f32) -> gpui::Div {
-        let sz = self.s(size_px);
-        let rad = self.s(radius_px);
-        let box_div = div()
-            .size(px(sz))
-            .flex_shrink_0()
-            .rounded_l(px(rad))
-            .overflow_hidden()
-            .bg(theme::bg_card_hover())
-            .flex()
-            .items_center()
-            .justify_center();
-
-        if let Some(ref u) = url {
-            if let Some(path) = self.cover_paths.get(u) {
-                return box_div.child(
-                    img(path.clone())
-                        .size(px(sz))
-                        .rounded_l(px(rad))
-                        .object_fit(ObjectFit::Cover),
-                );
-            }
-            if self.requested_covers.borrow_mut().insert(u.clone()) {
-                self.pending_covers.borrow_mut().push(u.clone());
-            }
-        }
-        box_div.child(icon(
-            Icon::Note,
-            (sz * 0.36).max(14.0),
-            theme::text_muted(),
-        ))
+        self.cover_img_with_corners(url, size_px, radius_px, true)
     }
 
     fn liked_gradient_cover(&self, size_px: f32, radius_px: f32) -> gpui::Div {
@@ -1930,13 +2064,7 @@ impl NoctuneApp {
             || (!self.sync_show_secret
                 && matches!(field, ActiveField::SyncWebDavPass | ActiveField::SyncNostrKey));
         let shown_text: String = if is_secret && !is_empty {
-            let chars: Vec<char> = value.chars().collect();
-            if chars.len() <= 10 {
-                "•".repeat(chars.len())
-            } else {
-                let tail: String = chars[chars.len() - 4..].iter().collect();
-                format!("{}{}", "•".repeat((chars.len() - 4).min(24)), tail)
-            }
+            mask_secret_value(value, !focused)
         } else {
             value.to_string()
         };
@@ -2557,7 +2685,11 @@ impl NoctuneApp {
         self.last_frame_at = now;
 
         // Only engage full monitor VSync when smooth motion is actually visible.
-        let high_fps_playback = self.ui.is_playing
+        // When the news modal owns the foreground, suppress background spectrum/lyrics/garland/cat-jam
+        // without clobbering active scroll or UI transition flags.
+        let news_suppresses_bg = self.news.open && !self.fullscreen;
+        let high_fps_playback = !news_suppresses_bg
+            && self.ui.is_playing
             && (self.fullscreen || (self.right_open && self.right_tab == RightTab::Lyrics));
         let mut animating = high_fps_playback || self.ui.is_buffering || self.ui.dj_mixing;
         let reduce_motion = cx.reduce_motion();
@@ -2754,7 +2886,7 @@ impl NoctuneApp {
             }
             if self.garland.has_interactive_motion() {
                 animating = true;
-            } else if playing_lights || self.garland.has_audio_motion() {
+            } else if !news_suppresses_bg && (playing_lights || self.garland.has_audio_motion()) {
                 ambient_animating = true;
             }
         }
@@ -2777,7 +2909,7 @@ impl NoctuneApp {
         if self.lyrics_user_cooldown > 0.0 {
             self.lyrics_user_cooldown = (self.lyrics_user_cooldown - dt).max(0.0);
             animating = true;
-        } else if self.step_karaoke_autoscroll(dt) {
+        } else if !news_suppresses_bg && self.step_karaoke_autoscroll(dt) {
             animating = true;
         }
 
@@ -2803,9 +2935,10 @@ impl NoctuneApp {
                 || self.page == Page::Eq
                 || (self.page == Page::Modules
                     && self.expanded_module == Some("visualizer")));
-        self.core
-            .set_spectrum_ui_active(window.is_visible() && (self.lights_visible || viz_visible));
-        if viz_visible {
+        self.core.set_spectrum_ui_active(
+            window.is_visible() && !news_suppresses_bg && (self.lights_visible || viz_visible),
+        );
+        if viz_visible && !news_suppresses_bg {
             let raw_spec = if playing_audio {
                 self.core.spectrum()
             } else {
@@ -2819,8 +2952,9 @@ impl NoctuneApp {
 
         // Request next compositor VSync frame ONLY while something is actively moving!
         animating |= self.fireworks.elapsed().is_some();
-        animating |= self.page == Page::Wave && self.ui.wave_active && playing_audio;
-        let cat_jam_visible = playing_audio
+        animating |= !news_suppresses_bg && self.page == Page::Wave && self.ui.wave_active && playing_audio;
+        let cat_jam_visible = !news_suppresses_bg
+            && playing_audio
             && self.ui.settings.modules.cat_jam
             && (self.fullscreen
                 || (matches!(
@@ -2833,12 +2967,6 @@ impl NoctuneApp {
                 ) && self.right_open
                     && self.right_tab == RightTab::NowPlaying));
         ambient_animating |= cat_jam_visible;
-        // The modal owns the foreground. Keep audio and passive progress updates running,
-        // but do not spend a full GPU pass on the background spectrum or lyrics every vsync.
-        if self.news.open && !self.fullscreen && self.toast_text.is_none() {
-            animating = news_moving;
-            ambient_animating = false;
-        }
         let visible = window.is_visible();
         self.frame_pending = animating && visible;
         if self.frame_pending {
@@ -2953,6 +3081,7 @@ impl Render for NoctuneApp {
         self.viewport_w = f32::from(vp.width).max(320.0);
         self.viewport_h = f32::from(vp.height).max(320.0);
         self.step_vsync_frame(window, cx);
+        self.reconcile_debug_hud_state(window, cx);
         if (self.ui_scale - self.applied_rem_scale).abs() > 0.001 {
             window.set_rem_size(px(16.0 * self.ui_scale));
             self.applied_rem_scale = self.ui_scale;
@@ -3001,6 +3130,7 @@ impl Render for NoctuneApp {
                         self.cover_ambients.remove(&u);
                         self.sampling_ambients.remove(&u);
                         self.requested_covers.borrow_mut().remove(&u);
+                        self.requested_cover_at.borrow_mut().remove(&u);
                         removed_urls.insert(u.clone());
                         retry_pairs.push((Some(u), bad_path.clone()));
                     }
@@ -3090,29 +3220,6 @@ impl Render for NoctuneApp {
                     }
                 }
             }))
-            // Mouse move & mouse up for scrollbar and scale controls
-            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((start, travel)) = this.scroll_drag {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        let ratio = ((f32::from(ev.position.y) - start) / travel).clamp(0., 1.);
-                        let max = f32::from(this.center_scroll.max_offset().y);
-                        this.center_scroll.set_y(-ratio * max);
-                        cx.notify();
-                    } else {
-                        this.scroll_drag = None;
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.scroll_drag = None;
-                    if let Some(scale) = this.scale_preview.take() {
-                        this.set_ui_scale(scale, cx);
-                        cx.notify();
-                    }
-                }),
-            )
             .size_full()
             .font_family(if cfg!(target_os = "windows") {
                 "Segoe UI"
@@ -3646,6 +3753,29 @@ impl Render for NoctuneApp {
         self.flush_pending_covers();
         elem
     }
+}
+
+pub(super) fn mask_secret_value(value: &str, reveal_tail: bool) -> String {
+    let count = value.chars().count();
+    if reveal_tail && count > 10 {
+        let tail: String = value.chars().skip(count - 4).collect();
+        format!("{}{}", "•".repeat((count - 4).min(24)), tail)
+    } else {
+        "•".repeat(count.min(28))
+    }
+}
+
+fn volume_to_pct(volume: f32) -> u32 {
+    if volume.is_finite() {
+        (volume.clamp(0.0, 2.0) * 100.0).round() as u32
+    } else {
+        0
+    }
+}
+
+fn cover_retry_cooldown(attempts: u8) -> Duration {
+    let shift = attempts.saturating_sub(1).min(3);
+    Duration::from_secs(30u64 << shift)
 }
 
 fn is_track_ambient_cover_url(track: &Track, url: &str) -> bool {

@@ -7,7 +7,7 @@ use crate::widgets::primitives::{tint, tint_with_border};
 use crate::widgets::touch_pad::tapped;
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use makepad_widgets::*;
-use noctune_api::{load_saved_auth, AudioQuality, SubscriptionSummary};
+use noctune_api::{AudioQuality, SubscriptionSummary};
 use noctune_core::PlayerCore;
 
 const RU_MONTHS_GEN: [&str; 12] = [
@@ -90,8 +90,9 @@ fn format_price(amount: f64, currency: &str) -> Option<String> {
     if !amount.is_finite() || amount <= 0.0 {
         return None;
     }
-    let num = if amount.fract().abs() < 0.005 {
-        format!("{amount:.0}")
+    let rounded_cents = (amount * 100.0).round();
+    let num = if rounded_cents.is_finite() && rounded_cents > 0.0 && rounded_cents % 100.0 == 0.0 {
+        format!("{:.0}", rounded_cents / 100.0)
     } else {
         format!("{amount:.2}")
     };
@@ -162,10 +163,21 @@ pub(crate) fn avatar_initial(name: &str) -> String {
         .unwrap_or_else(|| "Я".into())
 }
 
+fn humanize_auth_method(raw: &str) -> &str {
+    match raw.trim() {
+        "" => "Яндекс ID",
+        "Magic QR (Passport)" => "QR / код (Яндекс ID)",
+        "OAuth (автообновление)" => "Яндекс ID (OAuth)",
+        "OAuth-токен" => "Токен Яндекс Музыки",
+        other => other,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Tone {
     Primary,
     Secondary,
+    Muted,
     Mint,
     Accent,
     Danger,
@@ -182,12 +194,33 @@ impl Tone {
                 }
             }
             Self::Secondary => p.text_secondary,
+            Self::Muted => p.text_muted,
             Self::Mint => p.mint,
             Self::Accent => p.accent_primary,
             Self::Danger => p.danger_fg,
         }
     }
 }
+
+#[derive(Clone, Copy)]
+struct ProfileTones {
+    plus_pill: Tone,
+    sub_badge: Tone,
+    sub_tiles: [Tone; 4],
+    sess_tiles: [Tone; 4],
+}
+
+impl ProfileTones {
+    const DEFAULT: Self = Self {
+        plus_pill: Tone::Accent,
+        sub_badge: Tone::Mint,
+        sub_tiles: [Tone::Primary; 4],
+        sess_tiles: [Tone::Primary; 4],
+    };
+}
+
+static PROFILE_TONES: parking_lot::Mutex<ProfileTones> =
+    parking_lot::Mutex::new(ProfileTones::DEFAULT);
 
 struct SubProjection {
     badge_text: String,
@@ -808,6 +841,18 @@ fn set_tile(
     v.set_text_color(cx, val_color);
 }
 
+fn apply_avatar_image(ui: &WidgetRef, cx: &mut Cx, avatar_path: Option<&std::path::Path>) {
+    let img = ui.image(cx, ids!(prof_avatar_img));
+    let loaded = avatar_path.is_some_and(|path| img.load_image_file_in_background(cx, path).is_ok());
+    ui.label(cx, ids!(prof_avatar_initial))
+        .set_visible(cx, !loaded);
+    ui.widget(cx, ids!(prof_avatar_img))
+        .set_visible(cx, loaded);
+    if !loaded {
+        img.set_texture(cx, None);
+    }
+}
+
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
     let is_classic = state.interface == crate::state::MobileInterface::Classic;
     let p = state.palette;
@@ -816,6 +861,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     let (
         mode,
         acc_opt,
+        auth_method_raw,
+        token_expires_at,
         yt_settings,
         likes_n,
         playlists_n,
@@ -828,6 +875,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         (
             st.settings.effective_provider_mode(),
             st.account.clone(),
+            st.auth_method.clone(),
+            st.token_expires_at,
             st.settings.yt_music.clone(),
             st.liked_tracks.len(),
             st.playlists.len(),
@@ -839,6 +888,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     } else if state.provider_mode.is_youtube_only() {
         (
             state.provider_mode,
+            None,
+            String::new(),
             None,
             noctune_cache::YouTubeMusicSettings::default(),
             0,
@@ -888,26 +939,18 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         } else {
             None
         };
-        ui.label(cx, ids!(prof_avatar_initial))
-            .set_visible(cx, avatar_path.is_none());
-        ui.widget(cx, ids!(prof_avatar_img))
-            .set_visible(cx, avatar_path.is_some());
-        if let Some(ref path) = avatar_path {
-            let _ = ui
-                .image(cx, ids!(prof_avatar_img))
-                .load_image_file_in_background(cx, path);
-        }
+        apply_avatar_image(ui, cx, avatar_path.as_deref());
 
-        let (pill_txt, pill_col) = if yt_authed && yt_settings.account_is_premium {
-            ("YouTube Music Premium", p.mint)
+        let (pill_txt, pill_tone) = if yt_authed && yt_settings.account_is_premium {
+            ("YouTube Music Premium", Tone::Mint)
         } else if yt_authed {
-            ("Аккаунт YouTube Music", p.accent_primary)
+            ("Аккаунт YouTube Music", Tone::Accent)
         } else {
-            ("Гостевой режим", p.text_muted)
+            ("Гостевой режим", Tone::Muted)
         };
         ui.label(cx, ids!(prof_plus_pill)).set_text(cx, pill_txt);
         ui.label(cx, ids!(prof_plus_pill))
-            .set_text_color(cx, pill_col);
+            .set_text_color(cx, pill_tone.color(&p, is_classic));
 
         let handle = yt_settings.account_handle.trim();
         let meta = if yt_authed && !handle.is_empty() {
@@ -945,6 +988,11 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             mode.short_label_ru(),
             p.accent_primary,
         );
+        let sess_status_tone = if yt_authed {
+            Tone::Mint
+        } else {
+            Tone::Secondary
+        };
         set_tile(
             ui,
             cx,
@@ -957,7 +1005,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             } else {
                 "Авторизован"
             },
-            if yt_authed { p.mint } else { p.text_secondary },
+            sess_status_tone.color(&p, is_classic),
         );
         set_tile(
             ui,
@@ -987,6 +1035,12 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             &proxy_val,
             p.text_secondary,
         );
+        *PROFILE_TONES.lock() = ProfileTones {
+            plus_pill: pill_tone,
+            sub_badge: Tone::Muted,
+            sub_tiles: [Tone::Secondary; 4],
+            sess_tiles: [Tone::Accent, sess_status_tone, Tone::Primary, Tone::Secondary],
+        };
         return;
     }
 
@@ -1008,19 +1062,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(btn_prof_logout.label))
         .set_text(cx, "Выйти");
 
-    let saved_auth = load_saved_auth();
-    let auth_method = match saved_auth.as_ref() {
-        Some(a) if a.x_token.is_some() => "QR / код (Яндекс ID)",
-        Some(a) if a.refresh_token.is_some() => "Яндекс ID (OAuth)",
-        Some(_) => "Токен Яндекс Музыки",
-        None => "Яндекс ID",
-    };
     let now = Utc::now();
-    let token_exp = saved_auth
-        .as_ref()
-        .and_then(|a| a.expires_at)
-        .and_then(|ts| format_unix_date_with_days(ts, now))
-        .unwrap_or_else(|| "Бессрочный / авто".into());
     let quality_lbl = match quality {
         AudioQuality::Lossless => "Lossless (FLAC)",
         AudioQuality::High => "Высокое (320 кбит/с)",
@@ -1028,6 +1070,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     };
 
     if let Some(ref acc) = acc_opt {
+        let auth_method = humanize_auth_method(&auth_method_raw);
+        let token_exp = token_expires_at
+            .and_then(|ts| format_unix_date_with_days(ts, now))
+            .unwrap_or_else(|| "Бессрочный / авто".into());
         let name = acc.best_display_name();
         ui.label(cx, ids!(prof_name)).set_text(cx, &name);
         ui.label(cx, ids!(prof_avatar_initial))
@@ -1045,15 +1091,13 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         let email = acc
             .default_email
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if !acc.account.login.is_empty() {
-                    format!("{}@yandex.ru", acc.account.login)
-                } else {
-                    String::new()
-                }
-            });
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let login = acc.account.login.trim();
+                (!login.is_empty()).then_some(login)
+            })
+            .unwrap_or("");
         let meta = if email.is_empty() {
             format!("UID {}", acc.account.uid)
         } else {
@@ -1062,27 +1106,18 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         ui.label(cx, ids!(prof_meta)).set_text(cx, &meta);
 
         let avatar_path = acc.avatar_url().as_deref().and_then(visible_cover);
-        ui.label(cx, ids!(prof_avatar_initial))
-            .set_visible(cx, avatar_path.is_none());
-        ui.widget(cx, ids!(prof_avatar_img))
-            .set_visible(cx, avatar_path.is_some());
-        if let Some(ref path) = avatar_path {
-            let _ = ui
-                .image(cx, ids!(prof_avatar_img))
-                .load_image_file_in_background(cx, path);
-        }
+        apply_avatar_image(ui, cx, avatar_path.as_deref());
 
         let proj = project_subscription(acc.subscription_summary(), now);
+        let plus_pill_tone = if acc.has_active_plus() {
+            Tone::Accent
+        } else {
+            Tone::Muted
+        };
         ui.label(cx, ids!(prof_plus_pill))
             .set_text(cx, &proj.plus_pill);
-        ui.label(cx, ids!(prof_plus_pill)).set_text_color(
-            cx,
-            if acc.has_active_plus() {
-                p.accent_primary
-            } else {
-                p.text_muted
-            },
-        );
+        ui.label(cx, ids!(prof_plus_pill))
+            .set_text_color(cx, plus_pill_tone.color(&p, is_classic));
         ui.label(cx, ids!(prof_sub_badge))
             .set_text(cx, &proj.badge_text);
         ui.label(cx, ids!(prof_sub_badge))
@@ -1118,6 +1153,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         }
 
         let available = acc.account.service_available.unwrap_or(true);
+        let avail_tone = if available { Tone::Mint } else { Tone::Danger };
         set_tile(ui, cx, ids!(prof_sess_tile_0), "Способ входа", auth_method, primary_fg);
         set_tile(
             ui,
@@ -1129,29 +1165,49 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             } else {
                 "Ограничен"
             },
-            if available { p.mint } else { p.danger_fg },
+            avail_tone.color(&p, is_classic),
         );
         set_tile(ui, cx, ids!(prof_sess_tile_2), "Качество звука", quality_lbl, primary_fg);
         set_tile(ui, cx, ids!(prof_sess_tile_3), "Токен до", &token_exp, p.text_secondary);
+        *PROFILE_TONES.lock() = ProfileTones {
+            plus_pill: plus_pill_tone,
+            sub_badge: proj.badge_tone,
+            sub_tiles: [
+                proj.tiles[0].2,
+                proj.tiles[1].2,
+                proj.tiles[2].2,
+                proj.tiles[3].2,
+            ],
+            sess_tiles: [Tone::Primary, avail_tone, Tone::Primary, Tone::Secondary],
+        };
     } else {
         ui.label(cx, ids!(prof_name)).set_text(cx, "Не выполнен вход");
         ui.label(cx, ids!(prof_avatar_initial)).set_text(cx, "Я");
-        ui.label(cx, ids!(prof_avatar_initial)).set_visible(cx, true);
-        ui.widget(cx, ids!(prof_avatar_img)).set_visible(cx, false);
+        apply_avatar_image(ui, cx, None);
         ui.label(cx, ids!(prof_kicker))
             .set_text(cx, "ПРОФИЛЬ ЯНДЕКС");
         ui.label(cx, ids!(prof_plus_pill)).set_text(cx, "Гость");
+        ui.label(cx, ids!(prof_plus_pill))
+            .set_text_color(cx, p.text_muted);
         ui.label(cx, ids!(prof_meta)).set_text(cx, "");
         ui.label(cx, ids!(prof_sub_badge)).set_text(cx, "—");
+        ui.label(cx, ids!(prof_sub_badge))
+            .set_text_color(cx, p.text_muted);
         ui.label(cx, ids!(prof_sub_headline))
             .set_text(cx, "Войдите через Яндекс ID");
         ui.label(cx, ids!(prof_sub_desc))
             .set_text(cx, "После входа здесь отобразится статус Плюса, срок подписки и ваши опции.");
         ui.view(cx, ids!(prof_options_wrap)).set_visible(cx, false);
-        set_tile(ui, cx, ids!(prof_sess_tile_0), "Способ входа", auth_method, primary_fg);
+        set_tile(ui, cx, ids!(prof_sess_tile_0), "Способ входа", "—", p.text_secondary);
         set_tile(ui, cx, ids!(prof_sess_tile_1), "Доступ к сервису", "—", p.text_secondary);
         set_tile(ui, cx, ids!(prof_sess_tile_2), "Качество звука", quality_lbl, primary_fg);
-        set_tile(ui, cx, ids!(prof_sess_tile_3), "Токен до", &token_exp, p.text_secondary);
+        set_tile(ui, cx, ids!(prof_sess_tile_3), "Токен до", "—", p.text_secondary);
+        *PROFILE_TONES.lock() = ProfileTones {
+            plus_pill: Tone::Muted,
+            sub_badge: Tone::Muted,
+            sub_tiles: [Tone::Secondary; 4],
+            sess_tiles: [Tone::Secondary, Tone::Secondary, Tone::Primary, Tone::Secondary],
+        };
     }
 }
 
@@ -1203,9 +1259,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(prof_avatar_initial))
         .set_text_color(cx, primary_fg);
+    let tones = *PROFILE_TONES.lock();
     ui.label(cx, ids!(prof_kicker))
         .set_text_color(cx, palette.text_muted);
     ui.label(cx, ids!(prof_name)).set_text_color(cx, primary_fg);
+    ui.label(cx, ids!(prof_plus_pill))
+        .set_text_color(cx, tones.plus_pill.color(palette, is_classic));
     ui.label(cx, ids!(prof_meta))
         .set_text_color(cx, palette.text_secondary);
 
@@ -1234,6 +1293,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     ui.label(cx, ids!(prof_plus_section_title))
         .set_text_color(cx, primary_fg);
+    ui.label(cx, ids!(prof_sub_badge))
+        .set_text_color(cx, tones.sub_badge.color(palette, is_classic));
     ui.label(cx, ids!(prof_sub_headline))
         .set_text_color(cx, primary_fg);
     ui.label(cx, ids!(prof_sub_desc))
@@ -1245,25 +1306,34 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(prof_sess_title))
         .set_text_color(cx, primary_fg);
 
-    for tile in [
-        ids!(prof_sub_tile_0) as &[LiveId],
+    let sub_tile_ids: [&[LiveId]; 4] = [
+        ids!(prof_sub_tile_0),
         ids!(prof_sub_tile_1),
         ids!(prof_sub_tile_2),
         ids!(prof_sub_tile_3),
+    ];
+    let sess_tile_ids: [&[LiveId]; 4] = [
         ids!(prof_sess_tile_0),
         ids!(prof_sess_tile_1),
         ids!(prof_sess_tile_2),
         ids!(prof_sess_tile_3),
-    ] {
+    ];
+    for (tile, tone) in sub_tile_ids
+        .into_iter()
+        .zip(tones.sub_tiles)
+        .chain(sess_tile_ids.into_iter().zip(tones.sess_tiles))
+    {
         tint_with_border(
             cx,
             ui.widget(cx, tile),
             palette.bg_outer,
             palette.hairline,
         );
-        ui.widget(cx, tile)
-            .label(cx, ids!(kicker))
+        let w = ui.widget(cx, tile);
+        w.label(cx, ids!(kicker))
             .set_text_color(cx, palette.text_muted);
+        w.label(cx, ids!(val))
+            .set_text_color(cx, tone.color(palette, is_classic));
     }
 
     for stat in [
@@ -1312,7 +1382,10 @@ pub(crate) fn handle_actions(
         if is_yt_only {
             return vec![UiAction::YtOpenAuthSheet];
         }
-        if core.is_some_and(|c| c.state.read().account.is_none()) {
+        let Some(core) = core else {
+            return vec![UiAction::ShowToast("Приложение ещё запускается…".into())];
+        };
+        if core.state.read().account.is_none() {
             return vec![UiAction::ShowAuthOverlay {
                 visible: true,
                 dismissible: true,
@@ -1417,5 +1490,35 @@ mod tests {
         assert_eq!(humanize_plus_option("bookmate"), "Яндекс Книги (Букмейт)");
         assert_eq!(humanize_plus_option("lumen"), "Опция Плюса (Lumen)");
         assert_eq!(humanize_plus_option("custom"), "Custom");
+    }
+
+    #[test]
+    fn format_price_rounds_whole_units_and_handles_edge_cases() {
+        assert_eq!(format_price(199.998, "rub").as_deref(), Some("200 ₽"));
+        assert_eq!(format_price(199.004, "RUB").as_deref(), Some("199 ₽"));
+        assert_eq!(format_price(199.5, "RUB").as_deref(), Some("199.50 ₽"));
+        assert_eq!(format_price(0.001, "RUB").as_deref(), Some("0.00 ₽"));
+        assert_eq!(format_price(0.0, "RUB"), None);
+        assert_eq!(format_price(-10.0, "RUB"), None);
+        assert_eq!(format_price(f64::NAN, "RUB"), None);
+        assert_eq!(format_price(f64::INFINITY, "RUB"), None);
+    }
+
+    #[test]
+    fn humanize_auth_method_maps_core_values() {
+        assert_eq!(humanize_auth_method(""), "Яндекс ID");
+        assert_eq!(
+            humanize_auth_method("Magic QR (Passport)"),
+            "QR / код (Яндекс ID)"
+        );
+        assert_eq!(
+            humanize_auth_method("OAuth (автообновление)"),
+            "Яндекс ID (OAuth)"
+        );
+        assert_eq!(
+            humanize_auth_method("OAuth-токен"),
+            "Токен Яндекс Музыки"
+        );
+        assert_eq!(humanize_auth_method("Custom"), "Custom");
     }
 }

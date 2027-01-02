@@ -6,9 +6,46 @@ use std::cell::RefCell;
 
 use crate::theme;
 
+#[derive(Clone)]
+struct EqDragState {
+    origin_id: SharedString,
+    swiping: bool,
+}
+
 thread_local! {
     static ACTIVE_BAR_SLIDER: RefCell<Option<SharedString>> = const { RefCell::new(None) };
-    static ACTIVE_EQ_SWEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE_EQ_DRAG: RefCell<Option<EqDragState>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn sanitize_unit(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn horizontal_ratio(x: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
+    if bounds.size.width > px(1.0) {
+        let raw = (x - bounds.origin.x) / bounds.size.width;
+        if raw.is_finite() {
+            return Some(raw.clamp(0.0, 1.0));
+        }
+    }
+    None
+}
+
+#[inline]
+fn vertical_ratio(y: Pixels, bounds: Bounds<Pixels>) -> Option<f32> {
+    if bounds.size.height > px(1.0) {
+        let raw = 1.0 - ((y - bounds.origin.y) / bounds.size.height);
+        if raw.is_finite() {
+            return Some(raw.clamp(0.0, 1.0));
+        }
+    }
+    None
 }
 
 /// Render a clean macOS-style interactive progress/volume bar.
@@ -26,7 +63,12 @@ pub fn bar_slider<F>(
 where
     F: Fn(&f32, &mut gpui::Window, &mut gpui::App) + 'static,
 {
-    let frac = fraction.clamp(0.0, 1.0);
+    let frac = sanitize_unit(fraction, 0.0);
+    let bar_h = if height_px.is_finite() {
+        height_px.max(16.0)
+    } else {
+        16.0
+    };
     let id_str: SharedString = id.into();
     let bounds_holder = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let bounds_paint = bounds_holder.clone();
@@ -44,19 +86,17 @@ where
         .relative()
         .flex()
         .items_center()
-        .h(px(height_px.max(16.0)))
+        .h(px(bar_h))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
             ACTIVE_BAR_SLIDER.with(|active| *active.borrow_mut() = Some(id_down.clone()));
-            let b = bounds_down.get();
-            if b.size.width > px(1.0) {
-                let ratio = ((ev.position.x - b.origin.x) / b.size.width).clamp(0.0, 1.0);
+            if let Some(ratio) = horizontal_ratio(ev.position.x, bounds_down.get()) {
                 on_down(&ratio, window, cx);
             }
         });
 
-    if let Some(w) = width_px {
+    if let Some(w) = width_px.filter(|w| w.is_finite() && *w > 0.0) {
         root = root.w(px(w)).flex_shrink_0();
     } else {
         root = root.flex_1().min_w(px(40.0));
@@ -80,9 +120,7 @@ where
                     return;
                 }
                 if ev.pressed_button == Some(MouseButton::Left) {
-                    if bounds.size.width > px(1.0) {
-                        let ratio =
-                            ((ev.position.x - bounds.origin.x) / bounds.size.width).clamp(0.0, 1.0);
+                    if let Some(ratio) = horizontal_ratio(ev.position.x, bounds) {
                         on_move(&ratio, window, cx);
                     }
                 } else {
@@ -91,7 +129,7 @@ where
             });
             let id_up = id_paint.clone();
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, _| {
-                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
                     ACTIVE_BAR_SLIDER.with(|a| {
                         let mut guard = a.borrow_mut();
                         if guard.as_ref() == Some(&id_up) {
@@ -346,25 +384,67 @@ pub fn vertical_eq_slider<F>(
 where
     F: Fn(&f32, &mut gpui::Window, &mut gpui::App) + 'static,
 {
-    let n = norm.clamp(0.0, 1.0);
+    let n = sanitize_unit(norm, 0.5);
+    let fader_h = if height_px.is_finite() {
+        height_px.max(0.0)
+    } else {
+        0.0
+    };
     let id_str: SharedString = id.into();
     let grp_name = SharedString::from(format!("veq_grp_{id_str}"));
     let bounds_holder = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
     let bounds_paint = bounds_holder.clone();
     let on_change = std::rc::Rc::new(on_change);
     let on_down = on_change.clone();
-    let bounds_down = bounds_holder.clone();
-    let on_move = on_change;
-    let bounds_move = bounds_holder;
+    let bounds_down = bounds_holder;
+    let id_down = id_str.clone();
+    let id_paint = id_str.clone();
 
     let bounds_tracker = gpui::canvas(
         move |bounds, _window, _cx| {
             bounds_paint.set(bounds);
+            bounds
         },
-        |_, _, window, _| {
+        move |bounds, _, window, _| {
+            let id_move = id_paint.clone();
+            let on_move = on_change.clone();
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if !ACTIVE_EQ_DRAG.with(|drag| drag.borrow().is_some()) {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    ACTIVE_EQ_DRAG.with(|drag| *drag.borrow_mut() = None);
+                    return;
+                }
+                let in_bounds = ev.position.x >= bounds.origin.x
+                    && ev.position.x <= bounds.origin.x + bounds.size.width
+                    && ev.position.y >= bounds.origin.y
+                    && ev.position.y <= bounds.origin.y + bounds.size.height;
+                let should_update = ACTIVE_EQ_DRAG.with(|drag| {
+                    let mut guard = drag.borrow_mut();
+                    let Some(state) = guard.as_mut() else {
+                        return false;
+                    };
+                    if state.origin_id == id_move {
+                        !state.swiping || in_bounds
+                    } else if in_bounds {
+                        // Entering a different fader switches from single-fader drag to sweep.
+                        state.swiping = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if should_update && let Some(ratio) = vertical_ratio(ev.position.y, bounds) {
+                    on_move(&ratio, window, cx);
+                }
+            });
             window.on_mouse_event(|ev: &MouseUpEvent, phase, _, _| {
-                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
-                    ACTIVE_EQ_SWEEP.with(|active| active.set(false));
+                if phase == DispatchPhase::Capture && ev.button == MouseButton::Left {
+                    ACTIVE_EQ_DRAG.with(|drag| *drag.borrow_mut() = None);
                 }
             });
         },
@@ -391,33 +471,21 @@ where
         .group(grp_name.clone())
         .relative()
         .w(px(22.0))
-        .h(px(height_px))
+        .h(px(fader_h))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
-            ACTIVE_EQ_SWEEP.with(|active| active.set(true));
-            let b = bounds_down.get();
-            if b.size.height > px(1.0) {
-                let ratio = (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
+            ACTIVE_EQ_DRAG.with(|drag| {
+                *drag.borrow_mut() = Some(EqDragState {
+                    origin_id: id_down.clone(),
+                    swiping: false,
+                });
+            });
+            if let Some(ratio) = vertical_ratio(ev.position.y, bounds_down.get()) {
                 on_down(&ratio, window, cx);
-            }
-        })
-        .on_mouse_move(move |ev, window, cx| {
-            if ev.pressed_button == Some(MouseButton::Left) {
-                if !ACTIVE_EQ_SWEEP.with(std::cell::Cell::get) {
-                    return;
-                }
-                let b = bounds_move.get();
-                if b.size.height > px(1.0) {
-                    let ratio =
-                        (1.0 - ((ev.position.y - b.origin.y) / b.size.height)).clamp(0.0, 1.0);
-                    on_move(&ratio, window, cx);
-                }
-            } else {
-                ACTIVE_EQ_SWEEP.with(|active| active.set(false));
             }
         })
         .child(bounds_tracker)

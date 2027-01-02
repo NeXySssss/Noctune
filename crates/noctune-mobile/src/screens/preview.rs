@@ -7,7 +7,8 @@ use crate::screens::{
     player, queue, replace_layout, search, stats, studio, settings, sync_liquid_glass_runtime,
 };
 use crate::state::{
-    fmt_time, render_snapshot, EntryAction, ListEntry, MobileInterface, MobileState, NavRoute,
+    fmt_time, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, ListEntry, MobileInterface,
+    MobileState, NavRoute,
 };
 use crate::theme::ThemePalette;
 use crate::widgets::primitives::set_seg_active;
@@ -19,10 +20,43 @@ use noctune_core::{
 };
 use std::sync::Arc;
 
-pub const PREVIEW_SCENES: [&str; 19] = [
-    "player", "lyrics", "library", "search", "home", "queue", "dj", "settings", "quality",
-    "colors", "eq", "controls", "reduced", "studio", "ai", "timer", "jam", "stats", "auth",
+pub const PREVIEW_SCENES: [&str; 28] = [
+    "player",
+    "lyrics",
+    "library",
+    "search",
+    "search_empty",
+    "home",
+    "queue",
+    "dj",
+    "settings",
+    "quality",
+    "colors",
+    "eq",
+    "controls",
+    "reduced",
+    "studio",
+    "ai",
+    "timer",
+    "jam",
+    "stats",
+    "auth",
+    "onboarding",
+    "connect",
+    "connect_player",
+    "choice",
+    "choice_player",
+    "actions",
+    "actions_player",
+    "glass_contrast",
 ];
+
+static NEXT_PREVIEW_TMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn preview_temp_dir(name: &str) -> std::path::PathBuf {
+    let seq = NEXT_PREVIEW_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{name}-{}-{seq}", std::process::id()))
+}
 
 fn sample_queue() -> Vec<Track> {
     [
@@ -81,16 +115,14 @@ fn synthetic_preview_covers(
     prefix: &str,
     swatches: &[(u8, u8, u8)],
 ) -> (Vec<String>, std::collections::HashMap<String, std::path::PathBuf>) {
-    let dir = std::env::temp_dir().join("noctune-preview-covers");
+    let dir = preview_temp_dir("noctune-preview-covers");
     let _ = std::fs::create_dir_all(&dir);
     let mut uris = Vec::with_capacity(swatches.len());
     let mut map = std::collections::HashMap::with_capacity(swatches.len() * 2);
     for (i, &(r, g, b)) in swatches.iter().enumerate() {
         let raw_uri = format!("synthetic.local/{prefix}/{i}");
         let path = dir.join(format!("{prefix}_{i}.png"));
-        if !path.exists() {
-            let _ = write_solid_png(&path, 64, 64, r, g, b);
-        }
+        let _ = write_solid_png(&path, 64, 64, r, g, b);
         map.insert(noctune_api::format_cover_url(&raw_uri, 200), path.clone());
         map.insert(noctune_api::format_cover_url(&raw_uri, 400), path);
         uris.push(raw_uri);
@@ -279,29 +311,21 @@ pub(crate) fn apply_queue_preview_fixture(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     let accent_id = accent_override.as_deref().unwrap_or(default_accent);
+    let bg_override = std::env::var("NOCTUNE_TEST_BG")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let bg_id = bg_override.as_deref().unwrap_or(default_bg);
     let palette = match preview_interface {
-        MobileInterface::Classic => ThemePalette::classic(accent_id, default_bg),
-        MobileInterface::Monolith => ThemePalette::resolve(accent_id, default_bg),
-        MobileInterface::LiquidGlass => ThemePalette::liquid_glass(accent_id, "graphite"),
+        MobileInterface::Classic => ThemePalette::classic(accent_id, bg_id),
+        MobileInterface::Monolith => ThemePalette::resolve(accent_id, bg_id),
+        MobileInterface::LiquidGlass => ThemePalette::liquid_glass(accent_id, bg_id),
     };
     state.palette = palette;
     state.palette_key = Some(palette.key());
     render_snapshot().write().palette = palette;
     apply_palette_all(ui, cx, &palette);
-    if matches!(
-        preview_interface,
-        MobileInterface::Classic | MobileInterface::LiquidGlass
-    ) {
-        let captions = state.effective_nav_labels(None);
-        for id in crate::screens::NAV_ITEMS {
-            let tab = ui.widget(cx, id);
-            tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
-            tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
-            tab.widget(cx, ids!(selected.pill.caption))
-                .set_visible(cx, captions);
-        }
-    }
-    sync_liquid_glass_runtime(ui, cx, reduce_transparency);
+    let mut nav_settings_override: Option<AppSettings> = None;
 
     match scene.as_str() {
         "studio" | "ai" => {
@@ -348,19 +372,6 @@ pub(crate) fn apply_queue_preview_fixture(
             apply_route_visibility(ui, cx, state);
             settings::sync_preferences(ui, cx, &app_settings, false, None);
             equalizer::sync_eq(ui, cx, state.eq_group, &app_settings.eq);
-            if matches!(
-                preview_interface,
-                MobileInterface::Classic | MobileInterface::LiquidGlass
-            ) {
-                let captions = state.effective_nav_labels(Some(&app_settings));
-                for id in crate::screens::NAV_ITEMS {
-                    let tab = ui.widget(cx, id);
-                    tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
-                    tab.widget(cx, ids!(selected.caption)).set_visible(cx, captions);
-                    tab.widget(cx, ids!(selected.pill.caption))
-                        .set_visible(cx, captions);
-                }
-            }
             if scene == "colors" || scene == "reduced" {
                 if let crate::state::UiAction::OpenChoices {
                     title,
@@ -381,15 +392,24 @@ pub(crate) fn apply_queue_preview_fixture(
                     overlays::open_choices(ui, cx, state, sheet_driver, &title, &hint, options);
                 }
             }
+            nav_settings_override = Some(app_settings);
         }
         "player" | "timer" | "lyrics" => {
             let is_lyrics = scene == "lyrics";
+            let is_timer = scene == "timer";
+            let dur_secs = 218.0f64;
+            let pos_secs = if is_lyrics { 35.0f64 } else { 83.0f64 };
+            let progress_frac = if dur_secs > 0.0 && pos_secs.is_finite() {
+                (pos_secs / dur_secs).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
             runtime::isolated_preview_core();
             if let Some(core) = runtime::get_core() {
                 let mut core_st = core.state.write();
                 core_st.current_track = Some(tracks[3].clone());
-                core_st.duration_secs = 218.0;
-                core_st.position_secs = if is_lyrics { 35.0 } else { 83.0 };
+                core_st.duration_secs = dur_secs;
+                core_st.position_secs = pos_secs;
                 core_st.is_playing = true;
                 core_st.settings.mobile_interface = preview_interface;
                 core_st.settings.mobile_reduce_transparency = reduce_transparency;
@@ -398,7 +418,7 @@ pub(crate) fn apply_queue_preview_fixture(
             }
             {
                 let mut snap = render_snapshot().write();
-                snap.progress_frac = 0.38;
+                snap.progress_frac = progress_frac;
                 snap.current_track_id = Some(tracks[3].id.clone());
                 if is_lyrics {
                     snap.lyrics_track_id = Some(tracks[3].id.clone());
@@ -414,8 +434,10 @@ pub(crate) fn apply_queue_preview_fixture(
             ui.view(cx, ids!(shell_view)).set_visible(cx, false);
             ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
             player::sync(ui, cx, state, runtime::get_core().as_deref());
-            ui.label(cx, ids!(np_pos_label)).set_text(cx, "1:23");
-            ui.label(cx, ids!(np_dur_label)).set_text(cx, "3:38");
+            ui.label(cx, ids!(np_pos_label))
+                .set_text(cx, &fmt_time(pos_secs));
+            ui.label(cx, ids!(np_dur_label))
+                .set_text(cx, &fmt_time(dur_secs));
             ui.label(cx, ids!(caption_current.np_title))
                 .set_text(cx, &tracks[3].title);
             ui.label(cx, ids!(caption_current.np_artist))
@@ -426,6 +448,25 @@ pub(crate) fn apply_queue_preview_fixture(
             ui.label(cx, ids!(lyrics_offset_label))
                 .set_text(cx, "СДВИГ 0ms");
             ui.label(cx, ids!(np_eq.label)).set_text(cx, "EQ");
+            if is_timer {
+                let options = vec![
+                    ChoiceEntry::new(ChoiceValue::SleepTimeMenu, "По времени", false),
+                    ChoiceEntry::new(
+                        ChoiceValue::SleepCountMenu,
+                        "По количеству треков",
+                        false,
+                    ),
+                ];
+                overlays::open_choices(
+                    ui,
+                    cx,
+                    state,
+                    sheet_driver,
+                    "Таймер сна",
+                    "Когда поставить музыку на паузу?",
+                    options,
+                );
+            }
         }
         "library" => {
             state.route = NavRoute::Library;
@@ -711,7 +752,7 @@ pub(crate) fn apply_queue_preview_fixture(
             ];
             let mut cover_map = std::collections::HashMap::new();
             let mut synthetic_tracks = Vec::with_capacity(14);
-            let dir = std::env::temp_dir().join("noctune-glass-contrast");
+            let dir = preview_temp_dir("noctune-glass-contrast");
             let _ = std::fs::create_dir_all(&dir);
             for i in 0..14usize {
                 let (r, g, b, label) = swatches[i % swatches.len()];
@@ -753,17 +794,12 @@ pub(crate) fn apply_queue_preview_fixture(
                 let core_st = core.state.read();
                 state.rebuild_lists(&core_st);
             }
+            state.mobile_lg_nav_labels = true;
+            nav_settings_override = runtime::get_core().map(|c| c.state.read().settings.clone());
             state.route = NavRoute::Library;
             apply_route_visibility(ui, cx, state);
             library::sync(ui, cx, state, runtime::get_core().as_deref());
             player::sync(ui, cx, state, runtime::get_core().as_deref());
-            for id in crate::screens::NAV_ITEMS {
-                let tab = ui.widget(cx, id);
-                tab.widget(cx, ids!(idle.caption)).set_visible(cx, true);
-                tab.widget(cx, ids!(selected.caption)).set_visible(cx, true);
-                tab.widget(cx, ids!(selected.pill.caption))
-                    .set_visible(cx, true);
-            }
             ui.portal_list(cx, ids!(library_list.list))
                 .set_first_id_and_scroll(0, 0.0);
         }
@@ -773,7 +809,7 @@ pub(crate) fn apply_queue_preview_fixture(
         preview_interface,
         MobileInterface::Classic | MobileInterface::LiquidGlass
     ) {
-        let captions = state.effective_nav_labels(None);
+        let captions = state.effective_nav_labels(nav_settings_override.as_ref());
         for id in crate::screens::NAV_ITEMS {
             let tab = ui.widget(cx, id);
             tab.widget(cx, ids!(idle.caption)).set_visible(cx, captions);
@@ -846,7 +882,18 @@ fn write_solid_png(path: &std::path::Path, w: u32, h: u32, r: u8, g: u8, b: u8) 
     push_png_chunk(&mut png, b"IHDR", &ihdr);
     push_png_chunk(&mut png, b"IDAT", &zlib);
     push_png_chunk(&mut png, b"IEND", &[]);
-    std::fs::write(path, png)
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cover.png");
+    let seq = NEXT_PREVIEW_TMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    std::fs::write(&tmp_path, png)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn run_queue_preview() {
@@ -859,12 +906,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_fixture_covers_all_fifteen_scenes_and_requires_no_core_for_offline_scenes() {
-        assert_eq!(PREVIEW_SCENES.len(), 19);
+    fn preview_fixture_covers_all_scenes_and_requires_no_core_for_offline_scenes() {
+        assert_eq!(PREVIEW_SCENES.len(), 28);
         for required in [
-            "player", "lyrics", "library", "search", "home", "queue", "dj", "settings", "quality",
-            "colors", "eq", "controls", "reduced", "studio", "ai", "timer", "jam", "stats",
+            "player",
+            "lyrics",
+            "library",
+            "search",
+            "search_empty",
+            "home",
+            "queue",
+            "dj",
+            "settings",
+            "quality",
+            "colors",
+            "eq",
+            "controls",
+            "reduced",
+            "studio",
+            "ai",
+            "timer",
+            "jam",
+            "stats",
             "auth",
+            "onboarding",
+            "connect",
+            "connect_player",
+            "choice",
+            "choice_player",
+            "actions",
+            "actions_player",
+            "glass_contrast",
         ] {
             assert!(PREVIEW_SCENES.contains(&required), "missing {required}");
         }

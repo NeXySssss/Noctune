@@ -543,11 +543,24 @@ pub fn build_overrides_choices(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(path);
-        let label = format!(
-            "Убрать файл: {} ({})",
-            track_display_for_id(st, tid),
-            truncate_chars(fname, 20)
-        );
+        let label = if let Some(rep_id) = m.uncensor_track_overrides.get(tid) {
+            let cat_action = if rep_id == tid {
+                "и закрепление"
+            } else {
+                "и версию"
+            };
+            format!(
+                "Убрать файл {cat_action}: {} ({})",
+                track_display_for_id(st, tid),
+                truncate_chars(fname, 20)
+            )
+        } else {
+            format!(
+                "Убрать файл: {} ({})",
+                track_display_for_id(st, tid),
+                truncate_chars(fname, 20)
+            )
+        };
         options.push(ChoiceEntry::new(
             ChoiceValue::UncensorRevertTrack {
                 track_id: tid.clone(),
@@ -558,7 +571,11 @@ pub fn build_overrides_choices(
         ));
     }
 
-    let mut cat_items: Vec<(&String, &String)> = m.uncensor_track_overrides.iter().collect();
+    let mut cat_items: Vec<(&String, &String)> = m
+        .uncensor_track_overrides
+        .iter()
+        .filter(|(tid, _)| !m.local_audio_overrides.contains_key(*tid))
+        .collect();
     cat_items.sort_by(|a, b| a.0.cmp(b.0));
     for (tid, rep_id) in cat_items {
         let prefix = if rep_id == tid {
@@ -801,8 +818,29 @@ pub fn build_local_files_choices(
         ));
     }
 
+    const MAX_LOCAL_FILE_CHOICES: usize = 40;
     let found_count = files.len();
-    for file in files.into_iter().take(40) {
+    let active_idx = active_path.and_then(|ap| {
+        files
+            .iter()
+            .position(|f| f.path.display().to_string() == ap)
+    });
+    let mut selected: Vec<LocalAudioFile> =
+        Vec::with_capacity(found_count.min(MAX_LOCAL_FILE_CHOICES));
+    let take_prefix = if active_idx.is_some_and(|i| i >= MAX_LOCAL_FILE_CHOICES) {
+        MAX_LOCAL_FILE_CHOICES - 1
+    } else {
+        MAX_LOCAL_FILE_CHOICES
+    };
+    for (idx, file) in files.into_iter().enumerate() {
+        if idx < take_prefix || active_idx == Some(idx) {
+            selected.push(file);
+        }
+        if selected.len() >= MAX_LOCAL_FILE_CHOICES {
+            break;
+        }
+    }
+    for file in selected {
         let path_str = file.path.display().to_string();
         let is_cur = active_path == Some(path_str.as_str());
         options.push(ChoiceEntry::new(
@@ -847,6 +885,11 @@ pub fn build_local_files_choices(
     } else if found_count == 0 {
         format!(
             "В {dir_disp} нет аудиофайлов (.flac, .mp3, .m4a, .ogg, .wav, .mp4, .mka). Скопируйте файл туда или вставьте путь."
+        )
+    } else if found_count > MAX_LOCAL_FILE_CHOICES {
+        format!(
+            "Найдено: {} в {dir_disp} (показаны первые {MAX_LOCAL_FILE_CHOICES}). Лучшие совпадения отмечены ★.",
+            plural_ru(found_count, "файл", "файла", "файлов")
         )
     } else {
         format!(
@@ -1122,5 +1165,85 @@ mod tests {
         assert_eq!(uncensor_compact_pill_tag("YT FALLBACK"), "ЯМ → YT");
         assert_eq!(uncensor_source_badge("YT"), "ТОЛЬКО YT");
         assert_eq!(uncensor_list_tag("YT UNCUT"), "ЯМ · Uncut");
+    }
+
+    #[test]
+    fn build_overrides_choices_deduplicates_local_and_catalog_override() {
+        let mut st = PlayerUiState::default();
+        st.settings
+            .modules
+            .local_audio_overrides
+            .insert("42".into(), "/music/42.flac".into());
+        st.settings
+            .modules
+            .uncensor_track_overrides
+            .insert("42".into(), "99".into());
+        st.settings
+            .modules
+            .uncensor_track_overrides
+            .insert("77".into(), "77".into());
+
+        let (_, _, opts) = build_overrides_choices(&st, 0);
+        let track_42_rows: Vec<&ChoiceEntry> = opts
+            .iter()
+            .filter(|o| {
+                matches!(
+                    &o.value,
+                    ChoiceValue::UncensorRevertTrack { track_id, .. } if track_id == "42"
+                )
+            })
+            .collect();
+        assert_eq!(track_42_rows.len(), 1);
+        assert!(track_42_rows[0].label.contains("Убрать файл и версию:"));
+
+        let track_77_rows: Vec<&ChoiceEntry> = opts
+            .iter()
+            .filter(|o| {
+                matches!(
+                    &o.value,
+                    ChoiceValue::UncensorRevertTrack { track_id, .. } if track_id == "77"
+                )
+            })
+            .collect();
+        assert_eq!(track_77_rows.len(), 1);
+        assert!(track_77_rows[0].label.contains("Снять закрепление:"));
+    }
+
+    #[test]
+    fn build_local_files_choices_keeps_active_file_past_cap_and_notes_truncation() {
+        let track = sample_track("10", "Song", "Artist", false);
+        let dir = PathBuf::from("/tmp/noctune-audio");
+        let files: Vec<LocalAudioFile> = (0..45)
+            .map(|i| LocalAudioFile {
+                path: dir.join(format!("track_{i:02}.flac")),
+                file_name: format!("track_{i:02}.flac"),
+                codec: "FLAC".into(),
+                size_bytes: 10 * 1_048_576,
+                score: 0,
+            })
+            .collect();
+        let active = files[44].path.display().to_string();
+        let mut st = PlayerUiState::default();
+        st.settings
+            .modules
+            .local_audio_overrides
+            .insert("10".into(), active.clone());
+
+        let (_, hint, opts) = build_local_files_choices(&st, &track, &dir, files, None);
+        assert!(hint.contains("45 файлов"));
+        assert!(hint.contains("показаны первые 40"));
+
+        let file_opts: Vec<&ChoiceEntry> = opts
+            .iter()
+            .filter(|o| matches!(&o.value, ChoiceValue::UncensorBindLocalFile { .. }))
+            .collect();
+        assert_eq!(file_opts.len(), 40);
+        assert!(file_opts.iter().any(|o| {
+            o.current
+                && matches!(
+                    &o.value,
+                    ChoiceValue::UncensorBindLocalFile { path, .. } if path == &active
+                )
+        }));
     }
 }

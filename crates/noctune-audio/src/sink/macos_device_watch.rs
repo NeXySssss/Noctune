@@ -2,10 +2,13 @@
 
 use super::CpalControl;
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
 
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
@@ -57,8 +60,11 @@ const DEFAULT_OUTPUT_ADDR: AudioObjectPropertyAddress = AudioObjectPropertyAddre
     m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
 };
 
-struct ListenerContext {
-    ctrl_tx: Mutex<Sender<CpalControl>>,
+static LISTENERS: OnceLock<Mutex<HashMap<usize, Sender<CpalControl>>>> = OnceLock::new();
+static NEXT_LISTENER_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn listeners() -> &'static Mutex<HashMap<usize, Sender<CpalControl>>> {
+    LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 unsafe extern "C" fn on_default_output_changed(
@@ -67,53 +73,62 @@ unsafe extern "C" fn on_default_output_changed(
     _in_addresses: *const AudioObjectPropertyAddress,
     in_client_data: *mut c_void,
 ) -> i32 {
-    if !in_client_data.is_null() {
-        let ctx = unsafe { &*(in_client_data as *const ListenerContext) };
-        let _ = ctx.ctrl_tx.lock().send(CpalControl::DefaultDeviceChanged);
+    let id = in_client_data.addr();
+    if id == 0 {
+        return 0;
+    }
+    // Clone sender and release lock before sending so Drop never deadlocks waiting on HAL callbacks.
+    let tx = listeners().lock().get(&id).cloned();
+    if let Some(tx) = tx {
+        let _ = tx.send(CpalControl::DefaultDeviceChanged);
     }
     0
 }
 
 pub(super) struct MacosDeviceWatcher {
-    ctx_ptr: *mut ListenerContext,
+    id: usize,
 }
 
 impl MacosDeviceWatcher {
     pub(super) fn start(ctrl_tx: Sender<CpalControl>) -> anyhow::Result<Self> {
-        let ctx_ptr = Box::into_raw(Box::new(ListenerContext {
-            ctrl_tx: Mutex::new(ctrl_tx),
-        }));
+        let id = loop {
+            let candidate = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+            if candidate != 0 {
+                break candidate;
+            }
+        };
+        listeners().lock().insert(id, ctrl_tx);
         let status = unsafe {
             AudioObjectAddPropertyListener(
                 K_AUDIO_OBJECT_SYSTEM_OBJECT,
                 &DEFAULT_OUTPUT_ADDR,
                 on_default_output_changed,
-                ctx_ptr.cast(),
+                ptr::without_provenance_mut(id),
             )
         };
         if status != 0 {
-            unsafe {
-                drop(Box::from_raw(ctx_ptr));
-            }
+            listeners().lock().remove(&id);
             anyhow::bail!("AudioObjectAddPropertyListener(dOut) failed with OSStatus {status}");
         }
-        Ok(Self { ctx_ptr })
+        Ok(Self { id })
     }
 }
 
 impl Drop for MacosDeviceWatcher {
     fn drop(&mut self) {
-        if !self.ctx_ptr.is_null() {
+        if self.id != 0 {
+            // Remove listener without holding LISTENERS so in-flight HAL callbacks cannot deadlock.
+            // Late callbacks safely observe None in the registry instead of dereferencing freed memory.
             unsafe {
                 let _ = AudioObjectRemovePropertyListener(
                     K_AUDIO_OBJECT_SYSTEM_OBJECT,
                     &DEFAULT_OUTPUT_ADDR,
                     on_default_output_changed,
-                    self.ctx_ptr.cast(),
+                    ptr::without_provenance_mut(self.id),
                 );
-                drop(Box::from_raw(self.ctx_ptr));
             }
-            self.ctx_ptr = ptr::null_mut();
+            listeners().lock().remove(&self.id);
+            self.id = 0;
         }
     }
 }

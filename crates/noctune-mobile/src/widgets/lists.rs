@@ -8,7 +8,6 @@ use crate::state::{
     render_snapshot, CardEntry, ChoiceValue, EntryAction, ListEntry, MobileState, QueueChoice,
 };
 use crate::theme::{srgb, srgba, ThemePalette};
-use crate::widgets::primitives::{tint, tint_with_border};
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_cache::palette::{ACCENT_PRESETS, BG_PRESETS};
@@ -224,8 +223,12 @@ pub fn project_flat_row_for_mode(
     // On phone portrait widths (< 520dp), never clutter track artist lines with duration
     // (matches Yandex Music / Spotify and keeps full track/artist names legible).
     // Non-track rows (folders, albums, playlists) always keep their right-side meta badge.
+    let is_track = matches!(
+        entry.action,
+        EntryAction::PlayTrackInList { .. } | EntryAction::JumpQueue { .. }
+    );
     let show_meta = !entry.meta.is_empty()
-        && (!entry.can_like || row_width == 0.0 || row_width >= 520.0);
+        && (!is_track || row_width == 0.0 || row_width >= 520.0);
     let subtitle = base_subtitle;
     let show_like = entry.can_like && !matches!(entry.action, EntryAction::JumpQueue { .. });
     let show_more = entry.can_like
@@ -281,6 +284,42 @@ pub fn project_flat_row_for_mode(
     }
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn set_view_bg_var(cx: &Cx, view: &mut View, id: LiveId, val: &[f32]) {
+    let vars = &mut view.draw_bg.draw_vars;
+    if !vars.set_dyn_instance(cx, id, val) {
+        vars.set_uniform(cx, id, val);
+    }
+}
+
+fn tint_fast(cx: &Cx, widget: &WidgetRef, color: Vec4f) {
+    if let Some(mut v) = widget.as_view().borrow_mut() {
+        set_view_bg_var(cx, &mut v, live_id!(color), &[color.x, color.y, color.z, color.w]);
+    }
+}
+
+fn tint_with_border_fast(cx: &Cx, widget: &WidgetRef, color: Vec4f, border_color: Vec4f) {
+    if let Some(mut v) = widget.as_view().borrow_mut() {
+        set_view_bg_var(cx, &mut v, live_id!(color), &[color.x, color.y, color.z, color.w]);
+        set_view_bg_var(
+            cx,
+            &mut v,
+            live_id!(border_color),
+            &[border_color.x, border_color.y, border_color.z, border_color.w],
+        );
+    }
+}
+
 pub(crate) fn resolve_flat_row_badge<'a>(
     entry: &'a ListEntry,
     proj: &'a FlatRowProjection,
@@ -303,8 +342,9 @@ pub(crate) fn resolve_flat_row_badge<'a>(
     } else if active && current_origin.is_youtube() {
         Some((current_origin.badge(), false))
     } else if let Some(ref badge) = proj.source_badge {
-        let up = badge.to_ascii_uppercase();
-        let is_mint = up == "FLAC" || up == "YM FLAC" || up == "LOCAL";
+        let is_mint = badge.eq_ignore_ascii_case("FLAC")
+            || badge.eq_ignore_ascii_case("YM FLAC")
+            || badge.eq_ignore_ascii_case("LOCAL");
         Some((badge.as_str(), is_mint))
     } else if entry_is_yt {
         Some(("YT", false))
@@ -312,7 +352,7 @@ pub(crate) fn resolve_flat_row_badge<'a>(
         Some(("FLAC", true))
     } else if active {
         None
-    } else if entry.meta.to_ascii_uppercase().contains("FLAC")
+    } else if contains_ascii_ignore_case(&entry.meta, "FLAC")
         || (lossless_setting
             && entry.can_like
             && matches!(
@@ -418,7 +458,7 @@ pub fn visible_cover(url: &str) -> Option<PathBuf> {
         let hit = {
             let snap = render_snapshot().read();
             snap.cover_paths.get(url).map(|p| {
-                let needs_touch = snap.recent_cover_paths.back() != Some(p);
+                let needs_touch = !snap.recent_cover_paths.iter().any(|existing| existing == p);
                 (p.clone(), needs_touch)
             })
         };
@@ -445,7 +485,9 @@ pub fn visible_cover(url: &str) -> Option<PathBuf> {
     {
         let mut snap = render_snapshot().write();
         if let Some(path) = snap.cover_paths.get(url).cloned() {
-            snap.record_recent_cover_path(path.clone());
+            if !snap.recent_cover_paths.iter().any(|existing| existing == &path) {
+                snap.record_recent_cover_path(path.clone());
+            }
             return Some(path);
         }
         if !snap.allow_cover_request(url, now) {
@@ -672,7 +714,7 @@ fn draw_flat_list(
             let yt_only = mode.is_youtube_only();
             (
                 !yt_only && st.settings.quality == AudioQuality::Lossless,
-                !yt_only && st.quality_badge.to_ascii_uppercase().contains("FLAC"),
+                !yt_only && contains_ascii_ignore_case(&st.quality_badge, "FLAC"),
                 mode,
             )
         })
@@ -715,7 +757,7 @@ fn draw_flat_list(
                     lead.set_visible(cx, active);
                     if active {
                         let lead_w = item.widget(cx, ids!(lead_bar));
-                        tint(cx, lead_w, palette.accent_primary);
+                        tint_fast(cx, &lead_w, palette.accent_primary);
                     }
                     let show_num = numbered
                         && (entry.can_like
@@ -752,9 +794,9 @@ fn draw_flat_list(
                         let switch_txt = entry.source_badge.as_deref().unwrap_or("YM ⇄ YT");
                         let is_yt_selected = switch_txt.starts_with("YT");
                         let pill = switch_btn.widget(cx, ids!(pill));
-                        tint_with_border(
+                        tint_with_border_fast(
                             cx,
-                            pill,
+                            &pill,
                             if is_yt_selected {
                                 palette.accent_surface
                             } else {
@@ -929,6 +971,8 @@ impl Widget for PlaylistsCarousel {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct SearchList {
+    #[live]
+    classic: bool,
     #[live(0.0)]
     pub bottom_spacer_dp: f64,
     #[deref]
@@ -937,7 +981,11 @@ pub struct SearchList {
 
 impl SearchList {
     pub fn set_bottom_spacer_dp(&mut self, cx: &mut Cx, height_dp: f64) {
-        let next = sanitize_spacer_dp(height_dp);
+        let next = if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(height_dp)
+        };
         if (self.bottom_spacer_dp - next).abs() > 0.5 {
             self.bottom_spacer_dp = next;
             self.view.redraw(cx);
@@ -946,7 +994,11 @@ impl SearchList {
 
     #[must_use]
     pub fn bottom_spacer_dp(&self) -> f64 {
-        sanitize_spacer_dp(self.bottom_spacer_dp)
+        if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(self.bottom_spacer_dp)
+        }
     }
 }
 
@@ -978,7 +1030,7 @@ impl Widget for SearchList {
                 current_track_id: current_track_id.as_deref(),
                 numbered: false,
                 hide_like: false,
-                bottom_spacer_dp: self.bottom_spacer_dp,
+                bottom_spacer_dp: if self.classic { 0.0 } else { self.bottom_spacer_dp },
             },
         )
     }
@@ -990,6 +1042,8 @@ impl Widget for SearchList {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct LibraryList {
+    #[live]
+    classic: bool,
     #[live(0.0)]
     pub bottom_spacer_dp: f64,
     #[deref]
@@ -998,7 +1052,11 @@ pub struct LibraryList {
 
 impl LibraryList {
     pub fn set_bottom_spacer_dp(&mut self, cx: &mut Cx, height_dp: f64) {
-        let next = sanitize_spacer_dp(height_dp);
+        let next = if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(height_dp)
+        };
         if (self.bottom_spacer_dp - next).abs() > 0.5 {
             self.bottom_spacer_dp = next;
             self.view.redraw(cx);
@@ -1007,7 +1065,11 @@ impl LibraryList {
 
     #[must_use]
     pub fn bottom_spacer_dp(&self) -> f64 {
-        sanitize_spacer_dp(self.bottom_spacer_dp)
+        if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(self.bottom_spacer_dp)
+        }
     }
 }
 
@@ -1036,7 +1098,7 @@ impl Widget for LibraryList {
                 current_track_id: current_track_id.as_deref(),
                 numbered,
                 hide_like,
-                bottom_spacer_dp: self.bottom_spacer_dp,
+                bottom_spacer_dp: if self.classic { 0.0 } else { self.bottom_spacer_dp },
             },
         )
     }
@@ -1048,6 +1110,8 @@ impl Widget for LibraryList {
 
 #[derive(Script, ScriptHook, Widget)]
 pub struct QueueList {
+    #[live]
+    classic: bool,
     #[live(0.0)]
     pub bottom_spacer_dp: f64,
     #[deref]
@@ -1056,7 +1120,11 @@ pub struct QueueList {
 
 impl QueueList {
     pub fn set_bottom_spacer_dp(&mut self, cx: &mut Cx, height_dp: f64) {
-        let next = sanitize_spacer_dp(height_dp);
+        let next = if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(height_dp)
+        };
         if (self.bottom_spacer_dp - next).abs() > 0.5 {
             self.bottom_spacer_dp = next;
             self.view.redraw(cx);
@@ -1065,7 +1133,11 @@ impl QueueList {
 
     #[must_use]
     pub fn bottom_spacer_dp(&self) -> f64 {
-        sanitize_spacer_dp(self.bottom_spacer_dp)
+        if self.classic {
+            0.0
+        } else {
+            sanitize_spacer_dp(self.bottom_spacer_dp)
+        }
     }
 }
 
@@ -1100,7 +1172,7 @@ impl Widget for QueueList {
                 current_track_id: current_track_id.as_deref(),
                 numbered: true,
                 hide_like: false,
-                bottom_spacer_dp: self.bottom_spacer_dp,
+                bottom_spacer_dp: if self.classic { 0.0 } else { self.bottom_spacer_dp },
             },
         )
     }
@@ -1194,16 +1266,19 @@ impl Widget for LyricsList {
                         } else {
                             id!(Line)
                         };
-                        let mut item = list.item(cx, item_id, tmpl);
+                        let item = list.item(cx, item_id, tmpl);
                         if !self.classic {
                             let active_f = if is_active { 1.0f32 } else { 0.0f32 };
                             let bar_col = palette.accent_primary;
-                            script_apply_eval!(cx, item, {
-                                draw_bg +: {
-                                    active: #(active_f)
-                                    bar_color: #(bar_col)
-                                }
-                            });
+                            if let Some(mut v) = item.as_view().borrow_mut() {
+                                set_view_bg_var(cx, &mut v, live_id!(active), &[active_f]);
+                                set_view_bg_var(
+                                    cx,
+                                    &mut v,
+                                    live_id!(bar_color),
+                                    &[bar_col.x, bar_col.y, bar_col.z, bar_col.w],
+                                );
+                            }
                         }
                         let label = item.label(cx, ids!(line));
                         label.set_text(cx, &line.text);
@@ -1291,7 +1366,7 @@ impl Widget for ChoiceList {
                         let is_lg = iface == crate::state::MobileInterface::LiquidGlass;
                         let (row_bg, row_border, row_fg) =
                             choice_row_colors(&palette, kind, option.current);
-                        tint_with_border(cx, item.clone(), row_bg, row_border);
+                        tint_with_border_fast(cx, &item, row_bg, row_border);
                         item.view(cx, ids!(body.preview_monolith))
                             .set_visible(cx, is_monolith);
                         item.view(cx, ids!(body.preview_classic))
@@ -1299,55 +1374,55 @@ impl Widget for ChoiceList {
                         item.view(cx, ids!(body.preview_liquid_glass))
                             .set_visible(cx, is_lg);
                         let mono_preview = item.widget(cx, ids!(body.preview_monolith));
-                        tint_with_border(
+                        tint_with_border_fast(
                             cx,
-                            mono_preview.clone(),
+                            &mono_preview,
                             palette.bg_outer,
                             palette.hairline_hi,
                         );
                         let mono_title = mono_preview.widget(cx, ids!(title_bar));
-                        tint(cx, mono_title, palette.ivory);
+                        tint_fast(cx, &mono_title, palette.ivory);
                         let mono_accent = mono_preview.widget(cx, ids!(accent_bar));
-                        tint(cx, mono_accent, palette.accent_primary);
+                        tint_fast(cx, &mono_accent, palette.accent_primary);
                         let mono_card = mono_preview.widget(cx, ids!(card_bg));
-                        tint(cx, mono_card, palette.bg_card);
+                        tint_fast(cx, &mono_card, palette.bg_card);
                         let mono_dock = mono_preview.widget(cx, ids!(dock_bg));
-                        tint(cx, mono_dock, palette.cta_bg);
+                        tint_fast(cx, &mono_dock, palette.cta_bg);
 
                         let classic_preview = item.widget(cx, ids!(body.preview_classic));
-                        tint_with_border(
+                        tint_with_border_fast(
                             cx,
-                            classic_preview.clone(),
+                            &classic_preview,
                             palette.bg_outer,
                             palette.border_subtle,
                         );
                         let classic_title = classic_preview.widget(cx, ids!(title_bar));
-                        tint(cx, classic_title, palette.text_primary);
+                        tint_fast(cx, &classic_title, palette.text_primary);
                         let classic_accent = classic_preview.widget(cx, ids!(accent_bar));
-                        tint(cx, classic_accent, palette.accent_primary);
+                        tint_fast(cx, &classic_accent, palette.accent_primary);
                         let classic_card = classic_preview.widget(cx, ids!(card_bg));
-                        tint(cx, classic_card, palette.bg_card);
+                        tint_fast(cx, &classic_card, palette.bg_card);
                         let classic_dock = classic_preview.widget(cx, ids!(dock_bg));
-                        tint(cx, classic_dock, palette.bg_hover);
+                        tint_fast(cx, &classic_dock, palette.bg_hover);
 
                         let lg_preview = item.widget(cx, ids!(body.preview_liquid_glass));
                         let lg_glass = palette.glass_palette();
-                        tint_with_border(
+                        tint_with_border_fast(
                             cx,
-                            lg_preview.clone(),
+                            &lg_preview,
                             palette.bg_island,
                             palette.border_strong,
                         );
                         let lg_title = lg_preview.widget(cx, ids!(title_bar));
-                        tint(cx, lg_title, palette.text_primary);
+                        tint_fast(cx, &lg_title, palette.text_primary);
                         let lg_accent = lg_preview.widget(cx, ids!(accent_bar));
-                        tint(cx, lg_accent, palette.accent_primary);
+                        tint_fast(cx, &lg_accent, palette.accent_primary);
                         let lg_card = lg_preview.widget(cx, ids!(card_bg));
-                        tint(cx, lg_card, palette.bg_hover);
+                        tint_fast(cx, &lg_card, palette.bg_hover);
                         let lg_dock = lg_preview.widget(cx, ids!(dock_bg));
-                        tint_with_border(
+                        tint_with_border_fast(
                             cx,
-                            lg_dock,
+                            &lg_dock,
                             lg_glass.active_pill_bg,
                             lg_glass.rim_top,
                         );
@@ -1386,18 +1461,18 @@ impl Widget for ChoiceList {
                                 if let Some(preset) = ACCENT_PRESETS.iter().find(|p| p.id == id) {
                                     let primary = srgb(preset.primary_hex);
                                     if has_mini_preview {
-                                        tint_with_border(
+                                        tint_with_border_fast(
                                             cx,
-                                            sample,
+                                            &sample,
                                             palette.bg_outer,
                                             primary,
                                         );
-                                        tint(cx, sample_accent, srgb(preset.secondary_hex));
-                                        tint(cx, sample_card, primary);
+                                        tint_fast(cx, &sample_accent, srgb(preset.secondary_hex));
+                                        tint_fast(cx, &sample_card, primary);
                                     } else {
-                                        tint_with_border(
+                                        tint_with_border_fast(
                                             cx,
-                                            sample,
+                                            &sample,
                                             primary,
                                             srgb(preset.hover_hex),
                                         );
@@ -1412,21 +1487,21 @@ impl Widget for ChoiceList {
                                     } else {
                                         srgb(preset.hover_hex)
                                     };
-                                    tint_with_border(cx, sample, outer, border);
+                                    tint_with_border_fast(cx, &sample, outer, border);
                                     if has_mini_preview {
-                                        tint(cx, sample_accent, palette.accent_primary);
-                                        tint(cx, sample_card, srgb(preset.card_hex));
+                                        tint_fast(cx, &sample_accent, palette.accent_primary);
+                                        tint_fast(cx, &sample_card, srgb(preset.card_hex));
                                     }
                                 }
                             }
                             _ => {
-                                tint(cx, sample, srgb(0));
+                                tint_fast(cx, &sample, srgb(0));
                             }
                         }
                         let select = item.widget(cx, ids!(select));
                         let (row_bg, row_border, row_fg) =
                             choice_row_colors(&palette, kind, option.current);
-                        tint_with_border(cx, select.clone(), row_bg, row_border);
+                        tint_with_border_fast(cx, &select, row_bg, row_border);
                         select
                             .view(cx, ids!(content.check_icon))
                             .set_visible(cx, option.current);
@@ -1435,7 +1510,7 @@ impl Widget for ChoiceList {
                         label.set_text(cx, &option.label);
                     } else {
                         let (bg, border, fg) = choice_row_colors(&palette, kind, option.current);
-                        tint_with_border(cx, item.clone(), bg, border);
+                        tint_with_border_fast(cx, &item, bg, border);
                         item.view(cx, ids!(content.check_icon))
                             .set_visible(cx, option.current && kind != ChoiceTemplateKind::Destructive);
                         let label = item.label(cx, ids!(content.label));
@@ -1694,6 +1769,7 @@ mod tests {
             },
         };
         let proj_yt = project_flat_row(&yt_only, 360.0);
+        assert!(!proj_yt.show_meta);
         assert!(!proj_yt.show_source_switch);
         assert_eq!(proj_yt.source_badge.as_deref(), Some("YT"));
         assert!(!proj_yt.show_like);

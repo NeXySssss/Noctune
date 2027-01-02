@@ -19,13 +19,46 @@ pub enum ClockState {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PlaybackClock {
     pub anchor_pos_ms: u64,
     pub anchor_server_ms: i64,
     /// Strictly `0.0` when `Paused | Buffering`; `speed_pitch` (`0.5..=2.0`) when `Playing | DjTransition`.
     pub rate: f32,
     pub state: ClockState,
+}
+
+impl<'de> Deserialize<'de> for PlaybackClock {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawPlaybackClock {
+            anchor_pos_ms: u64,
+            anchor_server_ms: i64,
+            rate: f32,
+            state: ClockState,
+        }
+
+        let raw = RawPlaybackClock::deserialize(deserializer)?;
+        if !raw.rate.is_finite() {
+            return Err(serde::de::Error::custom("PlaybackClock rate must be finite"));
+        }
+        if let ClockState::DjTransition { progress, .. } = &raw.state
+            && !progress.is_finite()
+        {
+            return Err(serde::de::Error::custom(
+                "ClockState::DjTransition progress must be finite",
+            ));
+        }
+        Ok(Self::new(
+            raw.anchor_pos_ms,
+            raw.anchor_server_ms,
+            raw.rate,
+            raw.state,
+        ))
+    }
 }
 
 impl Default for PlaybackClock {
@@ -76,8 +109,9 @@ impl PlaybackClock {
         {
             return self.anchor_pos_ms;
         }
+        let clamped_rate = self.rate.clamp(0.5, 2.0);
         let elapsed_ms = now_server_ms.saturating_sub(self.anchor_server_ms).max(0) as f64;
-        let delta = (elapsed_ms * f64::from(self.rate)).round();
+        let delta = (elapsed_ms * f64::from(clamped_rate)).round();
         if delta.is_finite() && delta >= 0.0 {
             self.anchor_pos_ms.saturating_add(delta as u64)
         } else {
@@ -162,5 +196,44 @@ mod tests {
                 target_pos_ms: 11_000
             }
         );
+    }
+
+    #[test]
+    fn deserialize_enforces_rate_bounds_and_rejects_non_finite() {
+        let paused: PlaybackClock = serde_json::from_str(
+            r#"{"anchor_pos_ms":1000,"anchor_server_ms":500,"rate":1.75,"state":{"kind":"paused"}}"#,
+        )
+        .unwrap();
+        assert_eq!(paused.rate, 0.0);
+
+        let high: PlaybackClock = serde_json::from_str(
+            r#"{"anchor_pos_ms":1000,"anchor_server_ms":500,"rate":1e30,"state":{"kind":"playing"}}"#,
+        )
+        .unwrap();
+        assert_eq!(high.rate, 2.0);
+
+        let low: PlaybackClock = serde_json::from_str(
+            r#"{"anchor_pos_ms":1000,"anchor_server_ms":500,"rate":0.01,"state":{"kind":"playing"}}"#,
+        )
+        .unwrap();
+        assert_eq!(low.rate, 0.5);
+
+        let inf_err = serde_json::from_str::<PlaybackClock>(
+            r#"{"anchor_pos_ms":1000,"anchor_server_ms":500,"rate":1e40,"state":{"kind":"playing"}}"#,
+        );
+        assert!(inf_err.is_err());
+
+        let dj_inf_err = serde_json::from_str::<PlaybackClock>(
+            r#"{"anchor_pos_ms":1000,"anchor_server_ms":500,"rate":1.0,"state":{"kind":"dj_transition","next_item_id":7,"progress":1e40}}"#,
+        );
+        assert!(dj_inf_err.is_err());
+
+        let unclamped = PlaybackClock {
+            anchor_pos_ms: 1_000,
+            anchor_server_ms: 0,
+            rate: 1e30,
+            state: ClockState::Playing,
+        };
+        assert_eq!(unclamped.project_pos_ms(1_000), 3_000);
     }
 }

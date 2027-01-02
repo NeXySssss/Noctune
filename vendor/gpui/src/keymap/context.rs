@@ -68,28 +68,36 @@ impl KeyContext {
     }
 
     fn parse_expr(mut source: &str, context: &mut Self) -> Result<()> {
-        if source.is_empty() {
-            return Ok(());
-        }
-
-        let key = source
-            .chars()
-            .take_while(|c| is_identifier_char(*c))
-            .collect::<String>();
-        source = skip_whitespace(&source[key.len()..]);
-        if let Some(suffix) = source.strip_prefix('=') {
-            source = skip_whitespace(suffix);
-            let value = source
+        while !source.is_empty() {
+            let key = source
                 .chars()
                 .take_while(|c| is_identifier_char(*c))
                 .collect::<String>();
-            source = skip_whitespace(&source[value.len()..]);
-            context.set(key, value);
-        } else {
-            context.add(key);
+            if key.is_empty() {
+                let next = source.chars().next().unwrap_or_default();
+                anyhow::bail!("unexpected character '{next:?}' in key context");
+            }
+            source = skip_whitespace(&source[key.len()..]);
+            if let Some(suffix) = source.strip_prefix('=') {
+                source = skip_whitespace(suffix);
+                let value = source
+                    .chars()
+                    .take_while(|c| is_identifier_char(*c))
+                    .collect::<String>();
+                if value.is_empty() {
+                    if let Some(next) = source.chars().next() {
+                        anyhow::bail!("unexpected character '{next:?}' in key context");
+                    }
+                    anyhow::bail!("expected value after '=' in key context");
+                }
+                source = skip_whitespace(&source[value.len()..]);
+                context.set(key, value);
+            } else {
+                context.add(key);
+            }
         }
 
-        Self::parse_expr(source, context)
+        Ok(())
     }
 
     /// Check if this context is empty.

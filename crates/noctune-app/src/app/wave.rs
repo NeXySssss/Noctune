@@ -29,21 +29,25 @@ fn yt_wave_card_layout(center_w: f32, ui_scale: f32) -> (usize, f32, f32) {
         1.0
     };
     let cw = if center_w.is_finite() {
-        center_w.max(360.0)
+        center_w.max(0.0)
     } else {
         960.0
     };
-    let avail_w = (cw - 56.0 * scale).max(240.0); // px_7 = 28 * scale per side
+    let avail_w = (cw - 56.0 * scale).max(0.0); // px_7 = 28 * scale per side
     let gap = 14.0 * scale; // gap_3p5 = 14 * scale
     let card_chrome = 20.0 * scale + 2.0; // p_2p5 (10 * scale × 2) + border_1 (1px × 2)
     let min_card_w = 148.0 * scale + card_chrome;
     let cols = (((avail_w + gap) / (min_card_w + gap)).floor() as usize).clamp(1, 6);
-    let slot_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let slot_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+        .floor()
+        .max(0.0);
     let max_card_w = (212.0 * scale + card_chrome).floor();
-    let card_outer_w = slot_w.min(max_card_w).max(card_chrome + 80.0 * scale);
+    let card_outer_w = slot_w
+        .min(max_card_w)
+        .max((card_chrome + 80.0 * scale).min(avail_w));
     // Keep 1px subpixel safety margin so rem-rounded padding never clips the square cover.
-    let cover_scaled = (card_outer_w - card_chrome - 1.0).max(72.0 * scale);
-    let cover_unscaled = (cover_scaled / scale).floor().max(72.0);
+    let cover_scaled = (card_outer_w - card_chrome - 1.0).max(0.0);
+    let cover_unscaled = (cover_scaled / scale).floor().max(0.0);
     (cols, card_outer_w, cover_unscaled)
 }
 
@@ -56,18 +60,136 @@ fn yt_wave_tile_layout(center_w: f32, ui_scale: f32) -> (usize, f32) {
         1.0
     };
     let cw = if center_w.is_finite() {
-        center_w.max(360.0)
+        center_w.max(0.0)
     } else {
         960.0
     };
-    let avail_w = (cw - 56.0 * scale).max(240.0);
+    let avail_w = (cw - 56.0 * scale).max(0.0);
     let gap = 10.0 * scale; // gap_2p5 = 10 * scale
     let min_tile_w = 185.0 * scale;
     let cols = (((avail_w + gap) / (min_tile_w + gap)).floor() as usize).clamp(1, 5);
     let tile_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
         .floor()
-        .max(140.0);
+        .max(0.0);
     (cols, tile_w)
+}
+
+/// Reconstruct a 4×4 Mood × Energy cell from all `settingMoodEnergy:*` / `moodEnergy:*` seeds
+/// together so 2D corner presets (e.g. `active` + `fun` -> `(4, 4)`) don't collapse to one axis.
+fn mood_energy_seeds_to_grid<'a>(seeds: impl IntoIterator<Item = &'a str>) -> (u8, u8) {
+    let mut has_active = false;
+    let mut has_calm = false;
+    let mut has_fun = false;
+    let mut has_sad = false;
+    for raw in seeds {
+        let Some(val) = raw
+            .strip_prefix("settingMoodEnergy:")
+            .or_else(|| raw.strip_prefix("moodEnergy:"))
+        else {
+            continue;
+        };
+        match val {
+            "active" => {
+                has_active = true;
+                has_calm = false;
+            }
+            "calm" => {
+                has_calm = true;
+                has_active = false;
+            }
+            "fun" => {
+                has_fun = true;
+                has_sad = false;
+            }
+            "sad" => {
+                has_sad = true;
+                has_fun = false;
+            }
+            _ => {}
+        }
+    }
+    let count = usize::from(has_active)
+        + usize::from(has_calm)
+        + usize::from(has_fun)
+        + usize::from(has_sad);
+    if count == 0 {
+        (2, 2)
+    } else if count == 1 {
+        if has_active {
+            noctune_core::mood_energy_to_grid("active")
+        } else if has_calm {
+            noctune_core::mood_energy_to_grid("calm")
+        } else if has_fun {
+            noctune_core::mood_energy_to_grid("fun")
+        } else {
+            noctune_core::mood_energy_to_grid("sad")
+        }
+    } else {
+        let m = if has_fun {
+            4
+        } else if has_sad {
+            1
+        } else {
+            2
+        };
+        let e = if has_active {
+            4
+        } else if has_calm {
+            1
+        } else {
+            2
+        };
+        (m, e)
+    }
+}
+
+/// Validate a user-supplied Jam room code (mirrors `noctune_core::jam::crypto::normalize_room_code`).
+fn is_valid_jam_code(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_prefix("noctune://")
+        .or_else(|| trimmed.strip_prefix("NOCTUNE://"))
+        .unwrap_or(trimmed);
+    let mut clean = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch.is_ascii_alphanumeric() {
+            clean.push(ch.to_ascii_uppercase());
+        }
+    }
+    let body = clean.strip_prefix("NOCT").unwrap_or(&clean);
+    body.len() >= 6
+}
+
+type CachedJamQr = (String, String, Option<(usize, std::sync::Arc<Vec<bool>>)>);
+
+thread_local! {
+    static JAM_QR_CACHE: std::cell::RefCell<Option<CachedJamQr>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn cached_jam_qr_matrix(
+    room_code: &str,
+    room_url: &str,
+) -> Option<(usize, std::sync::Arc<Vec<bool>>)> {
+    JAM_QR_CACHE.with(|cell| {
+        {
+            let borrowed = cell.borrow();
+            if let Some((ref c_code, ref c_url, ref val)) = *borrowed
+                && c_code == room_code
+                && c_url == room_url
+            {
+                return val.clone();
+            }
+        }
+        let encoded = noctune_cache::format_jam_pairing_uri(room_code, room_url)
+            .and_then(|uri| noctune_api::auth::encode_qr_matrix(&uri))
+            .map(|(side, modules)| (side, std::sync::Arc::new(modules)));
+        *cell.borrow_mut() = Some((room_code.to_string(), room_url.to_string(), encoded.clone()));
+        encoded
+    })
 }
 
 fn station_category_label(item_type: &str) -> &'static str {
@@ -191,6 +313,39 @@ impl NoctuneApp {
         seeds
     }
 
+    /// Persist deferred draft mood/energy & wave option edits when the user actually launches a mix.
+    fn commit_wave_draft_settings(&mut self) {
+        let m = self.ui.settings.wave_mood_level.clamp(1, 4);
+        let e = self.ui.settings.wave_energy_level.clamp(1, 4);
+        let ai = self.ui.settings.wave_ai_reduced;
+        let inc = self.ui.settings.wave_incognito;
+        let exp = self.ui.settings.wave_allow_explicit;
+        let ch = self.ui.settings.wave_child_safe;
+        let (opts_changed, mood_changed) = {
+            let st = self.core.state.read();
+            (
+                st.settings.wave_ai_reduced != ai
+                    || st.settings.wave_incognito != inc
+                    || st.settings.wave_allow_explicit != exp
+                    || st.settings.wave_child_safe != ch,
+                st.settings.wave_mood_level != m || st.settings.wave_energy_level != e,
+            )
+        };
+        if opts_changed {
+            self.ui.wave_ai_reduced = ai;
+            self.ui.wave_incognito = inc;
+            self.ui.wave_allow_explicit = exp;
+            self.ui.wave_child_safe = ch;
+            self.core.set_wave_options(ai, inc, exp, ch);
+        }
+        if mood_changed {
+            self.core.mutate_settings(move |st| {
+                st.wave_mood_level = m;
+                st.wave_energy_level = e;
+            });
+        }
+    }
+
     // ─────────────────────────── Wave Studio (Clean Editorial Hi-Fi) ───────────────────────────
 
     pub(super) fn render_wave(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -259,6 +414,7 @@ impl NoctuneApp {
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.selected_wave_seeds.is_empty() || this.wave_base_seed.is_some() {
+                    this.commit_wave_draft_settings();
                     let seeds = this.collect_constructor_seeds();
                     let sub = this.describe_wave_seeds(&seeds);
                     let title = if let Some((_, ref base_name)) = this.wave_base_seed {
@@ -383,6 +539,8 @@ impl NoctuneApp {
                 theme::text_secondary(),
                 "Клон",
                 Box::new(|this, _, cx| {
+                    this.active_wave_preset_id = None;
+                    this.active_wave_seeds = this.ui.wave_seeds.clone();
                     let c = this.core.clone();
                     this.rt.spawn(async move {
                         c.clone_current_wave().await;
@@ -399,6 +557,13 @@ impl NoctuneApp {
                 theme::text_secondary(),
                 "С трека",
                 Box::new(|this, _, cx| {
+                    this.active_wave_preset_id = None;
+                    this.active_wave_seeds = this
+                        .ui
+                        .current_track
+                        .as_ref()
+                        .map(|t| vec![format!("track:{}", t.id)])
+                        .unwrap_or_default();
                     let c = this.core.clone();
                     this.rt.spawn(async move {
                         c.continue_wave_from_current_track().await;
@@ -444,7 +609,6 @@ impl NoctuneApp {
                 )
         };
 
-        let is_yt_only_ctrl = self.is_youtube_only();
         let mut controls_bar = div()
             .flex()
             .flex_wrap()
@@ -458,50 +622,48 @@ impl NoctuneApp {
                     .flex_wrap()
                     .items_center()
                     .gap_4()
-                    .when(!is_yt_only_ctrl, |row| {
-                        row.child(switch_row_item(
-                            "wt_ai_reduced",
-                            "wt_sw_ai",
-                            "Без AI-треков",
-                            ai_red,
-                            Box::new(|this, cx| {
-                                let next = !this.ui.settings.wave_ai_reduced;
-                                let inc = this.ui.settings.wave_incognito;
-                                let exp = this.ui.settings.wave_allow_explicit;
-                                let ch = this.ui.settings.wave_child_safe;
-                                this.ui.settings.wave_ai_reduced = next;
-                                this.ui.wave_ai_reduced = next;
-                                this.core.set_wave_options(next, inc, exp, ch);
-                                this.show_toast(if next {
-                                    "Фильтр AI-треков включён"
-                                } else {
-                                    "Фильтр AI-треков выключен"
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                        .child(switch_row_item(
-                            "wt_incognito",
-                            "wt_sw_incog",
-                            "Инкогнито",
-                            incog,
-                            Box::new(|this, cx| {
-                                let ai = this.ui.settings.wave_ai_reduced;
-                                let next = !this.ui.settings.wave_incognito;
-                                let exp = this.ui.settings.wave_allow_explicit;
-                                let ch = this.ui.settings.wave_child_safe;
-                                this.ui.settings.wave_incognito = next;
-                                this.ui.wave_incognito = next;
-                                this.core.set_wave_options(ai, next, exp, ch);
-                                this.show_toast(if next {
-                                    "Инкогнито: прослушивания не влияют на рекомендации"
-                                } else {
-                                    "Обычный режим рекомендаций"
-                                });
-                                cx.notify();
-                            }),
-                        ))
-                    })
+                    .child(switch_row_item(
+                        "wt_ai_reduced",
+                        "wt_sw_ai",
+                        "Без AI-треков",
+                        ai_red,
+                        Box::new(|this, cx| {
+                            let next = !this.ui.settings.wave_ai_reduced;
+                            let inc = this.ui.settings.wave_incognito;
+                            let exp = this.ui.settings.wave_allow_explicit;
+                            let ch = this.ui.settings.wave_child_safe;
+                            this.ui.settings.wave_ai_reduced = next;
+                            this.ui.wave_ai_reduced = next;
+                            this.core.set_wave_options(next, inc, exp, ch);
+                            this.show_toast(if next {
+                                "Фильтр AI-треков включён"
+                            } else {
+                                "Фильтр AI-треков выключен"
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch_row_item(
+                        "wt_incognito",
+                        "wt_sw_incog",
+                        "Инкогнито",
+                        incog,
+                        Box::new(|this, cx| {
+                            let ai = this.ui.settings.wave_ai_reduced;
+                            let next = !this.ui.settings.wave_incognito;
+                            let exp = this.ui.settings.wave_allow_explicit;
+                            let ch = this.ui.settings.wave_child_safe;
+                            this.ui.settings.wave_incognito = next;
+                            this.ui.wave_incognito = next;
+                            this.core.set_wave_options(ai, next, exp, ch);
+                            this.show_toast(if next {
+                                "Инкогнито: прослушивания не влияют на рекомендации"
+                            } else {
+                                "Обычный режим рекомендаций"
+                            });
+                            cx.notify();
+                        }),
+                    ))
                     .child(switch_row_item(
                         "wt_no_explicit",
                         "wt_sw_exp",
@@ -513,6 +675,7 @@ impl NoctuneApp {
                             let next_allow = !this.ui.settings.wave_allow_explicit;
                             let ch = this.ui.settings.wave_child_safe;
                             this.ui.settings.wave_allow_explicit = next_allow;
+                            this.ui.wave_allow_explicit = next_allow;
                             this.core.set_wave_options(ai, inc, next_allow, ch);
                             cx.notify();
                         }),
@@ -528,6 +691,7 @@ impl NoctuneApp {
                             let exp = this.ui.settings.wave_allow_explicit;
                             let next = !this.ui.settings.wave_child_safe;
                             this.ui.settings.wave_child_safe = next;
+                            this.ui.wave_child_safe = next;
                             this.core.set_wave_options(ai, inc, exp, next);
                             cx.notify();
                         }),
@@ -614,7 +778,7 @@ impl NoctuneApp {
                 bar.child(mix_row)
             });
 
-        if !is_yt_only_ctrl && let Some(ref lw) = self.rotor_last_wave {
+        if let Some(ref lw) = self.rotor_last_wave {
             let lw_seeds = lw.seeds.clone();
             let lw_name = if lw.name.is_empty() {
                 self.describe_wave_seeds(&lw.seeds)
@@ -776,10 +940,7 @@ impl NoctuneApp {
             .child(controls_bar);
 
         let hero_zone = if is_lg {
-            div()
-                .w_full()
-                .pt(px(self.lg_hero_top_clearance()))
-                .child(hero_zone_inner)
+            self.lg_hero_band(accent, hero_zone_inner)
         } else {
             hero_zone_inner
         };
@@ -806,9 +967,8 @@ impl NoctuneApp {
         };
 
         // ── 02b. Official "My Wave for Two" (Multivibe /wave/rooms) — Yandex-only ──
-        let is_yt_only = self.is_youtube_only();
-        let multivibe_block = (!is_yt_only)
-            .then(|| self.render_wave_multivibe_block(center_w, accent, surface, surface_2, cx));
+        let multivibe_block =
+            self.render_wave_multivibe_block(center_w, accent, surface, surface_2, cx);
 
         // ── 03. Unified Presets & Recents Strip (2px Underline Tabs) ──
         let presets_block = self.render_wave_presets_block(accent, surface, surface_2, cx);
@@ -830,7 +990,7 @@ impl NoctuneApp {
                     .px_7()
                     .pt_1()
                     .child(bento_row)
-                    .when_some(multivibe_block, |d, mv| d.child(mv))
+                    .child(multivibe_block)
                     .child(presets_block)
                     .child(catalog_block),
             )
@@ -972,6 +1132,13 @@ impl NoctuneApp {
                     .hover(|s| s.bg(theme::bg_chip_hover()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_wave_preset_id = None;
+                        this.active_wave_seeds = this
+                            .ui
+                            .current_track
+                            .as_ref()
+                            .map(|t| vec![format!("track:{}", t.id)])
+                            .unwrap_or_default();
                         let c = this.core.clone();
                         this.rt.spawn(async move {
                             c.continue_wave_from_current_track().await;
@@ -1080,7 +1247,8 @@ impl NoctuneApp {
                             .items_center()
                             .gap_4()
                             .flex_1()
-                            .min_w(self.spx(260.))
+                            .min_w(px(self.s(260.0).min((center_w - self.s(56.0)).max(0.0))))
+                            .max_w_full()
                             .child(hero_disc)
                             .child(
                                 div()
@@ -1229,6 +1397,8 @@ impl NoctuneApp {
                                     let t = cat_title_play.clone();
                                     let b = cat_bid_play.clone();
                                     let p = cat_params_play.clone();
+                                    this.active_wave_preset_id = None;
+                                    this.active_wave_seeds = vec![format!("yt_mood_genre:{b}|{p}")];
                                     this.show_toast(format!("Запускаю волну «{t}»..."));
                                     let c = this.core.clone();
                                     this.rt.spawn(async move {
@@ -1331,6 +1501,17 @@ impl NoctuneApp {
                         }
                     }
 
+                    if playlists.is_empty() && tracks.is_empty() && albums.is_empty() {
+                        continue;
+                    }
+                    let mut shelf_col = div().flex().flex_col().gap_3().child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::white())
+                            .child(shelf.title.clone()),
+                    );
+
                     if !playlists.is_empty() {
                         let mut grid = div().flex().flex_wrap().gap_3p5();
                         for (i_idx, yt_pl) in playlists.iter().take(12).enumerate() {
@@ -1348,6 +1529,7 @@ impl NoctuneApp {
                                 div()
                                     .id(SharedString::from(format!("yt_cat_pl_{s_idx}_{i_idx}")))
                                     .w(px(card_w))
+                                    .max_w_full()
                                     .p_2p5()
                                     .rounded(px(card_rad))
                                     .overflow_hidden()
@@ -1403,12 +1585,15 @@ impl NoctuneApp {
                                             .h(self.spx(28.))
                                             .rounded(px(7.))
                                             .bg(surface_2)
-                                            .hover(move |s| s.bg(accent))
+                                            .hover(move |s| s.bg(theme::with_alpha(accent, 0.28)))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 let pid = pid_radio.clone();
                                                 let title = title_radio.clone();
+                                                this.active_wave_preset_id = None;
+                                                this.active_wave_seeds =
+                                                    vec![format!("yt_playlist:{pid}")];
                                                 this.show_toast(format!("Запускаю «{title}»..."));
                                                 let c = this.core.clone();
                                                 this.rt.spawn(async move {
@@ -1427,22 +1612,10 @@ impl NoctuneApp {
                                     ),
                             );
                         }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .child(shelf.title.clone()),
-                                )
-                                .child(grid),
-                        );
-                    } else if !tracks.is_empty() {
-                        let queue_models: Vec<noctune_api::Track> = tracks
+                        shelf_col = shelf_col.child(grid);
+                    }
+                    if !tracks.is_empty() {
+                        let queue_models: std::sync::Arc<[noctune_api::Track]> = tracks
                             .iter()
                             .take(20)
                             .map(|t| noctune_core::yt_track_to_model(t))
@@ -1457,7 +1630,7 @@ impl NoctuneApp {
                             .border_1()
                             .border_color(theme::hairline());
                         for (t_idx, tr) in queue_models.iter().take(10).enumerate() {
-                            let all_tracks = queue_models.clone();
+                            let all_tracks = std::sync::Arc::clone(&queue_models);
                             let tr_cover = tr.cover_url(100);
                             list = list.child(
                                 div()
@@ -1471,7 +1644,7 @@ impl NoctuneApp {
                                     .hover(|s| s.bg(theme::bg_card_hover()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let q = all_tracks.clone();
+                                        let q = all_tracks.to_vec();
                                         let c = this.core.clone();
                                         this.rt.spawn(async move {
                                             c.play_queue(q, t_idx, true).await;
@@ -1504,21 +1677,9 @@ impl NoctuneApp {
                                     .child(icon(Icon::Play, 12.0, theme::text_muted())),
                             );
                         }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2p5()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .child(shelf.title.clone()),
-                                )
-                                .child(list),
-                        );
-                    } else if !albums.is_empty() {
+                        shelf_col = shelf_col.child(list);
+                    }
+                    if !albums.is_empty() {
                         let mut grid = div().flex().flex_wrap().gap_3p5();
                         for (a_idx, alb) in albums.iter().take(10).enumerate() {
                             let alb_id = format!("{}{}", noctune_api::YT_ID_PREFIX, alb.browse_id);
@@ -1532,6 +1693,7 @@ impl NoctuneApp {
                                 div()
                                     .id(SharedString::from(format!("yt_cat_alb_{s_idx}_{a_idx}")))
                                     .w(px(card_w))
+                                    .max_w_full()
                                     .p_2p5()
                                     .rounded(px(card_rad))
                                     .overflow_hidden()
@@ -1570,21 +1732,9 @@ impl NoctuneApp {
                                     }),
                             );
                         }
-                        body = body.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme::white())
-                                        .child(shelf.title.clone()),
-                                )
-                                .child(grid),
-                        );
+                        shelf_col = shelf_col.child(grid);
                     }
+                    body = body.child(shelf_col);
                 }
             }
 
@@ -1626,6 +1776,7 @@ impl NoctuneApp {
                     div()
                         .id(SharedString::from(format!("yt_mix_card_{idx}")))
                         .w(px(card_w))
+                        .max_w_full()
                         .p_2p5()
                         .rounded(px(card_rad))
                         .overflow_hidden()
@@ -1681,12 +1832,15 @@ impl NoctuneApp {
                                     .h(self.spx(28.))
                                     .rounded(px(7.))
                                     .bg(surface_2)
-                                    .hover(move |s| s.bg(accent))
+                                    .hover(move |s| s.bg(theme::with_alpha(accent, 0.28)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         let pid = pid.clone();
                                         let title = t_play.clone();
+                                        this.active_wave_preset_id = None;
+                                        this.active_wave_seeds =
+                                            vec![format!("yt_playlist:{pid}")];
                                         this.show_toast(format!("Запускаю микс «{title}»..."));
                                         let c = this.core.clone();
                                         this.rt.spawn(async move {
@@ -1811,6 +1965,7 @@ impl NoctuneApp {
                         div()
                             .id(SharedString::from(format!("yt_mg_{sec_idx}_{item_idx}")))
                             .w(px(tile_w))
+                            .max_w_full()
                             .h(self.spx(48.))
                             .rounded(px(10.))
                             .overflow_hidden()
@@ -1881,7 +2036,7 @@ impl NoctuneApp {
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(surface_2)
-                                    .hover(move |s| s.bg(accent))
+                                    .hover(move |s| s.bg(theme::with_alpha(accent, 0.28)))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1891,6 +2046,9 @@ impl NoctuneApp {
                                         let t = title_play.clone();
                                         let b = bid_play.clone();
                                         let p = params_play.clone();
+                                        this.active_wave_preset_id = None;
+                                        this.active_wave_seeds =
+                                            vec![format!("yt_mood_genre:{b}|{p}")];
                                         this.show_toast(format!("Запускаю волну «{t}»..."));
                                         let c = this.core.clone();
                                         this.rt.spawn(async move {
@@ -2012,8 +2170,8 @@ impl NoctuneApp {
                 window.paint_quad(fill(hub_bounds, theme::bg_outer()).corner_radii(px(hub_r)));
             },
         )
-        .w(px(74.))
-        .h(px(74.))
+        .w(self.spx(74.))
+        .h(self.spx(74.))
         .flex_shrink_0()
     }
 
@@ -2024,8 +2182,8 @@ impl NoctuneApp {
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
         let recessed = theme::bg_recessed();
-        let has_mix = !self.selected_wave_seeds.is_empty()
-            || self.wave_base_seed.is_some()
+        let has_draft_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
+        let has_any_customization = has_draft_mix
             || self.ui.settings.wave_ai_reduced
             || self.ui.settings.wave_incognito
             || !self.ui.settings.wave_allow_explicit
@@ -2101,7 +2259,7 @@ impl NoctuneApp {
                     ),
             );
         }
-        if has_mix {
+        if has_any_customization {
             header_right = header_right.child(
                 div()
                     .id("wave_clear_btn")
@@ -2113,19 +2271,26 @@ impl NoctuneApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.selected_wave_seeds.clear();
                         this.wave_base_seed = None;
+                        this.active_wave_preset_id = None;
+                        this.active_wave_seeds.clear();
                         this.ui.settings.wave_mood_level = 2;
                         this.ui.settings.wave_energy_level = 2;
                         this.ui.settings.wave_ai_reduced = false;
                         this.ui.settings.wave_incognito = false;
                         this.ui.settings.wave_allow_explicit = true;
                         this.ui.settings.wave_child_safe = false;
-                        this.core.set_wave_options(false, false, true, false);
+                        this.ui.wave_ai_reduced = false;
+                        this.ui.wave_incognito = false;
+                        this.ui.wave_allow_explicit = true;
+                        this.ui.wave_child_safe = false;
                         if this.ui.wave_active {
+                            this.ui.wave_seeds = vec!["user:onyourwave".into()];
                             let c = this.core.clone();
                             this.rt.spawn(async move {
                                 c.reset_wave_to_default(true).await;
                             });
                         } else {
+                            this.ui.wave_seeds.clear();
                             this.core.reset_wave_filters_and_saved_session();
                         }
                         cx.notify();
@@ -2202,15 +2367,9 @@ impl NoctuneApp {
                             if s_rm.starts_with("settingMoodEnergy:")
                                 || s_rm.starts_with("moodEnergy:")
                             {
-                                let (m, e) = this
-                                    .selected_wave_seeds
-                                    .iter()
-                                    .find_map(|x| {
-                                        x.strip_prefix("settingMoodEnergy:")
-                                            .or_else(|| x.strip_prefix("moodEnergy:"))
-                                    })
-                                    .map(noctune_core::mood_energy_to_grid)
-                                    .unwrap_or((2, 2));
+                                let (m, e) = mood_energy_seeds_to_grid(
+                                    this.selected_wave_seeds.iter().map(String::as_str),
+                                );
                                 this.ui.settings.wave_mood_level = m;
                                 this.ui.settings.wave_energy_level = e;
                                 this.core.mutate_settings(move |s| {
@@ -2405,6 +2564,7 @@ impl NoctuneApp {
                     .cursor_pointer()
                     .flex_shrink_0()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.commit_wave_draft_settings();
                         if !this.selected_wave_seeds.is_empty() || this.wave_base_seed.is_some() {
                             let seeds = this.collect_constructor_seeds();
                             let sub = this.describe_wave_seeds(&seeds);
@@ -2415,7 +2575,14 @@ impl NoctuneApp {
                             };
                             this.start_wave_full(seeds, title, Some(sub), None, cx);
                         } else {
-                            this.start_default_wave(cx);
+                            let wave_title = this.wave_label().to_string();
+                            this.start_wave_full(
+                                vec!["user:onyourwave".into()],
+                                wave_title,
+                                Some("Персональный поток".into()),
+                                None,
+                                cx,
+                            );
                         }
                     }))
                     .child(icon(Icon::Play, 10.5, ink))
@@ -2425,7 +2592,7 @@ impl NoctuneApp {
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(ink)
-                            .child(if has_mix {
+                            .child(if has_draft_mix {
                                 "Запустить микс"
                             } else {
                                 "Запустить волну"
@@ -2475,11 +2642,7 @@ impl NoctuneApp {
         let cur_e = self.ui.settings.wave_energy_level.clamp(1, 4);
         let is_multivibe = self.ui.wave_active
             && !self.ui.wave_generative_active
-            && (self.ui.wave_seeds.iter().any(|s| s.starts_with("multivibe:"))
-                || self
-                    .active_wave_seeds
-                    .iter()
-                    .any(|s| s.starts_with("multivibe:")));
+            && self.ui.wave_seeds.iter().any(|s| s.starts_with("multivibe:"));
         let has_mix = !self.selected_wave_seeds.is_empty() || self.wave_base_seed.is_some();
         let live_steering =
             self.ui.wave_active && !self.ui.wave_generative_active && !is_multivibe && !has_mix;
@@ -2596,15 +2759,11 @@ impl NoctuneApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let mv_now = this.ui.wave_active
                                         && !this.ui.wave_generative_active
-                                        && (this
+                                        && this
                                             .ui
                                             .wave_seeds
                                             .iter()
-                                            .any(|s| s.starts_with("multivibe:"))
-                                            || this
-                                                .active_wave_seeds
-                                                .iter()
-                                                .any(|s| s.starts_with("multivibe:")));
+                                            .any(|s| s.starts_with("multivibe:"));
                                     if mv_now {
                                         return;
                                     }
@@ -2861,11 +3020,7 @@ impl NoctuneApp {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(if tab == WavePresetsTab::Saved {
-                        if self.is_youtube_only() {
-                            "Сохраняют параметры станции для быстрого запуска"
-                        } else {
-                            "Сохраняют разогретую историю сессии"
-                        }
+                        "Сохраняют разогретую историю сессии"
                     } else {
                         "Нажми ★ чтобы закрепить волну в пресетах"
                     }),
@@ -2898,7 +3053,7 @@ impl NoctuneApp {
                                 || (self.active_wave_preset_id.is_none()
                                     && ((self.ui.wave_session_id.is_some()
                                         && self.ui.wave_session_id == pr.session_id)
-                                        || self.active_wave_seeds == pr.seeds)));
+                                        || self.ui.wave_seeds == pr.seeds)));
                         let meta = if !pr.saved_feedbacks.is_empty() {
                             format!("{} сигн.", pr.saved_feedbacks.len())
                         } else if pr.incognito {
@@ -2923,6 +3078,7 @@ impl NoctuneApp {
                             div()
                                 .id(SharedString::from(format!("wp_card_{pi}")))
                                 .w(self.spx(296.))
+                                .max_w_full()
                                 .flex_shrink_0()
                                 .p_3()
                                 .rounded(px(10.))
@@ -3023,8 +3179,6 @@ impl NoctuneApp {
                                                                 this.confirm_delete_preset = None;
                                                                 this.selected_wave_seeds.clear();
                                                                 this.wave_base_seed = None;
-                                                                let mut mood_grid: Option<(u8, u8)> =
-                                                                    None;
                                                                 for raw_seed in &pr_edit.seeds {
                                                                     let s = raw_seed.trim();
                                                                     if s.is_empty()
@@ -3163,31 +3317,23 @@ impl NoctuneApp {
                                                                             Some(s.to_string())
                                                                         };
                                                                     if let Some(seed) = normalized {
-                                                                        if let Some(val) = seed
-                                                                            .strip_prefix(
-                                                                                "settingMoodEnergy:",
-                                                                            )
-                                                                        {
-                                                                            mood_grid = Some(
-                                                                                noctune_core::mood_energy_to_grid(val),
-                                                                            );
-                                                                        }
                                                                         this.selected_wave_seeds
                                                                             .insert(seed);
                                                                     }
                                                                 }
-                                                                let (m, e) =
-                                                                    mood_grid.unwrap_or((2, 2));
+                                                                let (m, e) = mood_energy_seeds_to_grid(
+                                                                    this.selected_wave_seeds
+                                                                        .iter()
+                                                                        .map(String::as_str),
+                                                                );
                                                                 this.ui.settings.wave_mood_level =
                                                                     m;
                                                                 this.ui.settings.wave_energy_level =
                                                                     e;
-                                                                this.core.mutate_settings(
-                                                                    move |st| {
-                                                                        st.wave_mood_level = m;
-                                                                        st.wave_energy_level = e;
-                                                                    },
-                                                                );
+                                                                this.ui.settings.wave_incognito =
+                                                                    pr_edit.incognito;
+                                                                this.ui.settings.wave_ai_reduced =
+                                                                    pr_edit.ai_content_reduced;
                                                                 this.center_scroll
                                                                     .scroll_to_smooth(0.0);
                                                                 this.show_toast(format!(
@@ -3350,6 +3496,7 @@ impl NoctuneApp {
                             div()
                                 .id(SharedString::from(format!("rw_card_{ri}")))
                                 .w(self.spx(278.))
+                                .max_w_full()
                                 .flex_shrink_0()
                                 .p_2p5()
                                 .rounded(px(10.))
@@ -3454,45 +3601,24 @@ impl NoctuneApp {
         let surface = theme::bg_card();
         let surface_2 = theme::bg_chip();
         let recessed = theme::bg_recessed();
-        let is_yt_only = self.is_youtube_only();
         let total = self.rotor_stations.len();
         let search_focused = self.active_field == ActiveField::WaveStationSearch;
         let query = self.wave_station_search.trim().to_lowercase();
 
-        let tabs: &[(&str, WaveCatalogTab)] = if is_yt_only {
-            &[
-                ("Для тебя", WaveCatalogTab::Dashboard),
-                ("Жанры", WaveCatalogTab::Genres),
-                ("Настроение", WaveCatalogTab::Moods),
-                ("Занятия", WaveCatalogTab::Activities),
-            ]
-        } else {
-            &[
-                ("Для тебя", WaveCatalogTab::Dashboard),
-                ("Нейромузыка", WaveCatalogTab::Generative),
-                ("Микрожанры", WaveCatalogTab::MicroGenres),
-                ("Жанры", WaveCatalogTab::Genres),
-                ("Настроение", WaveCatalogTab::Moods),
-                ("Занятия", WaveCatalogTab::Activities),
-                ("Эпохи", WaveCatalogTab::Epochs),
-                ("Языки", WaveCatalogTab::Languages),
-                ("Личное", WaveCatalogTab::Personal),
-                ("Миксы", WaveCatalogTab::Mixes),
-            ]
-        };
+        let tabs: &[(&str, WaveCatalogTab)] = &[
+            ("Для тебя", WaveCatalogTab::Dashboard),
+            ("Нейромузыка", WaveCatalogTab::Generative),
+            ("Микрожанры", WaveCatalogTab::MicroGenres),
+            ("Жанры", WaveCatalogTab::Genres),
+            ("Настроение", WaveCatalogTab::Moods),
+            ("Занятия", WaveCatalogTab::Activities),
+            ("Эпохи", WaveCatalogTab::Epochs),
+            ("Языки", WaveCatalogTab::Languages),
+            ("Личное", WaveCatalogTab::Personal),
+            ("Миксы", WaveCatalogTab::Mixes),
+        ];
 
-        let active_tab = if is_yt_only
-            && !matches!(
-                self.wave_catalog_tab,
-                WaveCatalogTab::Dashboard
-                    | WaveCatalogTab::Genres
-                    | WaveCatalogTab::Moods
-                    | WaveCatalogTab::Activities
-            ) {
-            WaveCatalogTab::Dashboard
-        } else {
-            self.wave_catalog_tab
-        };
+        let active_tab = self.wave_catalog_tab;
 
         let mut tab_row = div().flex().flex_wrap().items_center().gap_4();
         for (ti, (label, tab)) in tabs.iter().enumerate() {
@@ -3554,13 +3680,7 @@ impl NoctuneApp {
                     })
                     .child(if self.wave_station_search.is_empty() {
                         if search_focused {
-                            if is_yt_only {
-                                "Рок, чилл, фокус, хип-хоп...|".to_string()
-                            } else {
-                                "Шугейз, 90-е, постпанк...|".to_string()
-                            }
-                        } else if is_yt_only {
-                            format!("Поиск по {} станциям...", total.max(14))
+                            "Шугейз, 90-е, постпанк...|".to_string()
                         } else {
                             format!("Поиск по {} станциям...", total.max(700))
                         }
@@ -3589,13 +3709,15 @@ impl NoctuneApp {
                 )
             });
 
-        // Responsive column count for station tiles (4 on desktop, 3 on medium, 2 on narrow)
-        let cols: usize = if center_w >= 820.0 {
+        // Responsive column count for station tiles (4 on desktop, 3 on medium, 2 on narrow, 1 on ultra-narrow)
+        let cols: usize = if center_w >= self.s(820.0) {
             4
-        } else if center_w >= 580.0 {
+        } else if center_w >= self.s(580.0) {
             3
-        } else {
+        } else if center_w >= self.s(360.0) {
             2
+        } else {
+            1
         };
 
         let render_neuro_row = |prefix: &'static str, cx: &mut Context<Self>| -> gpui::Div {
@@ -3634,7 +3756,8 @@ impl NoctuneApp {
                     div()
                         .id(SharedString::from(format!("{prefix}_{gi}")))
                         .flex_1()
-                        .min_w(px(185.))
+                        .min_w(px(self.s(185.0).min((center_w - self.s(96.0)).max(0.0))))
+                        .max_w_full()
                         .min_h(self.spx(90.))
                         .p_3p5()
                         .rounded(px(10.))
@@ -3654,6 +3777,8 @@ impl NoctuneApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let c = this.core.clone();
                             let s = sid_s.clone();
+                            this.active_wave_preset_id = None;
+                            this.active_wave_seeds = vec![s.clone()];
                             this.show_toast(format!("Подключаю поток «{title}»..."));
                             this.rt
                                 .spawn(async move { c.start_generative_stream(s).await });
@@ -3807,10 +3932,7 @@ impl NoctuneApp {
                 rows_col
             };
 
-        let body: gpui::Div = if !is_yt_only
-            && query.is_empty()
-            && active_tab == WaveCatalogTab::Generative
-        {
+        let body: gpui::Div = if query.is_empty() && active_tab == WaveCatalogTab::Generative {
             let micro_preview: Vec<&RotorStationItem> = self
                 .rotor_stations
                 .iter()
@@ -3938,8 +4060,8 @@ impl NoctuneApp {
                 section = section.child(render_station_grid(&filtered, "wst", cx));
             }
 
-            // Show Neuromusic live strip cleanly below Dashboard ("Для тебя") when not searching (Yandex-only)
-            if !is_yt_only && query.is_empty() && active_tab == WaveCatalogTab::Dashboard {
+            // Show Neuromusic live strip cleanly below Dashboard ("Для тебя") when not searching
+            if query.is_empty() && active_tab == WaveCatalogTab::Dashboard {
                 section = section
                     .child(
                         div()
@@ -3997,17 +4119,10 @@ impl NoctuneApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child(if is_yt_only {
-                                        format!(
-                                            "{} · YouTube Music Радио · клик запускает, + добавляет в микс",
-                                            total.max(14)
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} · клик запускает, + добавляет в микс",
-                                            total.max(700)
-                                        )
-                                    }),
+                                    .child(format!(
+                                        "{} · клик запускает, + добавляет в микс",
+                                        total.max(700)
+                                    )),
                             ),
                     )
                     .child(search_bar),
@@ -4460,9 +4575,8 @@ impl NoctuneApp {
                             ),
                     )
                     .when(self.jam_show_qr, |card| {
-                        if let Some(qr_uri) =
-                            noctune_cache::format_jam_pairing_uri(&jam.room_code, &jam.room_url)
-                            && let Some((side, modules)) = noctune_api::auth::encode_qr_matrix(&qr_uri)
+                        if let Some((side, modules)) =
+                            cached_jam_qr_matrix(&jam.room_code, &jam.room_url)
                         {
                             card.child(
                                 div()
@@ -4480,10 +4594,7 @@ impl NoctuneApp {
                                             .rounded(px(8.))
                                             .bg(gpui::rgb(0xffffff))
                                             .flex_shrink_0()
-                                            .child(super::auth::render_qr_canvas(
-                                                side,
-                                                std::sync::Arc::new(modules),
-                                            )),
+                                            .child(super::auth::render_qr_canvas(side, modules)),
                                     )
                                     .child(
                                         div()
@@ -4527,8 +4638,8 @@ impl NoctuneApp {
                     let is_this_room_active = self.ui.wave_active
                         && !self.ui.wave_generative_active
                         && !seeds.is_empty()
-                        && self.active_wave_seeds.len() == seeds.len()
-                        && seeds.iter().all(|s| self.active_wave_seeds.contains(s));
+                        && self.ui.wave_seeds.len() == seeds.len()
+                        && seeds.iter().all(|s| self.ui.wave_seeds.contains(s));
                     let is_playing_this = is_this_room_active && self.ui.is_playing;
                     let avatars = room.avatar_urls(100);
                     let first_av = avatars.first().cloned();
@@ -4684,36 +4795,89 @@ impl NoctuneApp {
                                                 this.ui.settings.modules.jam_enabled = true;
                                                 this.core.mutate_modules(|m| m.jam_enabled = true);
                                             }
+                                            let existing_code = (this.ui.jam.role
+                                                == noctune_core::JamRole::Host
+                                                && !this.ui.jam.room_url.is_empty())
+                                            .then(|| this.ui.jam.room_url.clone());
                                             if is_this_room_active {
                                                 if !is_playing_this {
                                                     this.core.play();
                                                 }
+                                                let code = existing_code
+                                                    .or_else(|| this.core.start_jam_host());
+                                                if let Some(code) = code {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            code.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast(format!(
+                                                        "Волна + Jam! Код {code} скопирован — отправь другу"
+                                                    ));
+                                                }
+                                                cx.notify();
                                             } else {
-                                                this.start_wave_full(
-                                                    jam_seeds.clone(),
-                                                    jam_title.clone(),
-                                                    Some("Моя волна на двоих".into()),
-                                                    jam_cov.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                            let code = if this.ui.jam.role
-                                                == noctune_core::JamRole::Host
-                                                && !this.ui.jam.room_url.is_empty()
-                                            {
-                                                Some(this.ui.jam.room_url.clone())
-                                            } else {
-                                                this.core.start_jam_host()
-                                            };
-                                            if let Some(code) = code {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(code.clone()),
-                                                );
+                                                let seeds = jam_seeds.clone();
+                                                let title = jam_title.clone();
+                                                let cov = jam_cov.clone();
+                                                this.close_all_popovers();
+                                                this.active_wave_preset_id = None;
+                                                this.active_wave_seeds = seeds.clone();
+                                                this.active_wave_title = title.clone();
+                                                this.active_wave_subtitle =
+                                                    "Моя волна на двоих".into();
+                                                this.active_wave_cover = cov.clone();
+                                                let rec_title = title.clone();
+                                                let rec_seeds = seeds.clone();
+                                                this.core.mutate_settings(|s| {
+                                                    s.record_recent_wave(
+                                                        rec_title,
+                                                        rec_seeds,
+                                                        "Моя волна на двоих".into(),
+                                                        cov,
+                                                    );
+                                                });
                                                 this.show_toast(format!(
-                                                    "Волна + Jam! Код {code} скопирован — отправь другу"
+                                                    "Запускаю «{title}» и Jam…"
                                                 ));
+                                                let c = this.core.clone();
+                                                let task = this.rt.spawn(async move {
+                                                    c.start_wave(seeds, title).await;
+                                                    if let Some(code) = existing_code {
+                                                        Some(code)
+                                                    } else {
+                                                        c.start_jam_host()
+                                                    }
+                                                });
+                                                cx.spawn(async move |this, cx| {
+                                                    let result = task.await;
+                                                    let _ = this.update(cx, |this, cx| {
+                                                        match result {
+                                                            Ok(Some(code)) => {
+                                                                cx.write_to_clipboard(
+                                                                    gpui::ClipboardItem::new_string(
+                                                                        code.clone(),
+                                                                    ),
+                                                                );
+                                                                this.show_toast(format!(
+                                                                    "Волна + Jam! Код {code} скопирован — отправь другу"
+                                                                ));
+                                                            }
+                                                            Ok(None) => {
+                                                                // `core.start_jam_host()` already emitted a detailed error toast.
+                                                            }
+                                                            Err(_) => {
+                                                                this.show_toast(
+                                                                    "Не удалось запустить Jam-комнату",
+                                                                );
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                                cx.notify();
                                             }
-                                            cx.notify();
                                         }))
                                         .child(icon(Icon::Wave, self.s(11.5), accent).flex_shrink_0())
                                         .child(
@@ -4942,16 +5106,25 @@ impl NoctuneApp {
             cx.notify();
             return;
         }
-        self.multivibe_join_input.clear();
-        self.active_field = ActiveField::None;
 
         let upper = raw.to_ascii_uppercase();
-        let is_jam_code = upper.starts_with("NOCT-")
+        let is_ws = upper.starts_with("WS://") || upper.starts_with("WSS://");
+        let is_jam_prefix = upper.starts_with("NOCT-")
             || upper.starts_with("NOCT ")
-            || upper.starts_with("NOCTUNE://")
-            || upper.starts_with("WS://")
-            || upper.starts_with("WSS://");
-        if is_jam_code {
+            || upper.starts_with("NOCTUNE://");
+        if is_ws || is_jam_prefix {
+            if is_ws && raw.len() <= 6 {
+                self.show_toast("Укажи полный адрес локальной Jam-комнаты (ws://…)");
+                cx.notify();
+                return;
+            }
+            if is_jam_prefix && !is_valid_jam_code(&raw) {
+                self.show_toast("Проверь код Jam-комнаты (формат NOCT-XXXX-XXXX)");
+                cx.notify();
+                return;
+            }
+            self.multivibe_join_input.clear();
+            self.active_field = ActiveField::None;
             if !self.ui.settings.modules.jam_enabled {
                 self.ui.settings.modules.jam_enabled = true;
                 self.core.mutate_modules(|m| m.jam_enabled = true);
@@ -4961,6 +5134,16 @@ impl NoctuneApp {
             return;
         }
 
+        if noctune_api::parse_multivibe_room_id(&raw).is_none() {
+            self.show_toast(
+                "Вставь ссылку вида https://music.yandex.ru/multivibe/… или код Jam NOCT-XXXX-XXXX",
+            );
+            cx.notify();
+            return;
+        }
+
+        self.multivibe_join_input.clear();
+        self.active_field = ActiveField::None;
         let c = self.core.clone();
         self.rt
             .spawn(async move { c.enter_multivibe_room(raw).await });
@@ -5150,12 +5333,16 @@ mod tests {
             let card_gap = 14.0 * scale;
             let tile_gap = 10.0 * scale;
 
-            for cw in (420..=2400).step_by(30) {
+            for cw in (260..=2400).step_by(20) {
                 let center_w = cw as f32;
-                let avail_w = (center_w - 56.0 * scale).max(240.0);
+                let avail_w = (center_w - 56.0 * scale).max(0.0);
 
                 let (cols, card_w, cover_unscaled) = yt_wave_card_layout(center_w, scale);
                 assert!((1..=6).contains(&cols));
+                assert!(
+                    card_w <= avail_w + 0.01,
+                    "card overflows narrow viewport: card_w={card_w:.2} > avail_w={avail_w:.2} (cw={center_w}, scale={scale})"
+                );
                 let rendered_cover = cover_unscaled * scale;
                 assert!(
                     rendered_cover + card_chrome <= card_w + 0.01,
@@ -5171,6 +5358,10 @@ mod tests {
 
                 let (t_cols, tile_w) = yt_wave_tile_layout(center_w, scale);
                 assert!((1..=5).contains(&t_cols));
+                assert!(
+                    tile_w <= avail_w + 0.01,
+                    "tile overflows narrow viewport: tile_w={tile_w:.2} > avail_w={avail_w:.2} (cw={center_w}, scale={scale})"
+                );
                 if t_cols > 1 {
                     let t_row_w = t_cols as f32 * tile_w + (t_cols as f32 - 1.0) * tile_gap;
                     assert!(
@@ -5180,5 +5371,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mood_energy_seeds_to_grid_preserves_2d_corners() {
+        assert_eq!(mood_energy_seeds_to_grid([]), (2, 2));
+        assert_eq!(
+            mood_energy_seeds_to_grid(["settingMoodEnergy:active"]),
+            (3, 4)
+        );
+        assert_eq!(mood_energy_seeds_to_grid(["moodEnergy:fun"]), (4, 3));
+        assert_eq!(
+            mood_energy_seeds_to_grid(["settingMoodEnergy:active", "settingMoodEnergy:fun"]),
+            (4, 4)
+        );
+        assert_eq!(
+            mood_energy_seeds_to_grid(["settingMoodEnergy:active", "settingMoodEnergy:sad"]),
+            (1, 4)
+        );
+        assert_eq!(
+            mood_energy_seeds_to_grid(["settingMoodEnergy:calm", "settingMoodEnergy:fun"]),
+            (4, 1)
+        );
+        assert_eq!(
+            mood_energy_seeds_to_grid(["settingMoodEnergy:calm", "settingMoodEnergy:sad"]),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn is_valid_jam_code_rejects_short_inputs() {
+        assert!(is_valid_jam_code("NOCT-7K4M-9P2X"));
+        assert!(is_valid_jam_code("noct 7k4m 9p2x"));
+        assert!(is_valid_jam_code("noctune://7k4m9p2x"));
+        assert!(!is_valid_jam_code("NOCT-"));
+        assert!(!is_valid_jam_code("NOCT-1234"));
+        assert!(!is_valid_jam_code("noctune://abc"));
     }
 }

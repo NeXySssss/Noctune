@@ -288,6 +288,16 @@ fn gpu_params(motion: &RouteSlideMotion, has_under: bool, width: f64) -> (f64, f
     }
 }
 
+fn transition_target_page(tr: &ActiveStageTransition) -> Option<LiveId> {
+    if tr.motion.is_dragging() {
+        return None;
+    }
+    match tr.motion.kind {
+        RouteSlideKind::Push | RouteSlideKind::IntraPopReveal => Some(tr.top_page),
+        RouteSlideKind::Pop => tr.under_page,
+    }
+}
+
 fn child_in_view(view: &View, id: LiveId) -> Option<WidgetRef> {
     view.children
         .iter()
@@ -541,7 +551,7 @@ impl RouteStage {
 
         if tr.defer_commit_action {
             let committed = tr.motion.is_committed_pop();
-            if committed {
+            if committed && emit_finished {
                 let intra_page = tr.under_page.is_none();
                 if let Some(under) = tr.under_page {
                     self.set_child_visible(cx, tr.top_page, false);
@@ -559,10 +569,12 @@ impl RouteStage {
                     self.set_child_visible(cx, under, false);
                 }
                 self.set_child_visible(cx, tr.top_page, true);
-                cx.widget_action(
-                    self.view.widget_uid(),
-                    RouteStageAction::InteractiveBackCancelled,
-                );
+                if emit_finished {
+                    cx.widget_action(
+                        self.view.widget_uid(),
+                        RouteStageAction::InteractiveBackCancelled,
+                    );
+                }
             }
             self.redraw(cx);
             return;
@@ -733,11 +745,11 @@ impl RouteStage {
         if event.requires_visibility()
             && let Some(tr) = &self.transition
         {
-            // During a transition, only allow the top page (if not dragging) to receive visibility-gated events.
-            if !tr.motion.is_dragging()
-                && let Some(top) = self.child_widget(tr.top_page)
+            // During a transition, block input while dragging; otherwise route only to the destination page.
+            if let Some(target_id) = transition_target_page(tr)
+                && let Some(target) = self.child_widget(target_id)
             {
-                top.handle_event(cx, event, scope);
+                target.handle_event(cx, event, scope);
             }
             return;
         }
@@ -771,14 +783,19 @@ impl RouteStage {
         uid: u64,
         scope: &mut Scope,
     ) {
-        let ended: Vec<&TouchPoint> = e
-            .touches
+        if e.touches
             .iter()
-            .filter(|t| matches!(t.state, TouchState::Stop | TouchState::Cancel))
-            .collect();
-        cancel_touches(cx, e, &ended, |cx, ce| {
-            self.view.handle_event(cx, ce, scope);
-        });
+            .any(|t| t.uid != uid && matches!(t.state, TouchState::Stop | TouchState::Cancel))
+        {
+            let ended: Vec<&TouchPoint> = e
+                .touches
+                .iter()
+                .filter(|t| t.uid != uid && matches!(t.state, TouchState::Stop | TouchState::Cancel))
+                .collect();
+            cancel_touches(cx, e, &ended, |cx, ce| {
+                self.view.handle_event(cx, ce, scope);
+            });
+        }
 
         let width = self.stage_width(cx).max(1.0);
         match e.touches.iter().find(|t| t.uid == uid) {
@@ -832,7 +849,10 @@ impl RouteStage {
         e: &TouchUpdateEvent,
         scope: &mut Scope,
     ) {
-        if self.transition.is_some()
+        if self
+            .transition
+            .as_ref()
+            .is_some_and(|tr| tr.drag_driver.is_none())
             && e.touches.iter().any(|t| matches!(t.state, TouchState::Start))
         {
             self.finish_transition_now(cx);
@@ -855,13 +875,17 @@ impl RouteStage {
                     && self.active_page.is_some()
                     && self.transition.is_none()
                     && cx.sweep_lock_area().is_none()
+                    && rect.pos.x.is_finite()
+                    && rect.pos.y.is_finite()
+                    && rect.size.x.is_finite()
+                    && rect.size.y.is_finite()
                     && rect.size.x > 1.0
                     && rect.size.y > 1.0
                     && touch.abs.y >= rect.pos.y
                     && touch.abs.y <= rect.pos.y + rect.size.y
                 {
                     let from_edge =
-                        touch.abs.x >= -2.0 && touch.abs.x <= rect.pos.x + edge_zone;
+                        touch.abs.x >= rect.pos.x - 2.0 && touch.abs.x <= rect.pos.x + edge_zone;
                     let inside =
                         touch.abs.x >= rect.pos.x && touch.abs.x <= rect.pos.x + rect.size.x;
                     if from_edge || (self.full_width_swipe_enabled() && inside) {
@@ -908,15 +932,23 @@ impl RouteStage {
                     self.forward_to_active_or_view(cx, event, scope);
                 } else {
                     // Non-edge: let horizontal carousels, sliders, and vertical scrolls claim first.
+                    if is_swipe_taken(cx, touch.uid) || cx.sweep_lock_area().is_some() {
+                        self.candidate = None;
+                        self.forward_to_active_or_view(cx, event, scope);
+                        return;
+                    }
+                    if policy.evaluate_full_width(delta) == SwipeDecision::Cancel {
+                        self.candidate = None;
+                        self.forward_to_active_or_view(cx, event, scope);
+                        return;
+                    }
                     self.forward_to_active_or_view(cx, event, scope);
                     if is_swipe_taken(cx, touch.uid) || cx.sweep_lock_area().is_some() {
                         self.candidate = None;
                         return;
                     }
-                    match policy.evaluate_full_width(delta) {
-                        SwipeDecision::Pending => {}
-                        SwipeDecision::Claim => self.claim_touch_drag(cx, e, touch, scope),
-                        SwipeDecision::Cancel => self.candidate = None,
+                    if policy.evaluate_full_width(delta) == SwipeDecision::Claim {
+                        self.claim_touch_drag(cx, e, touch, scope);
                     }
                 }
             }
@@ -1002,8 +1034,10 @@ impl WidgetNode for RouteStage {
 
     fn find_widgets_from_point(&self, cx: &Cx, point: DVec2, found: &mut dyn FnMut(&WidgetRef)) {
         if let Some(tr) = &self.transition {
-            if let Some(top) = self.child_widget(tr.top_page) {
-                top.find_widgets_from_point(cx, point, found);
+            if let Some(target_id) = transition_target_page(tr)
+                && let Some(target) = self.child_widget(target_id)
+            {
+                target.find_widgets_from_point(cx, point, found);
             }
         } else {
             self.view.find_widgets_from_point(cx, point, found);
@@ -1049,15 +1083,16 @@ impl Widget for RouteStage {
             }
             Event::FingerCancel(fe) if active_drag_uid.is_some() => {
                 let uid = active_drag_uid.unwrap_or(0);
-                if fe.digit_id == live_id_num!(touch, uid).into()
-                    && cx.fingers.press_taken_away(fe.digit_id)
-                {
+                if fe.digit_id == live_id_num!(touch, uid).into() {
                     self.view.handle_event(cx, event, scope);
                     self.release_interactive_drag(cx, 0.0, Some(false));
                     return;
                 }
             }
             Event::LongPress(_) if active_drag_uid.is_some() || active_back_gesture => {
+                return;
+            }
+            Event::TouchUpdate(_) if active_back_gesture => {
                 return;
             }
             Event::TouchUpdate(e) => {
@@ -1071,7 +1106,6 @@ impl Widget for RouteStage {
                 if self
                     .candidate
                     .is_some_and(|c| fe.digit_id == live_id_num!(touch, c.uid).into())
-                    && cx.fingers.press_taken_away(fe.digit_id)
                 {
                     self.candidate = None;
                 }
@@ -1106,7 +1140,13 @@ impl Widget for RouteStage {
         else {
             let step = self.view.draw_walk(cx, scope, walk);
             let r = self.view.area().rect(cx);
-            if r.size.x > 1.0 && r.size.y > 1.0 {
+            if r.pos.x.is_finite()
+                && r.pos.y.is_finite()
+                && r.size.x.is_finite()
+                && r.size.y.is_finite()
+                && r.size.x > 1.0
+                && r.size.y > 1.0
+            {
                 self.last_rect = r;
             }
             return step;
@@ -1120,6 +1160,16 @@ impl Widget for RouteStage {
         };
         cx.begin_turtle(walk, stage_layout);
         let rect = cx.turtle().rect();
+        if !rect.pos.x.is_finite()
+            || !rect.pos.y.is_finite()
+            || !rect.size.x.is_finite()
+            || !rect.size.y.is_finite()
+            || rect.size.x <= 0.0
+            || rect.size.y <= 0.0
+        {
+            cx.end_turtle_with_area(&mut self.stage_area);
+            return DrawStep::done();
+        }
         if rect.size.x > 1.0 && rect.size.y > 1.0 {
             self.last_rect = rect;
         }
@@ -1177,8 +1227,14 @@ impl Widget for RouteStage {
                     if let Some(under_id) = under_page
                         && let Some(under_widget) = child_in_view(&self.view, under_id)
                     {
+                        let suppress_a11y = kind == RouteSlideKind::Push || motion.is_dragging();
+                        let prev_a11y = cx.cx.a11y.on;
+                        if suppress_a11y {
+                            cx.cx.a11y.on = false;
+                        }
                         let _ =
                             under_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(rect.pos));
+                        cx.cx.a11y.on = prev_a11y;
                     }
                     layers.under_list.end(cx);
                 }
@@ -1193,8 +1249,16 @@ impl Widget for RouteStage {
                     self.draw_bg_fill.color = bg;
                     self.draw_bg_fill.draw_abs(cx, rect);
                     if let Some(top_widget) = child_in_view(&self.view, top_page) {
+                        let suppress_a11y = kind == RouteSlideKind::Pop
+                            && !motion.is_dragging()
+                            && under_page.is_some();
+                        let prev_a11y = cx.cx.a11y.on;
+                        if suppress_a11y {
+                            cx.cx.a11y.on = false;
+                        }
                         let _ =
                             top_widget.draw_walk(cx, scope, stage_walk.with_abs_pos(rect.pos));
+                        cx.cx.a11y.on = prev_a11y;
                     }
                     layers.top_list.end(cx);
                 }

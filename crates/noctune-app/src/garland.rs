@@ -25,6 +25,11 @@ pub(crate) fn cat_rage_shows_recovery(rage: CatRage) -> bool {
 /// Half-width of the `.w(30.0)` click hitbox placed over each interactive bulb.
 pub(crate) const BULB_HITBOX_HALF_W: f32 = 15.0;
 
+#[inline]
+fn sanitize_non_negative(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 /// Bulbs whose hitbox overlaps Windows caption controls (`x + 15.0 > width - right_reserved`)
 /// remain purely decorative so their glow shines behind the transparent buttons without stealing
 /// clicks/hover or spawning unclickable cat repair targets / burnouts.
@@ -63,29 +68,44 @@ impl Wire {
 
     fn with_bounce(width: f32, bulbs: usize, bounce_px: f32) -> Self {
         Self {
-            width,
+            width: sanitize_non_negative(width),
             bulbs,
-            spans: (bulbs + 2) / 5,
-            bounce_px: bounce_px.clamp(0.0, 2.2),
+            spans: (bulbs.saturating_add(2) / 5).max(1),
+            bounce_px: if bounce_px.is_finite() {
+                bounce_px.clamp(0.0, 2.2)
+            } else {
+                0.0
+            },
         }
     }
 
     fn pin_x(self, pin: usize) -> f32 {
-        let gap = pin * self.bulbs / self.spans;
+        if self.bulbs == 0 {
+            return 0.0;
+        }
+        let gap = pin.saturating_mul(self.bulbs) / self.spans.max(1);
         self.width * gap as f32 / self.bulbs as f32
     }
 
     fn sag(self, span: usize) -> f32 {
-        let length = self.pin_x(span + 1) - self.pin_x(span);
+        let length = (self.pin_x(span + 1) - self.pin_x(span)).max(0.0);
         let slack = [0.061, 0.072, 0.057, 0.068][span % 4];
         ((length * slack).min(16.) + self.bounce_px).min(18.)
     }
 
     fn socket(self, index: usize) -> (f32, f32) {
+        if self.bulbs == 0 {
+            return (0.0, PIN_Y);
+        }
         let x = self.width * (index as f32 + 0.5) / self.bulbs as f32;
-        let span = ((index + 1) * self.spans - 1) / self.bulbs;
+        let span = ((index.saturating_add(1).saturating_mul(self.spans.max(1))).saturating_sub(1))
+            / self.bulbs;
         let left = self.pin_x(span);
-        let t = (x - left) / (self.pin_x(span + 1) - left);
+        let span_w = self.pin_x(span + 1) - left;
+        if span_w <= 0.0 {
+            return (x, PIN_Y);
+        }
+        let t = ((x - left) / span_w).clamp(0.0, 1.0);
         // Same quadratic Bézier as the painted cord. Bulbs hang vertically.
         (x, PIN_Y + 4. * self.sag(span) * t * (1. - t))
     }
@@ -548,6 +568,9 @@ impl AudioReact {
     }
 
     fn trigger_kick(&mut self, strength: f32) {
+        if !strength.is_finite() {
+            return;
+        }
         let s = strength.clamp(0.50, 1.0);
         self.kick_parity ^= 1;
         self.kick_flash = self.kick_flash.max(s);
@@ -566,6 +589,9 @@ impl AudioReact {
     }
 
     fn trigger_snare(&mut self, strength: f32, bulb_count: usize) {
+        if !strength.is_finite() {
+            return;
+        }
         let s = strength.clamp(0.45, 1.0);
         self.snare_flash = self.snare_flash.max(s);
         self.snare_fired_this_step = true;
@@ -577,7 +603,9 @@ impl AudioReact {
                 if bulb_count > 1 && idx % 2 != target_parity {
                     idx = (idx + 1) % bulb_count;
                 }
-                self.sparkles[idx] = self.sparkles[idx].max(s);
+                if let Some(slot) = self.sparkles.get_mut(idx) {
+                    *slot = slot.max(s);
+                }
             }
         }
     }
@@ -591,6 +619,8 @@ impl AudioReact {
         beat_triggered: bool,
         rms: f32,
     ) {
+        let dt = sanitize_non_negative(dt);
+        let rms = sanitize_non_negative(rms);
         if self.sparkles.len() != bulb_count {
             self.sparkles.resize(bulb_count, 0.0);
         }
@@ -759,7 +789,11 @@ impl AudioReact {
     }
 
     fn step_wire_spring(&mut self, dt: f32) {
-        let clamped_dt = dt.min(0.05);
+        let clamped_dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
         // Critically-underdamped spring for crisp tactile bass cord thump (max 2.2px sag)
         let stiffness = 210.0;
         let damping = 18.0;
@@ -1013,7 +1047,10 @@ impl Garland {
             bpm,
             cat_enabled,
         } = input;
-        let right_reserved = right_reserved.max(0.0);
+        let width = sanitize_non_negative(width);
+        let right_reserved = sanitize_non_negative(right_reserved);
+        let dt = sanitize_non_negative(dt);
+        let rms = rms.map(sanitize_non_negative);
         let playing = rms.is_some();
         let fading = theme::advance(
             &mut self.power,
@@ -1169,7 +1206,7 @@ impl Garland {
             || self.cat.visible()
     }
 
-    fn scare_cat(&mut self) {
+    fn scare_cat(&mut self, width: f32, right_reserved: f32) {
         if self.cat.scare() {
             self.scare_count = self.scare_count.saturating_add(1);
             self.pending_scare_event = Some(self.scare_count);
@@ -1182,8 +1219,17 @@ impl Garland {
                     elapsed: 0.0,
                     seed: if seed == 0 { 0x517c_c1b7_2722_0a95 } else { seed },
                 };
+                let width = sanitize_non_negative(width);
+                let right_reserved = sanitize_non_negative(right_reserved);
+                let wire = Wire::with_bounce(
+                    width,
+                    self.bulbs.len(),
+                    self.audio.wire_bounce * theme::smoothstep(self.power),
+                );
                 for (i, bulb) in self.bulbs.iter_mut().enumerate() {
-                    if i % 2 == 0 {
+                    if i % 2 == 0
+                        && is_bulb_interactive_at(wire.socket(i).0, width, right_reserved)
+                    {
                         bulb.pop();
                     }
                 }
@@ -1198,7 +1244,8 @@ impl Garland {
         state: fn(&mut T) -> &mut Self,
         cx: &mut Context<T>,
     ) -> impl IntoElement {
-        let right_reserved = right_reserved.max(0.0);
+        let width = sanitize_non_negative(width);
+        let right_reserved = sanitize_non_negative(right_reserved);
         let master = theme::smoothstep(self.power);
         let wire = Wire::with_bounce(width, self.bulbs.len(), self.audio.wire_bounce * master);
         let clock = self.clock;
@@ -1320,7 +1367,7 @@ impl Garland {
                     .occlude()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        state(this).scare_cat();
+                        state(this).scare_cat(width, right_reserved);
                         cx.stop_propagation();
                         cx.notify();
                     }))
@@ -1782,7 +1829,7 @@ mod tests {
             assert_eq!(lights.cat.x < 0., i == 0);
             for _ in 0..30 { tick(&mut lights); }
             assert_eq!(lights.bulbs[i].scale(), broken_size);
-            lights.scare_cat();
+            lights.scare_cat(width, 0.0);
             for _ in 0..100 { tick(&mut lights); }
             assert!(lights.cat.can_lure());
             assert!(lights.bulbs[i].broken);
@@ -1820,7 +1867,7 @@ mod tests {
         for _ in 0..4 {
             lights.step(width, 1. / 60., None, None, None, true);
         }
-        lights.scare_cat();
+        lights.scare_cat(width, 0.0);
         for _ in 0..300 {
             lights.step(width, 1. / 60., None, None, None, true);
         }
@@ -2099,7 +2146,7 @@ mod tests {
                 lights.step(width, 1.0 / 60.0, None, None, None, true);
             }
             assert!(lights.cat.visible(), "cat should be visible before scare #{expected}");
-            lights.scare_cat();
+            lights.scare_cat(width, 0.0);
             assert_eq!(lights.cat_scare_count(), expected);
             assert_eq!(lights.take_scare_event(), Some(expected));
             assert!(!lights.is_cat_enraged());
@@ -2115,7 +2162,7 @@ mod tests {
         for _ in 0..6 {
             lights.step(width, 1.0 / 60.0, None, None, None, true);
         }
-        lights.scare_cat();
+        lights.scare_cat(width, 0.0);
         assert_eq!(lights.cat_scare_count(), CAT_RAGE_SCARES);
         assert!(matches!(lights.cat_rage(), CatRage::Slashing { .. }));
         assert!(lights.bulbs.iter().filter(|b| b.broken).count() >= 3);
@@ -2371,7 +2418,7 @@ mod tests {
             for _ in 0..6 {
                 lights.step(width, 1.0 / 60.0, None, None, None, true);
             }
-            lights.scare_cat();
+            lights.scare_cat(width, 0.0);
             assert_eq!(lights.cat_scare_count(), expected);
             for _ in 0..160 {
                 lights.step(width, 1.0 / 60.0, None, None, None, true);
@@ -2389,5 +2436,132 @@ mod tests {
             0,
             "calm completed repair must reset the consecutive scare streak"
         );
+    }
+
+    #[test]
+    fn scare_cat_respects_windows_controls_reserved_zone() {
+        const WIN_CONTROLS: f32 = 138.0;
+        let width = 1000.0;
+        let mut lights = Garland::default();
+        lights.step_audio(GarlandInput {
+            width,
+            right_reserved: WIN_CONTROLS,
+            dt: 0.0,
+            ambient: None,
+            rms: None,
+            spectrum: None,
+            beat: None,
+            beat_phase: None,
+            bpm: None,
+            cat_enabled: true,
+        });
+        lights.bulbs[0].pop();
+        for scare in 1..=CAT_RAGE_SCARES {
+            for _ in 0..6 {
+                lights.step_audio(GarlandInput {
+                    width,
+                    right_reserved: WIN_CONTROLS,
+                    dt: 1.0 / 60.0,
+                    ambient: None,
+                    rms: None,
+                    spectrum: None,
+                    beat: None,
+                    beat_phase: None,
+                    bpm: None,
+                    cat_enabled: true,
+                });
+            }
+            lights.scare_cat(width, WIN_CONTROLS);
+            if scare == CAT_RAGE_SCARES {
+                break;
+            }
+            for _ in 0..160 {
+                lights.step_audio(GarlandInput {
+                    width,
+                    right_reserved: WIN_CONTROLS,
+                    dt: 1.0 / 60.0,
+                    ambient: None,
+                    rms: None,
+                    spectrum: None,
+                    beat: None,
+                    beat_phase: None,
+                    bpm: None,
+                    cat_enabled: true,
+                });
+            }
+            lights.cat.lure(width);
+        }
+        assert!(matches!(lights.cat_rage(), CatRage::Slashing { .. }));
+        let wire = Wire::new(width, lights.bulbs.len());
+        let mut saw_reserved = false;
+        let mut saw_broken_interactive = false;
+        for (i, b) in lights.bulbs.iter().enumerate() {
+            if !is_bulb_interactive_at(wire.socket(i).0, width, WIN_CONTROLS) {
+                saw_reserved = true;
+                assert!(
+                    !b.broken,
+                    "bulb #{i} under Windows controls (x={}) must not be popped by scare_cat",
+                    wire.socket(i).0
+                );
+            } else if i % 2 == 0 {
+                assert!(b.broken);
+                saw_broken_interactive = true;
+            }
+        }
+        assert!(saw_reserved && saw_broken_interactive);
+    }
+
+    #[test]
+    fn wire_and_audio_sanitize_degenerate_and_non_finite_inputs() {
+        for bulbs in 0..=3 {
+            let wire = Wire::with_bounce(0.0, bulbs, f32::NAN);
+            assert!(wire.spans >= 1);
+            assert!(wire.pin_x(0).is_finite());
+            assert!(wire.pin_x(wire.spans).is_finite());
+            let (x, y) = wire.socket(0);
+            assert!(x.is_finite() && y.is_finite());
+        }
+        let wire_zero = Wire::with_bounce(0.0, 6, 1.0);
+        for i in 0..6 {
+            let (x, y) = wire_zero.socket(i);
+            assert!(x.is_finite() && y.is_finite());
+        }
+
+        let mut audio = AudioReact::default();
+        audio.step(f32::NAN, 6, None, None, false, f32::NAN);
+        audio.trigger_kick(f32::NAN);
+        audio.trigger_snare(f32::NAN, 6);
+        audio.step_wire_spring(f32::NAN);
+        assert!(audio.kick_flash.is_finite() && audio.kick_flash == 0.0);
+        assert!(audio.snare_flash.is_finite() && audio.snare_flash == 0.0);
+        assert!(audio.bass_hit.is_finite() && audio.bass_hit == 0.0);
+        assert!(audio.wire_vel.is_finite() && audio.wire_bounce.is_finite());
+        assert!(audio.sparkles.iter().all(|s| s.is_finite() && *s == 0.0));
+
+        let mut lights = Garland::default();
+        lights.step_audio(GarlandInput {
+            width: f32::NAN,
+            right_reserved: f32::NAN,
+            dt: f32::NAN,
+            ambient: None,
+            rms: Some(f32::NAN),
+            spectrum: None,
+            beat: Some(AudioBeatSnapshot {
+                kick_seq: 1,
+                snare_seq: 1,
+                kick_strength: f32::NAN,
+                snare_strength: f32::NAN,
+                bands: [f32::NAN; 3],
+            }),
+            beat_phase: None,
+            bpm: Some(f32::NAN),
+            cat_enabled: false,
+        });
+        assert!(lights.bulbs.len() >= 6);
+        assert!(lights.level.is_finite());
+        assert!(lights.power.is_finite());
+        assert!(lights.clock.is_finite());
+        assert!(lights.audio.kick_flash.is_finite());
+        assert!(lights.audio.wire_bounce.is_finite());
     }
 }

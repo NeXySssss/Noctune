@@ -132,58 +132,234 @@ fn push_unique(vec: &mut Vec<String>, val: String) {
     }
 }
 
-/// Extract explicit numeric BPM (`120-145 bpm`, `130 bpm`) and track count (`40 треков`) from free text.
+fn split_leading_digits(s: &str) -> (Option<u16>, &str) {
+    let split_at = s
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if split_at == 0 {
+        return (None, s);
+    }
+    let num = s[..split_at].parse::<u16>().ok();
+    (num, &s[split_at..])
+}
+
+fn is_bpm_unit(s: &str) -> bool {
+    s.contains("bpm") || s.contains("бпм")
+}
+
+/// Extract explicit numeric BPM (`120-145 bpm`, `120 - 145 bpm`, `130bpm`) and track count (`40 треков`) from free text.
 fn extract_numeric_hints(lower: &str) -> (Option<(u16, u16)>, Option<usize>) {
     let tokens: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '–')
         .filter(|s| !s.is_empty())
         .collect();
+    let has_bpm_context = tokens
+        .iter()
+        .any(|t| is_bpm_unit(t) || t.starts_with("темп"));
     let mut bpm = None;
     let mut count = None;
 
-    for (i, tok) in tokens.iter().enumerate() {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
         let next = tokens.get(i + 1).copied().unwrap_or("");
-        if let Some((a, b)) = tok.split_once('-').or_else(|| tok.split_once('–')) {
-            if let (Ok(lo), Ok(hi)) = (a.parse::<u16>(), b.parse::<u16>())
-                && (60..=210).contains(&lo)
-                    && (60..=210).contains(&hi)
-                    && (next.contains("bpm") || next.contains("бпм") || lower.contains("bpm") || lower.contains("темп"))
-                {
-                    bpm = Some((lo.min(hi), lo.max(hi)));
-                }
-        } else if let Ok(n) = tok.parse::<u16>() {
-            if (60..=210).contains(&n) && (next.contains("bpm") || next.contains("бпм")) {
-                bpm = Some((n.saturating_sub(14).max(60), (n + 14).min(210)));
+
+        // Spaced range: e.g. `120 - 145 bpm` or `120 – 145bpm`
+        if (next == "-" || next == "–")
+            && let Some(rhs_tok) = tokens.get(i + 2).copied()
+            && let Ok(lo) = tok.parse::<u16>()
+            && let (Some(hi), rhs_unit) = split_leading_digits(rhs_tok)
+            && (60..=210).contains(&lo)
+            && (60..=210).contains(&hi)
+        {
+            let after_rhs = tokens.get(i + 3).copied().unwrap_or("");
+            if is_bpm_unit(rhs_unit) || is_bpm_unit(after_rhs) || has_bpm_context {
+                bpm = Some((lo.min(hi), lo.max(hi)));
+                i += if is_bpm_unit(after_rhs) { 4 } else { 3 };
+                continue;
+            }
+        }
+
+        // Compact range: e.g. `120-145 bpm` or `120-145bpm`
+        if let Some((a, b)) = tok.split_once('-').or_else(|| tok.split_once('–'))
+            && let Ok(lo) = a.parse::<u16>()
+            && let (Some(hi), rhs_unit) = split_leading_digits(b)
+            && (60..=210).contains(&lo)
+            && (60..=210).contains(&hi)
+            && (is_bpm_unit(rhs_unit) || is_bpm_unit(next) || has_bpm_context)
+        {
+            bpm = Some((lo.min(hi), lo.max(hi)));
+            i += 1;
+            continue;
+        }
+
+        let (num_opt, unit) = split_leading_digits(tok);
+        if let Some(n) = num_opt {
+            if (60..=210).contains(&n) && (is_bpm_unit(unit) || is_bpm_unit(next)) {
+                bpm = Some((n.saturating_sub(14).max(60), n.saturating_add(14).min(210)));
             } else if (10..=100).contains(&n)
-                && (next.starts_with("трек") || next.starts_with("пес") || next.starts_with("song"))
+                && (unit.starts_with("трек")
+                    || unit.starts_with("пес")
+                    || unit.starts_with("song")
+                    || next.starts_with("трек")
+                    || next.starts_with("пес")
+                    || next.starts_with("song"))
             {
                 count = Some(n as usize);
             }
         }
+        i += 1;
     }
     (bpm, count)
 }
 
+fn lowercase_with_byte_map(s: &str) -> (String, Vec<usize>) {
+    let mut lower = String::with_capacity(s.len());
+    let mut map = Vec::with_capacity(s.len() + 1);
+    for (orig_idx, ch) in s.char_indices() {
+        for lc in ch.to_lowercase() {
+            for _ in 0..lc.len_utf8() {
+                map.push(orig_idx);
+            }
+            lower.push(lc);
+        }
+    }
+    map.push(s.len());
+    (lower, map)
+}
+
+fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok {
+            return true;
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn contains_bounded_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let left_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn rule_needle_matches(lower: &str, needle: &str) -> bool {
+    let exact_only = needle.is_ascii()
+        || matches!(
+            needle,
+            "сон"
+                | "поп"
+                | "рок"
+                | "рэп"
+                | "зал"
+                | "днб"
+                | "зло"
+                | "панк"
+                | "джаз"
+                | "хаус"
+                | "транс"
+                | "утро"
+                | "ночь"
+                | "снег"
+                | "хиты"
+                | "чарт"
+                | "туса"
+                | "пати"
+                | "клуб"
+                | "мясо"
+                | "50е"
+                | "60е"
+                | "70е"
+                | "80е"
+                | "90е"
+                | "50-е"
+                | "60-е"
+                | "70-е"
+                | "80-е"
+                | "90-е"
+        );
+    if exact_only {
+        contains_bounded_token(lower, needle)
+    } else {
+        contains_word_prefix(lower, needle)
+    }
+}
+
 /// Extract phrases like `похоже на ЛСП`, `в стиле Кино`, `как Молчат Дома`.
 fn extract_artist_hints(prompt: &str) -> Vec<String> {
-    let lower = prompt.to_lowercase();
-    let triggers = ["похоже на ", "как у ", "как ", "в стиле ", "типа ", "like "];
+    let (lower, orig_offsets) = lowercase_with_byte_map(prompt);
+    // Longer overlapping triggers must come before shorter prefixes (e.g. `"как у "` before `"как "`).
+    let triggers = ["похоже на ", "в стиле ", "как у ", "типа ", "like ", "как "];
+    let mut matched_spans: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
     for trig in triggers {
-        if let Some(pos) = lower.find(trig) {
-            let after_byte = pos + trig.len();
-            if after_byte < prompt.len() && prompt.is_char_boundary(after_byte) {
-                let tail = &prompt[after_byte..];
-                let end = tail
-                    .find([',', '.', ';', '!', '?', '(', ')'])
-                    .unwrap_or(tail.len());
-                let cand = tail[..end].trim();
-                // Split by " и " / " & " / "+"
-                for part in cand.split(" и ").flat_map(|p| p.split('&')).flat_map(|p| p.split('+')) {
-                    let clean = part.trim();
-                    if clean.chars().count() >= 2 && clean.split_whitespace().count() <= 3 {
-                        push_unique(&mut out, clean.to_string());
-                    }
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(trig) {
+            let start = search_from + rel;
+            let end = start + trig.len();
+            let step = trig.chars().next().map_or(1, char::len_utf8);
+            search_from = start + step;
+
+            let left_ok = lower[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if !left_ok {
+                continue;
+            }
+            if matched_spans.iter().any(|&(s, e)| start < e && end > s) {
+                continue;
+            }
+            matched_spans.push((start, end));
+
+            let Some(&orig_after) = orig_offsets.get(end) else {
+                continue;
+            };
+            let Some(tail) = prompt.get(orig_after..) else {
+                continue;
+            };
+            let cut = tail
+                .find([',', '.', ';', '!', '?', '(', ')'])
+                .unwrap_or(tail.len());
+            let cand = tail[..cut].trim();
+            // Split by " и " / " & " / "+"
+            for part in cand
+                .split(" и ")
+                .flat_map(|p| p.split('&'))
+                .flat_map(|p| p.split('+'))
+            {
+                let clean = part.trim();
+                if clean.chars().count() >= 2 && clean.split_whitespace().count() <= 3 {
+                    push_unique(&mut out, clean.to_string());
                 }
             }
         }
@@ -289,7 +465,7 @@ fn parse_prompt_to_plan(
     ];
 
     for (needles, seed, lbl) in rules {
-        if needles.iter().any(|n| lower.contains(n)) {
+        if needles.iter().any(|n| rule_needle_matches(&lower, n)) {
             // Avoid broad parent genre overshadowing a specific subgenre already matched
             if (*seed == "genre:punk"
                 && seeds
@@ -341,8 +517,8 @@ fn parse_prompt_to_plan(
             if seeds.contains(&seed) {
                 continue;
             }
-            let matched = (st_name.chars().count() >= 4 && lower.contains(&st_name))
-                || (st_tag.len() >= 4 && lower.contains(&st_tag));
+            let matched = (st_name.chars().count() >= 4 && contains_bounded_token(&lower, &st_name))
+                || (st_tag.len() >= 4 && contains_bounded_token(&lower, &st_tag));
             if matched {
                 // Limit auto-matched station seeds to keep Rotor focused
                 if seeds.len() < 6 {
@@ -358,7 +534,7 @@ fn parse_prompt_to_plan(
     if !lower.is_empty() {
         for (aid, aname) in library_artists {
             let alow = aname.to_lowercase();
-            if alow.chars().count() >= 3 && lower.contains(&alow) {
+            if alow.chars().count() >= 3 && contains_bounded_token(&lower, &alow) {
                 let seed = format!("artist:{aid}");
                 if !seeds.contains(&seed) && seeds.len() < 7 {
                     push_unique(&mut seeds, seed);
@@ -504,6 +680,10 @@ impl PlayerCore {
         req: AiPlaylistRequest,
         stations_cache: Vec<RotorStationItem>,
     ) {
+        if self.is_youtube_only() {
+            self.generate_ai_playlist_youtube_only(req).await;
+            return;
+        }
         let Some(cli) = self.client() else {
             if self.is_youtube_enabled() {
                 self.generate_ai_playlist_youtube_only(req).await;
@@ -523,7 +703,15 @@ impl PlayerCore {
         };
 
         // Snapshot user's real library + dislikes + cached track parameters + local history IDs
-        let (liked_tracks, disliked_ids, liked_ids, known_params, library_artists, local_history_ids) = {
+        let (
+            liked_tracks,
+            disliked_ids,
+            unavailable_ids,
+            liked_ids,
+            known_params,
+            library_artists,
+            local_history_ids,
+        ) = {
             let st = self.state.read();
             let mut arts: Vec<(String, String)> = st
                 .liked_artists
@@ -542,6 +730,7 @@ impl PlayerCore {
             (
                 st.liked_tracks.clone(),
                 st.disliked_ids.clone(),
+                st.unavailable_track_ids.clone(),
                 st.liked_ids.clone(),
                 st.wave_track_params.clone(),
                 arts,
@@ -665,7 +854,11 @@ impl PlayerCore {
                 let mut added = 0usize;
                 for item in seq {
                     let tr = item.track;
-                    if !tr.available || disliked_ids.contains(&tr.id) || is_trashbin_blocked(&tr) {
+                    if !tr.available
+                        || unavailable_ids.contains(&tr.id)
+                        || disliked_ids.contains(&tr.id)
+                        || is_trashbin_blocked(&tr)
+                    {
                         continue;
                     }
                     qids.push(tr.id.clone());
@@ -743,7 +936,11 @@ impl PlayerCore {
             .find_map(|s| s.strip_prefix("track:"))
             && let Ok(sim) = cli.get_similar_tracks(tid).await {
                 for tr in sim {
-                    if !tr.available || disliked_ids.contains(&tr.id) || is_trashbin_blocked(&tr) {
+                    if !tr.available
+                        || unavailable_ids.contains(&tr.id)
+                        || disliked_ids.contains(&tr.id)
+                        || is_trashbin_blocked(&tr)
+                    {
                         continue;
                     }
                     let key = track_dedup_key(&tr);
@@ -775,7 +972,11 @@ impl PlayerCore {
             for tid in seed_ids {
                 if let Ok(sim) = cli.get_similar_tracks(&tid).await {
                     for tr in sim {
-                        if !tr.available || disliked_ids.contains(&tr.id) {
+                        if !tr.available
+                            || unavailable_ids.contains(&tr.id)
+                            || disliked_ids.contains(&tr.id)
+                            || is_trashbin_blocked(&tr)
+                        {
                             continue;
                         }
                         let key = track_dedup_key(&tr);
@@ -807,6 +1008,7 @@ impl PlayerCore {
 
         for tr in liked_tracks {
             if !tr.available
+                || unavailable_ids.contains(&tr.id)
                 || disliked_ids.contains(&tr.id)
                 || is_trashbin_blocked(&tr)
                 || !lib_seen.insert(tr.id.clone())
@@ -969,6 +1171,7 @@ impl PlayerCore {
         match cli.create_playlist(&clean, "private").await {
             Ok(mut pl) => {
                 let mut inserted = 0usize;
+                let mut batch_error: Option<String> = None;
                 for chunk in tracks.chunks(50) {
                     let refs: Vec<(&str, Option<&str>)> = chunk
                         .iter()
@@ -983,16 +1186,24 @@ impl PlayerCore {
                             inserted += chunk.len();
                         }
                         Err(e) => {
-                            let msg = format!("Сохранено {inserted} треков, затем ошибка: {e}");
-                            self.emit(CoreNotification::Toast(msg.clone()));
-                            if inserted == 0 {
-                                self.emit(CoreNotification::AiPlaylistSaveFailed(msg));
-                            }
+                            batch_error = Some(e.to_string());
                             break;
                         }
                     }
                 }
-                if inserted > 0 {
+                if inserted == 0 {
+                    let err_detail = batch_error.unwrap_or_else(|| "неизвестная ошибка".into());
+                    let deleted = cli.delete_playlist(pl.kind).await.is_ok();
+                    let msg = if deleted {
+                        format!("Не удалось добавить треки в плейлист «{clean}»: {err_detail}")
+                    } else {
+                        format!(
+                            "Не удалось добавить треки (пустой плейлист «{clean}» остался в Яндекс Музыке): {err_detail}"
+                        )
+                    };
+                    self.emit(CoreNotification::AiPlaylistSaveFailed(msg.clone()));
+                    self.emit(CoreNotification::Toast(msg));
+                } else {
                     self.sync_library().await;
                     self.emit(CoreNotification::AiPlaylistSaved {
                         owner_uid: pl.owner_uid(),
@@ -1000,9 +1211,16 @@ impl PlayerCore {
                         title: clean.clone(),
                         track_count: inserted,
                     });
-                    self.emit(CoreNotification::Toast(format!(
-                        "Плейлист «{clean}» сохранён в Яндекс Музыку ({inserted} треков)"
-                    )));
+                    if let Some(err_detail) = batch_error {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Плейлист «{clean}» сохранён частично ({inserted} из {} треков), ошибка: {err_detail}",
+                            tracks.len()
+                        )));
+                    } else {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Плейлист «{clean}» сохранён в Яндекс Музыку ({inserted} треков)"
+                        )));
+                    }
                 }
             }
             Err(e) => {
@@ -1060,8 +1278,9 @@ impl PlayerCore {
             (!norm_t.is_empty() && !norm_a.is_empty()).then_some((norm_t, norm_a))
         };
 
-        let target_count = req.track_count.clamp(10, 80);
         let prompt = req.prompt.trim().to_string();
+        let (bpm_hint, count_override) = extract_numeric_hints(&prompt.to_lowercase());
+        let target_count = count_override.unwrap_or(req.track_count).clamp(10, 80);
         let prompt_words: Vec<String> = prompt
             .to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -1182,6 +1401,7 @@ impl PlayerCore {
             ((target_count as f32) * (req.familiarity_pct as f32 / 100.0)).round() as usize
         };
 
+        let mut lib_seed_vids: Vec<String> = Vec::new();
         if want_lib > 0 {
             let mut scored_lib: Vec<(i32, Track)> = Vec::new();
             let mut lib_dedup: HashSet<String> = HashSet::new();
@@ -1213,7 +1433,7 @@ impl PlayerCore {
                 if try_push(tr, true, &mut pool, &mut seen_ids, &mut seen_canon)
                     && let Some(vid) = vid_opt
                 {
-                    push_seed_vid(&mut seed_vids, vid);
+                    push_seed_vid(&mut lib_seed_vids, vid);
                 }
             }
         }
@@ -1237,14 +1457,23 @@ impl PlayerCore {
                             break;
                         }
                         let tr = crate::ytmusic::yt_track_to_model(&yt_tr);
+                        if is_blocked(&tr) {
+                            continue;
+                        }
                         if exclude_liked && liked_ids.contains(&tr.id) {
                             continue;
                         }
+                        // Reserve radio seed slots for prompt-matched search results before library fallback.
                         push_seed_vid(&mut seed_vids, yt_tr.video_id.clone());
                         let from_lib = liked_ids.contains(&tr.id);
                         try_push(tr, from_lib, &mut pool, &mut seen_ids, &mut seen_canon);
                     }
                 }
+            }
+
+            // Backfill remaining radio seed slots from library tracks only after search seeds.
+            for vid in lib_seed_vids {
+                push_seed_vid(&mut seed_vids, vid);
             }
 
             // 3. Expand with YouTube Music Radio from seed videos
@@ -1283,11 +1512,17 @@ impl PlayerCore {
         } else {
             format!("YT Микс: {}", prompt.chars().take(40).collect::<String>())
         };
-        let summary = format!(
+        let mut summary = format!(
             "Собрано {} треков из YouTube Music ({}% из медиатеки)",
             pool.len(),
             library_pct
         );
+        if bpm_hint.is_some() || req.bpm_band != BpmBand::Any {
+            summary.push_str(" · фильтр BPM недоступен в YT-режиме");
+        }
+        if req.energy_arc != EnergyArc::Steady {
+            summary.push_str(" · кривая энергии недоступна в YT-режиме");
+        }
         self.emit(CoreNotification::AiPlaylistGenerated(GeneratedAiPlaylist {
             title,
             summary,
@@ -1296,7 +1531,7 @@ impl PlayerCore {
             tracks: pool,
             avg_bpm: None,
             library_pct,
-            energy_arc: req.energy_arc,
+            energy_arc: EnergyArc::Steady,
         }));
     }
 }
@@ -1322,8 +1557,6 @@ fn select_balanced_tracks(
     } else {
         ((target_count as f32) * (familiarity_pct as f32 / 100.0)).round() as usize
     };
-    let want_novel = target_count.saturating_sub(want_lib);
-
     let mut selected: Vec<AiPlaylistTrack> = Vec::with_capacity(target_count);
     let mut final_ids: HashSet<String> = HashSet::new();
     let mut final_keys: HashSet<String> = HashSet::new();
@@ -1334,7 +1567,7 @@ fn select_balanced_tracks(
             return true;
         };
         match it.bpm {
-            Some(b) => b >= lo && b <= hi,
+            Some(b) => b.is_finite() && b >= lo && b <= hi,
             None => !strict,
         }
     };
@@ -1420,7 +1653,7 @@ fn select_balanced_tracks(
         }
     }
 
-    let novel_target_total = (selected.len() + want_novel).min(target_count);
+    let novel_target_total = target_count;
     for (strict, include_recent, max_art) in [(true, false, 2), (false, false, 3), (false, true, 4)] {
         for item in rotor_pool {
             if selected.len() >= novel_target_total {
@@ -1435,20 +1668,22 @@ fn select_balanced_tracks(
         }
     }
 
-    // Shortfall only: top up remaining slots from unused non-library tracks first, then library
+    // Shortfall only: top up remaining slots respecting BPM filter (non-library first, then library)
     for item in rotor_pool {
         if selected.len() >= target_count {
             break;
         }
-        if !item.from_library {
-            try_add(&mut selected, item.clone(), 4, target_count);
+        if !item.from_library && matches_bpm(item, false) {
+            try_add(&mut selected, item.clone(), 6, target_count);
         }
     }
     for (_, item) in lib_candidates {
         if selected.len() >= target_count {
             break;
         }
-        try_add(&mut selected, item.clone(), 4, target_count);
+        if matches_bpm(item, false) {
+            try_add(&mut selected, item.clone(), 4, target_count);
+        }
     }
 
     selected
@@ -1574,6 +1809,63 @@ mod tests {
         let full = select_balanced_tracks(40, 100, true, None, &rotor_pool, &lib_candidates, &recent);
         assert_eq!(full.len(), 40);
         assert!(full.iter().all(|t| t.from_library));
+    }
+
+    #[test]
+    fn select_balanced_tracks_respects_bpm_on_library_shortfall() {
+        let mut rotor_pool = Vec::new();
+        for i in 0..10 {
+            rotor_pool.push(fake_track(&format!("fast-{i}"), &format!("FastArt-{i}"), 0.8, 140.0));
+        }
+        for i in 0..10 {
+            rotor_pool.push(fake_track(&format!("slow-{i}"), &format!("SlowArt-{i}"), 0.3, 85.0));
+        }
+        let lib_candidates = vec![
+            (10, fake_track("lib-fast-1", "LibArt-1", 0.8, 138.0)),
+            (9, fake_track("lib-slow-1", "LibArt-2", 0.2, 80.0)),
+        ];
+        let mut recent = HashSet::new();
+        recent.insert("fast-0".to_string());
+
+        let out = select_balanced_tracks(
+            10,
+            70, // wants 7 lib tracks, only 1 matches BPM -> 9 must come from BPM-matched novel pool
+            true,
+            Some((130.0, 160.0)),
+            &rotor_pool,
+            &lib_candidates,
+            &recent,
+        );
+        assert_eq!(out.len(), 10);
+        assert!(out.iter().all(|t| t.bpm.is_some_and(|b| (130.0..=160.0).contains(&b))));
+    }
+
+    #[test]
+    fn prompt_parser_enforces_boundaries_utf8_offsets_and_numeric_variants() {
+        let stations = vec![RotorStationItem {
+            station: RotorStation {
+                id: WaveSettingId {
+                    item_type: "genre".into(),
+                    tag: "punk".into(),
+                },
+                name: "Шансон".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let plan = parse_prompt_to_plan("шансон и grunge, 130bpm", &[], &stations, &[]);
+        assert!(!plan.seeds.contains(&"activity:fall-asleep".to_string()));
+        assert!(!plan.seeds.contains(&"activity:run".to_string()));
+        assert!(plan.seeds.contains(&"micro-genre:grunge".to_string()));
+        assert_eq!(plan.bpm_override, Some((116, 144)));
+
+        let spaced = parse_prompt_to_plan("120 - 145 bpm 25 треков", &[], &stations, &[]);
+        assert_eq!(spaced.bpm_override, Some((120, 145)));
+        assert_eq!(spaced.count_override, Some(25));
+
+        assert_eq!(extract_artist_hints("как у Кино"), vec!["Кино".to_string()]);
+        assert!(extract_artist_hints("никак Кино, unlike Daft Punk").is_empty());
+        assert_eq!(extract_artist_hints("İ как у ЛСП"), vec!["ЛСП".to_string()]);
     }
 
     #[tokio::test]

@@ -57,7 +57,7 @@ const HEADING_IDS: [&[LiveId]; 13] = [
     ids!(settings_heading_auto),
 ];
 
-const DIVIDER_IDS: [&[LiveId]; 35] = [
+const DIVIDER_IDS: [&[LiveId]; 40] = [
     ids!(settings_div_sync_0),
     ids!(settings_div_sync_1),
     ids!(settings_div_sync_2),
@@ -80,9 +80,13 @@ const DIVIDER_IDS: [&[LiveId]; 35] = [
     ids!(settings_div_yt_4),
     ids!(settings_div_yt_5),
     ids!(settings_div_yt_6),
+    ids!(settings_div_theme_iface),
     ids!(settings_div_3),
     ids!(settings_div_4),
     ids!(settings_div_5),
+    ids!(settings_div_theme_motion),
+    ids!(settings_div_theme_transp),
+    ids!(settings_div_theme_ios),
     ids!(settings_div_6),
     ids!(settings_div_7),
     ids!(settings_div_8),
@@ -93,6 +97,7 @@ const DIVIDER_IDS: [&[LiveId]; 35] = [
     ids!(settings_div_13),
     ids!(settings_div_14),
     ids!(settings_div_15),
+    ids!(settings_div_16),
 ];
 
 script_mod! {
@@ -106,7 +111,7 @@ script_mod! {
 
         ClassicScreenBar{
             padding: Inset{left: 16 right: 16}
-            ClassicScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 18.0} }
+            settings_title := ClassicScreenTitle{ text: "Настройки" draw_text.text_style: theme.font_bold{font_size: 18.0} }
         }
 
         classic_settings_scroll := ScrollYView{
@@ -355,7 +360,7 @@ script_mod! {
                 settings_heading_theme := ClassicSettingsHeading{text: "Оформление"}
                 settings_group_theme := ClassicSettingsGroup{
                     pref_interface := ClassicPreference{ row.name.text: "Интерфейс" row.value.width: Fit row.value.text: "Классический" press_pad.a11y_name: "Интерфейс" }
-                    SolidView{ width: Fill height: 1 draw_bg.color: #x342f39 }
+                    settings_div_theme_iface := SolidView{ width: Fill height: 1 draw_bg.color: #x342f39 }
                     pref_accent := ClassicPreference{ row.name.text: "Акцент" row.value.text: "Золото" press_pad.a11y_name: "Акцент" }
                     settings_div_3 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_bg := ClassicPreference{ row.name.text: "Фон" row.value.width: 118 row.value.text: "OLED Чёрный" press_pad.a11y_name: "Фон" }
@@ -363,8 +368,11 @@ script_mod! {
                     pref_reset_colors := ClassicPreference{ row.name.text: "Цвета по умолчанию" row.value.text: "Сбросить" press_pad.a11y_name: "Цвета по умолчанию" }
                     settings_div_5 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_nav_labels := ClassicTogglePreference{ row.name.text: "Подписи нижней панели" press_pad.a11y_name: "Подписи нижней панели" }
+                    settings_div_theme_motion := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_motion := ClassicTogglePreference{ row.name.text: "Меньше движения" press_pad.a11y_name: "Меньше движения" }
+                    settings_div_theme_transp := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_reduce_transparency := ClassicTogglePreference{ row.name.text: "Снизить прозрачность" press_pad.a11y_name: "Снизить прозрачность" }
+                    settings_div_theme_ios := SolidView{visible: false width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_ios_live_activity := ClassicTogglePreference{ visible: false row.name.text: "Dynamic Island и Live Activity" press_pad.a11y_name: "Dynamic Island и Live Activity" }
                 }
                 motion_hint := ClassicNote{visible: false text: "Снег и анимация кота приостановлены."}
@@ -387,7 +395,7 @@ script_mod! {
                     settings_div_8 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_clear := ClassicPreference{ row.name.text: "Очистить кэш" row.value.text: "—" press_pad.a11y_name: "Очистить кэш" }
                 }
-                ClassicNote{text: "Очистка кэша не удаляет скачанную музыку."}
+                storage_note := ClassicNote{text: "Очистка кэша не удаляет скачанную музыку."}
 
                 settings_heading_data := ClassicSettingsHeading{text: "Устройства и данные"}
                 settings_group_data := ClassicSettingsGroup{
@@ -413,7 +421,7 @@ script_mod! {
                     settings_div_13 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_coat := ClassicPreference{ row.name.text: "Окрас кота" row.value.text: "Рыжий" press_pad.a11y_name: "Окрас кота" }
                 }
-                ClassicNote{text: "Гирлянда работает с 15 декабря по 15 января. Касайтесь лампочек, чтобы разбить или заменить их. Рыбка возвращает кота."}
+                winter_note := ClassicNote{text: "Гирлянда работает с 15 декабря по 15 января. Касайтесь лампочек, чтобы разбить или заменить их. Рыбка возвращает кота."}
 
                 settings_heading_bg := ClassicSettingsHeading{text: "Разрешения и фон"}
                 settings_group_bg := ClassicSettingsGroup{
@@ -422,12 +430,19 @@ script_mod! {
                     pref_camera := ClassicPreference{ row.name.text: "Камера (QR)" row.value.width: Fit row.value.text: "Проверить" press_pad.a11y_name: "Разрешение на камеру" }
                     settings_div_15 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
                     pref_debug_report := ClassicPreference{ row.name.text: "Собрать дебаг-отчёт" row.value.width: Fit row.value.text: "Скопировать" press_pad.a11y_name: "Собрать и скопировать отладочный отчёт" }
+                    settings_div_16 := SolidView{width: Fill height: 1 draw_bg.color: #x342f39}
+                    service_info := ClassicActionPreference{
+                        row.name.text: "Android Auto · Фон"
+                        row.value.width: Fit
+                        row.value.text: "АВТО"
+                        press_pad.a11y_name: "Android Auto"
+                    }
                 }
-                service_info := ClassicNote{text: "Запустите музыку, чтобы проверить работу службы."}
+                service_status_note := ClassicNote{visible: false text: ""}
 
                 settings_heading_auto := ClassicSettingsHeading{text: "Android Auto"}
                 auto_note := ClassicNote{text: "Подключите телефон к автомобилю и выберите Noctune в списке медиаприложений."}
-                ClassicNote{text: "Noctune  ·  0.9.5"}
+                version_note := ClassicNote{text: "Noctune  ·  0.9.5"}
                 }
             }
         }
@@ -585,6 +600,8 @@ pub(crate) fn sync_preferences(
     ui.view(cx, ids!(pref_yt_auth)).set_visible(cx, yt_used);
     ui.view(cx, ids!(yt_check_wrap)).set_visible(cx, yt_used);
     ui.view(cx, ids!(btn_yt_check)).set_visible(cx, yt_used);
+    ui.view(cx, ids!(settings_div_theme_ios))
+        .set_visible(cx, cfg!(target_os = "ios"));
     ui.view(cx, ids!(pref_ios_live_activity))
         .set_visible(cx, cfg!(target_os = "ios"));
 
@@ -600,8 +617,13 @@ pub(crate) fn sync_preferences(
         );
     }
 
+    let interface_label = match s.mobile_interface {
+        crate::state::MobileInterface::Classic => "Классический",
+        crate::state::MobileInterface::Monolith => "Monolith",
+        crate::state::MobileInterface::LiquidGlass => "Жидкое стекло",
+    };
     for (id, value) in [
-        (ids!(pref_interface.value), "Классический"),
+        (ids!(pref_interface.value), interface_label),
         (ids!(pref_accent.value), accent.label),
         (ids!(pref_bg.value), bg.label),
         (ids!(pref_coat.value), coat_label),
@@ -760,6 +782,9 @@ pub(crate) fn sync(
                     let _ = ui
                         .image(cx, ids!(account_avatar_img))
                         .load_image_file_in_background(cx, p);
+                } else {
+                    ui.image(cx, ids!(account_avatar_img))
+                        .set_texture(cx, None);
                 }
                 ui.label(cx, ids!(btn_account_action.label)).set_text(
                     cx,
@@ -812,6 +837,9 @@ pub(crate) fn sync(
                     let _ = ui
                         .image(cx, ids!(account_avatar_img))
                         .load_image_file_in_background(cx, p);
+                } else {
+                    ui.image(cx, ids!(account_avatar_img))
+                        .set_texture(cx, None);
                 }
                 ui.label(cx, ids!(btn_account_action.label)).set_text(
                     cx,
@@ -969,29 +997,56 @@ pub(crate) fn sync(
                     .unwrap_or_else(|| "Нет данных об устройствах Яндекса.".into());
                 ui.label(cx, ids!(device_info)).set_text(cx, &message);
             }
+            let svc_row = ui.widget(cx, ids!(service_info));
+            let svc_val = svc_row.label(cx, ids!(row.value));
+            let svc_note = ui.label(cx, ids!(service_status_note));
             #[cfg(target_os = "android")]
-            if let Some(responding) = state.service_status {
-                ui.label(cx, ids!(service_info)).set_text(
-                    cx,
-                    if responding {
-                        "Служба плеера отвечает. Проверьте кнопки в панели мультимедиа."
-                    } else {
-                        "Нет сигнала от службы. Запустите музыку и проверьте настройки уведомлений."
-                    },
-                );
+            match state.service_status {
+                Some(true) => {
+                    svc_val.set_text(cx, "АКТИВЕН");
+                    svc_val.set_text_color(cx, state.palette.mint);
+                    svc_note.set_visible(cx, true);
+                    svc_note.set_text(
+                        cx,
+                        "Служба плеера отвечает. Проверьте кнопки в панели мультимедиа.",
+                    );
+                }
+                Some(false) => {
+                    svc_val.set_text(cx, "ОЖИДАНИЕ");
+                    svc_val.set_text_color(cx, state.palette.text_muted);
+                    svc_note.set_visible(cx, true);
+                    svc_note.set_text(
+                        cx,
+                        "Нет сигнала от службы. Запустите музыку и проверьте настройки уведомлений.",
+                    );
+                }
+                None => {
+                    svc_val.set_text(cx, "АВТО");
+                    svc_val.set_text_color(cx, state.palette.text_muted);
+                    svc_note.set_visible(cx, false);
+                }
             }
             #[cfg(target_os = "ios")]
             {
-                ui.label(cx, ids!(service_info)).set_text(
-                    cx,
-                    "Фоновое воспроизведение и Now Playing активны.",
-                );
+                svc_row
+                    .label(cx, ids!(row.name))
+                    .set_text(cx, "Экран блокировки · Фон");
+                svc_val.set_text(cx, "АКТИВЕН");
+                svc_val.set_text_color(cx, state.palette.mint);
+                svc_note.set_visible(cx, true);
+                svc_note.set_text(cx, "Фоновое воспроизведение и Now Playing активны.");
                 ui.label(cx, ids!(settings_heading_auto))
                     .set_text(cx, "Экран блокировки и AirPods");
                 ui.label(cx, ids!(auto_note)).set_text(
                     cx,
                     "Управление музыкой работает на экране блокировки, в Пункте управления и с гарнитур.",
                 );
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                svc_val.set_text(cx, "АВТО");
+                svc_val.set_text_color(cx, state.palette.text_muted);
+                svc_note.set_visible(cx, false);
             }
         }
         sync_preferences(
@@ -1016,6 +1071,8 @@ pub(crate) fn sync(
                 .set_visible(cx, true);
             ui.widget(cx, ids!(account_avatar_img))
                 .set_visible(cx, false);
+            ui.image(cx, ids!(account_avatar_img))
+                .set_texture(cx, None);
             ui.label(cx, ids!(account_sub_label))
                 .set_text(cx, "Режим без Яндекс Музыки");
             ui.label(cx, ids!(btn_account_action.label))
@@ -1023,6 +1080,7 @@ pub(crate) fn sync(
         }
         let mut defaults = AppSettings::default();
         defaults.set_provider_mode(state.provider_mode);
+        defaults.mobile_interface = state.interface;
         sync_preferences(
             ui,
             cx,
@@ -1034,6 +1092,36 @@ pub(crate) fn sync(
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    ui.label(cx, ids!(settings_title))
+        .set_text_color(cx, palette.text_primary);
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(settings_query)),
+        palette.bg_input,
+        palette.border_subtle,
+    );
+    let mut query_input = ui.widget(cx, ids!(settings_query.input));
+    script_apply_eval!(cx, query_input, {
+        draw_text +: {
+            color: #(palette.text_primary)
+            color_hover: #(palette.text_primary)
+            color_focus: #(palette.text_primary)
+            color_down: #(palette.text_primary)
+            color_empty: #(palette.text_muted)
+            color_empty_hover: #(palette.text_muted)
+            color_empty_focus: #(palette.text_muted)
+        }
+        draw_cursor +: { color: #(palette.accent_primary) }
+    });
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(settings_reset)),
+        palette.bg_hover,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(settings_reset.content.label))
+        .set_text_color(cx, palette.text_primary);
+
     tint_with_border(
         cx,
         ui.widget(cx, ids!(account_card)),
@@ -1050,10 +1138,10 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(account_kicker))
         .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(account_label))
+        .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(account_sub_label))
         .set_text_color(cx, palette.accent_primary);
-    ui.label(cx, ids!(pref_provider_mode.value))
-        .set_text_color(cx, palette.mint);
     let account_btn = ui.widget(cx, ids!(btn_account_action));
     tint_with_border(cx, account_btn, palette.bg_hover, palette.border_subtle);
     ui.label(cx, ids!(btn_account_action.label))
@@ -1099,8 +1187,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.label(cx, &[id[0], id!(label)])
             .set_text_color(cx, palette.text_primary);
     }
-    ui.label(cx, ids!(connect_status_note))
-        .set_text_color(cx, palette.text_secondary);
 
     for id in GROUP_IDS {
         tint_with_border(
@@ -1116,11 +1202,35 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     for id in DIVIDER_IDS {
         tint(cx, ui.widget(cx, id), palette.border_subtle);
     }
+    for id in PREF_IDS {
+        let pref = ui.widget(cx, id);
+        pref.label(cx, ids!(row.name))
+            .set_text_color(cx, palette.text_primary);
+        pref.label(cx, ids!(row.value))
+            .set_text_color(cx, palette.text_secondary);
+    }
+    ui.label(cx, ids!(pref_provider_mode.value))
+        .set_text_color(cx, palette.mint);
+    ui.label(cx, ids!(pref_accent.value))
+        .set_text_color(cx, palette.accent_primary);
     for id in SWITCH_IDS {
         crate::screens::apply_switch_palette(ui, cx, id, palette);
     }
-    ui.label(cx, ids!(uncensor_status_note))
-        .set_text_color(cx, palette.text_secondary);
-    ui.label(cx, ids!(yt_status_note))
-        .set_text_color(cx, palette.text_secondary);
+    for id in [
+        ids!(sync_status_note),
+        ids!(connect_status_note),
+        ids!(uncensor_status_note),
+        ids!(yt_status_note),
+        ids!(motion_hint),
+        ids!(storage_note),
+        ids!(perf_status),
+        ids!(device_info),
+        ids!(winter_note),
+        ids!(service_status_note),
+        ids!(auto_note),
+        ids!(version_note),
+    ] {
+        ui.label(cx, id)
+            .set_text_color(cx, palette.text_secondary);
+    }
 }

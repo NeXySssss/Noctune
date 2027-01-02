@@ -336,7 +336,8 @@ impl PairingManager {
         if device_pk.to_verifying_key().is_err() {
             return PairHttpResponse::err(400, "invalid_device_pk", "invalid BIP-340 device_pk");
         }
-        if device_name.trim().is_empty() || device_name.len() > 128 {
+        let trimmed_device_name = device_name.trim();
+        if trimmed_device_name.is_empty() || device_name.len() > 128 {
             return PairHttpResponse::err(400, "invalid_device_info", "invalid device_name");
         }
 
@@ -361,7 +362,7 @@ impl PairingManager {
 
         slot.confirm_b = Some(confirm_b);
         slot.device_pk = Some(device_pk);
-        slot.device_name = Some(device_name);
+        slot.device_name = Some(trimmed_device_name.to_string());
         slot.device_kind = Some(device_kind);
         let notify = Arc::clone(&slot.notify_host);
         drop(slots);
@@ -860,5 +861,60 @@ mod tests {
         assert_eq!(late_join.status, 410);
         assert_eq!(late_join.body["error"], "expired");
         assert_eq!(mgr.active_slots(), 0);
+    }
+
+    #[tokio::test]
+    async fn handle_confirm_trims_device_name() {
+        let mgr = PairingManager::new();
+        let joiner_dev = DeviceIdentity::generate().unwrap();
+
+        let created: PairCreateResponse =
+            serde_json::from_value(mgr.handle(PairRequest::Create).await.body).unwrap();
+        let (_spake_a, p_a) = Spake2Initiator::start(&created.code).unwrap();
+        assert_eq!(
+            mgr.handle(PairRequest::Offer {
+                code: created.code.clone(),
+                host_token: created.host_token.clone(),
+                pake_msg: p_a,
+            })
+            .await
+            .status,
+            200
+        );
+        let (spake_b, p_b) = Spake2Joiner::start(&created.code).unwrap();
+        let joined: PairJoinResponse = serde_json::from_value(
+            mgr.handle(PairRequest::Join {
+                code: created.code.clone(),
+                pake_msg: p_b,
+            })
+            .await
+            .body,
+        )
+        .unwrap();
+        let keys_b = spake_b.finish(&joined.p_a).unwrap();
+        let confirm_b = compute_confirm_b(&keys_b.kcb, &keys_b.transcript);
+
+        let conf_resp = mgr
+            .handle(PairRequest::Confirm {
+                code: created.code.clone(),
+                join_token: joined.join_token,
+                confirm_b,
+                device_pk: joiner_dev.device_pk,
+                device_name: "  Joiner PC  ".to_string(),
+                device_kind: DeviceKind::Desktop,
+            })
+            .await;
+        assert_eq!(conf_resp.status, 200);
+
+        let polled: PairPollResponse = serde_json::from_value(
+            mgr.handle(PairRequest::Poll {
+                code: created.code,
+                host_token: created.host_token,
+            })
+            .await
+            .body,
+        )
+        .unwrap();
+        assert_eq!(polled.device_name.as_deref(), Some("Joiner PC"));
     }
 }

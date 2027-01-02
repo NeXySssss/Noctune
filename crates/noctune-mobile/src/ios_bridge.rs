@@ -134,33 +134,53 @@ extern "C" fn on_ios_live_activity_action(action: i32) {
     }
 }
 
+fn to_cstring_sanitized(s: &str) -> Result<CString, std::ffi::NulError> {
+    if !s.as_bytes().contains(&0) {
+        CString::new(s)
+    } else {
+        CString::new(s.replace('\0', ""))
+    }
+}
+
+fn into_cstring_sanitized(s: String) -> Result<CString, std::ffi::NulError> {
+    if !s.as_bytes().contains(&0) {
+        CString::new(s)
+    } else {
+        CString::new(s.replace('\0', ""))
+    }
+}
+
 fn on_live_activity_update(snap: &LiveActivitySnapshot) {
-    let cover_file_name = if !snap.cover_path.is_empty() && !snap.track_id.is_empty() {
-        let src_c = CString::new(snap.cover_path.replace('\0', "")).ok();
-        let tid_c = CString::new(snap.track_id.replace('\0', "")).ok();
-        match (src_c, tid_c) {
-            (Some(s), Some(t)) => {
-                let ptr = unsafe { noctune_ios_live_activity_prepare_cover(s.as_ptr(), t.as_ptr()) };
-                if ptr.is_null() {
-                    None
-                } else {
-                    let name = unsafe { CStr::from_ptr(ptr) }
-                        .to_string_lossy()
-                        .into_owned();
-                    unsafe {
-                        noctune_ios_free_string(ptr);
-                    }
-                    (!name.is_empty()).then_some(name)
-                }
-            }
-            _ => None,
-        }
+    let src_c = if !snap.cover_path.is_empty() {
+        to_cstring_sanitized(&snap.cover_path).ok()
     } else {
         None
     };
+    let tid_c = if src_c.is_some() && !snap.track_id.is_empty() {
+        to_cstring_sanitized(&snap.track_id).ok()
+    } else {
+        None
+    };
+    let cover_file_name = match (src_c.as_ref(), tid_c.as_ref()) {
+        (Some(s), Some(t)) => {
+            let ptr = unsafe { noctune_ios_live_activity_prepare_cover(s.as_ptr(), t.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                let name = unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe {
+                    noctune_ios_free_string(ptr);
+                }
+                (!name.is_empty()).then_some(name)
+            }
+        }
+        _ => None,
+    };
 
-    let cover_thumb_base64 = if cover_file_name.is_none() && !snap.cover_path.is_empty() {
-        CString::new(snap.cover_path.replace('\0', "")).ok().and_then(|s| {
+    let cover_thumb_base64 = if cover_file_name.is_none() {
+        src_c.as_ref().and_then(|s| {
             let ptr = unsafe { noctune_ios_live_activity_encode_cover_thumb(s.as_ptr()) };
             if ptr.is_null() {
                 None
@@ -179,7 +199,7 @@ fn on_live_activity_update(snap: &LiveActivitySnapshot) {
     };
 
     let json = encode_live_activity_json(snap, cover_file_name, cover_thumb_base64);
-    if let Ok(json_c) = CString::new(json.replace('\0', "")) {
+    if let Ok(json_c) = into_cstring_sanitized(json) {
         unsafe {
             noctune_ios_live_activity_update(json_c.as_ptr());
         }
@@ -227,7 +247,7 @@ pub fn end_bg_task() {
 }
 
 pub fn open_url(url: &str) -> bool {
-    let Ok(cstr) = CString::new(url.replace('\0', "")) else {
+    let Ok(cstr) = to_cstring_sanitized(url) else {
         return false;
     };
     unsafe {
@@ -271,22 +291,60 @@ pub fn request_camera_permission(open_settings_if_denied: bool) {
     }
 }
 
+/// Cached `UNUserNotificationCenter` authorization state distinguishing `NotDetermined` from `Denied`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationPermissionStatus {
+    /// Status has not been queried yet (`-2`).
+    Unknown,
+    /// User explicitly denied notification permission (`-1`).
+    Denied,
+    /// User has not yet been prompted for notification permission (`0`).
+    NotDetermined,
+    /// User granted notification permission (`1`).
+    Authorized,
+}
+
+impl NotificationPermissionStatus {
+    /// Convert to legacy `Option<bool>` where `Unknown` maps to `None`, `Authorized` to
+    /// `Some(true)`, and both `NotDetermined` and `Denied` to `Some(false)`.
+    pub const fn as_granted_opt(self) -> Option<bool> {
+        match self {
+            Self::Authorized => Some(true),
+            Self::NotDetermined | Self::Denied => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Read the last cached `UNUserNotificationCenter` authorization state without issuing a new
+/// async query, preserving the distinction between `NotDetermined` and `Denied`.
+pub fn cached_notification_permission_status() -> NotificationPermissionStatus {
+    match NOTIF_STATUS.load(Ordering::Acquire) {
+        1 => NotificationPermissionStatus::Authorized,
+        0 => NotificationPermissionStatus::NotDetermined,
+        -1 => NotificationPermissionStatus::Denied,
+        _ => NotificationPermissionStatus::Unknown,
+    }
+}
+
+/// Trigger an async refresh of `UNUserNotificationCenter` authorization status and return the
+/// last known cached [`NotificationPermissionStatus`].
+pub fn refresh_notification_permission_status() -> NotificationPermissionStatus {
+    unsafe {
+        noctune_ios_refresh_notification_permission(on_ios_notif_status_refreshed);
+    }
+    cached_notification_permission_status()
+}
+
 /// Read the last cached `UNUserNotificationCenter` authorization state without issuing a new async query.
 pub fn cached_notification_permission() -> Option<bool> {
-    match NOTIF_STATUS.load(Ordering::Acquire) {
-        1 => Some(true),
-        0 | -1 => Some(false),
-        _ => None,
-    }
+    cached_notification_permission_status().as_granted_opt()
 }
 
 /// Trigger an async refresh of `UNUserNotificationCenter` authorization status and return the
 /// last known cached state (`Some(true)` if authorized, `Some(false)` if not yet/denied).
 pub fn refresh_notification_permission() -> Option<bool> {
-    unsafe {
-        noctune_ios_refresh_notification_permission(on_ios_notif_status_refreshed);
-    }
-    cached_notification_permission()
+    refresh_notification_permission_status().as_granted_opt()
 }
 
 pub fn request_notification_permission(open_settings_if_denied: bool) {

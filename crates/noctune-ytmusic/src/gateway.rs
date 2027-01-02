@@ -276,6 +276,7 @@ pub fn get_lan_addrs(port: u16) -> Vec<String> {
             && !v4.is_loopback()
             && !v4.is_unspecified()
             && !v4.is_link_local()
+            && !v4.is_multicast()
         {
             ips.insert(v4);
         }
@@ -318,17 +319,25 @@ mod server_impl {
     use futures_util::TryStreamExt;
     use http::{Method, Request, Response, StatusCode};
     use http_body_util::combinators::UnsyncBoxBody;
-    use http_body_util::{BodyDataStream, BodyExt, Full, StreamBody};
+    use http_body_util::{BodyExt, Full, Limited, StreamBody};
     use hyper::body::{Frame, Incoming};
     use hyper::service::service_fn;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
     use hyper_util::server::conn::auto;
     use parking_lot::RwLock;
     use tokio::net::TcpListener;
-    use tokio::sync::watch;
+    use tokio::sync::{Semaphore, watch};
+    use tokio::task::JoinSet;
 
     use super::*;
     use crate::transport::normalize_yt_proxy_url;
+
+    const MAX_GATEWAY_CONNECTIONS: usize = 64;
+    const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_POST_BODY_BYTES: usize = 4 * 1024 * 1024;
+    const POST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(15);
+    const UPSTREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+    const CONN_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
     type BoxRespBody = UnsyncBoxBody<Bytes, std::io::Error>;
 
@@ -410,8 +419,15 @@ mod server_impl {
             let accept_state = Arc::clone(&state);
 
             let join_handle = tokio::spawn(async move {
-                let server = auto::Builder::new(TokioExecutor::new());
+                let mut server = auto::Builder::new(TokioExecutor::new());
+                server
+                    .http1()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(HEADER_READ_TIMEOUT);
+                let conn_semaphore = Arc::new(Semaphore::new(MAX_GATEWAY_CONNECTIONS));
+                let mut conn_tasks = JoinSet::new();
                 loop {
+                    while conn_tasks.try_join_next().is_some() {}
                     tokio::select! {
                         biased;
                         res = shutdown_rx.changed() => {
@@ -419,9 +435,17 @@ mod server_impl {
                                 break;
                             }
                         }
+                        Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
                         accepted = listener.accept() => {
                             let Ok((stream, _peer)) = accepted else {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            };
+                            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                                tracing::warn!(
+                                    "YT LAN gateway reached max concurrent connections ({MAX_GATEWAY_CONNECTIONS}); dropping connection"
+                                );
+                                drop(stream);
                                 continue;
                             };
                             let conn_state = Arc::clone(&accept_state);
@@ -432,19 +456,33 @@ mod server_impl {
                             });
                             let conn = server.serve_connection(io, svc).into_owned();
                             let mut conn_shutdown = shutdown_rx.clone();
-                            tokio::spawn(async move {
+                            conn_tasks.spawn(async move {
+                                let _permit = permit;
+                                tokio::pin!(conn);
                                 tokio::select! {
-                                    res = conn => {
+                                    res = &mut conn => {
                                         if let Err(err) = res {
                                             tracing::debug!("YT LAN gateway connection ended: {err}");
                                         }
                                     }
-                                    _ = conn_shutdown.changed() => {}
+                                    _ = conn_shutdown.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(
+                                            CONN_SHUTDOWN_GRACE,
+                                            &mut conn,
+                                        )
+                                        .await;
+                                    }
                                 }
                             });
                         }
                     }
                 }
+                let _ = tokio::time::timeout(CONN_SHUTDOWN_GRACE, async {
+                    while conn_tasks.join_next().await.is_some() {}
+                })
+                .await;
+                conn_tasks.shutdown().await;
             });
 
             tracing::info!(
@@ -474,7 +512,15 @@ mod server_impl {
         }
 
         pub fn lan_addrs(&self) -> Vec<String> {
-            get_lan_addrs(self.bound_addr.port())
+            let ip = self.bound_addr.ip();
+            let port = self.bound_addr.port();
+            if ip.is_unspecified() {
+                get_lan_addrs(port)
+            } else if ip.is_loopback() {
+                Vec::new()
+            } else {
+                vec![SocketAddr::new(ip, port).to_string()]
+            }
         }
 
         /// Rotate the Bearer token when Connect v2 rotates `GroupKey`.
@@ -487,7 +533,11 @@ mod server_impl {
         pub async fn shutdown(mut self) {
             let _ = self.shutdown_tx.send(true);
             if let Some(handle) = self.join_handle.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                let _ = tokio::time::timeout(
+                    CONN_SHUTDOWN_GRACE.saturating_add(Duration::from_secs(2)),
+                    handle,
+                )
+                .await;
             }
         }
     }
@@ -606,10 +656,14 @@ mod server_impl {
                     StatusCode::BAD_GATEWAY,
                     &format!(r#"{{"ok":false,"status":{}}}"#, r.status().as_u16()),
                 ),
-                Err(e) => json_response(
-                    StatusCode::BAD_GATEWAY,
-                    &format!(r#"{{"ok":false,"error":"{}"}}"#, e.to_string().replace('"', "'")),
-                ),
+                Err(e) => {
+                    let body = serde_json::json!({
+                        "ok": false,
+                        "error": e.to_string(),
+                    })
+                    .to_string();
+                    json_response(StatusCode::BAD_GATEWAY, &body)
+                }
             };
         }
 
@@ -657,21 +711,58 @@ mod server_impl {
             .headers(upstream_headers);
 
         if method == Method::POST {
-            let body_stream = BodyDataStream::new(req.into_body());
-            upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body_stream));
+            if let Some(cl) = req
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                && cl > MAX_POST_BODY_BYTES as u64
+            {
+                return text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            }
+            let limited = Limited::new(req.into_body(), MAX_POST_BODY_BYTES);
+            let collected =
+                match tokio::time::timeout(POST_BODY_READ_TIMEOUT, limited.collect()).await {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        if e.is::<http_body_util::LengthLimitError>() {
+                            return text_response(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "request body too large",
+                            );
+                        }
+                        tracing::debug!("YT LAN gateway failed reading POST body: {e}");
+                        return text_response(
+                            StatusCode::BAD_REQUEST,
+                            "failed to read request body",
+                        );
+                    }
+                    Err(_) => {
+                        return text_response(
+                            StatusCode::REQUEST_TIMEOUT,
+                            "request body read timed out",
+                        );
+                    }
+                };
+            upstream_req = upstream_req.body(collected.to_bytes());
         }
 
-        let upstream_resp = match upstream_req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                if is_forbidden_redirect_err(&e) {
-                    tracing::warn!("YT LAN gateway blocked forbidden redirect target: {e}");
-                    return text_response(StatusCode::FORBIDDEN, "forbidden redirect target");
+        let upstream_resp =
+            match tokio::time::timeout(UPSTREAM_RESPONSE_TIMEOUT, upstream_req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    if is_forbidden_redirect_err(&e) {
+                        tracing::warn!("YT LAN gateway blocked forbidden redirect target: {e}");
+                        return text_response(StatusCode::FORBIDDEN, "forbidden redirect target");
+                    }
+                    tracing::debug!("YT LAN gateway upstream request failed: {e}");
+                    return text_response(StatusCode::BAD_GATEWAY, "upstream request failed");
                 }
-                tracing::debug!("YT LAN gateway upstream request failed: {e}");
-                return text_response(StatusCode::BAD_GATEWAY, "upstream request failed");
-            }
-        };
+                Err(_) => {
+                    tracing::debug!("YT LAN gateway upstream request timed out");
+                    return text_response(StatusCode::GATEWAY_TIMEOUT, "upstream request timed out");
+                }
+            };
 
         let status = upstream_resp.status();
         let resp_headers = upstream_resp.headers().clone();

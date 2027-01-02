@@ -45,12 +45,18 @@ pub async fn push_dynamic_lights(
     let ha_token_trimmed = ha_token.trim();
     let ha_entity_trimmed = ha_entity.trim();
 
-    let mut configured = 0usize;
-    let mut succeeded = 0usize;
-    let mut last_err: Option<anyhow::Error> = None;
+    let has_wled = !wled_trimmed.is_empty();
+    let has_ha =
+        !ha_url_trimmed.is_empty() && !ha_token_trimmed.is_empty() && !ha_entity_trimmed.is_empty();
 
-    if !wled_trimmed.is_empty() {
-        configured += 1;
+    if !has_wled && !has_ha {
+        anyhow::bail!("No dynamic lighting endpoints configured");
+    }
+
+    let wled_fut = async {
+        if !has_wled {
+            return None;
+        }
         let base = normalize_base_url(wled_trimmed);
         let endpoint = format!("{base}/json/state");
         let payload = json!({
@@ -69,24 +75,24 @@ pub async fn push_dynamic_lights(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                succeeded += 1;
-            }
+            Ok(resp) if resp.status().is_success() => Some(Ok(())),
             Ok(resp) => {
                 let status = resp.status();
                 let err = anyhow!("WLED returned HTTP {}", status.as_u16());
                 tracing::warn!("Dynamic lights WLED error ({endpoint}): {err}");
-                last_err = Some(err);
+                Some(Err(err))
             }
             Err(err) => {
                 tracing::warn!("Dynamic lights WLED request failed ({endpoint}): {err}");
-                last_err = Some(err.into());
+                Some(Err(err.into()))
             }
         }
-    }
+    };
 
-    if !ha_url_trimmed.is_empty() && !ha_token_trimmed.is_empty() && !ha_entity_trimmed.is_empty() {
-        configured += 1;
+    let ha_fut = async {
+        if !has_ha {
+            return None;
+        }
         let base = normalize_base_url(ha_url_trimmed);
         let endpoint = format!("{base}/api/services/light/turn_on");
         let payload = json!({
@@ -103,24 +109,29 @@ pub async fn push_dynamic_lights(
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => {
-                succeeded += 1;
-            }
+            Ok(resp) if resp.status().is_success() => Some(Ok(())),
             Ok(resp) => {
                 let status = resp.status();
                 let err = anyhow!("Home Assistant returned HTTP {}", status.as_u16());
                 tracing::warn!("Dynamic lights Home Assistant error ({endpoint}): {err}");
-                last_err = Some(err);
+                Some(Err(err))
             }
             Err(err) => {
                 tracing::warn!("Dynamic lights Home Assistant request failed ({endpoint}): {err}");
-                last_err = Some(err.into());
+                Some(Err(err.into()))
             }
         }
-    }
+    };
 
-    if configured == 0 {
-        anyhow::bail!("No dynamic lighting endpoints configured");
+    let (wled_res, ha_res) = tokio::join!(wled_fut, ha_fut);
+
+    let mut succeeded = 0usize;
+    let mut last_err: Option<anyhow::Error> = None;
+    for res in [wled_res, ha_res].into_iter().flatten() {
+        match res {
+            Ok(()) => succeeded += 1,
+            Err(err) => last_err = Some(err),
+        }
     }
 
     if succeeded > 0 {
@@ -132,7 +143,14 @@ pub async fn push_dynamic_lights(
 
 fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let bytes = trimmed.as_bytes();
+    let has_scheme = bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"));
+    if has_scheme {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
@@ -288,5 +306,13 @@ mod tests {
         assert_eq!(parse_hex_rgb("#112233cc"), Some([0x11, 0x22, 0x33]));
         assert_eq!(parse_hex_rgb("#12345"), None);
         assert_eq!(parse_hex_rgb("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn normalize_base_url_handles_case_and_unicode() {
+        assert_eq!(normalize_base_url("HTTPS://ha.local/"), "HTTPS://ha.local");
+        assert_eq!(normalize_base_url("HTTP://wled.local///"), "HTTP://wled.local");
+        assert_eq!(normalize_base_url("wled.local/"), "http://wled.local");
+        assert_eq!(normalize_base_url("ф"), "http://ф");
     }
 }

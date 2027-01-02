@@ -209,6 +209,8 @@ impl CacheStore {
              );
              CREATE INDEX IF NOT EXISTS idx_play_events_played_at
                  ON play_events (played_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_play_events_track_played_at
+                 ON play_events (track_id, played_at);
              CREATE TABLE IF NOT EXISTS track_tags (
                  track_id TEXT NOT NULL,
                  tag TEXT NOT NULL,
@@ -684,28 +686,37 @@ impl CacheStore {
         if record.id.trim().is_empty() {
             anyhow::bail!("hybrid playlist id cannot be empty");
         }
-        if !record.tracks.is_empty() {
-            self.upsert_tracks(&record.tracks)?;
-        }
         let now = if record.updated_at > 0 {
             record.updated_at
         } else {
             Utc::now().timestamp()
         };
         let tracks_json = serde_json::to_string(&record.tracks)?;
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        if !record.tracks.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO tracks (id, json, updated_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for t in &record.tracks {
+                if let Ok(j) = serde_json::to_string(t) {
+                    stmt.execute(params![t.id, j, now])?;
+                }
+            }
+        }
 
         // Preserve existing kind for an already-stored hybrid playlist ID unless a non-zero
         // collision-free kind was explicitly provided.
-        let existing_kind: Option<u64> = conn
-            .query_row(
-                "SELECT kind FROM hybrid_playlists WHERE id = ?1",
-                [&record.id],
-                |r| r.get::<_, i64>(0),
-            )
-            .ok()
-            .and_then(|k| u64::try_from(k).ok())
-            .filter(|&k| k > 0);
+        let existing_kind: Option<u64> = match tx.query_row(
+            "SELECT kind FROM hybrid_playlists WHERE id = ?1",
+            [&record.id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(k) => u64::try_from(k).ok().filter(|&k| k > 0),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(err.into()),
+        };
 
         let mut candidate = if record.kind > 0 && record.kind <= i64::MAX as u64 {
             record.kind
@@ -716,14 +727,13 @@ impl CacheStore {
         };
 
         loop {
-            let collides: bool = conn
+            let collides: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM hybrid_playlists WHERE kind = ?1 AND id != ?2)",
                     params![candidate as i64, record.id],
                     |r| r.get::<_, i64>(0),
                 )
-                .map(|v| v != 0)
-                .unwrap_or(false);
+                .map(|v| v != 0)?;
             if !collides {
                 break;
             }
@@ -734,10 +744,18 @@ impl CacheStore {
             };
         }
 
-        conn.execute(
-            "INSERT OR REPLACE INTO hybrid_playlists
+        tx.execute(
+            "INSERT INTO hybrid_playlists
              (id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                 kind = excluded.kind,
+                 title = excluded.title,
+                 description = excluded.description,
+                 cover_url = excluded.cover_url,
+                 source_yt_playlist_id = excluded.source_yt_playlist_id,
+                 tracks_json = excluded.tracks_json,
+                 updated_at = excluded.updated_at",
             params![
                 record.id,
                 candidate as i64,
@@ -749,6 +767,7 @@ impl CacheStore {
                 now
             ],
         )?;
+        tx.commit()?;
 
         Ok(HybridPlaylistRecord {
             id: record.id.clone(),
@@ -795,8 +814,11 @@ impl CacheStore {
              FROM hybrid_playlists ORDER BY updated_at DESC, rowid DESC",
         ) && let Ok(rows) = stmt.query_map([], row_to_hybrid_playlist)
         {
-            for rec in rows.flatten() {
-                out.push(rec);
+            for res in rows {
+                match res {
+                    Ok(rec) => out.push(rec),
+                    Err(err) => tracing::warn!("Skipping unreadable hybrid playlist row: {err}"),
+                }
             }
         }
         out
@@ -807,14 +829,37 @@ impl CacheStore {
         id: &str,
         track: Track,
     ) -> Result<HybridPlaylistRecord> {
-        let Some(mut rec) = self.get_hybrid_playlist(id) else {
-            anyhow::bail!("hybrid playlist not found: {id}");
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut rec = match tx.query_row(
+            "SELECT id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at
+             FROM hybrid_playlists WHERE id = ?1",
+            [id],
+            row_to_hybrid_playlist,
+        ) {
+            Ok(rec) => rec,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                anyhow::bail!("hybrid playlist not found: {id}");
+            }
+            Err(err) => return Err(err.into()),
         };
+        let now = Utc::now().timestamp();
+        let track_json = serde_json::to_string(&track)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO tracks (id, json, updated_at) VALUES (?1, ?2, ?3)",
+            params![track.id, track_json, now],
+        )?;
         if !rec.tracks.iter().any(|t| t.id == track.id) {
             rec.tracks.push(track);
         }
-        rec.updated_at = Utc::now().timestamp();
-        self.save_hybrid_playlist(&rec)
+        rec.updated_at = now;
+        let tracks_json = serde_json::to_string(&rec.tracks)?;
+        tx.execute(
+            "UPDATE hybrid_playlists SET tracks_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![tracks_json, now, rec.id],
+        )?;
+        tx.commit()?;
+        Ok(rec)
     }
 
     pub fn delete_hybrid_playlist(&self, id: &str) -> Result<bool> {
@@ -943,20 +988,29 @@ impl CacheStore {
     }
 
     pub fn load_history(&self, limit: usize) -> Vec<Track> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let conn = self.conn.lock();
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT t.json FROM history h JOIN tracks t ON h.track_id = t.id ORDER BY h.id DESC LIMIT ?1",
-        )
-            && let Ok(rows) = stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) {
-                for json in rows.flatten() {
-                    if let Ok(t) = serde_json::from_str::<Track>(&json)
-                        && seen.insert(t.id.clone()) {
-                            out.push(t);
-                        }
+            "SELECT t.json
+             FROM (
+                 SELECT h.track_id, MAX(h.id) AS latest_id
+                 FROM history h
+                 JOIN tracks t2 ON h.track_id = t2.id
+                 GROUP BY h.track_id
+                 ORDER BY latest_id DESC
+                 LIMIT ?1
+             ) latest
+             JOIN tracks t ON latest.track_id = t.id
+             ORDER BY latest.latest_id DESC",
+        ) && let Ok(rows) = stmt.query_map([limit_i64], |r| r.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(t) = serde_json::from_str::<Track>(&json) {
+                    out.push(t);
                 }
             }
+        }
         out
     }
 
@@ -984,49 +1038,56 @@ impl CacheStore {
     }
 
     pub fn get_offline_track(&self, track_id: &str) -> Option<OfflineEntry> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT track_id, file_path, codec, size_bytes FROM offline_tracks WHERE track_id = ?1",
-            [track_id],
-            |r| {
-                Ok(OfflineEntry {
-                    track_id: r.get(0)?,
-                    file_path: PathBuf::from(r.get::<_, String>(1)?),
-                    codec: r.get(2)?,
-                    size_bytes: r.get::<_, i64>(3)? as u64,
-                })
-            },
-        )
-        .ok()
-        .filter(|e| e.file_path.exists())
+        let entry = {
+            let conn = self.conn.lock();
+            conn.query_row(
+                "SELECT track_id, file_path, codec, size_bytes FROM offline_tracks WHERE track_id = ?1",
+                [track_id],
+                |r| {
+                    Ok(OfflineEntry {
+                        track_id: r.get(0)?,
+                        file_path: PathBuf::from(r.get::<_, String>(1)?),
+                        codec: r.get(2)?,
+                        size_bytes: r.get::<_, i64>(3)?.max(0) as u64,
+                    })
+                },
+            )
+            .ok()
+        }?;
+        entry.file_path.exists().then_some(entry)
     }
 
     pub fn list_offline_tracks(&self) -> Vec<(Track, OfflineEntry)> {
-        let conn = self.conn.lock();
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT t.json, o.track_id, o.file_path, o.codec, o.size_bytes
-             FROM offline_tracks o JOIN tracks t ON o.track_id = t.id
-             ORDER BY o.downloaded_at DESC",
-        )
-            && let Ok(rows) = stmt.query_map([], |r| {
+        let rows: Vec<(String, OfflineEntry)> = {
+            let conn = self.conn.lock();
+            let mut collected = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT t.json, o.track_id, o.file_path, o.codec, o.size_bytes
+                 FROM offline_tracks o JOIN tracks t ON o.track_id = t.id
+                 ORDER BY o.downloaded_at DESC",
+            ) && let Ok(iter) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     OfflineEntry {
                         track_id: r.get(1)?,
                         file_path: PathBuf::from(r.get::<_, String>(2)?),
                         codec: r.get(3)?,
-                        size_bytes: r.get::<_, i64>(4)? as u64,
+                        size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
                     },
                 ))
             }) {
-                for item in rows.flatten() {
-                    if item.1.file_path.exists()
-                        && let Ok(t) = serde_json::from_str::<Track>(&item.0) {
-                            out.push((t, item.1));
-                        }
-                }
+                collected.extend(iter.flatten());
             }
+            collected
+        };
+        let mut out = Vec::new();
+        for (json, entry) in rows {
+            if entry.file_path.exists()
+                && let Ok(t) = serde_json::from_str::<Track>(&json)
+            {
+                out.push((t, entry));
+            }
+        }
         out
     }
 
@@ -1127,19 +1188,58 @@ impl CacheStore {
 
     /// Download cover image to disk cache if missing and return its local path.
     pub async fn ensure_cover_cached(&self, url: &str) -> Result<PathBuf> {
+        const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+        if self.covers_dir.as_os_str().is_empty() {
+            anyhow::bail!("covers directory is not configured");
+        }
         let stem = Self::cover_cache_stem(url);
         let path = self.covers_dir.join(format!("{stem}.jpg"));
-        if path.exists() {
-            if let Ok(head) = std::fs::read(&path)
-                && is_valid_image_bytes(&head) {
-                    self.cover_index.write().insert(stem);
+        match tokio::fs::File::open(&path).await {
+            Ok(mut file) => {
+                use tokio::io::AsyncReadExt;
+                let mut head = [0u8; 16];
+                if file.read_exact(&mut head).await.is_ok() && is_valid_image_bytes(&head) {
+                    if !self.cover_index.read().contains(&stem) {
+                        self.cover_index.write().insert(stem);
+                    }
                     return Ok(path);
                 }
-            let _ = std::fs::remove_file(&path);
-            self.cover_index.write().remove(&stem);
+                drop(file);
+                let _ = tokio::fs::remove_file(&path).await;
+                if self.cover_index.read().contains(&stem) {
+                    self.cover_index.write().remove(&stem);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if self.cover_index.read().contains(&stem) {
+                    self.cover_index.write().remove(&stem);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Cannot open cached cover {}: {e}", path.display());
+                if self.cover_index.read().contains(&stem) {
+                    self.cover_index.write().remove(&stem);
+                }
+            }
         }
-        let resp = self.http.get(url).send().await?.error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let mut resp = self.http.get(url).send().await?.error_for_status()?;
+        if let Some(len) = resp.content_length()
+            && len > MAX_COVER_BYTES as u64
+        {
+            anyhow::bail!("cover response too large ({len} bytes)");
+        }
+        let initial_cap = resp
+            .content_length()
+            .and_then(|l| usize::try_from(l).ok())
+            .map(|l| l.min(64 * 1024))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                anyhow::bail!("cover response exceeded max size ({MAX_COVER_BYTES} bytes)");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         self.store_cover_bytes(url, &bytes).await
     }
 
@@ -1154,17 +1254,37 @@ impl CacheStore {
         let mut files = Vec::new();
         let mut total = 0u64;
         for entry in std::fs::read_dir(&self.covers_dir)? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".jpg")) else { continue };
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".jpg"))
+            else {
+                continue;
+            };
             if name.len() != 24 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
                 continue;
             }
-            let meta = entry.metadata()?;
-            if !meta.is_file() { continue; }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = match meta.modified() {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
             total = total.saturating_add(meta.len());
-            files.push((meta.modified()?, path, meta.len()));
+            files.push((modified, path, meta.len()));
         }
         let mut removed = HashSet::new();
         if total > budget {
@@ -1221,6 +1341,7 @@ impl CacheStore {
             "DELETE FROM kv_meta WHERE key IN (?1, ?2)",
             params![KV_RESTORED_LIKED_TRACKS, KV_RESTORED_LIKED_ALBUMS],
         )?;
+        prune_orphan_tracks_tx(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -1332,19 +1453,11 @@ impl CacheStore {
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mut existing: std::collections::HashSet<(String, i64)> =
-            std::collections::HashSet::new();
-        {
-            let mut stmt = tx.prepare("SELECT track_id, played_at FROM play_events")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })?;
-            for pair in rows.flatten() {
-                existing.insert(pair);
-            }
-        }
         let mut inserted = 0usize;
         {
+            let mut exists_stmt = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM play_events WHERE track_id = ?1 AND played_at = ?2)",
+            )?;
             let mut ins = tx.prepare(
                 "INSERT INTO play_events (track_id, title, artist, duration_secs, played_secs, skipped, bpm, played_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1353,7 +1466,10 @@ impl CacheStore {
                 if ev.track_id.trim().is_empty() || ev.played_at <= 0 {
                     continue;
                 }
-                if existing.insert((ev.track_id.clone(), ev.played_at)) {
+                let exists: bool = exists_stmt
+                    .query_row(params![ev.track_id, ev.played_at], |r| r.get::<_, i64>(0))
+                    .map(|v| v != 0)?;
+                if !exists {
                     ins.execute(params![
                         ev.track_id,
                         ev.title,
@@ -1498,14 +1614,12 @@ impl CacheStore {
             }
         }
         {
-            let mut del_stmt = tx.prepare("DELETE FROM track_ratings WHERE track_id = ?1")?;
+            tx.execute("DELETE FROM track_ratings", [])?;
             let mut up_stmt = tx.prepare(
                 "INSERT OR REPLACE INTO track_ratings (track_id, rating) VALUES (?1, ?2)",
             )?;
             for (tid, &rating) in ratings {
-                if rating == 0 {
-                    del_stmt.execute([tid])?;
-                } else {
+                if rating > 0 {
                     up_stmt.execute(params![tid, rating.min(5) as i64])?;
                 }
             }
@@ -1535,10 +1649,56 @@ fn row_to_canonical_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<CanonicalTra
     })
 }
 
+fn prune_orphan_tracks_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
+    let mut keep_ids: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT tracks_json FROM hybrid_playlists")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for res in rows {
+            let json = res?;
+            match serde_json::from_str::<Vec<Track>>(&json) {
+                Ok(tracks) => {
+                    for t in tracks {
+                        keep_ids.insert(t.id);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Skipping track pruning to avoid dropping unreadable hybrid playlist refs: {err}");
+                    return Ok(0);
+                }
+            }
+        }
+    }
+    let candidates: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT t.id FROM tracks t
+             WHERE NOT EXISTS (SELECT 1 FROM liked_tracks l WHERE l.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM history h WHERE h.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM offline_tracks o WHERE o.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM track_tags tg WHERE tg.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM track_ratings tr WHERE tr.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM yt_liked_tracks yt WHERE yt.track_id = t.id)
+               AND NOT EXISTS (SELECT 1 FROM canonical_track_links c WHERE c.ym_track_id = t.id)",
+        )?;
+        stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut deleted = 0usize;
+    let mut del = tx.prepare("DELETE FROM tracks WHERE id = ?1")?;
+    for id in candidates {
+        if !keep_ids.contains(&id) {
+            deleted += del.execute([id])?;
+        }
+    }
+    Ok(deleted)
+}
+
 fn row_to_hybrid_playlist(r: &rusqlite::Row<'_>) -> rusqlite::Result<HybridPlaylistRecord> {
     let kind = r.get::<_, i64>(1)?.max(0) as u64;
     let tracks_json: String = r.get(6)?;
-    let tracks = serde_json::from_str::<Vec<Track>>(&tracks_json).unwrap_or_default();
+    let tracks = serde_json::from_str::<Vec<Track>>(&tracks_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(HybridPlaylistRecord {
         id: r.get(0)?,
         kind,
@@ -1633,24 +1793,106 @@ pub fn normalize_match_text(raw: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_version_marker(word: &str) -> bool {
+    matches!(
+        word,
+        "live"
+            | "remix"
+            | "rmx"
+            | "slowed"
+            | "reverb"
+            | "sped"
+            | "speed"
+            | "nightcore"
+            | "daycore"
+            | "acoustic"
+            | "unplugged"
+            | "instrumental"
+            | "karaoke"
+            | "cover"
+            | "demo"
+            | "remaster"
+            | "remastered"
+            | "edit"
+            | "mix"
+            | "mixdown"
+            | "extended"
+            | "club"
+            | "radio"
+            | "vip"
+            | "bootleg"
+            | "mashup"
+            | "flip"
+            | "rework"
+            | "refix"
+            | "reprise"
+            | "version"
+            | "ver"
+            | "session"
+            | "sessions"
+            | "concert"
+            | "orchestral"
+            | "symphonic"
+            | "piano"
+            | "strings"
+            | "dub"
+            | "acapella"
+            | "acappella"
+            | "capella"
+            | "cappella"
+            | "chopped"
+            | "screwed"
+            | "8d"
+            | "lofi"
+            | "phonk"
+            | "bass"
+            | "boosted"
+            | "bonus"
+            | "deluxe"
+            | "intro"
+            | "outro"
+            | "interlude"
+            | "skit"
+            | "mono"
+            | "stereo"
+            | "лайв"
+            | "живой"
+            | "ремикс"
+            | "акустика"
+            | "акустическая"
+            | "инструментал"
+            | "инструментальная"
+            | "караоке"
+            | "кавер"
+            | "минус"
+            | "концерт"
+            | "демо"
+            | "версия"
+            | "эдит"
+            | "микс"
+            | "ремастер"
+            | "слоу"
+            | "медленно"
+            | "ускоренная"
+            | "пиано"
+            | "реприза"
+            | "бонус"
+            | "интро"
+            | "аутро"
+    )
+}
+
 fn is_word_subsequence(haystack: &str, needle: &str) -> bool {
     let hay_words: Vec<&str> = haystack.split_whitespace().collect();
     let ndl_words: Vec<&str> = needle.split_whitespace().collect();
-    if ndl_words.is_empty() || ndl_words.len() > hay_words.len() {
+    if ndl_words.is_empty() || ndl_words.len() >= hay_words.len() {
         return false;
     }
-    if needle.chars().count() < 3 {
-        // Short 1–2 char titles may still match when followed by an inline `feat`/`ft` suffix.
-        if hay_words.starts_with(ndl_words.as_slice())
-            && let Some(&next) = hay_words.get(ndl_words.len())
-        {
-            return matches!(next, "feat" | "ft" | "featuring");
-        }
+    if !hay_words.starts_with(ndl_words.as_slice()) {
         return false;
     }
-    hay_words
-        .windows(ndl_words.len())
-        .any(|w| w == ndl_words.as_slice())
+    let tail = &hay_words[ndl_words.len()..];
+    matches!(tail[0], "feat" | "ft" | "featuring") && !tail.iter().any(|w| is_version_marker(w))
 }
 
 fn split_artist_segments(raw: &str) -> Vec<String> {
@@ -2590,5 +2832,165 @@ mod tests {
         assert!(store.load_restored_liked_tracks().is_empty());
         assert!(store.load_restored_liked_albums().is_empty());
         assert_eq!(store.load_yt_liked_tracks().len(), 1);
+    }
+
+    #[test]
+    fn load_history_deduplicates_before_limit_and_clamps_usize_max() {
+        use noctune_api::Track;
+        let store = CacheStore::open_in_memory().unwrap();
+        let t1 = Track { id: "h1".into(), title: "One".into(), ..Default::default() };
+        let t2 = Track { id: "h2".into(), title: "Two".into(), ..Default::default() };
+        let t3 = Track { id: "h3".into(), title: "Three".into(), ..Default::default() };
+
+        store.record_history(&t1).unwrap();
+        store.record_history(&t2).unwrap();
+        store.record_history(&t3).unwrap();
+        store.record_history(&t3).unwrap();
+        store.record_history(&t3).unwrap();
+
+        let top2 = store.load_history(2);
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].id, "h3");
+        assert_eq!(top2[1].id, "h2");
+
+        let all = store.load_history(usize::MAX);
+        assert_eq!(all.len(), 3);
+        assert!(store.load_history(0).is_empty());
+    }
+
+    #[test]
+    fn import_tags_and_ratings_clears_stale_ratings() {
+        let store = CacheStore::open_in_memory().unwrap();
+        store.set_track_rating("stale", 4).unwrap();
+        store.set_track_rating("kept", 2).unwrap();
+
+        let mut ratings = HashMap::new();
+        ratings.insert("kept".to_string(), 5);
+        store.import_tags_and_ratings(&HashMap::new(), &ratings).unwrap();
+
+        let after = store.load_all_ratings();
+        assert_eq!(after.get("kept"), Some(&5));
+        assert!(!after.contains_key("stale"));
+    }
+
+    #[test]
+    fn canonical_matching_rejects_version_variants_and_allows_inline_feat() {
+        use super::is_canonical_track_match;
+
+        for variant in [
+            "Song (Live)",
+            "Song (Remix)",
+            "Song (Slowed)",
+            "Song (Slowed + Reverb)",
+            "Song (Acoustic)",
+            "Song (Instrumental)",
+            "Song (Cover)",
+            "Song (feat. Guest) (Live)",
+        ] {
+            assert!(
+                !is_canonical_track_match(
+                    "Artist",
+                    "Song",
+                    200_000,
+                    None,
+                    "Artist",
+                    variant,
+                    200_000,
+                    None,
+                ),
+                "must not match original to variant: {variant}"
+            );
+        }
+        assert!(is_canonical_track_match(
+            "Artist",
+            "Song",
+            200_000,
+            None,
+            "Artist",
+            "Song feat. Guest",
+            200_000,
+            None,
+        ));
+        assert!(!is_canonical_track_match(
+            "Artist",
+            "Love",
+            200_000,
+            None,
+            "Artist",
+            "Love Story",
+            200_000,
+            None,
+        ));
+    }
+
+    #[test]
+    fn add_track_to_hybrid_playlist_propagates_corrupt_json_error() {
+        use noctune_api::Track;
+        let store = CacheStore::open_in_memory().unwrap();
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO hybrid_playlists (id, kind, title, description, cover_url, source_yt_playlist_id, tracks_json, updated_at)
+                 VALUES ('bad-pl', 42, 'Corrupt', NULL, NULL, NULL, '{not-json', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let err = store.add_track_to_hybrid_playlist(
+            "bad-pl",
+            Track { id: "t1".into(), title: "Track".into(), ..Default::default() },
+        );
+        assert!(err.is_err());
+        let raw_json: String = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT tracks_json FROM hybrid_playlists WHERE id = 'bad-pl'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_json, "{not-json");
+    }
+
+    #[test]
+    fn ensure_cover_cached_rejects_empty_covers_dir() {
+        let store = CacheStore::open_in_memory().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(store.ensure_cover_cached("https://i.ytimg.com/vi/abc/hqdefault.jpg"));
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn clear_account_data_prunes_orphan_tracks_and_keeps_referenced() {
+        use super::HybridPlaylistRecord;
+        use noctune_api::Track;
+        let store = CacheStore::open_in_memory().unwrap();
+        let orphan = Track { id: "orphan".into(), title: "Orphan".into(), ..Default::default() };
+        let tagged = Track { id: "tagged".into(), title: "Tagged".into(), ..Default::default() };
+        let hybrid = Track { id: "hybrid".into(), title: "Hybrid".into(), ..Default::default() };
+
+        store.save_liked_tracks(1, &[orphan, tagged]).unwrap();
+        store.add_track_tag("tagged", "keep").unwrap();
+        store
+            .save_hybrid_playlist(&HybridPlaylistRecord {
+                id: "hp-keep".into(),
+                kind: 0,
+                title: "Keep".into(),
+                description: None,
+                cover_url: None,
+                source_yt_playlist_id: None,
+                tracks: vec![hybrid],
+                updated_at: 1,
+            })
+            .unwrap();
+
+        store.clear_account_data().unwrap();
+        assert!(store.get_track("orphan").is_none());
+        assert!(store.get_track("tagged").is_some());
+        assert!(store.get_track("hybrid").is_some());
     }
 }

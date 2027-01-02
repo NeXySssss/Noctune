@@ -3,7 +3,7 @@ use crate::theme;
 use crate::widgets::bar_slider;
 use gpui::{
     div, prelude::*, px, size, App, Bounds, Context, FontWeight, Hsla, Task, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Window, WindowBounds, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,7 @@ impl PipLyricsView {
             s.clone()
         };
         let initial_theme = (theme::bg_island(), theme::accent_gold());
+        let initial_playing = core.state.read().is_playing;
 
         // Low-overhead state watcher only for track/lyrics/pause transitions when idle;
         // smooth lyric sweeps and progress use true monitor VSync via `request_animation_frame`.
@@ -65,20 +66,20 @@ impl PipLyricsView {
                     .await;
 
                 let ok = this.update(cx, |this, cx| {
-                    let (rev, playing) = {
-                        let s = this.snapshot.read().unwrap_or_else(|e| e.into_inner());
-                        (s.revision, s.is_playing)
-                    };
+                    let rev = this
+                        .snapshot
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .revision;
                     let cur_theme = (theme::bg_island(), theme::accent_gold());
                     let core_playing = this.core.state.read().is_playing;
 
                     if rev != this.last_revision
-                        || playing != this.last_playing
                         || core_playing != this.last_playing
                         || cur_theme != this.last_theme
                     {
                         this.last_revision = rev;
-                        this.last_playing = playing || core_playing;
+                        this.last_playing = core_playing;
                         this.last_theme = cur_theme;
                         cx.notify();
                     }
@@ -95,7 +96,7 @@ impl PipLyricsView {
             rt,
             snapshot,
             last_revision: initial.revision,
-            last_playing: initial.is_playing,
+            last_playing: initial_playing,
             last_theme: initial_theme,
             clock: Default::default(),
             last_frame_at: None,
@@ -127,33 +128,32 @@ impl Render for PipLyricsView {
             .clone();
         self.last_revision = snap.revision;
 
-        let core_snap = {
+        let (is_playing, core_speed, core_duration_secs, cur_track, cur_liked, is_youtube_only) = {
             let st = self.core.state.read();
             let cur_track = st.current_track.clone();
             let cur_liked = cur_track
                 .as_ref()
                 .is_some_and(|t| st.liked_ids.contains(&t.id));
+            let is_youtube_only = st.settings.effective_provider_mode().is_youtube_only();
             (
                 st.is_playing,
                 st.playback_speed,
                 st.duration_secs,
                 cur_track,
                 cur_liked,
+                is_youtube_only,
             )
         };
-        let is_playing = core_snap.0;
         let speed = if snap.playback_speed > 0.1 {
             snap.playback_speed
         } else {
-            core_snap.1
+            core_speed
         };
-        let duration_secs = if core_snap.2 > 0.5 {
-            core_snap.2
+        let duration_secs = if core_duration_secs > 0.5 {
+            core_duration_secs
         } else {
             snap.duration_secs
         };
-        let cur_track = core_snap.3;
-        let cur_liked = core_snap.4;
         self.last_playing = is_playing;
 
         let raw_pos = self.core.live_position_secs();
@@ -273,15 +273,19 @@ impl Render for PipLyricsView {
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h(px(26.))
+                    .pr_3()
                     .overflow_hidden()
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .when(cfg!(windows), |d| {
+                        d.window_control_area(WindowControlArea::Drag)
+                    })
                     .child(icon(
                         Icon::Lyrics,
                         12.0,
@@ -306,6 +310,7 @@ impl Render for PipLyricsView {
             .child(
                 div()
                     .flex_shrink_0()
+                    .occlude()
                     .flex()
                     .items_center()
                     .gap_1()
@@ -406,16 +411,7 @@ impl Render for PipLyricsView {
                                 )),
                         )
                     })
-                    .when(
-                        snap.can_translate
-                            && !self
-                                .core
-                                .state
-                                .read()
-                                .settings
-                                .effective_provider_mode()
-                                .is_youtube_only(),
-                        |d| {
+                    .when(snap.can_translate && !is_youtube_only, |d| {
                         let tr_on = snap.translate_enabled;
                         d.child(
                             div()

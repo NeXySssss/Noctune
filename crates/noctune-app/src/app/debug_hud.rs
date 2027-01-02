@@ -13,15 +13,25 @@ impl NoctuneApp {
     pub(super) fn toggle_debug_hud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let enabled = self.debug_hud.is_none();
         window.set_frame_sampling(enabled);
+        let prev = self.ui.settings.modules.debug_hud;
+        self.ui.settings.modules.debug_hud = enabled;
+        if prev != enabled {
+            self.core.mutate_modules(move |c| c.debug_hud = enabled);
+        }
         self.debug_hud = enabled.then(|| {
             let player = cx.weak_entity();
+            let cores = std::thread::available_parallelism().ok().map(|n| n.get());
             cx.new(|_| DebugHud {
                 player,
                 started: Instant::now(),
                 last_update: None,
+                frame_line: String::new(),
+                process_line: None,
                 lines: Vec::new(),
                 wake: None,
+                sample_task: None,
                 previous_cpu: None,
+                cores,
             })
         });
         window.refresh();
@@ -33,26 +43,36 @@ pub(super) struct DebugHud {
     player: gpui::WeakEntity<NoctuneApp>,
     started: Instant,
     last_update: Option<Instant>,
+    frame_line: String,
+    process_line: Option<String>,
     lines: Vec<String>,
     wake: Option<gpui::Task<()>>,
+    sample_task: Option<gpui::Task<()>>,
     previous_cpu: Option<(Instant, u64)>,
+    cores: Option<usize>,
 }
 
 impl DebugHud {
     pub(super) fn on_hidden(&mut self) {
         self.wake = None;
+        self.sample_task = None;
         self.previous_cpu = None;
+        self.process_line = None;
     }
 
-    fn process_line(&mut self, now: Instant) -> Option<String> {
-        let (cpu_us, rss_bytes) = process_sample()?;
-        let cpu = match self.previous_cpu.replace((now, cpu_us)) {
+    fn update_process_line(
+        &mut self,
+        sampled_at: Instant,
+        cpu_us: u64,
+        rss_bytes: u64,
+    ) -> Option<String> {
+        let cpu = match self.previous_cpu.replace((sampled_at, cpu_us)) {
             Some((prev_at, prev_us)) => {
-                let cores = std::thread::available_parallelism().ok()?.get();
+                let cores = self.cores?;
                 match compute_cpu_percent(
                     prev_us,
                     cpu_us,
-                    now.saturating_duration_since(prev_at),
+                    sampled_at.saturating_duration_since(prev_at),
                     cores,
                 ) {
                     Some(percent) => format!("{percent:.2}%"),
@@ -62,6 +82,32 @@ impl DebugHud {
             None => "…".into(),
         };
         Some(format!("CPU {cpu}   ·   RAM {} МБ", rss_bytes / 1_048_576))
+    }
+
+    fn schedule_process_sample(&mut self, cx: &mut Context<Self>) {
+        if self.sample_task.is_some() {
+            return;
+        }
+        self.sample_task = Some(cx.spawn(async move |this, cx| {
+            let sample = cx
+                .background_executor()
+                .spawn(async move {
+                    let sampled_at = Instant::now();
+                    process_sample().map(|(cpu_us, rss_bytes)| (sampled_at, cpu_us, rss_bytes))
+                })
+                .await;
+            let _ = this.update(cx, |hud, cx| {
+                hud.sample_task = None;
+                if let Some((sampled_at, cpu_us, rss_bytes)) = sample {
+                    let next = hud.update_process_line(sampled_at, cpu_us, rss_bytes);
+                    let changed = hud.process_line != next;
+                    hud.process_line = next;
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 }
 
@@ -147,6 +193,7 @@ fn process_sample() -> Option<(u64, u64)> {
 
 #[cfg(target_os = "linux")]
 fn process_sample() -> Option<(u64, u64)> {
+    use std::io::{BufRead, BufReader};
     // SAFETY: `usage` is a valid zeroed stack buffer for `getrusage(RUSAGE_SELF, ...)`.
     let usage = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
@@ -157,8 +204,12 @@ fn process_sample() -> Option<(u64, u64)> {
     };
     let cpu_us =
         timeval_to_micros(usage.ru_utime)?.saturating_add(timeval_to_micros(usage.ru_stime)?);
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let rss_bytes = parse_proc_status_rss_bytes(&status)?;
+    let file = std::fs::File::open("/proc/self/status").ok()?;
+    let rss_bytes = BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.starts_with("VmRSS:"))
+        .and_then(|line| parse_proc_status_rss_bytes(&line))?;
     Some((cpu_us, rss_bytes))
 }
 
@@ -205,6 +256,25 @@ fn process_sample() -> Option<(u64, u64)> {
 impl Render for DebugHud {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = window.is_visible();
+        let (ui_scale, top_inset) = self
+            .player
+            .upgrade()
+            .map(|player| {
+                let app = player.read(cx);
+                let scale = if app.ui_scale.is_finite() {
+                    app.ui_scale.clamp(0.75, 1.50)
+                } else {
+                    1.0
+                };
+                let inset = app.top_inset();
+                let inset = if inset.is_finite() {
+                    inset.max(0.0)
+                } else {
+                    0.0
+                };
+                (scale, inset)
+            })
+            .unwrap_or((1.0, 0.0));
         if !visible {
             self.on_hidden();
         } else {
@@ -214,16 +284,13 @@ impl Render for DebugHud {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500))
             {
                 self.last_update = Some(now);
+                self.frame_line = if self.started.elapsed() < Duration::from_secs(1) {
+                    "Сбор кадров…".into()
+                } else {
+                    frame_line(window.frame_samples(), now)
+                };
+                self.schedule_process_sample(cx);
                 self.lines.clear();
-                self.lines
-                    .push(if self.started.elapsed() < Duration::from_secs(1) {
-                        "Сбор кадров…".into()
-                    } else {
-                        frame_line(window.frame_samples(), now)
-                    });
-                if let Some(line) = self.process_line(now) {
-                    self.lines.push(line);
-                }
                 if let Some(player) = self.player.upgrade() {
                     let app = player.read(cx);
                     let cap = match app.ui.settings.desktop_fps {
@@ -270,11 +337,12 @@ impl Render for DebugHud {
             }
         }
         div()
+            .id("debug-hud-overlay")
             .absolute()
-            .right(px(18.))
-            .top(px(82.))
-            .w(px(236.))
-            .rounded(px(14.))
+            .right(px(18.0 * ui_scale))
+            .top(px(top_inset + 64.0 * ui_scale))
+            .w(px(236.0 * ui_scale))
+            .rounded(px(14.0 * ui_scale))
             .bg(rgba(0x101116f2))
             .border_1()
             .border_color(rgba(0xffffff26))
@@ -284,6 +352,10 @@ impl Render for DebugHud {
             .gap_1()
             .text_xs()
             .text_color(rgb(0xd0d1dc))
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -302,15 +374,19 @@ impl Render for DebugHud {
                             })),
                     ),
             )
-            .children(self.lines.iter().enumerate().map(|(i, line)| {
-                div()
-                    .when(i == 0, |d| {
-                        d.text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xffffff))
-                    })
-                    .child(line.clone())
-            }))
+            .when(!self.frame_line.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(self.frame_line.clone()),
+                )
+            })
+            .when_some(self.process_line.clone(), |d, line| {
+                d.child(div().child(line))
+            })
+            .children(self.lines.iter().cloned().map(|line| div().child(line)))
     }
 }
 

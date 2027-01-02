@@ -32,11 +32,13 @@ import android.provider.Settings;
 import android.util.Log;
 import android.util.Size;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -60,20 +62,27 @@ public class NoctuneQrScannerActivity extends Activity {
     private TextView torchButton;
     private TextView permActionButton;
 
+    private final Object cameraLock = new Object();
+    private final Object readerLock = new Object();
+    private boolean isResumed = false;
+    private int cameraGeneration = 0;
     private HandlerThread bgThread;
     private Handler bgHandler;
+    private AtomicBoolean openQuitFlag;
     private CameraDevice cameraDevice;
     private CameraCaptureSession captureSession;
     private CaptureRequest.Builder previewBuilder;
     private ImageReader imageReader;
+    private Surface previewSurface;
     private String cameraId;
     private Size previewSize = new Size(1280, 720);
+    private int sensorOrientation = 90;
     private boolean hasFlash = false;
     private boolean torchOn = false;
-    private boolean permRequestedOnce = false;
+    private boolean permPermanentlyDenied = false;
     private boolean cameraOpening = false;
     private long lastDecodeMs = 0;
-    private byte[] yScratch;
+    private final ThreadLocal<byte[]> yScratchLocal = new ThreadLocal<>();
     private final AtomicBoolean decoded = new AtomicBoolean(false);
 
     private static native String nativeDecodeQrGrayscale(byte[] yPlane, int width, int height, int rowStride);
@@ -173,9 +182,7 @@ public class NoctuneQrScannerActivity extends Activity {
         permActionButton = makePillButton("Разрешить камеру", Color.parseColor("#F3EFE8"), Color.parseColor("#08080A"));
         permActionButton.setPadding(dp(24), dp(14), dp(24), dp(14));
         permActionButton.setOnClickListener(v -> {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    && permRequestedOnce
-                    && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            if (permPermanentlyDenied) {
                 openAppSettings();
             } else {
                 requestCameraPermission();
@@ -218,7 +225,6 @@ public class NoctuneQrScannerActivity extends Activity {
 
     private void requestCameraPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            permRequestedOnce = true;
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
         }
     }
@@ -236,10 +242,8 @@ public class NoctuneQrScannerActivity extends Activity {
         if (permissionGate != null) {
             permissionGate.setVisibility(show ? View.VISIBLE : View.GONE);
         }
-        if (show && permActionButton != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            boolean permanent = permRequestedOnce
-                    && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA);
-            permActionButton.setText(permanent ? "Открыть настройки" : "Разрешить камеру");
+        if (show && permActionButton != null) {
+            permActionButton.setText(permPermanentlyDenied ? "Открыть настройки" : "Разрешить камеру");
         }
     }
 
@@ -252,22 +256,38 @@ public class NoctuneQrScannerActivity extends Activity {
         boolean granted = grantResults != null
                 && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            permPermanentlyDenied = false;
+        } else if (grantResults != null && grantResults.length > 0
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            permPermanentlyDenied = !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA);
+        }
         try {
             nativeOnPermissionResult(Manifest.permission.CAMERA, granted ? 1 : 0);
         } catch (UnsatisfiedLinkError ignored) {
         }
         showPermissionGate(!granted);
         if (granted) {
-            startBgThread();
-            startCameraIfReady();
+            boolean active;
+            synchronized (cameraLock) {
+                active = isResumed;
+            }
+            if (active) {
+                startBgThread();
+                startCameraIfReady();
+            }
         }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        synchronized (cameraLock) {
+            isResumed = true;
+        }
         startBgThread();
         if (hasCameraPermission()) {
+            permPermanentlyDenied = false;
             showPermissionGate(false);
             startCameraIfReady();
         } else {
@@ -277,12 +297,26 @@ public class NoctuneQrScannerActivity extends Activity {
 
     @Override
     protected void onPause() {
+        synchronized (cameraLock) {
+            isResumed = false;
+        }
         closeCamera();
-        stopBgThread();
         super.onPause();
     }
 
+    @Override
+    protected void onDestroy() {
+        closeCamera();
+        super.onDestroy();
+    }
+
     private void startBgThread() {
+        synchronized (cameraLock) {
+            startBgThreadLocked();
+        }
+    }
+
+    private void startBgThreadLocked() {
         if (bgThread == null) {
             bgThread = new HandlerThread("NoctuneQrCam");
             bgThread.start();
@@ -290,115 +324,247 @@ public class NoctuneQrScannerActivity extends Activity {
         }
     }
 
-    private void stopBgThread() {
-        if (bgThread != null) {
-            bgThread.quitSafely();
-            try {
-                bgThread.join(500);
-            } catch (InterruptedException ignored) {
+    private void stopBgThread(HandlerThread thread) {
+        if (thread != null) {
+            thread.quitSafely();
+            if (Thread.currentThread() != thread) {
+                try {
+                    thread.join(500);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
             }
-            bgThread = null;
-            bgHandler = null;
+        }
+    }
+
+    private void quitIfDetached(AtomicBoolean flag, HandlerThread thread) {
+        if (flag != null && thread != null && flag.getAndSet(false)) {
+            thread.quitSafely();
         }
     }
 
     private void startCameraIfReady() {
+        previewView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                if (hasCameraPermission()) {
+                    openCamera(width, height);
+                }
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                configureTransform(width, height);
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                closeCamera();
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+            }
+        });
         if (previewView.isAvailable()) {
             openCamera(previewView.getWidth(), previewView.getHeight());
-        } else {
-            previewView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-                @Override
-                public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                    if (hasCameraPermission()) {
-                        openCamera(width, height);
-                    }
-                }
-
-                @Override
-                public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
-                    configureTransform(width, height);
-                }
-
-                @Override
-                public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-                    return true;
-                }
-
-                @Override
-                public void onSurfaceTextureUpdated(SurfaceTexture surface) {
-                }
-            });
         }
     }
 
     private void openCamera(int viewWidth, int viewHeight) {
-        if (cameraDevice != null || cameraOpening || !hasCameraPermission()) {
+        if (!hasCameraPermission() || previewView == null) {
             return;
         }
-        startBgThread();
-        cameraOpening = true;
+        SurfaceTexture texture = previewView.getSurfaceTexture();
+        if (texture == null) {
+            return;
+        }
+        final int generation;
+        final HandlerThread openThread;
+        final Handler handler;
+        final AtomicBoolean quitAfterOpenCallback = new AtomicBoolean(false);
+        synchronized (cameraLock) {
+            if (!isResumed || cameraDevice != null || cameraOpening) {
+                return;
+            }
+            startBgThreadLocked();
+            openThread = bgThread;
+            handler = bgHandler;
+            if (openThread == null || handler == null) {
+                return;
+            }
+            cameraOpening = true;
+            generation = ++cameraGeneration;
+            openQuitFlag = quitAfterOpenCallback;
+        }
         CameraManager mgr = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
         if (mgr == null) {
-            cameraOpening = false;
+            synchronized (cameraLock) {
+                if (generation == cameraGeneration) {
+                    cameraOpening = false;
+                    openQuitFlag = null;
+                }
+            }
+            quitIfDetached(quitAfterOpenCallback, openThread);
             return;
         }
+        ImageReader localReader = null;
+        Surface localSurface = null;
+        boolean stored = false;
         try {
-            cameraId = chooseBackCamera(mgr);
-            if (cameraId == null) {
-                cameraOpening = false;
+            String chosenId = chooseBackCamera(mgr);
+            if (chosenId == null) {
+                synchronized (cameraLock) {
+                    if (generation == cameraGeneration) {
+                        cameraOpening = false;
+                        openQuitFlag = null;
+                    }
+                }
+                quitIfDetached(quitAfterOpenCallback, openThread);
                 runOnUiThread(() -> statusHint.setText("Камера не найдена на этом устройстве"));
                 return;
             }
-            CameraCharacteristics chars = mgr.getCameraCharacteristics(cameraId);
+            CameraCharacteristics chars = mgr.getCameraCharacteristics(chosenId);
             Boolean flashAvail = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
-            hasFlash = flashAvail != null && flashAvail;
-            runOnUiThread(() -> torchButton.setVisibility(hasFlash ? View.VISIBLE : View.INVISIBLE));
+            boolean flash = flashAvail != null && flashAvail;
+            Integer sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            int orientation = sensorOrient != null ? sensorOrient : 90;
 
-            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size chosenPreviewSize = new Size(1280, 720);
             Size analysisSize = new Size(960, 720);
+            StreamConfigurationMap map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
             if (map != null) {
                 Size[] texSizes = map.getOutputSizes(SurfaceTexture.class);
                 if (texSizes != null && texSizes.length > 0) {
-                    previewSize = pickBestSize(texSizes, 1280, 720);
+                    chosenPreviewSize = pickBestSize(texSizes, 1280, 720);
                 }
                 Size[] yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888);
                 if (yuvSizes != null && yuvSizes.length > 0) {
                     analysisSize = pickBestSize(yuvSizes, 960, 720);
                 }
             }
-            runOnUiThread(() -> configureTransform(viewWidth, viewHeight));
 
-            imageReader = ImageReader.newInstance(
+            texture.setDefaultBufferSize(chosenPreviewSize.getWidth(), chosenPreviewSize.getHeight());
+            localSurface = new Surface(texture);
+            localReader = ImageReader.newInstance(
                     analysisSize.getWidth(), analysisSize.getHeight(), ImageFormat.YUV_420_888, 2);
-            imageReader.setOnImageAvailableListener(this::onFrameAvailable, bgHandler);
+            localReader.setOnImageAvailableListener(this::onFrameAvailable, handler);
 
-            mgr.openCamera(cameraId, new CameraDevice.StateCallback() {
+            synchronized (cameraLock) {
+                if (!isResumed || generation != cameraGeneration) {
+                    return;
+                }
+                cameraId = chosenId;
+                hasFlash = flash;
+                sensorOrientation = orientation;
+                previewSize = chosenPreviewSize;
+                imageReader = localReader;
+                previewSurface = localSurface;
+                stored = true;
+            }
+
+            runOnUiThread(() -> {
+                torchButton.setVisibility(flash ? View.VISIBLE : View.INVISIBLE);
+                configureTransform(viewWidth, viewHeight);
+            });
+
+            mgr.openCamera(chosenId, new CameraDevice.StateCallback() {
                 @Override
                 public void onOpened(CameraDevice camera) {
-                    cameraOpening = false;
-                    cameraDevice = camera;
-                    createPreviewSession();
+                    ImageReader r = null;
+                    Surface s = null;
+                    Handler h = null;
+                    boolean closeImmediately = false;
+                    synchronized (cameraLock) {
+                        if (!isResumed || generation != cameraGeneration) {
+                            if (generation == cameraGeneration) {
+                                cameraOpening = false;
+                                openQuitFlag = null;
+                            }
+                            closeImmediately = true;
+                        } else {
+                            cameraOpening = false;
+                            openQuitFlag = null;
+                            cameraDevice = camera;
+                            r = imageReader;
+                            s = previewSurface;
+                            h = bgHandler;
+                        }
+                    }
+                    if (closeImmediately) {
+                        safeClose(camera);
+                        quitIfDetached(quitAfterOpenCallback, openThread);
+                        return;
+                    }
+                    createPreviewSession(camera, r, s, h, generation);
                 }
 
                 @Override
                 public void onDisconnected(CameraDevice camera) {
-                    cameraOpening = false;
-                    camera.close();
-                    cameraDevice = null;
+                    synchronized (cameraLock) {
+                        if (generation == cameraGeneration) {
+                            cameraOpening = false;
+                            openQuitFlag = null;
+                            if (cameraDevice == camera) {
+                                cameraDevice = null;
+                            }
+                        }
+                    }
+                    safeClose(camera);
+                    quitIfDetached(quitAfterOpenCallback, openThread);
                 }
 
                 @Override
                 public void onError(CameraDevice camera, int error) {
-                    cameraOpening = false;
-                    camera.close();
-                    cameraDevice = null;
-                    runOnUiThread(() -> statusHint.setText("Не удалось запустить камеру (код " + error + ")"));
+                    boolean current;
+                    synchronized (cameraLock) {
+                        current = (generation == cameraGeneration);
+                        if (current) {
+                            cameraOpening = false;
+                            openQuitFlag = null;
+                            if (cameraDevice == camera) {
+                                cameraDevice = null;
+                            }
+                        }
+                    }
+                    safeClose(camera);
+                    quitIfDetached(quitAfterOpenCallback, openThread);
+                    if (current) {
+                        runOnUiThread(() -> statusHint.setText("Не удалось запустить камеру (код " + error + ")"));
+                    }
                 }
-            }, bgHandler);
-        } catch (CameraAccessException | SecurityException e) {
-            cameraOpening = false;
+            }, handler);
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException | IllegalStateException e) {
+            ImageReader rToClose = null;
+            Surface sToRelease = null;
+            synchronized (cameraLock) {
+                if (generation == cameraGeneration) {
+                    cameraOpening = false;
+                    openQuitFlag = null;
+                    if (stored) {
+                        rToClose = imageReader;
+                        imageReader = null;
+                        sToRelease = previewSurface;
+                        previewSurface = null;
+                    }
+                }
+            }
+            if (rToClose != null) {
+                synchronized (readerLock) {
+                    safeClose(rToClose);
+                }
+            }
+            safeRelease(sToRelease);
+            quitIfDetached(quitAfterOpenCallback, openThread);
             Log.e(TAG, "openCamera failed", e);
             runOnUiThread(() -> statusHint.setText("Не удалось открыть камеру"));
+        } finally {
+            if (!stored) {
+                safeClose(localReader);
+                safeRelease(localSurface);
+                quitIfDetached(quitAfterOpenCallback, openThread);
+            }
         }
     }
 
@@ -440,101 +606,255 @@ public class NoctuneQrScannerActivity extends Activity {
         if (previewView == null || viewWidth <= 0 || viewHeight <= 0) {
             return;
         }
-        // Camera sensor in portrait has width/height swapped relative to portrait view.
-        float camW = previewSize.getHeight();
-        float camH = previewSize.getWidth();
-        float scaleX = viewWidth / camW;
-        float scaleY = viewHeight / camH;
-        float scale = Math.max(scaleX, scaleY);
+        final Size size;
+        final int orient;
+        synchronized (cameraLock) {
+            size = previewSize;
+            orient = sensorOrientation;
+        }
+        if (size == null || size.getWidth() <= 0 || size.getHeight() <= 0) {
+            return;
+        }
+        int rotation = Surface.ROTATION_0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Display display = getDisplay();
+            if (display != null) {
+                rotation = display.getRotation();
+            }
+        } else {
+            WindowManager wm = getWindowManager();
+            if (wm != null && wm.getDefaultDisplay() != null) {
+                rotation = wm.getDefaultDisplay().getRotation();
+            }
+        }
+        int displayDegrees;
+        switch (rotation) {
+            case Surface.ROTATION_90:
+                displayDegrees = 90;
+                break;
+            case Surface.ROTATION_180:
+                displayDegrees = 180;
+                break;
+            case Surface.ROTATION_270:
+                displayDegrees = 270;
+                break;
+            case Surface.ROTATION_0:
+            default:
+                displayDegrees = 0;
+                break;
+        }
+        boolean naturalSwapped = (orient == 90 || orient == 270);
+        float natW = naturalSwapped ? size.getHeight() : size.getWidth();
+        float natH = naturalSwapped ? size.getWidth() : size.getHeight();
+        RectF viewRect = new RectF(0, 0, viewWidth, viewHeight);
+        RectF natRect = new RectF(0, 0, natW, natH);
+        float centerX = viewRect.centerX();
+        float centerY = viewRect.centerY();
         Matrix matrix = new Matrix();
-        matrix.setScale(camW * scale / viewWidth, camH * scale / viewHeight,
-                viewWidth * 0.5f, viewHeight * 0.5f);
+        natRect.offset(centerX - natRect.centerX(), centerY - natRect.centerY());
+        matrix.setRectToRect(viewRect, natRect, Matrix.ScaleToFit.FILL);
+        float scale;
+        if (displayDegrees == 90 || displayDegrees == 270) {
+            scale = Math.max(viewWidth / natH, viewHeight / natW);
+        } else {
+            scale = Math.max(viewWidth / natW, viewHeight / natH);
+        }
+        matrix.postScale(scale, scale, centerX, centerY);
+        if (displayDegrees != 0) {
+            matrix.postRotate(displayDegrees == 180 ? 180f : -displayDegrees, centerX, centerY);
+        }
         previewView.setTransform(matrix);
     }
 
-    private void createPreviewSession() {
-        if (cameraDevice == null || imageReader == null || !previewView.isAvailable()) {
+    private void createPreviewSession(
+            CameraDevice camera,
+            ImageReader reader,
+            Surface previewSurf,
+            Handler handler,
+            int generation) {
+        if (camera == null || reader == null || previewSurf == null || handler == null) {
             return;
         }
         try {
-            SurfaceTexture texture = previewView.getSurfaceTexture();
-            texture.setDefaultBufferSize(previewSize.getWidth(), previewSize.getHeight());
-            Surface previewSurface = new Surface(texture);
-            Surface readerSurface = imageReader.getSurface();
-
-            previewBuilder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            previewBuilder.addTarget(previewSurface);
-            previewBuilder.addTarget(readerSurface);
-            previewBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-            previewBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-
-            cameraDevice.createCaptureSession(
-                    Arrays.asList(previewSurface, readerSurface),
+            Surface readerSurface = reader.getSurface();
+            if (!previewSurf.isValid() || !readerSurface.isValid()) {
+                return;
+            }
+            CaptureRequest.Builder builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            builder.addTarget(previewSurf);
+            builder.addTarget(readerSurface);
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            synchronized (cameraLock) {
+                if (!isResumed || generation != cameraGeneration || cameraDevice != camera) {
+                    return;
+                }
+                previewBuilder = builder;
+            }
+            camera.createCaptureSession(
+                    Arrays.asList(previewSurf, readerSurface),
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(CameraCaptureSession session) {
-                            if (cameraDevice == null) {
+                            CaptureRequest.Builder b;
+                            Handler h;
+                            boolean closeSession = false;
+                            synchronized (cameraLock) {
+                                if (!isResumed
+                                        || generation != cameraGeneration
+                                        || cameraDevice != camera
+                                        || previewBuilder == null) {
+                                    closeSession = true;
+                                    b = null;
+                                    h = null;
+                                } else {
+                                    captureSession = session;
+                                    b = previewBuilder;
+                                    h = bgHandler;
+                                }
+                            }
+                            if (closeSession) {
+                                safeClose(session);
                                 return;
                             }
-                            captureSession = session;
                             try {
-                                captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
-                            } catch (CameraAccessException e) {
+                                session.setRepeatingRequest(b.build(), null, h);
+                            } catch (CameraAccessException | IllegalStateException e) {
                                 Log.e(TAG, "setRepeatingRequest failed", e);
                             }
                         }
 
                         @Override
                         public void onConfigureFailed(CameraCaptureSession session) {
-                            runOnUiThread(() -> statusHint.setText("Не удалось настроить поток камеры"));
+                            boolean current;
+                            synchronized (cameraLock) {
+                                current = (generation == cameraGeneration);
+                            }
+                            safeClose(session);
+                            if (current) {
+                                runOnUiThread(() -> statusHint.setText("Не удалось настроить поток камеры"));
+                            }
                         }
                     },
-                    bgHandler);
-        } catch (CameraAccessException e) {
+                    handler);
+        } catch (CameraAccessException | IllegalStateException | IllegalArgumentException e) {
             Log.e(TAG, "createPreviewSession failed", e);
         }
     }
 
     private void toggleTorch() {
-        if (!hasFlash || captureSession == null || previewBuilder == null) {
-            return;
+        final CameraCaptureSession session;
+        final CaptureRequest.Builder builder;
+        final Handler handler;
+        final boolean prevTorch;
+        final boolean nextTorch;
+        synchronized (cameraLock) {
+            if (!hasFlash || captureSession == null || previewBuilder == null) {
+                return;
+            }
+            session = captureSession;
+            builder = previewBuilder;
+            handler = bgHandler;
+            prevTorch = torchOn;
+            nextTorch = !prevTorch;
         }
-        torchOn = !torchOn;
-        previewBuilder.set(
-                CaptureRequest.FLASH_MODE,
-                torchOn ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+        boolean updated = false;
         try {
-            captureSession.setRepeatingRequest(previewBuilder.build(), null, bgHandler);
-            torchButton.setText(torchOn ? "Фонарик вкл" : "Фонарик");
-        } catch (CameraAccessException ignored) {
+            builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    nextTorch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            session.setRepeatingRequest(builder.build(), null, handler);
+            synchronized (cameraLock) {
+                if (captureSession == session) {
+                    torchOn = nextTorch;
+                    updated = true;
+                }
+            }
+            if (updated && torchButton != null) {
+                torchButton.setText(nextTorch ? "Фонарик вкл" : "Фонарик");
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    prevTorch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+            synchronized (cameraLock) {
+                if (captureSession == session) {
+                    torchOn = prevTorch;
+                    updated = true;
+                }
+            }
+            if (updated && torchButton != null) {
+                torchButton.setText(prevTorch ? "Фонарик вкл" : "Фонарик");
+            }
+            Log.w(TAG, "toggleTorch failed", e);
         }
     }
 
     private void onFrameAvailable(ImageReader reader) {
-        Image image = reader.acquireLatestImage();
-        if (image == null) {
-            return;
+        byte[] localBuf;
+        int width;
+        int height;
+        int rowStride;
+        synchronized (readerLock) {
+            synchronized (cameraLock) {
+                if (reader != imageReader || !isResumed || decoded.get()) {
+                    return;
+                }
+            }
+            Image image = null;
+            try {
+                image = reader.acquireLatestImage();
+                if (image == null) {
+                    return;
+                }
+                if (decoded.get()) {
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (now - lastDecodeMs < 160) {
+                    return;
+                }
+                lastDecodeMs = now;
+
+                Image.Plane yPlane = image.getPlanes()[0];
+                ByteBuffer buf = yPlane.getBuffer();
+                int len = buf.remaining();
+                if (len <= 0) {
+                    return;
+                }
+                byte[] scratch = yScratchLocal.get();
+                if (scratch == null || scratch.length < len) {
+                    scratch = new byte[len];
+                    yScratchLocal.set(scratch);
+                }
+                buf.get(scratch, 0, len);
+                localBuf = scratch;
+                width = image.getWidth();
+                height = image.getHeight();
+                rowStride = yPlane.getRowStride();
+            } catch (IllegalStateException ignored) {
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "QR frame read error", t);
+                return;
+            } finally {
+                if (image != null) {
+                    try {
+                        image.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
         }
         try {
-            if (decoded.get()) {
+            String result = nativeDecodeQrGrayscale(localBuf, width, height, rowStride);
+            boolean active;
+            synchronized (cameraLock) {
+                active = isResumed;
+            }
+            if (!active) {
                 return;
             }
-            long now = System.currentTimeMillis();
-            if (now - lastDecodeMs < 160) {
-                return;
-            }
-            lastDecodeMs = now;
-
-            Image.Plane yPlane = image.getPlanes()[0];
-            ByteBuffer buf = yPlane.getBuffer();
-            int len = buf.remaining();
-            if (yScratch == null || yScratch.length < len) {
-                yScratch = new byte[len];
-            }
-            buf.get(yScratch, 0, len);
-
-            String result = nativeDecodeQrGrayscale(
-                    yScratch, image.getWidth(), image.getHeight(), yPlane.getRowStride());
             if (result != null && !result.isEmpty()) {
                 if (result.startsWith("__INVALID__")) {
                     runOnUiThread(() -> statusHint.setText("Это не QR-код Noctune — наведите на QR в приложении"));
@@ -547,33 +867,73 @@ public class NoctuneQrScannerActivity extends Activity {
             }
         } catch (Throwable t) {
             Log.w(TAG, "QR decode error", t);
-        } finally {
-            image.close();
         }
     }
 
     private void closeCamera() {
-        cameraOpening = false;
-        try {
-            if (captureSession != null) {
-                captureSession.close();
-                captureSession = null;
+        CameraCaptureSession sessionToClose;
+        CameraDevice deviceToClose;
+        ImageReader readerToClose;
+        Surface surfaceToRelease;
+        HandlerThread threadToStop = null;
+        synchronized (cameraLock) {
+            cameraGeneration++;
+            if (cameraOpening && cameraDevice == null && openQuitFlag != null) {
+                openQuitFlag.set(true);
+                bgThread = null;
+                bgHandler = null;
+                openQuitFlag = null;
+            } else {
+                threadToStop = bgThread;
+                bgThread = null;
+                bgHandler = null;
+                openQuitFlag = null;
             }
-        } catch (Throwable ignored) {
+            cameraOpening = false;
+            sessionToClose = captureSession;
+            captureSession = null;
+            deviceToClose = cameraDevice;
+            cameraDevice = null;
+            previewBuilder = null;
+            readerToClose = imageReader;
+            imageReader = null;
+            surfaceToRelease = previewSurface;
+            previewSurface = null;
+            torchOn = false;
         }
-        try {
-            if (cameraDevice != null) {
-                cameraDevice.close();
-                cameraDevice = null;
+        safeClose(sessionToClose);
+        safeClose(deviceToClose);
+        if (readerToClose != null) {
+            synchronized (readerLock) {
+                safeClose(readerToClose);
             }
-        } catch (Throwable ignored) {
         }
-        try {
-            if (imageReader != null) {
-                imageReader.close();
-                imageReader = null;
+        safeRelease(surfaceToRelease);
+        stopBgThread(threadToStop);
+        if (torchButton != null) {
+            runOnUiThread(() -> {
+                if (torchButton != null) {
+                    torchButton.setText("Фонарик");
+                }
+            });
+        }
+    }
+
+    private static void safeClose(AutoCloseable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void safeRelease(Surface surface) {
+        if (surface != null) {
+            try {
+                surface.release();
+            } catch (Throwable ignored) {
+            }
         }
     }
 

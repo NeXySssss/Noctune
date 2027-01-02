@@ -26,13 +26,22 @@ pub enum SeekBarAction {
 }
 
 pub fn seek_fraction_at(rect_pos_x: f64, rect_size_x: f64, abs_x: f64) -> f32 {
+    if !rect_pos_x.is_finite() || !rect_size_x.is_finite() || !abs_x.is_finite() {
+        return 0.0;
+    }
     let track_w = (rect_size_x - TRACK_PAD * 2.0).max(1.0);
-    ((abs_x - rect_pos_x - TRACK_PAD) / track_w).clamp(0.0, 1.0) as f32
+    let frac = (abs_x - rect_pos_x - TRACK_PAD) / track_w;
+    if frac.is_nan() {
+        0.0
+    } else {
+        frac.clamp(0.0, 1.0) as f32
+    }
 }
 
 pub fn eq_gain_at(slot: usize, progress: f32) -> f32 {
     let span = if slot == 8 { 18.0 } else { 24.0 };
-    ((progress.clamp(0.0, 1.0) * span - 12.0) * 2.0).round() / 2.0
+    let p = if progress.is_finite() { progress } else { 0.0 };
+    ((p.clamp(0.0, 1.0) * span - 12.0) * 2.0).round() / 2.0
 }
 
 pub fn eq_band_gain(eq: &EqSettings, group: usize, slot: usize) -> f32 {
@@ -48,7 +57,8 @@ pub fn eq_band_gain(eq: &EqSettings, group: usize, slot: usize) -> f32 {
 
 pub fn eq_progress(slot: usize, db: f32) -> f32 {
     let span = if slot == 8 { 18.0 } else { 24.0 };
-    ((db + 12.0) / span).clamp(0.0, 1.0)
+    let d = if db.is_finite() { db } else { 0.0 };
+    ((d + 12.0) / span).clamp(0.0, 1.0)
 }
 
 script_mod! {
@@ -179,7 +189,7 @@ impl SeekBar {
 impl Widget for SeekBar {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
-            if (self.active_digit == Some(ce.digit_id) || self.dragging)
+            if self.active_digit == Some(ce.digit_id)
                 && cx.fingers.press_taken_away(ce.digit_id)
             {
                 self.cancel_drag(cx);
@@ -189,6 +199,9 @@ impl Widget for SeekBar {
 
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
+                if self.dragging || self.active_digit.is_some() {
+                    return;
+                }
                 cx.claim_finger_drag(fe.digit_id);
                 self.dragging = true;
                 self.active_digit = Some(fe.digit_id);
@@ -251,7 +264,8 @@ impl Widget for SeekBar {
             } else {
                 snap.progress_frac
             };
-            (snap.palette, p.clamp(0.0, 1.0), snap.seek_dragging)
+            let safe_p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+            (snap.palette, safe_p, snap.seek_dragging)
         };
         let is_waveform = self.waveform;
         self.draw_bg.progress = progress;
@@ -260,7 +274,13 @@ impl Widget for SeekBar {
 
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
-        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+        if rect.pos.x.is_finite()
+            && rect.pos.y.is_finite()
+            && rect.size.x.is_finite()
+            && rect.size.y.is_finite()
+            && rect.size.x > 0.0
+            && rect.size.y > 0.0
+        {
             if is_waveform {
                 self.draw_bg.bar_mode = 1.0;
                 let track_w = (rect.size.x - TRACK_PAD * 2.0).max(1.0);
@@ -379,7 +399,9 @@ impl EqSlider {
 impl Widget for EqSlider {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
-            if self.drag.is_some() && cx.fingers.press_taken_away(ce.digit_id) {
+            if self.drag.is_some_and(|(_, _, _, digit)| digit == ce.digit_id)
+                && cx.fingers.press_taken_away(ce.digit_id)
+            {
                 self.cancel_drag(cx);
                 return;
             }
@@ -387,6 +409,9 @@ impl Widget for EqSlider {
 
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
+                if self.drag.is_some() {
+                    return;
+                }
                 cx.claim_finger_drag(fe.digit_id);
                 self.before_drag =
                     runtime::get_core().map(|core| core.state.read().settings.eq.clone());
@@ -454,7 +479,15 @@ impl Widget for EqSlider {
         self.draw_bg.dragging = if self.drag.is_some() { 1.0 } else { 0.0 };
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
-        self.draw_bg.draw_abs(cx, rect);
+        if rect.pos.x.is_finite()
+            && rect.pos.y.is_finite()
+            && rect.size.x.is_finite()
+            && rect.size.y.is_finite()
+            && rect.size.x > 0.0
+            && rect.size.y > 0.0
+        {
+            self.draw_bg.draw_abs(cx, rect);
+        }
         cx.end_turtle_with_area(&mut self.area);
         DrawStep::done()
     }

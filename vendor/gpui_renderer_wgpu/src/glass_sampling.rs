@@ -77,9 +77,51 @@ impl Lens {
             && self.flags == 0
             && self.strength == 0.5
             && self.bend > 0.
+            && w.is_finite()
+            && h.is_finite()
+            && self.radius.is_finite()
+            && self.scale.is_finite()
+            && self.bend.is_finite()
+            && self.frost.is_finite()
             && self.radius >= 0.5 * w.min(h);
-        inward.then(|| self.edge() + self.frost.max(4. * self.scale))
+        inward.then(|| {
+            let scale = self.scale.max(0.);
+            let frost = self.frost.max(0.);
+            let short_half = (0.5 * w.min(h)).max(scale);
+            let min_bezel = 4. * scale;
+            let bezel = if min_bezel <= short_half {
+                (0.88 * self.bend).clamp(min_bezel, short_half)
+            } else {
+                short_half
+            };
+            let min_inward_shift =
+                snell_squircle_bend(0.75 * bezel, bezel, self.bend, 0.42 * self.bend, 1.5);
+            // Match glass.wgsl's Vogel spiral spread (1.45 * frost) plus max tangential dispersion (2.15 * scale).
+            let tap_reach = (1.45 * frost + 2.15 * scale).max(4. * scale);
+            self.edge() + (tap_reach - min_inward_shift).max(0.)
+        })
     }
+}
+
+fn snell_squircle_bend(d_in: f32, bezel: f32, depth_px: f32, gap_px: f32, ior: f32) -> f32 {
+    if !(bezel > 0.0 && depth_px > 0.0) || d_in >= bezel {
+        return 0.0;
+    }
+    let t = (d_in.max(0.0) / bezel).clamp(0.002, 0.999);
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let u4 = u2 * u2;
+    let one_minus_u4 = (1.0 - u4).max(1e-5);
+    let h = one_minus_u4.powf(0.25);
+    let dh_dt = (u * u2) / one_minus_u4.powf(0.75);
+    let slope = dh_dt * (depth_px / bezel);
+    let inv_len = 1.0 / (1.0 + slope * slope).sqrt();
+    let sin_a = slope * inv_len;
+    let cos_a = inv_len;
+    let sin_b = sin_a / ior;
+    let cos_b = (1.0 - sin_b * sin_b).max(1e-6).sqrt();
+    let tan_diff = (sin_a * cos_b - cos_a * sin_b) / (cos_a * cos_b + sin_a * sin_b).max(1e-4);
+    ((h * depth_px + gap_px) * tan_diff).clamp(0.0, depth_px)
 }
 
 pub fn general_padding(scale: f32, bend: f32, frost: f32, outset: f32) -> f32 {
@@ -87,4 +129,31 @@ pub fn general_padding(scale: f32, bend: f32, frost: f32, outset: f32) -> f32 {
     let reach = if bend < 0. { -1.5 * bend } else { bend };
     // Groups use 1.5 times the frost. Button contrast reaches 4 pt.
     (1. + reach + (1.5 * frost).max(4. * scale)).max(outset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inward_padding_covers_vogel_spiral_and_dispersion_for_large_frost() {
+        let lens = Lens {
+            bounds: [100., 100., 96., 96.],
+            scale: 2.,
+            bend: 20.,
+            frost: 40.,
+            strength: 0.5,
+            radius: 48.,
+            flags: 0,
+            single: true,
+            active: true,
+            shadow: false,
+        };
+        let pad = lens.inward_padding().expect("regular capsule uses inward padding");
+        let bezel = (0.88 * lens.bend).clamp(4. * lens.scale, 48.);
+        let inward_shift =
+            snell_squircle_bend(0.75 * bezel, bezel, lens.bend, 0.42 * lens.bend, 1.5);
+        let expected_min = lens.edge() + (1.45 * lens.frost + 2.15 * lens.scale - inward_shift);
+        assert!(pad >= expected_min - 1e-4, "pad={pad}, expected>={expected_min}");
+    }
 }

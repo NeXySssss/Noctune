@@ -145,12 +145,20 @@ impl NoctuneApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let already = this
+                                .folder_popover
+                                .as_ref()
+                                .is_some_and(|p| p.folder_id == fid_click);
                             this.close_all_popovers();
-                            this.folder_popover = Some(FolderPopover {
-                                folder_id: fid_click.clone(),
-                                x: f32::from(ev.position.x),
-                                y: f32::from(ev.position.y) + 12.0,
-                            });
+                            if !already {
+                                this.folder_scroll.reset();
+                                this.folder_popover = Some(FolderPopover {
+                                    folder_id: fid_click.clone(),
+                                    x: f32::from(ev.position.x),
+                                    y: f32::from(ev.position.y) + 12.0,
+                                });
+                            }
                             cx.notify();
                         }),
                     )
@@ -769,6 +777,114 @@ impl NoctuneApp {
 
     // ─────────────────────────── Collection Views (Spotify + YT Music Grid) ───────────────────────────
 
+    fn liked_filtered_display_tracks(&self) -> Vec<Track> {
+        let filtered_refs: Vec<&Track> = self
+            .ui
+            .liked_tracks
+            .iter()
+            .filter(|t| self.matches_track_filter(t, &self.likes_filter, true))
+            .collect();
+        if self.has_active_track_view_transform() {
+            self.apply_track_sort_and_tag_filter_refs(&filtered_refs)
+                .into_iter()
+                .map(|(_, t)| t.clone())
+                .collect()
+        } else {
+            filtered_refs.into_iter().cloned().collect()
+        }
+    }
+
+    fn estimate_likes_header_offset_unscaled(&self, filtered_refs: &[&Track], is_lg: bool) -> f32 {
+        let scale = if self.ui_scale.is_finite() {
+            self.ui_scale.max(0.5)
+        } else {
+            1.0
+        };
+        let raw_cw = self.center_w();
+        let cw = if raw_cw.is_finite() {
+            raw_cw.max(220.0)
+        } else {
+            800.0
+        };
+        let avail_w = (cw - 48.0).max(200.0);
+
+        let top_pad = if is_lg {
+            let pad = self.liquid_glass_geometry().content_top_pad;
+            if pad.is_finite() { pad.max(0.0) } else { 0.0 }
+        } else {
+            0.0
+        };
+
+        let est_tabs_w = 500.0 + 112.0 * scale;
+        let tabs_rows = (est_tabs_w / avail_w).ceil().clamp(1.0, 4.0);
+        let tabs_h = 8.0 + tabs_rows * self.s(30.0) + (tabs_rows - 1.0) * 6.0;
+
+        let header_pad = if is_lg {
+            12.0 + LgViewTokens::HERO_CARD_COVER_PAD * 4.0 + 2.0
+        } else {
+            40.0
+        };
+        let header_h = self.s(192.0) + header_pad;
+
+        let action_w = 240.0 + self.s(380.0) + 12.0;
+        let action_h = 32.0 + self.s(52.0) + if action_w > avail_w {
+            self.s(36.0) + 12.0
+        } else {
+            0.0
+        };
+
+        let mut toolbar_h = 44.0;
+        if self.ui.settings.modules.tagify {
+            let mut tags: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+            let mut overflow = false;
+            if !self.ui.track_tags.is_empty() {
+                for tr in filtered_refs {
+                    if let Some(list) = self.ui.track_tags.get(&tr.id) {
+                        for tag in list {
+                            let clean = tag.trim();
+                            if !clean.is_empty() {
+                                if !tags.contains(clean) && tags.len() >= 12 {
+                                    overflow = true;
+                                } else {
+                                    tags.insert(clean);
+                                }
+                            }
+                        }
+                    }
+                    if overflow && tags.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+            if let Some(ref active_tag) = self.track_tag_filter {
+                let clean = active_tag.trim();
+                if !clean.is_empty() {
+                    tags.insert(clean);
+                }
+            }
+            if !tags.is_empty() {
+                let mut tags_w = 68.0; // "Все теги"
+                for tag in &tags {
+                    tags_w += (tag.chars().count() as f32 * 7.0 + 24.0).clamp(36.0, 220.0) + 6.0;
+                }
+                if overflow {
+                    tags_w += 38.0;
+                }
+                let tag_avail_w = (cw - 64.0).max(200.0);
+                let sort_tabs_w = 380.0;
+                if sort_tabs_w + 16.0 + tags_w <= tag_avail_w {
+                    toolbar_h += 4.0;
+                } else {
+                    let tag_rows = (tags_w / tag_avail_w).ceil().clamp(1.0, 5.0);
+                    toolbar_h += 16.0 + tag_rows * 24.0 + (tag_rows - 1.0) * 6.0 + 4.0;
+                }
+            }
+        }
+
+        let table_header_h = 36.0;
+        (top_pad + tabs_h + header_h + action_h + toolbar_h + table_header_h) / scale
+    }
+
     pub(super) fn render_collection(&self, tab: CollectionTab, cx: &mut Context<Self>) -> impl IntoElement {
         match tab {
             CollectionTab::Likes => {
@@ -946,11 +1062,21 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(sec)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.play_source_smart_shuffle(
-                                            TrackSource::LikedFiltered,
-                                            Some("user:onyourwave".into()),
-                                            cx,
-                                        );
+                                        let tracks = this.liked_filtered_display_tracks();
+                                        if tracks.is_empty() {
+                                            return;
+                                        }
+                                        this.right_open = true;
+                                        this.right_tab = RightTab::Queue;
+                                        let c = this.core.clone();
+                                        this.rt.spawn(async move {
+                                            c.play_queue_smart_shuffle(
+                                                tracks,
+                                                Some("user:onyourwave".into()),
+                                            )
+                                            .await
+                                        });
+                                        cx.notify();
                                     }))
                                     .child(icon(Icon::StarFilled, self.s(12.0), sec))
                                     .child("Умный шафл"),
@@ -973,7 +1099,17 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::accent_gold())
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.play_source_dj_mix(TrackSource::LikedFiltered, cx);
+                                        let tracks = this.liked_filtered_display_tracks();
+                                        if tracks.is_empty() {
+                                            return;
+                                        }
+                                        this.right_open = true;
+                                        this.right_tab = RightTab::Queue;
+                                        this.show_toast("AI DJ-микс запущен — подбираю переходы...");
+                                        let c = this.core.clone();
+                                        this.rt
+                                            .spawn(async move { c.play_queue_dj_mix(tracks, 0).await });
+                                        cx.notify();
                                     }))
                                     .child(icon(Icon::Sparkles, self.s(13.0), theme::accent_gold()))
                                     .child("DJ-микс"),
@@ -987,12 +1123,14 @@ impl NoctuneApp {
                         cx,
                     )));
 
+                let header_offset_px =
+                    self.estimate_likes_header_offset_unscaled(&filtered_refs, is_lg);
                 let list = self.render_virtual_tracks_transformed(
                     &display_items,
                     TrackSource::LikedFiltered,
                     use_transformed,
                     None,
-                    408.0 + if is_lg { 4.0 } else { 0.0 },
+                    header_offset_px,
                     cx,
                 );
 
@@ -1664,7 +1802,11 @@ impl NoctuneApp {
                     .child(body)
             }
             CollectionTab::Offline => {
-                let total_bytes: u64 = self.ui.offline_tracks.iter().map(|(_, sz)| *sz).sum();
+                let total_bytes: u64 = self
+                    .ui
+                    .offline_tracks
+                    .iter()
+                    .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
                 let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
                 let total_n = self.ui.offline_tracks.len();
                 let filtered: Vec<(&Track, u64)> = self
@@ -1674,9 +1816,13 @@ impl NoctuneApp {
                     .filter(|(t, _)| self.matches_track_filter(t, &self.offline_filter, false))
                     .map(|(t, sz)| (t, *sz))
                     .collect();
+                let filtered_bytes: u64 = filtered
+                    .iter()
+                    .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+                let filtered_mb = filtered_bytes as f64 / (1024.0 * 1024.0);
                 let subtitle = if filtered.len() != total_n {
                     format!(
-                        "{} из {} {} • {total_mb:.1} МБ",
+                        "{} из {} {} • {filtered_mb:.1} из {total_mb:.1} МБ",
                         filtered.len(),
                         total_n,
                         theme::plural_ru(total_n as i64, "трека", "треков", "треков")
@@ -1765,6 +1911,9 @@ impl NoctuneApp {
                                             theme::white()
                                         } else {
                                             theme::danger_red()
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if this.confirm_clear_offline {
@@ -1887,6 +2036,15 @@ impl NoctuneApp {
                     .gap_4()
                     .px_6()
                     .pb_8()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.confirm_clear_offline {
+                                this.confirm_clear_offline = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(self.render_collection_tabs(tab, cx))
                     .child(
                         div()

@@ -394,19 +394,19 @@ impl ConnectEngine {
         persist_to_disk: bool,
         device_kind: DeviceKind,
     ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
+        let mut device_identity_regenerated = false;
         let device_identity = match secrets.device_identity() {
             Ok(id) => id,
             Err(_) => match DeviceIdentity::generate() {
                 Ok(id) => {
                     secrets.device_identity = StoredDeviceIdentity::from_device_identity(&id);
+                    device_identity_regenerated = true;
                     id
                 }
                 Err(err) => {
+                    let msg = format!("Failed generating DeviceIdentity: {err}");
                     tracing::error!(error = %err, "Failed generating DeviceIdentity");
-                    match DeviceIdentity::from_secret_bytes([1u8; 32]) {
-                        Ok(id) => id,
-                        Err(_) => return Self::start_degraded(config),
-                    }
+                    return Self::start_degraded(config, msg);
                 }
             },
         };
@@ -416,10 +416,14 @@ impl ConnectEngine {
         let room = secrets
             .room_secret()
             .and_then(|s| RoomIdentity::from_secret(*s).ok());
+        let mut dirty = device_identity_regenerated;
         if let Some(ref room_id_obj) = room {
             let now_ms = Utc::now().timestamp_millis();
-            let mut dirty = false;
-            if secrets.device_cert.is_none()
+            let cert_matches_identity = secrets
+                .device_cert
+                .as_ref()
+                .is_some_and(|c| c.device_pk == device_identity.device_pk);
+            if !cert_matches_identity
                 && let Ok(cert) = room_id_obj.sign_device_cert(device_identity.device_pk, now_ms)
             {
                 secrets.device_cert = Some(cert);
@@ -448,9 +452,9 @@ impl ConnectEngine {
                 secrets.room_manifest = Some(manifest);
                 dirty = true;
             }
-            if dirty && persist_to_disk {
-                let _ = save_connect_secrets(&secrets);
-            }
+        }
+        if dirty && persist_to_disk {
+            let _ = save_connect_secrets(&secrets);
         }
 
         let init_status = if config.enabled {
@@ -516,11 +520,20 @@ impl ConnectEngine {
         (Self { cmd_tx, shared }, event_rx)
     }
 
-    fn start_degraded(config: ConnectConfig) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
+    fn start_degraded(
+        config: ConnectConfig,
+        error: String,
+    ) -> (Self, mpsc::UnboundedReceiver<ConnectEngineEvent>) {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let snapshot = ConnectUiSnapshot {
+            status_text: "Ошибка инициализации криптографии".to_string(),
+            last_error: Some(error.clone()),
+            ..ConnectUiSnapshot::default()
+        };
+        let _ = event_tx.send(ConnectEngineEvent::Error(error));
         let shared = Arc::new(EngineShared {
-            snapshot: RwLock::new(ConnectUiSnapshot::default()),
+            snapshot: RwLock::new(snapshot),
             config: RwLock::new(config),
             remote_clock: RwLock::new(None),
             server_clock_offset_ms: AtomicI64::new(0),
@@ -812,11 +825,14 @@ struct ConnectActor {
     min_key_epoch: u32,
     next_seq: u64,
     sends_since_checkpoint: u32,
+    config_save_gen: u64,
+    config_io_written_gen: Arc<std::sync::Mutex<u64>>,
     secrets_save_gen: u64,
     secrets_io_written_gen: Arc<std::sync::Mutex<u64>>,
     next_bulk_transfer_id: u64,
 
     local_state: ConnectLocalState,
+    awaiting_local_fence_pause: bool,
     local_yt_gateway: Option<YtGatewayInfo>,
     peer_yt_gateways: HashMap<PubKey32, YtGatewayInfo>,
     last_sent_status: Option<(bool, f32, bool, String)>,
@@ -890,10 +906,13 @@ impl ConnectActor {
             min_key_epoch,
             next_seq,
             sends_since_checkpoint: 0,
+            config_save_gen: 0,
+            config_io_written_gen: Arc::new(std::sync::Mutex::new(0)),
             secrets_save_gen: 0,
             secrets_io_written_gen: Arc::new(std::sync::Mutex::new(0)),
             next_bulk_transfer_id: 1,
             local_state: ConnectLocalState::default(),
+            awaiting_local_fence_pause: false,
             local_yt_gateway,
             peer_yt_gateways: HashMap::new(),
             last_sent_status: None,
@@ -950,6 +969,12 @@ impl ConnectActor {
                             let _ = done_tx.send(());
                             break;
                         }
+                        EngineCmd::PublishQueueManifest { manifest, window } => {
+                            if self.session.is_some() {
+                                self.send_queue_manifest_and_window(&manifest, window.as_ref())
+                                    .await;
+                            }
+                        }
                         other => self.handle_command(other),
                     }
                 }
@@ -988,18 +1013,22 @@ impl ConnectActor {
         self.connect_inflight_gen = None;
         self.reconnect_at = None;
         self.abort_all_pending_transfers("shutdown");
-        if let Some(sess) = self.session.take() {
+        let save_handle = if let Some(sess) = self.session.take() {
             let _ = sess.try_send(WireMessage::DeviceSleep {
                 device_pk: self.device_identity.device_pk,
             });
-            self.persist_seq_checkpoint(true);
+            self.sends_since_checkpoint = 0;
+            let handle = self.spawn_save_secrets();
             sess.close_and_wait(Duration::from_millis(1000)).await;
+            handle
         } else {
-            self.persist_seq_checkpoint(true);
+            self.sends_since_checkpoint = 0;
+            self.spawn_save_secrets()
+        };
+        if let Some(handle) = save_handle {
+            let _ = handle.await;
         }
-        self.online_devices.clear();
-        self.peer_yt_gateways.clear();
-        self.active_device_pk = None;
+        self.reset_session_state("shutdown", true);
         self.status_text = "Отключено".to_string();
         self.publish_snapshot();
     }
@@ -1016,12 +1045,17 @@ impl ConnectActor {
                 self.sync_config_and_save();
 
                 if !self.config.enabled {
-                    self.disconnect_cleanly("Выключено");
+                    self.disconnect_cleanly("Выключено", "disabled");
                 } else if !was_enabled || url_changed {
                     self.reconnect_backoff.reset();
                     self.reconnect_at = None;
+                    self.connect_inflight_gen = None;
                     if let Some(s) = self.session.take() {
                         s.close();
+                    }
+                    self.reset_session_state("config_changed", true);
+                    if url_changed {
+                        self.last_server_generation = None;
                     }
                     self.maybe_connect_if_ready();
                 } else if self.session.is_some() {
@@ -1044,7 +1078,7 @@ impl ConnectActor {
                     }
                     self.maybe_connect_if_ready();
                 } else {
-                    self.disconnect_cleanly("Выключено");
+                    self.disconnect_cleanly("Выключено", "disabled");
                 }
                 self.publish_snapshot();
             }
@@ -1077,10 +1111,10 @@ impl ConnectActor {
                 self.publish_snapshot();
             }
             EngineCmd::SetDeviceName(name) => {
-                let trimmed = name.trim();
-                if !trimmed.is_empty() {
-                    self.config.device_name =
-                        trimmed.chars().filter(|c| !c.is_control()).take(48).collect();
+                let stripped: String = name.chars().filter(|c| !c.is_control()).collect();
+                let cleaned: String = stripped.trim().chars().take(48).collect();
+                if !cleaned.is_empty() {
+                    self.config.device_name = cleaned;
                     self.sync_config_and_save();
                     self.send_device_status_if_changed();
                     if self.local_yt_gateway.is_some() {
@@ -1177,8 +1211,10 @@ impl ConnectActor {
                 transfer_id,
                 exact_pos_ms,
             } => {
-                if let Some((pending_id, new_epoch)) = self.pending_freeze_transfer.take()
-                    && pending_id == transfer_id
+                if self
+                    .pending_freeze_transfer
+                    .is_some_and(|(pending_id, _)| pending_id == transfer_id)
+                    && let Some((_pending_id, new_epoch)) = self.pending_freeze_transfer.take()
                 {
                     self.playback_epoch_set(new_epoch);
                     if let Some(ref sess) = self.session {
@@ -1191,9 +1227,13 @@ impl ConnectActor {
             }
             EngineCmd::UpdateLocalState(state) => {
                 self.local_state = *state;
+                if !self.local_state.is_playing {
+                    self.awaiting_local_fence_pause = false;
+                }
                 self.send_device_status_if_changed();
                 if self.session.is_some()
                     && !self.recovery_in_progress
+                    && !self.awaiting_local_fence_pause
                     && self.active_device_pk.is_none()
                     && self.local_state.is_playing
                     && self.pending_outbound_transfer.is_none()
@@ -1214,11 +1254,7 @@ impl ConnectActor {
                     self.send_e2e_realtime(&payload);
                 }
             }
-            EngineCmd::PublishQueueManifest { manifest, window } => {
-                if self.session.is_some() {
-                    self.send_queue_manifest_and_window(&manifest, window.as_ref());
-                }
-            }
+            EngineCmd::PublishQueueManifest { .. } => {}
             EngineCmd::PublishQueueWindow(window) => {
                 if self.is_local_active_for_publish() {
                     let payload = E2ePayload::QueueWindowMsg {
@@ -1288,6 +1324,9 @@ impl ConnectActor {
         match msg {
             InternalMsg::ConnectFinished { generation, result } => {
                 if self.connect_inflight_gen != Some(generation) {
+                    if let Ok(conn) = result {
+                        conn.session.close();
+                    }
                     return;
                 }
                 self.connect_inflight_gen = None;
@@ -1322,6 +1361,7 @@ impl ConnectActor {
                             err,
                             TransportConnectError::AuthRejected { ref code, .. } if code == "revoked"
                         ) {
+                            self.status_text = "Доступ этого устройства отозван".to_string();
                             self.emit_error("Доступ этого устройства отозван");
                             self.config.enabled = false;
                             self.sync_config_and_save();
@@ -1456,6 +1496,7 @@ impl ConnectActor {
             conn.session.close();
             self.config.enabled = false;
             self.sync_config_and_save();
+            self.disconnect_cleanly("Доступ этого устройства отозван", "revoked");
             self.emit_error("Доступ этого устройства отозван");
             self.publish_snapshot();
             return;
@@ -1483,17 +1524,14 @@ impl ConnectActor {
         self.active_device_pk = server_active;
         self.online_devices = auth_ok.devices.clone();
         self.prune_stale_peer_gateways();
-        self.session = Some(conn.session);
+        if let Some(prev) = self.session.replace(conn.session) {
+            prev.close();
+        }
         self.status_text = format!("Подключено ({})", self.online_devices.len());
 
         if should_self_fence {
             self.recovery_in_progress = false;
-            let (active_id, active_name) = self.active_device_id_and_name();
-            let _ = self.event_tx.send(ConnectEngineEvent::SelfFencePause {
-                server_playback_epoch: server_epoch,
-                active_device_id: active_id,
-                active_device_name: active_name,
-            });
+            self.fence_local_playback(server_epoch);
         }
 
         // 5. Relay restart: announce RecoveryClaim when room has no active device yet
@@ -1544,9 +1582,7 @@ impl ConnectActor {
         match ev {
             TransportEvent::Closed { reason } => {
                 self.session = None;
-                self.recovery_in_progress = false;
-                self.awaiting_recovery_commit = false;
-                self.abort_all_pending_transfers("disconnected");
+                self.reset_session_state("disconnected", false);
                 if self.sleeping_disconnected {
                     self.status_text = "Спящий режим (фон)".to_string();
                 } else if self.config.enabled {
@@ -1613,6 +1649,15 @@ impl ConnectActor {
                 active_device_pk,
                 devices,
             } => {
+                let current_epoch = self.playback_epoch();
+                if session_version.playback_epoch < current_epoch {
+                    tracing::debug!(
+                        incoming_epoch = session_version.playback_epoch,
+                        current_epoch,
+                        "Ignoring stale RoomPresence with lower playback_epoch"
+                    );
+                    return;
+                }
                 let my_pk = self.device_identity.device_pk;
                 let prev_active = self.active_device_pk;
                 let prev_online_pks: HashSet<PubKey32> = self
@@ -1640,18 +1685,14 @@ impl ConnectActor {
                 }
                 self.status_text = format!("Подключено ({})", self.online_devices.len());
 
-                if prev_active == Some(my_pk)
-                    && active_device_pk.is_some()
+                let should_fence = active_device_pk.is_some()
                     && active_device_pk != Some(my_pk)
-                {
-                    let (active_id, active_name) = self.active_device_id_and_name();
-                    let _ = self.event_tx.send(ConnectEngineEvent::SelfFencePause {
-                        server_playback_epoch: session_version.playback_epoch,
-                        active_device_id: active_id,
-                        active_device_name: active_name,
-                    });
+                    && (prev_active == Some(my_pk) || self.local_state.is_playing);
+                if should_fence {
+                    self.fence_local_playback(session_version.playback_epoch);
                 }
                 if active_device_pk == Some(my_pk) && prev_active != Some(my_pk) {
+                    self.awaiting_local_fence_pause = false;
                     let _ = self
                         .event_tx
                         .send(ConnectEngineEvent::RequestLocalQueueManifest {
@@ -1730,6 +1771,10 @@ impl ConnectActor {
                 if new_playback_epoch < self.playback_epoch() {
                     return;
                 }
+                let my_pk = self.device_identity.device_pk;
+                let prev_active = self.active_device_pk;
+                let was_locally_playing =
+                    prev_active == Some(my_pk) || self.local_state.is_playing;
                 self.playback_epoch_set(new_playback_epoch);
                 self.active_device_pk = Some(new_active_device_pk);
                 self.recovery_in_progress = false;
@@ -1749,7 +1794,8 @@ impl ConnectActor {
                 self.pending_prepare_transfer = None;
                 self.pending_freeze_transfer = None;
 
-                if new_active_device_pk == self.device_identity.device_pk {
+                if new_active_device_pk == my_pk {
+                    self.awaiting_local_fence_pause = false;
                     // Compute projected position BEFORE clearing remote_clock!
                     let projected_pos_ms =
                         start_pos_ms.or_else(|| self.project_remote_pos_ms_inner());
@@ -1775,6 +1821,9 @@ impl ConnectActor {
                     }
                 } else {
                     *self.shared.remote_clock.write() = None;
+                    if was_locally_playing {
+                        self.fence_local_playback(new_playback_epoch);
+                    }
                     self.publish_snapshot();
                 }
             }
@@ -1822,6 +1871,10 @@ impl ConnectActor {
                 self.active_device_pk = Some(new_active_device_pk);
                 self.recovery_in_progress = false;
                 self.awaiting_recovery_commit = false;
+                if self.local_state.is_playing {
+                    self.awaiting_local_fence_pause = true;
+                    self.local_state.is_playing = false;
+                }
                 self.publish_snapshot();
                 let _ = self.event_tx.send(ConnectEngineEvent::PauseAndYield {
                     new_playback_epoch,
@@ -1835,9 +1888,11 @@ impl ConnectActor {
                 losing_device_pks: _,
             } => {
                 let Some(ref room) = self.room else {
+                    self.recovery_in_progress = false;
                     return;
                 };
                 let Some(ref cert) = self.secrets.device_cert else {
+                    self.recovery_in_progress = false;
                     return;
                 };
                 let cmd_id = *Uuid::new_v4().as_bytes();
@@ -1849,12 +1904,14 @@ impl ConnectActor {
                     new_playback_epoch,
                     true,
                 ) else {
+                    self.recovery_in_progress = false;
                     return;
                 };
                 self.playback_epoch_set(new_playback_epoch);
                 self.active_device_pk = Some(self.device_identity.device_pk);
                 self.recovery_in_progress = false;
                 self.awaiting_recovery_commit = true;
+                self.awaiting_local_fence_pause = false;
                 if let Some(ref sess) = self.session {
                     let _ = sess.try_send(WireMessage::RecoveryYieldBroadcast {
                         new_playback_epoch,
@@ -1989,6 +2046,23 @@ impl ConnectActor {
         payload: E2ePayload,
         now_ms: i64,
     ) {
+        let requires_active_sender = matches!(
+            payload,
+            E2ePayload::StateSnapshot { .. }
+                | E2ePayload::ClockSync { .. }
+                | E2ePayload::QueueManifestCompressed { .. }
+                | E2ePayload::BulkChunkMsg { .. }
+                | E2ePayload::QueueWindowMsg { .. }
+                | E2ePayload::QueueDeltaMsg { .. }
+        );
+        if requires_active_sender && !self.is_from_active_remote(sender_pk) {
+            tracing::debug!(
+                sender = %sender_pk,
+                active = ?self.active_device_pk,
+                "Ignoring E2E state/clock/queue payload from non-active sender"
+            );
+            return;
+        }
         match payload {
             E2ePayload::StateSnapshot {
                 cmd_id: _,
@@ -2261,6 +2335,11 @@ impl ConnectActor {
             self.emit_error("Нельзя отозвать текущее устройство");
             return;
         }
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            self.emit_error("Нет подключения к relay — отзыв недоступен офлайн");
+            self.publish_snapshot();
+            return;
+        }
         let Some(ref room) = self.room else {
             self.emit_error("Комната не настроена");
             return;
@@ -2299,6 +2378,22 @@ impl ConnectActor {
             }
         };
 
+        let Some(ref sess) = self.session else {
+            self.emit_error("Нет подключения к relay — отзыв не отправлен");
+            self.publish_snapshot();
+            return;
+        };
+        if let Err(err) = sess.try_send(WireMessage::RevokeDeviceMsg {
+            revoke,
+            wrapped_keys,
+            manifest_blob: manifest_bytes,
+        }) {
+            tracing::warn!(error = %err, "Failed queueing RevokeDeviceMsg");
+            self.emit_error("Не удалось отправить отзыв устройства: канал переполнен или закрыт");
+            self.publish_snapshot();
+            return;
+        }
+
         self.secrets
             .upsert_group_key(new_group_key.key_epoch, &new_group_key.key);
         self.sync_shared_group_key(true);
@@ -2306,13 +2401,6 @@ impl ConnectActor {
         self.replay_guard.clear_sender(target_pk);
         self.save_secrets_if_persisted();
 
-        if let Some(ref sess) = self.session {
-            let _ = sess.try_send(WireMessage::RevokeDeviceMsg {
-                revoke,
-                wrapped_keys,
-                manifest_blob: manifest_bytes,
-            });
-        }
         self.announce_local_presence_if_connected();
         self.emit_toast("Доступ устройства отозван, ключ комнаты обновлён");
         self.publish_snapshot();
@@ -2345,11 +2433,9 @@ impl ConnectActor {
             || manifest.is_revoked(&self.device_identity.device_pk)
         {
             self.apply_updated_manifest(manifest);
-            if let Some(s) = self.session.take() {
-                s.close();
-            }
             self.config.enabled = false;
             self.sync_config_and_save();
+            self.disconnect_cleanly("Доступ этого устройства отозван", "revoked");
             self.emit_error("Доступ этого устройства отозван");
             self.publish_snapshot();
             return;
@@ -2452,7 +2538,6 @@ impl ConnectActor {
         }
 
         if adopted_without_self
-            && register_device.is_none()
             && let Some(ref room_obj) = self.room
             && let Some(ref cert) = self.secrets.device_cert
             && let Ok(reg) = room_obj.sign_register_device(
@@ -2555,13 +2640,13 @@ impl ConnectActor {
             .as_ref()
             .map(|m| m.manifest_seq)
             .unwrap_or(0);
-        let manifest_lists_self = manifest
-            .trusted_devices
-            .iter()
-            .any(|d| d.device_pk == self.device_identity.device_pk);
-        if manifest.manifest_seq > local_seq
-            || (manifest.manifest_seq == local_seq && !manifest_lists_self)
-        {
+        let adopt = manifest.manifest_seq > local_seq
+            || should_adopt_equal_seq_manifest(
+                self.secrets.room_manifest.as_ref(),
+                &manifest,
+                self.device_identity.device_pk,
+            );
+        if adopt {
             self.apply_updated_manifest(manifest);
             self.save_secrets_if_persisted();
         }
@@ -2724,11 +2809,14 @@ impl ConnectActor {
         self.send_e2e_realtime(&payload);
     }
 
-    fn send_queue_manifest_and_window(
+    async fn send_queue_manifest_and_window(
         &mut self,
         manifest: &QueueManifest,
         window: Option<&QueueWindow>,
     ) {
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            return;
+        }
         let Ok(compressed) = encode_manifest_compressed(manifest) else {
             return;
         };
@@ -2736,29 +2824,37 @@ impl ConnectActor {
             let payload = E2ePayload::QueueManifestCompressed {
                 cmd_id: *Uuid::new_v4().as_bytes(),
                 queue_rev: manifest.queue_rev,
-                compressed_manifest: compressed.clone(),
+                compressed_manifest: compressed,
             };
-            if self.send_e2e_bulk(&payload) {
-                if let Some(w) = window {
-                    let wp = E2ePayload::QueueWindowMsg {
-                        cmd_id: *Uuid::new_v4().as_bytes(),
-                        window: w.clone(),
-                    };
-                    self.send_e2e_bulk(&wp);
-                }
-                return;
+            if self.send_e2e_bulk_async(&payload).await
+                && let Some(w) = window
+            {
+                let wp = E2ePayload::QueueWindowMsg {
+                    cmd_id: *Uuid::new_v4().as_bytes(),
+                    window: w.clone(),
+                };
+                self.send_e2e_bulk_async(&wp).await;
             }
+            return;
         }
 
         let transfer_id = self.next_bulk_transfer_id;
         self.next_bulk_transfer_id = self.next_bulk_transfer_id.saturating_add(1);
-        if let Ok(chunks) = split_into_bulk_chunks(transfer_id, manifest.queue_rev, &compressed) {
-            for chunk in chunks {
-                let payload = E2ePayload::BulkChunkMsg {
-                    cmd_id: *Uuid::new_v4().as_bytes(),
-                    chunk,
-                };
-                self.send_e2e_bulk(&payload);
+        let Ok(chunks) = split_into_bulk_chunks(transfer_id, manifest.queue_rev, &compressed) else {
+            return;
+        };
+        for chunk in chunks {
+            let payload = E2ePayload::BulkChunkMsg {
+                cmd_id: *Uuid::new_v4().as_bytes(),
+                chunk,
+            };
+            if !self.send_e2e_bulk_async(&payload).await {
+                tracing::warn!(
+                    transfer_id,
+                    queue_rev = manifest.queue_rev,
+                    "Aborting chunked QueueManifest transfer after outbound send failure"
+                );
+                return;
             }
         }
         if let Some(w) = window {
@@ -2766,7 +2862,7 @@ impl ConnectActor {
                 cmd_id: *Uuid::new_v4().as_bytes(),
                 window: w.clone(),
             };
-            self.send_e2e_bulk(&wp);
+            self.send_e2e_bulk_async(&wp).await;
         }
     }
 
@@ -2793,6 +2889,9 @@ impl ConnectActor {
     }
 
     fn send_e2e_realtime(&mut self, payload: &E2ePayload) -> bool {
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            return false;
+        }
         let Some(env) = self.seal_e2e_envelope(payload) else {
             return false;
         };
@@ -2803,6 +2902,9 @@ impl ConnectActor {
     }
 
     fn send_e2e_critical(&mut self, payload: &E2ePayload) -> bool {
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            return false;
+        }
         let Some(env) = self.seal_e2e_envelope(payload) else {
             return false;
         };
@@ -2813,6 +2915,9 @@ impl ConnectActor {
     }
 
     fn send_e2e_bulk(&mut self, payload: &E2ePayload) -> bool {
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            return false;
+        }
         let Some(env) = self.seal_e2e_envelope(payload) else {
             return false;
         };
@@ -2820,6 +2925,62 @@ impl ConnectActor {
             return false;
         };
         sess.try_send(WireMessage::BulkTransfer(env)).is_ok()
+    }
+
+    async fn send_e2e_bulk_async(&mut self, payload: &E2ePayload) -> bool {
+        if self.session.as_ref().is_none_or(TransportSession::is_closed) {
+            return false;
+        }
+        let Some(env) = self.seal_e2e_envelope(payload) else {
+            return false;
+        };
+        let Some(ref sess) = self.session else {
+            return false;
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            sess.send(WireMessage::BulkTransfer(env)),
+        )
+        .await
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Failed sending bulk E2E frame");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Timed out waiting for outbound transport capacity for bulk E2E frame"
+                );
+                false
+            }
+        }
+    }
+
+    fn reset_session_state(&mut self, abort_reason: &str, clear_peer_state: bool) {
+        self.recovery_in_progress = false;
+        self.awaiting_recovery_commit = false;
+        self.abort_all_pending_transfers(abort_reason);
+        if clear_peer_state {
+            self.online_devices.clear();
+            self.peer_yt_gateways.clear();
+            self.active_device_pk = None;
+            self.last_sent_status = None;
+            *self.shared.remote_clock.write() = None;
+        }
+    }
+
+    fn fence_local_playback(&mut self, server_playback_epoch: u64) {
+        if self.local_state.is_playing {
+            self.awaiting_local_fence_pause = true;
+            self.local_state.is_playing = false;
+        }
+        let (active_id, active_name) = self.active_device_id_and_name();
+        let _ = self.event_tx.send(ConnectEngineEvent::SelfFencePause {
+            server_playback_epoch,
+            active_device_id: active_id,
+            active_device_name: active_name,
+        });
     }
 
     fn enter_device_sleep(&mut self) {
@@ -2833,20 +2994,18 @@ impl ConnectActor {
             });
             sess.close();
         }
+        self.reset_session_state("sleep", false);
         self.status_text = "Спящий режим (фон)".to_string();
     }
 
-    fn disconnect_cleanly(&mut self, status: &str) {
+    fn disconnect_cleanly(&mut self, status: &str, abort_reason: &str) {
         self.connect_inflight_gen = None;
         self.reconnect_at = None;
-        self.abort_all_pending_transfers("disabled");
         self.persist_seq_checkpoint(true);
         if let Some(sess) = self.session.take() {
             sess.close();
         }
-        self.online_devices.clear();
-        self.peer_yt_gateways.clear();
-        self.active_device_pk = None;
+        self.reset_session_state(abort_reason, true);
         self.status_text = status.to_string();
     }
 
@@ -2857,6 +3016,8 @@ impl ConnectActor {
         if let Some(sess) = self.session.take() {
             sess.close();
         }
+        self.reset_session_state("config_changed", true);
+        self.last_server_generation = None;
         if self.config.enabled && !self.sleeping_disconnected {
             self.maybe_connect_if_ready();
         }
@@ -3138,35 +3299,53 @@ impl ConnectActor {
         });
     }
 
-    fn sync_config_and_save(&self) {
-        *self.shared.config.write() = self.config.clone();
+    fn sync_config_and_save(&mut self) {
+        let cfg = self.config.clone();
+        *self.shared.config.write() = cfg.clone();
         self.transport.on_config_updated(&self.config);
-        if self.persist_to_disk
-            && let Err(err) = save_connect_config(&self.config)
-        {
-            tracing::warn!(error = %err, "Failed saving connect_config.json");
+        if self.persist_to_disk {
+            self.config_save_gen = self.config_save_gen.saturating_add(1);
+            let my_gen = self.config_save_gen;
+            let io_lock = Arc::clone(&self.config_io_written_gen);
+            tokio::task::spawn_blocking(move || {
+                let mut written_gen = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if my_gen <= *written_gen {
+                    return;
+                }
+                match save_connect_config(&cfg) {
+                    Ok(()) => *written_gen = my_gen,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Failed saving connect_config.json");
+                    }
+                }
+            });
         }
     }
 
-    fn save_secrets_if_persisted(&mut self) {
+    fn spawn_save_secrets(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         if !self.persist_to_disk {
-            return;
+            return None;
         }
         self.secrets_save_gen = self.secrets_save_gen.saturating_add(1);
         let my_gen = self.secrets_save_gen;
-        let mut written_gen = self
-            .secrets_io_written_gen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if my_gen <= *written_gen {
-            return;
-        }
-        match save_connect_secrets(&self.secrets) {
-            Ok(()) => *written_gen = my_gen,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob");
+        let secrets = self.secrets.clone();
+        let io_lock = Arc::clone(&self.secrets_io_written_gen);
+        Some(tokio::task::spawn_blocking(move || {
+            let mut written_gen = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if my_gen <= *written_gen {
+                return;
             }
-        }
+            match save_connect_secrets(&secrets) {
+                Ok(()) => *written_gen = my_gen,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob");
+                }
+            }
+        }))
+    }
+
+    fn save_secrets_if_persisted(&mut self) {
+        let _ = self.spawn_save_secrets();
     }
 
     fn persist_seq_checkpoint(&mut self, force: bool) {
@@ -3174,28 +3353,7 @@ impl ConnectActor {
             return;
         }
         self.sends_since_checkpoint = 0;
-        if force {
-            self.save_secrets_if_persisted();
-        } else if self.persist_to_disk {
-            // Offload periodic sequence checkpoints to the blocking pool with a monotonic
-            // generation lock so stale snapshots can never overwrite newer forced saves.
-            self.secrets_save_gen = self.secrets_save_gen.saturating_add(1);
-            let my_gen = self.secrets_save_gen;
-            let secrets = self.secrets.clone();
-            let io_lock = self.secrets_io_written_gen.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut written_gen = io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if my_gen <= *written_gen {
-                    return;
-                }
-                match save_connect_secrets(&secrets) {
-                    Ok(()) => *written_gen = my_gen,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Failed saving ConnectSecretsBlob checkpoint");
-                    }
-                }
-            });
-        }
+        self.save_secrets_if_persisted();
     }
 
     fn playback_epoch(&self) -> u64 {
@@ -3220,6 +3378,10 @@ impl ConnectActor {
     fn active_is_remote(&self) -> bool {
         self.active_device_pk
             .is_some_and(|pk| pk != self.device_identity.device_pk)
+    }
+
+    fn is_from_active_remote(&self, sender_pk: PubKey32) -> bool {
+        sender_pk != self.device_identity.device_pk && self.active_device_pk == Some(sender_pk)
     }
 
     fn is_local_active_for_publish(&self) -> bool {
@@ -3556,11 +3718,7 @@ fn should_adopt_equal_seq_manifest(
     if incoming.is_revoked(&self_pk) && !local_m.is_revoked(&self_pk) {
         return true;
     }
-    let incoming_has_self = incoming
-        .trusted_devices
-        .iter()
-        .any(|d| d.device_pk == self_pk);
-    if incoming_has_self {
+    if local_m.is_revoked(&self_pk) && !incoming.is_revoked(&self_pk) {
         return false;
     }
     match incoming

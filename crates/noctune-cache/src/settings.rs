@@ -79,19 +79,18 @@ impl PlaybackSession {
         let compact = Self {
             queue: window_queue,
             queue_index: adj_index,
-            position_secs: self.position_secs.max(0.0),
+            position_secs: if self.position_secs.is_finite() {
+                self.position_secs.max(0.0)
+            } else {
+                0.0
+            },
             wave_active: self.wave_active,
             wave_title: self.wave_title.clone(),
             wave_seeds: self.wave_seeds.clone(),
             wave_session_id: self.wave_session_id.clone(),
             ai_injected_ids: self.ai_injected_ids.clone(),
         };
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&compact)?)?;
-        std::fs::rename(&tmp, &p)?;
+        write_private_file(&p, &serde_json::to_vec(&compact)?)?;
         Ok(())
     }
 
@@ -376,34 +375,33 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
 /// Returns `true` only for YouTube / Google media & InnerTube hosts (never `yandex.*`).
 pub fn is_youtube_media_host(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
-    let after_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
-        if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+    let normalized = if let Some(rest) = trimmed.strip_prefix("//") {
+        if rest.starts_with('/') || rest.starts_with('\\') {
             return false;
         }
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("//") {
-        rest
+        format!("https://{rest}")
     } else {
+        trimmed.to_owned()
+    };
+    if let Some((_, after_scheme)) = normalized.split_once("://") {
+        let raw_authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if raw_authority.contains('\\') {
+            return false;
+        }
+    }
+    let Ok(parsed) = reqwest::Url::parse(&normalized) else {
         return false;
     };
-
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, h)| h)
-        .unwrap_or(authority);
-    let raw_host = if let Some(stripped) = host_port.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host_str) = parsed.host_str() else {
+        return false;
     };
-    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host_str.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.starts_with("yandex.") || host.contains(".yandex.") {
         return false;
     }
@@ -418,7 +416,7 @@ pub fn is_youtube_media_host(url: &str) -> bool {
 }
 
 /// Configuration and toggles for all Spicetify-inspired Noctune modules.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ModulesConfig {
     pub power_bar: bool,
@@ -565,11 +563,102 @@ impl Default for ModulesConfig {
     }
 }
 
+impl std::fmt::Debug for ModulesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModulesConfig")
+            .field("power_bar", &self.power_bar)
+            .field("visualizer", &self.visualizer)
+            .field("debug_hud", &self.debug_hud)
+            .field("visualizer_style", &self.visualizer_style)
+            .field("listening_stats", &self.listening_stats)
+            .field("speed_pitch", &self.speed_pitch)
+            .field("ab_loop", &self.ab_loop)
+            .field("sleep_timer", &self.sleep_timer)
+            .field("playlist_tools", &self.playlist_tools)
+            .field("tagify", &self.tagify)
+            .field("queue_time", &self.queue_time)
+            .field("trashbin", &self.trashbin)
+            .field("pip_lyrics", &self.pip_lyrics)
+            .field("lyrics_plus", &self.lyrics_plus)
+            .field("lyrics_translate_lang", &self.lyrics_translate_lang)
+            .field("dj_info_credits", &self.dj_info_credits)
+            .field("cat_jam", &self.cat_jam)
+            .field("bookmarks_enabled", &self.bookmarks_enabled)
+            .field("dynamic_lights", &self.dynamic_lights)
+            .field("wled_url", &self.wled_url)
+            .field("ha_url", &self.ha_url)
+            .field(
+                "ha_token",
+                &if self.ha_token.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("ha_entity", &self.ha_entity)
+            .field("jam_enabled", &self.jam_enabled)
+            .field("jam_port", &self.jam_port)
+            .field("jam_last_url", &self.jam_last_url)
+            .field("blocked_artists", &self.blocked_artists)
+            .field("blocked_tracks", &self.blocked_tracks)
+            .field("blocked_track_labels", &self.blocked_track_labels)
+            .field("bookmarks", &self.bookmarks)
+            .field("prefer_original_tracks", &self.prefer_original_tracks)
+            .field("uncensor_manifest_url", &self.uncensor_manifest_url)
+            .field("uncensor_manifest_urls", &self.uncensor_manifest_urls)
+            .field(
+                "uncensor_external_warn_acked",
+                &self.uncensor_external_warn_acked,
+            )
+            .field("local_audio_overrides", &self.local_audio_overrides)
+            .field("local_audio_dir", &self.local_audio_dir)
+            .field("uncensor_track_overrides", &self.uncensor_track_overrides)
+            .field(
+                "uncensor_track_override_labels",
+                &self.uncensor_track_override_labels,
+            )
+            .finish()
+    }
+}
+
+fn strip_proxy_credentials(proxy_url: &str) -> String {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() || !trimmed.contains('@') {
+        return trimmed.to_owned();
+    }
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
+    }
+    String::new()
+}
+
+fn serialize_scrubbed_settings<S>(
+    settings: &AppSettings,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut scrubbed = settings.clone();
+    scrubbed.modules.ha_token.clear();
+    scrubbed.yt_music.cookie_header.clear();
+    scrubbed.yt_music.oauth_token.clear();
+    scrubbed.yt_music.proxy_url = strip_proxy_credentials(&scrubbed.yt_music.proxy_url);
+    scrubbed.yt_music.account_name.clear();
+    scrubbed.yt_music.account_handle.clear();
+    scrubbed.yt_music.account_avatar_url.clear();
+    scrubbed.yt_music.account_is_premium = false;
+    scrubbed.serialize(serializer)
+}
+
 /// Portable full backup of Noctune settings, track tags, and track ratings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoctuneBackup {
     pub version: u32,
     pub exported_at: i64,
+    #[serde(serialize_with = "serialize_scrubbed_settings")]
     pub settings: AppSettings,
     #[serde(default)]
     pub track_tags: HashMap<String, Vec<String>>,
@@ -1062,6 +1151,11 @@ impl AppSettings {
     }
 }
 
+static DETECTED_PORTABLE_ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+static CONFIG_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+
 /// Detect portable mode:
 /// Active if `NOCTUNE_PORTABLE_DIR` (or legacy `YM_PORTABLE_DIR`) is set, `--portable` was passed,
 /// or a `portable` / `portable.txt` marker file (or `data/` folder) exists right next to the executable.
@@ -1069,22 +1163,26 @@ pub fn portable_root() -> Option<PathBuf> {
     if let Some(root) = STORAGE_ROOT_OVERRIDE.get() {
         return Some(root.clone());
     }
-    if let Some(env_dir) = std::env::var_os("NOCTUNE_PORTABLE_DIR")
-        .or_else(|| std::env::var_os("YM_PORTABLE_DIR"))
-        && !env_dir.is_empty()
-    {
-        return Some(PathBuf::from(env_dir));
-    }
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    let has_flag = std::env::args().any(|a| a == "--portable");
-    if has_flag
-        || exe_dir.join("portable").exists()
-        || exe_dir.join("portable.txt").exists()
-        || exe_dir.join("data").is_dir()
-    {
-        return Some(exe_dir.join("data"));
-    }
-    None
+    DETECTED_PORTABLE_ROOT
+        .get_or_init(|| {
+            if let Some(env_dir) = std::env::var_os("NOCTUNE_PORTABLE_DIR")
+                .or_else(|| std::env::var_os("YM_PORTABLE_DIR"))
+                && !env_dir.is_empty()
+            {
+                return Some(PathBuf::from(env_dir));
+            }
+            let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+            let has_flag = std::env::args().any(|a| a == "--portable");
+            if has_flag
+                || exe_dir.join("portable").exists()
+                || exe_dir.join("portable.txt").exists()
+                || exe_dir.join("data").is_dir()
+            {
+                return Some(exe_dir.join("data"));
+            }
+            None
+        })
+        .clone()
 }
 
 fn resolve_app_dir(base: PathBuf) -> PathBuf {
@@ -1104,21 +1202,29 @@ pub fn config_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("config");
     }
-    resolve_app_dir(dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")))
+    CONFIG_DIR_CACHE
+        .get_or_init(|| resolve_app_dir(dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))))
+        .clone()
 }
 
 pub fn data_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("library");
     }
-    resolve_app_dir(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+    DATA_DIR_CACHE
+        .get_or_init(|| {
+            resolve_app_dir(dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")))
+        })
+        .clone()
 }
 
 pub fn cache_dir() -> PathBuf {
     if let Some(root) = portable_root() {
         return root.join("cache");
     }
-    resolve_app_dir(dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")))
+    CACHE_DIR_CACHE
+        .get_or_init(|| resolve_app_dir(dirs::cache_dir().unwrap_or_else(|| PathBuf::from("."))))
+        .clone()
 }
 
 /// Default directory for user-supplied local replacement audio files.
@@ -1181,7 +1287,9 @@ pub(crate) fn is_portable_or_override_storage() -> bool {
 }
 
 pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
@@ -1201,12 +1309,18 @@ pub(crate) fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::i
             .write(true)
             .mode(0o600)
             .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        if let Err(err) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&tmp_path, bytes)?;
+        if let Err(err) = std::fs::write(&tmp_path, bytes) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
     }
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
@@ -1347,18 +1461,8 @@ impl CloudSyncConfig {
 
     pub fn save(&self) -> Result<()> {
         let p = sync_config_path();
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let body = serde_json::to_string_pretty(self)?;
-        let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-        }
-        std::fs::rename(&tmp, &p)?;
+        write_private_file(&p, body.as_bytes())?;
         Ok(())
     }
 
@@ -1378,6 +1482,10 @@ impl CloudSyncConfig {
                     "noctune://sync?v=1&m=nostr&k={}&a={a}&p={p}{yt_param}",
                     pct_encode(self.nostr_sync_key.trim())
                 );
+                if self.sync_yt_auth && !self.yt_auth_e2e_key.trim().is_empty() {
+                    uri.push_str("&yk=");
+                    uri.push_str(&pct_encode(self.yt_auth_e2e_key.trim()));
+                }
                 if !self.nostr_relays.is_empty() {
                     let relays = self
                         .nostr_relays
@@ -1416,10 +1524,7 @@ impl CloudSyncConfig {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(query) = trimmed
-            .strip_prefix("noctune://sync?")
-            .or_else(|| trimmed.strip_prefix("NOCTUNE://SYNC?"))
-        {
+        if let Some(query) = strip_prefix_ascii_case(trimmed, "noctune://sync?") {
             let mut mode = String::new();
             let mut key = String::new();
             let mut relays = Vec::new();
@@ -1491,14 +1596,14 @@ impl CloudSyncConfig {
         }
 
         // Legacy fallback: raw Nostr sync key from older desktop QR codes
-        let upper = trimmed.to_ascii_uppercase();
+        let lower = trimmed.to_ascii_lowercase();
         if !trimmed.contains(char::is_whitespace)
-            && !upper.starts_with("NOCT-")
-            && !trimmed.starts_with("http://")
-            && !trimmed.starts_with("https://")
-            && !trimmed.starts_with("ws://")
-            && !trimmed.starts_with("wss://")
-            && !trimmed.starts_with("noctune://")
+            && !lower.starts_with("noct-")
+            && !lower.starts_with("http://")
+            && !lower.starts_with("https://")
+            && !lower.starts_with("ws://")
+            && !lower.starts_with("wss://")
+            && !lower.starts_with("noctune://")
             && trimmed.len() >= 16
         {
             return Some(Self {
@@ -1509,6 +1614,15 @@ impl CloudSyncConfig {
                 ..Default::default()
             });
         }
+        None
+    }
+}
+
+fn strip_prefix_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
+    } else {
         None
     }
 }
@@ -1533,10 +1647,7 @@ pub fn parse_jam_pairing_input(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(query) = trimmed
-        .strip_prefix("noctune://jam?")
-        .or_else(|| trimmed.strip_prefix("NOCTUNE://JAM?"))
-    {
+    if let Some(query) = strip_prefix_ascii_case(trimmed, "noctune://jam?") {
         for pair in query.split('&') {
             let Some((k, v)) = pair.split_once('=') else {
                 continue;
@@ -1553,7 +1664,8 @@ pub fn parse_jam_pairing_input(raw: &str) -> Option<String> {
     if upper.starts_with("NOCT-") && trimmed.len() >= 9 && !trimmed.contains(char::is_whitespace) {
         return Some(upper);
     }
-    if (trimmed.starts_with("ws://") || trimmed.starts_with("wss://"))
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("ws://") || lower.starts_with("wss://"))
         && !trimmed.contains(char::is_whitespace)
     {
         return Some(trimmed.to_owned());
@@ -1601,19 +1713,58 @@ fn pct_decode(input: &str) -> Option<String> {
 }
 
 impl AppSettings {
+    fn load_from_path(path: &std::path::Path) -> Self {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                tracing::warn!("Failed to read settings file {}: {err}", path.display());
+                return Self::default();
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(settings) => settings,
+            Err(err) => {
+                let uuid_hex = uuid::Uuid::new_v4().simple().to_string();
+                let short_id = uuid_hex.get(..8).unwrap_or(uuid_hex.as_str());
+                let quarantine_name = format!(
+                    "{}.corrupt.{}.{}",
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("settings.json"),
+                    chrono::Utc::now().timestamp(),
+                    short_id
+                );
+                let quarantine_path = path.with_file_name(quarantine_name);
+                match std::fs::rename(path, &quarantine_path) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            "Corrupt settings file {} ({err}); quarantined to {}",
+                            path.display(),
+                            quarantine_path.display()
+                        );
+                    }
+                    Err(rename_err) => {
+                        tracing::warn!(
+                            "Corrupt settings file {} ({err}); failed to quarantine to {}: {rename_err}",
+                            path.display(),
+                            quarantine_path.display()
+                        );
+                    }
+                }
+                Self::default()
+            }
+        }
+    }
+
     pub fn load() -> Self {
-        std::fs::read_to_string(settings_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_from_path(&settings_path())
     }
 
     pub fn save(&self) -> Result<()> {
         let p = settings_path();
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&p, serde_json::to_string_pretty(self)?)?;
+        let body = serde_json::to_string_pretty(self)?;
+        write_private_file(&p, body.as_bytes())?;
         Ok(())
     }
 }
@@ -2304,9 +2455,104 @@ mod tests {
         assert!(!is_youtube_media_host("https://music.yandex.ru/track/123"));
         assert!(!is_youtube_media_host("https://i.ytimg.com.yandex.ru/fake.jpg"));
         assert!(!is_youtube_media_host("https://evil-ytimg.com/fake.jpg"));
+        assert!(!is_youtube_media_host("https://evil.com\\@music.youtube.com/"));
+        assert!(!is_youtube_media_host("https://music.yandex.ru\\@i.ytimg.com/"));
+        assert!(!is_youtube_media_host("https://i.ytimg.com\\@evil.com/"));
+        assert!(!is_youtube_media_host("https://evil.com\t@music.youtube.com/"));
+        assert!(!is_youtube_media_host("///i.ytimg.com/vi/abc/hqdefault.jpg"));
         assert!(!is_youtube_media_host("ftp://i.ytimg.com/vi/abc/hqdefault.jpg"));
         assert!(!is_youtube_media_host(""));
         assert!(!is_youtube_media_host("not-a-url"));
+    }
+
+    #[test]
+    fn modules_debug_and_backup_serialization_scrub_secrets() {
+        let mut settings = AppSettings::default();
+        settings.modules.ha_token = "ha-super-secret-token".into();
+        settings.yt_music.cookie_header = "SAPISID=yt-cookie-secret".into();
+        settings.yt_music.oauth_token = "ya29.yt-oauth-secret".into();
+        settings.yt_music.proxy_url = "socks5h://alice:proxy-pass@10.0.0.2:1080".into();
+
+        let modules_dbg = format!("{:?}", settings.modules);
+        assert!(!modules_dbg.contains("ha-super-secret-token"));
+        assert!(modules_dbg.contains("<redacted>"));
+
+        let backup = NoctuneBackup {
+            version: 1,
+            exported_at: 1_700_000_000,
+            settings,
+            track_tags: HashMap::new(),
+            track_ratings: HashMap::new(),
+        };
+        let json = serde_json::to_string(&backup).unwrap();
+        assert!(!json.contains("ha-super-secret-token"));
+        assert!(!json.contains("yt-cookie-secret"));
+        assert!(!json.contains("yt-oauth-secret"));
+        assert!(!json.contains("proxy-pass"));
+        assert!(!json.contains("alice:"));
+        let restored: NoctuneBackup = serde_json::from_str(&json).unwrap();
+        assert!(restored.settings.modules.ha_token.is_empty());
+        assert!(restored.settings.yt_music.cookie_header.is_empty());
+        assert!(restored.settings.yt_music.oauth_token.is_empty());
+        assert_eq!(
+            restored.settings.yt_music.proxy_url,
+            "socks5h://10.0.0.2:1080"
+        );
+    }
+
+    #[test]
+    fn pairing_uris_handle_mixed_case_and_nostr_yt_e2e_key() {
+        let nostr = CloudSyncConfig {
+            backend: CloudSyncBackend::Nostr,
+            sync_yt_auth: true,
+            yt_auth_e2e_key: "NYTK1-NOSTRKEY12345".into(),
+            nostr_sync_key: "noctune-sync-secret-key-123456".into(),
+            ..Default::default()
+        };
+        let uri = nostr.to_pairing_uri().expect("nostr uri");
+        assert!(uri.contains("&yt=1"));
+        assert!(uri.contains("&yk=NYTK1-NOSTRKEY12345"));
+
+        let mixed = uri.replacen("noctune://sync?", "Noctune://Sync?", 1);
+        let parsed = CloudSyncConfig::from_pairing_input(&mixed).expect("mixed-case sync uri");
+        assert_eq!(parsed.backend, CloudSyncBackend::Nostr);
+        assert!(parsed.sync_yt_auth);
+        assert_eq!(parsed.yt_auth_e2e_key, "NYTK1-NOSTRKEY12345");
+
+        assert!(CloudSyncConfig::from_pairing_input("NOCTUNE://JAM?code=NOCT-AB12-CD34").is_none());
+        assert!(CloudSyncConfig::from_pairing_input("HTTPS://example.com/some/path").is_none());
+        assert!(CloudSyncConfig::from_pairing_input("HTTP://example.com/some/path").is_none());
+        assert_eq!(
+            parse_jam_pairing_input("Noctune://Jam?code=NOCT-AB12-CD34").as_deref(),
+            Some("NOCT-AB12-CD34")
+        );
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_quarantined_and_private_write_sets_mode() {
+        let dir = std::env::temp_dir().join(format!("noctune-settings-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        super::write_private_file(&path, b"{not valid json").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let loaded = AppSettings::load_from_path(&path);
+        assert_eq!(loaded.theme_accent, AppSettings::default().theme_accent);
+        assert!(!path.exists());
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().any(|n| n.starts_with("settings.json.corrupt.")),
+            "expected quarantined file, got {entries:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

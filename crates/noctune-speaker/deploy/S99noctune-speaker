@@ -12,15 +12,59 @@ BIN="/data/noctune/noctune-speaker"
 DATA_DIR="/data/noctune"
 CACHE_DIR="/tmp/noctune-cache"
 PIDFILE="/var/run/noctune-speaker.pid"
+LOG_PIDFILE="/var/run/noctune-speaker-log.pid"
 LOGFILE="/tmp/noctune-speaker.log"
+# Bound log growth on tmpfs (238 MB RAM device)
+LOG_MAX_BYTES=262144
+LOG_KEEP_BYTES=65536
+LOG_CHECK_SECS=30
 
 # Keep glibc per-thread malloc arenas bounded (matches Alice launch.json on 238 MB RAM)
 export MALLOC_ARENA_MAX=2
 export RUST_LOG="${RUST_LOG:-noctune_speaker=info,noctune_core=warn}"
 
-# Default flags (override via /data/noctune/noctune-speaker.toml if desired)
+# Default flags used only when CONFIG_FILE is absent so TOML values are never overridden by CLI.
 CONFIG_FILE="/data/noctune/noctune-speaker.toml"
-EXTRA_ARGS="--data-dir $DATA_DIR --cache-dir $CACHE_DIR --cache-mb 12 --idle-release-secs 10 --quality high"
+DEFAULT_ARGS="--data-dir $DATA_DIR --cache-dir $CACHE_DIR --cache-mb 12 --idle-release-secs 10 --quality high"
+# Optional explicit CLI overrides (leave empty to let CONFIG_FILE / DEFAULT_ARGS take effect).
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+
+# Trim in-place while daemon keeps LOGFILE open with O_APPEND so tmpfs blocks are freed immediately.
+trim_log() {
+    [ -f "$LOGFILE" ] || return 0
+    LOG_SIZE="$(wc -c < "$LOGFILE" 2>/dev/null || echo 0)"
+    if [ "$LOG_SIZE" -gt "$LOG_MAX_BYTES" ] 2>/dev/null; then
+        if tail -c "$LOG_KEEP_BYTES" "$LOGFILE" >"$LOGFILE.tmp" 2>/dev/null; then
+            cat "$LOGFILE.tmp" >"$LOGFILE" 2>/dev/null || : >"$LOGFILE"
+            rm -f "$LOGFILE.tmp"
+        else
+            rm -f "$LOGFILE.tmp"
+            : >"$LOGFILE"
+        fi
+    fi
+}
+
+stop_log_trimmer() {
+    if [ -f "$LOG_PIDFILE" ]; then
+        TRIM_PID="$(cat "$LOG_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$TRIM_PID" ] && kill -0 "$TRIM_PID" 2>/dev/null; then
+            kill -TERM "$TRIM_PID" 2>/dev/null || true
+        fi
+        rm -f "$LOG_PIDFILE"
+    fi
+}
+
+start_log_trimmer() {
+    BIN_PID="$1"
+    stop_log_trimmer
+    (
+        while kill -0 "$BIN_PID" 2>/dev/null; do
+            sleep "$LOG_CHECK_SECS"
+            trim_log
+        done
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! >"$LOG_PIDFILE"
+}
 
 start() {
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -32,17 +76,22 @@ start() {
         return 1
     fi
     mkdir -p "$DATA_DIR" "$CACHE_DIR"
-    CFG_ARG=""
-    if [ -f "$CONFIG_FILE" ]; then
-        CFG_ARG="--config $CONFIG_FILE"
-    fi
+    trim_log
     echo "Starting noctune-speaker..."
-    # shellcheck disable=SC2086
-    "$BIN" $CFG_ARG run $EXTRA_ARGS >"$LOGFILE" 2>&1 &
-    echo $! >"$PIDFILE"
+    if [ -f "$CONFIG_FILE" ]; then
+        # shellcheck disable=SC2086
+        "$BIN" --config "$CONFIG_FILE" run $EXTRA_ARGS </dev/null >>"$LOGFILE" 2>&1 &
+    else
+        # shellcheck disable=SC2086
+        "$BIN" run $DEFAULT_ARGS $EXTRA_ARGS </dev/null >>"$LOGFILE" 2>&1 &
+    fi
+    BIN_PID=$!
+    echo "$BIN_PID" >"$PIDFILE"
+    start_log_trimmer "$BIN_PID"
 }
 
 stop() {
+    stop_log_trimmer
     if [ ! -f "$PIDFILE" ]; then
         echo "noctune-speaker is not running"
         return 0

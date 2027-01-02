@@ -20,6 +20,74 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
+const MAX_FAILED_FRAMES_BEFORE_ATLAS_CLEAR: u32 = 5;
+const MAX_ATLAS_RECOVERY_CYCLES: u32 = 2;
+
+/// Marker trait for GPUI instance records that are `#[repr(C)]`, 4-byte aligned,
+/// and have no uninitialized padding bytes so they can be viewed safely as `&[u8]`.
+///
+/// # Safety
+/// Every byte within `0..size_of::<Self>()` must be initialized whenever a value
+/// of `Self` is constructed.
+unsafe trait GpuInstance: Copy {}
+
+macro_rules! impl_gpu_instance {
+    ($($ty:ty => $words:expr),* $(,)?) => {
+        $(
+            const _: () = {
+                assert!(std::mem::size_of::<$ty>() == $words * 4);
+                assert!(std::mem::align_of::<$ty>() == 4);
+            };
+            unsafe impl GpuInstance for $ty {}
+        )*
+    };
+}
+
+impl_gpu_instance!(
+    gpui::Quad => 40,
+    gpui::Shadow => 28,
+    gpui::PathTile => 14,
+    gpui::PathCurve => 10,
+    gpui::PathPaint => 28,
+    gpui::Underline => 16,
+    gpui::MonochromeSprite => 28,
+    gpui::SubpixelSprite => 28,
+    gpui::PolychromeSprite => 24,
+);
+
+fn clamped_surface_extent(size: Size<DevicePixels>, max_texture_size: u32) -> (u32, u32) {
+    let max_dim = max_texture_size.max(1);
+    let requested_width = size.width.0.max(1) as u32;
+    let requested_height = size.height.0.max(1) as u32;
+    let clamped_width = requested_width.min(max_dim);
+    let clamped_height = requested_height.min(max_dim);
+
+    if size.width.0 < 0
+        || size.height.0 < 0
+        || clamped_width != requested_width
+        || clamped_height != requested_height
+    {
+        warn!(
+            "Requested surface size ({}, {}) is outside valid range 1..={}. \
+             Clamping to ({}, {}). Window content may not fill the entire window.",
+            size.width.0, size.height.0, max_dim, clamped_width, clamped_height
+        );
+    }
+
+    (clamped_width, clamped_height)
+}
+
+fn pick_alpha_mode(
+    alpha_modes: &[wgpu::CompositeAlphaMode],
+    preferences: &[wgpu::CompositeAlphaMode],
+) -> Option<wgpu::CompositeAlphaMode> {
+    preferences
+        .iter()
+        .find(|p| alpha_modes.contains(p))
+        .copied()
+        .or_else(|| alpha_modes.first().copied())
+}
+
 /// Shader variant for backends with storage buffer support.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
@@ -268,6 +336,9 @@ pub struct WgpuRenderer {
     max_texture_size: u32,
     is_bgr: bool,
     failed_frame_count: u32,
+    atlas_recovery_count: u32,
+    #[cfg(not(target_family = "wasm"))]
+    recovery_retry_after: Option<std::time::Instant>,
     device_errors: Arc<DeviceErrorState>,
     observed_error_generation: u64,
     last_surface_error: Option<String>,
@@ -424,30 +495,33 @@ impl WgpuRenderer {
                 )
             })?;
 
-        let pick_alpha_mode =
-            |preferences: &[wgpu::CompositeAlphaMode]| -> anyhow::Result<wgpu::CompositeAlphaMode> {
-                preferences
-                    .iter()
-                    .find(|p| surface_caps.alpha_modes.contains(p))
-                    .copied()
-                    .or_else(|| surface_caps.alpha_modes.first().copied())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Surface reports no supported alpha modes for adapter {:?}",
-                            adapter.get_info().name
-                        )
-                    })
-            };
+        let transparent_alpha_mode = pick_alpha_mode(
+            &surface_caps.alpha_modes,
+            &[
+                wgpu::CompositeAlphaMode::PreMultiplied,
+                wgpu::CompositeAlphaMode::Inherit,
+            ],
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Surface reports no supported alpha modes for adapter {:?}",
+                adapter.get_info().name
+            )
+        })?;
 
-        let transparent_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::PreMultiplied,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
-
-        let opaque_alpha_mode = pick_alpha_mode(&[
-            wgpu::CompositeAlphaMode::Opaque,
-            wgpu::CompositeAlphaMode::Inherit,
-        ])?;
+        let opaque_alpha_mode = pick_alpha_mode(
+            &surface_caps.alpha_modes,
+            &[
+                wgpu::CompositeAlphaMode::Opaque,
+                wgpu::CompositeAlphaMode::Inherit,
+            ],
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Surface reports no supported alpha modes for adapter {:?}",
+                adapter.get_info().name
+            )
+        })?;
 
         let alpha_mode = if config.transparent {
             transparent_alpha_mode
@@ -456,19 +530,7 @@ impl WgpuRenderer {
         };
 
         let max_texture_size = device.limits().max_texture_dimension_2d;
-
-        let requested_width = config.size.width.0 as u32;
-        let requested_height = config.size.height.0 as u32;
-        let clamped_width = requested_width.min(max_texture_size);
-        let clamped_height = requested_height.min(max_texture_size);
-
-        if clamped_width != requested_width || clamped_height != requested_height {
-            warn!(
-                "Requested surface size ({}, {}) exceeds maximum texture dimension {}. \
-                 Clamping to ({}, {}). Window content may not fill the entire window.",
-                requested_width, requested_height, max_texture_size, clamped_width, clamped_height
-            );
-        }
+        let (width, height) = clamped_surface_extent(config.size, max_texture_size);
 
         // Linux glass can snapshot ordered paints from a readable swapchain.
         // Keep the intermediate scene on render-only surfaces.
@@ -477,8 +539,8 @@ impl WgpuRenderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | readable,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
-            width: clamped_width.max(1),
-            height: clamped_height.max(1),
+            width,
+            height,
             present_mode: config
                 .preferred_present_mode
                 .filter(|mode| surface_caps.present_modes.contains(mode))
@@ -519,7 +581,7 @@ impl WgpuRenderer {
             let warmup = Arc::new(crate::liquid_glass::Warmup::new(
                 surface_format,
                 software,
-                gpui::GlassPreparation::SURFACE,
+                gpui::GlassPreparation::SURFACE | gpui::GlassPreparation::LIFTED,
             ));
             core.glass_preparation = Some(Arc::clone(&warmup));
             let device = Arc::clone(&core.resources.device);
@@ -528,8 +590,10 @@ impl WgpuRenderer {
                 .name("gpui-glass".into())
                 .spawn(move || {
                     warmup.prepare(&device, &queue);
+                    warmup.prepare_remaining(&device, &queue);
                 })
             {
+                core.glass_preparation = None;
                 log::warn!("Could not warm up glass pipelines: {error}");
             }
         }
@@ -546,8 +610,11 @@ impl WgpuRenderer {
             max_texture_size,
             is_bgr: false,
             failed_frame_count: 0,
+            atlas_recovery_count: 0,
+            #[cfg(not(target_family = "wasm"))]
+            recovery_retry_after: None,
             device_errors: Arc::clone(context.errors()),
-            observed_error_generation: 0,
+            observed_error_generation: context.errors().current_generation(),
             last_surface_error: None,
             needs_redraw: false,
         })
@@ -1047,24 +1114,14 @@ impl WgpuRenderer {
     /// Records the new drawable size and reconfigures the surface when one is present.
     /// The size is kept even without GPU resources so that recovery restores it.
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0 as u32;
-        let height = size.height.0 as u32;
+        let (width, height) = clamped_surface_extent(size, self.max_texture_size);
 
         if width == self.surface_config.width && height == self.surface_config.height {
             return;
         }
 
-        let clamped_width = width.min(self.max_texture_size);
-        let clamped_height = height.min(self.max_texture_size);
-        if clamped_width != width || clamped_height != height {
-            warn!(
-                "Requested surface size ({}, {}) exceeds maximum texture dimension {}. \
-                 Clamping to ({}, {}). Window content may not fill the entire window.",
-                width, height, self.max_texture_size, clamped_width, clamped_height
-            );
-        }
-        self.surface_config.width = clamped_width.max(1);
-        self.surface_config.height = clamped_height.max(1);
+        self.surface_config.width = width;
+        self.surface_config.height = height;
 
         if let RendererState::Ready { surface, core } = &self.state {
             surface.configure(&core.resources.device, &self.surface_config);
@@ -1148,6 +1205,43 @@ impl WgpuRenderer {
         // Android background/rotation transitions).  Attempting to acquire
         // a texture from an unconfigured surface can block indefinitely on
         // some drivers (Adreno).
+        if !matches!(self.state, RendererState::Ready { .. }) {
+            return false;
+        }
+
+        if let Some(error) = self.last_surface_error.take().or_else(|| {
+            self.device_errors
+                .observe_error(&mut self.observed_error_generation)
+        }) {
+            self.failed_frame_count = self.failed_frame_count.saturating_add(1);
+            log::error!(
+                "GPU error during frame (failure {}, recovery cycle {} of {}): {error}",
+                self.failed_frame_count,
+                self.atlas_recovery_count,
+                MAX_ATLAS_RECOVERY_CYCLES
+            );
+
+            if self.failed_frame_count > MAX_FAILED_FRAMES_BEFORE_ATLAS_CLEAR {
+                if self.atlas_recovery_count >= MAX_ATLAS_RECOVERY_CYCLES {
+                    log::error!(
+                        "Stopping GPU frame retries after {} recovery cycles. Last error: {error}",
+                        self.atlas_recovery_count
+                    );
+                    self.needs_redraw = false;
+                    self.unconfigure_surface();
+                    return false;
+                }
+                self.atlas_recovery_count = self.atlas_recovery_count.saturating_add(1);
+                self.atlas.clear();
+                self.needs_redraw = true;
+                self.failed_frame_count = 0;
+                return false;
+            }
+        } else {
+            self.failed_frame_count = 0;
+            self.atlas_recovery_count = 0;
+        }
+
         let RendererState::Ready { surface, core } = &mut self.state else {
             return false;
         };
@@ -1157,29 +1251,6 @@ impl WgpuRenderer {
         if self.surface_config.present_mode != desired_present_mode {
             self.surface_config.present_mode = desired_present_mode;
             surface.configure(&core.resources.device, &self.surface_config);
-        }
-
-        if let Some(error) = self.last_surface_error.take().or_else(|| {
-            self.device_errors
-                .observe_error(&mut self.observed_error_generation)
-        }) {
-            self.failed_frame_count += 1;
-            log::error!(
-                "GPU error during frame (failure {} of 10): {error}",
-                self.failed_frame_count
-            );
-
-            // TBD. Does retrying more actually help?
-            if self.failed_frame_count > 10 {
-                panic!("Too many consecutive GPU errors. Last error: {error}");
-            } else if self.failed_frame_count > 5 {
-                self.atlas.clear();
-                self.needs_redraw = true;
-                self.failed_frame_count = 0;
-                return false;
-            }
-        } else {
-            self.failed_frame_count = 0;
         }
 
         let frame = match surface.get_current_texture() {
@@ -1949,7 +2020,12 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    unsafe fn instance_bytes<T>(instances: &[T]) -> &[u8] {
+    fn instance_bytes<T: GpuInstance>(instances: &[T]) -> &[u8] {
+        if instances.is_empty() {
+            return &[];
+        }
+        // SAFETY: `GpuInstance` is a sealed trait implemented only for `#[repr(C)]`
+        // GPUI instance types that are 4-byte aligned with no uninitialized padding bytes.
         unsafe {
             std::slice::from_raw_parts(
                 instances.as_ptr() as *const u8,
@@ -1980,7 +2056,7 @@ impl WgpuRendererCore {
     }
 
     /// The most space `instances` can take up, including alignment padding.
-    fn instance_allocation_bound<T>(&self, instances: &[T]) -> u64 {
+    fn instance_allocation_bound<T: GpuInstance>(&self, instances: &[T]) -> u64 {
         let stride = (std::mem::size_of::<T>() as u64).max(1);
         let (alignment, allocation_size) =
             self.instance_allocation_layout(stride, std::mem::size_of_val(instances) as u64);
@@ -1997,12 +2073,12 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn write_instance_data<T>(
+    fn write_instance_data<T: GpuInstance>(
         &mut self,
         instance_offset: &mut u64,
         instances: &[T],
     ) -> Result<InstanceAllocation> {
-        let data = unsafe { Self::instance_bytes(instances) };
+        let data = Self::instance_bytes(instances);
         let stride = (std::mem::size_of::<T>() as u64).max(1);
         let (alignment, allocation_size) =
             self.instance_allocation_layout(stride, data.len() as u64);
@@ -2049,7 +2125,7 @@ impl WgpuRendererCore {
         }
     }
 
-    fn write_instance_binding<T>(
+    fn write_instance_binding<T: GpuInstance>(
         &mut self,
         label: &str,
         instance_offset: &mut u64,
@@ -2307,38 +2383,80 @@ impl WgpuRenderer {
 
         let surface = create_surface(instance, window_handle.as_raw())?;
 
-        if let Some(gpu_context) = &self.context {
-            if let Some(ctx) = gpu_context.borrow().as_ref() {
-                self.supported_present_modes =
-                    surface.get_capabilities(&ctx.adapter).present_modes;
+        let (
+            new_present_modes,
+            new_transparent_alpha_mode,
+            new_opaque_alpha_mode,
+            new_usage,
+        ) = if let Some(gpu_context) = &self.context
+            && let Some(ctx) = gpu_context.borrow().as_ref()
+        {
+            let caps = surface.get_capabilities(&ctx.adapter);
+            if !caps.formats.contains(&self.surface_config.format) {
+                anyhow::bail!(
+                    "Replacement surface does not support format {:?} (supported: {:?})",
+                    self.surface_config.format,
+                    caps.formats
+                );
             }
-        }
+            if !caps.usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                anyhow::bail!(
+                    "Replacement surface does not support RENDER_ATTACHMENT usage (supported: {:?})",
+                    caps.usages
+                );
+            }
+            let transparent_mode = if caps.alpha_modes.contains(&self.transparent_alpha_mode) {
+                self.transparent_alpha_mode
+            } else {
+                pick_alpha_mode(
+                    &caps.alpha_modes,
+                    &[
+                        wgpu::CompositeAlphaMode::PreMultiplied,
+                        wgpu::CompositeAlphaMode::Inherit,
+                    ],
+                )
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Replacement surface reports no supported alpha modes")
+                })?
+            };
+            let opaque_mode = if caps.alpha_modes.contains(&self.opaque_alpha_mode) {
+                self.opaque_alpha_mode
+            } else {
+                pick_alpha_mode(
+                    &caps.alpha_modes,
+                    &[
+                        wgpu::CompositeAlphaMode::Opaque,
+                        wgpu::CompositeAlphaMode::Inherit,
+                    ],
+                )
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Replacement surface reports no supported alpha modes")
+                })?
+            };
+            let readable = caps.usages & wgpu::TextureUsages::COPY_SRC;
+            (
+                Some(caps.present_modes),
+                transparent_mode,
+                opaque_mode,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | readable,
+            )
+        } else {
+            (
+                None,
+                self.transparent_alpha_mode,
+                self.opaque_alpha_mode,
+                self.surface_config.usage,
+            )
+        };
 
-        let width = (config.size.width.0 as u32).max(1);
-        let height = (config.size.height.0 as u32).max(1);
+        let (width, height) = clamped_surface_extent(config.size, self.max_texture_size);
 
         let alpha_mode = if config.transparent {
-            self.transparent_alpha_mode
+            new_transparent_alpha_mode
         } else {
-            self.opaque_alpha_mode
+            new_opaque_alpha_mode
         };
         let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
-
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.surface_config.alpha_mode = alpha_mode;
-        if let Some(mode) = config
-            .preferred_present_mode
-            .filter(|m| self.supported_present_modes.contains(m))
-        {
-            self.surface_config.present_mode = mode;
-        } else if !self.supported_present_modes.is_empty()
-            && !self
-                .supported_present_modes
-                .contains(&self.surface_config.present_mode)
-        {
-            self.surface_config.present_mode = wgpu::PresentMode::Fifo;
-        }
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
@@ -2353,6 +2471,29 @@ impl WgpuRenderer {
                 anyhow::bail!("Cannot replace the surface: GPU resources have been released")
             }
         };
+
+        if let Some(modes) = new_present_modes {
+            self.supported_present_modes = modes;
+        }
+        self.transparent_alpha_mode = new_transparent_alpha_mode;
+        self.opaque_alpha_mode = new_opaque_alpha_mode;
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface_config.alpha_mode = alpha_mode;
+        self.surface_config.usage = new_usage;
+        if let Some(mode) = config
+            .preferred_present_mode
+            .filter(|m| self.supported_present_modes.contains(m))
+        {
+            self.surface_config.present_mode = mode;
+        } else if !self.supported_present_modes.is_empty()
+            && !self
+                .supported_present_modes
+                .contains(&self.surface_config.present_mode)
+        {
+            self.surface_config.present_mode = wgpu::PresentMode::Fifo;
+        }
+
         if alpha_mode_changed {
             core.rebuild_pipelines(self.surface_config.format, alpha_mode);
         }
@@ -2412,18 +2553,31 @@ impl WgpuRenderer {
             preferred_present_mode: Some(self.surface_config.present_mode),
         };
 
+        const RECOVERY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(350);
+
         let surface = if needs_new_context {
-            log::warn!("GPU device lost, recreating context...");
-
-            // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
-            self.state = RendererState::Released;
-            *gpu_context.borrow_mut() = None;
-
-            // Wait briefly for the GPU driver to stabilize, then try to
-            // recreate the context without software renderers. If this fails
-            // the caller should request another frame and retry — the real GPU
-            // may need more time to come back (e.g. after suspend/resume).
-            std::thread::sleep(std::time::Duration::from_millis(350));
+            let now = std::time::Instant::now();
+            match self.recovery_retry_after {
+                None => {
+                    log::warn!("GPU device lost, deferring context recreation...");
+                    // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
+                    self.state = RendererState::Released;
+                    *gpu_context.borrow_mut() = None;
+                    self.recovery_retry_after = Some(now + RECOVERY_BACKOFF);
+                    self.needs_redraw = true;
+                    anyhow::bail!("GPU recovery deferred while driver stabilizes");
+                }
+                Some(retry_at) if now < retry_at => {
+                    self.needs_redraw = true;
+                    anyhow::bail!("GPU recovery deferred while driver stabilizes");
+                }
+                Some(_) => {
+                    log::warn!("GPU device lost, recreating context...");
+                    // Push out the next retry window so repeated failures during
+                    // suspend/resume do not hammer adapter initialization every frame.
+                    self.recovery_retry_after = Some(now + RECOVERY_BACKOFF);
+                }
+            }
 
             let instance = WgpuContext::instance(Some(Box::new(window.clone())));
             let surface = create_surface(&instance, window_handle.as_raw())?;
@@ -2436,6 +2590,7 @@ impl WgpuRenderer {
             *gpu_context.borrow_mut() = Some(new_context);
             surface
         } else {
+            self.recovery_retry_after = None;
             let ctx_ref = gpu_context.borrow();
             let instance = &ctx_ref.as_ref().unwrap().instance;
             create_surface(instance, window_handle.as_raw())?
@@ -2459,6 +2614,7 @@ impl WgpuRenderer {
             self.atlas.clone(),
         )?;
         self.set_subpixel_layout(is_bgr);
+        self.needs_redraw = true;
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -3405,7 +3561,7 @@ mod tests {
             },
         };
 
-        let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad)) };
+        let bytes = WgpuRendererCore::instance_bytes(std::slice::from_ref(&quad));
         let words: &[u32] = bytemuck::cast_slice(bytes);
         assert_eq!(
             words,

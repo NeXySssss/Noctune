@@ -4,7 +4,7 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self, format_mmss};
 use crate::widgets::{bar_slider, cover_glow_shadow, eq_bars};
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgb, rgba, Context,
+    div, linear_color_stop, linear_gradient, prelude::*, relative, rgb, rgba, Context,
     FontWeight, Hsla, MouseButton, SharedString, Window, WindowBackgroundAppearance,
 };
 use noctune_cache::{LayoutMode, RepeatMode};
@@ -21,26 +21,98 @@ struct HubSqBtn {
     border: Option<Hsla>,
 }
 
-fn sq_btn(s: HubSqBtn) -> gpui::Stateful<gpui::Div> {
-    let mut d = div()
-        .id(s.id)
-        .size(px(s.sz))
-        .flex_shrink_0()
-        .rounded(px(s.radius))
-        .bg(s.bg)
-        .hover(move |st| st.bg(s.hover_bg))
-        .active(|st| st.opacity(0.72))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center();
-    if let Some(bc) = s.border {
-        d = d.border_1().border_color(bc);
-    }
-    d.child(icon(s.ic, s.ic_sz, s.ic_col))
-}
-
 impl NoctuneApp {
+    fn sq_btn(&self, s: HubSqBtn) -> gpui::Stateful<gpui::Div> {
+        let mut d = div()
+            .id(s.id)
+            .size(self.spx(s.sz))
+            .flex_shrink_0()
+            .rounded(self.spx(s.radius))
+            .bg(s.bg)
+            .hover(move |st| st.bg(s.hover_bg))
+            .active(|st| st.opacity(0.72))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center();
+        if let Some(bc) = s.border {
+            d = d.border_1().border_color(bc);
+        }
+        d.child(icon(s.ic, self.s(s.ic_sz), s.ic_col))
+    }
+
+    pub(super) fn seek_progress(&self) -> f32 {
+        let dur = self.ui.duration_secs;
+        if dur.is_finite() && dur > 0.0 && self.live_pos_secs.is_finite() {
+            (self.live_pos_secs / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn request_seek_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        if !ratio.is_finite()
+            || self.ui.current_track.is_none()
+            || !self.ui.duration_secs.is_finite()
+            || self.ui.duration_secs <= 0.0
+        {
+            return;
+        }
+        if self.ui.jam.role == noctune_core::jam::JamRole::Guest {
+            self.show_toast("Воспроизведением управляет хост Jam · перемотка недоступна");
+            cx.notify();
+            return;
+        }
+        let target = (ratio.clamp(0.0, 1.0) as f64) * self.ui.duration_secs;
+        self.ui.position_secs = target;
+        self.live_pos_secs = target;
+        self.lyrics_user_cooldown = 0.0;
+        let c = self.core.clone();
+        self.rt.spawn(async move { c.seek_secs(target).await });
+        cx.notify();
+    }
+
+    pub(super) fn adjust_volume_on_scroll(
+        &mut self,
+        ev: &gpui::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let dy = match ev.delta {
+            gpui::ScrollDelta::Lines(d) => d.y,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+        };
+        if !dy.is_finite() || dy.abs() <= 0.01 {
+            return;
+        }
+        cx.stop_propagation();
+        let cur_v = if self.ui.connect.target.is_remote() {
+            self.ui.connect.active_device_volume
+        } else {
+            self.ui.volume
+        };
+        let cur_v = if cur_v.is_finite() {
+            cur_v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
+        let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
+        self.core.set_volume(next);
+        if self.ui.connect.target.is_remote() {
+            self.ui.connect.active_device_volume = next;
+            if next > 0.0 {
+                self.ui.connect.active_device_muted = false;
+            }
+        } else {
+            self.ui.volume = next;
+            if next > 0.0 {
+                self.ui.muted = false;
+            }
+            self.vol_visual = next;
+        }
+        cx.notify();
+    }
+
     pub(super) fn layout_mode(&self) -> LayoutMode {
         self.ui.settings.layout_mode
     }
@@ -125,8 +197,7 @@ impl NoctuneApp {
         let cover_rendered_px = cover_sz * self.ui_scale;
         let cur = self.ui.current_track.as_ref();
         let has_track = cur.is_some();
-        let dur = self.ui.duration_secs.max(0.001);
-        let prog = (self.live_pos_secs / dur) as f32;
+        let prog = self.seek_progress();
         let ab_enabled = self.ui.settings.modules.ab_loop;
         let (ab_label, ab_active, ab_pending) = match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
             (Some(_), Some(_)) => ("A↔B", true, false),
@@ -178,7 +249,12 @@ impl NoctuneApp {
             } else {
                 self.ui.dj_active_fx.as_str()
             };
-            format!("⚡ {fx} {}%", (self.ui.dj_mix_progress * 100.0).round() as u32)
+            let p = if self.dj_mix_visual_prog.is_finite() {
+                self.dj_mix_visual_prog.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            format!("⚡ {fx} {}%", (p * 100.0).round() as u32)
         } else if dj_on {
             if let Some(a) = cur
                 .and_then(|t| self.ui.dj_analyses.get(&t.id))
@@ -246,10 +322,10 @@ impl NoctuneApp {
             Some(
                 div()
                     .id(SharedString::from(format!("{id_prefix}_jam")))
-                    .h(px(24.))
+                    .h(self.spx(24.))
                     .pl_2()
                     .pr_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .bg(theme::with_alpha(jam_col, 0.14))
                     .border_1()
                     .border_color(theme::with_alpha(jam_col, 0.34))
@@ -273,11 +349,11 @@ impl NoctuneApp {
                             this.navigate(Page::Modules, cx);
                         }
                     }))
-                    .child(icon(Icon::Link, 11.0, jam_col))
+                    .child(icon(Icon::Link, self.s(11.0), jam_col))
                     .child(
                         div()
                             .whitespace_nowrap()
-                            .text_size(px(10.5))
+                            .text_size(self.spx(10.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(jam_col)
                             .child(role_lbl),
@@ -285,7 +361,7 @@ impl NoctuneApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("{id_prefix}_jam_stop")))
-                            .size(px(16.))
+                            .size(self.spx(16.))
                             .rounded_full()
                             .hover(|s| s.bg(rgba(0xffffff22)))
                             .cursor_pointer()
@@ -299,7 +375,7 @@ impl NoctuneApp {
                                 this.show_toast("Jam-комната отключена");
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Close, 9.5, jam_col)),
+                            .child(icon(Icon::Close, self.s(9.5), jam_col)),
                     ),
             )
         };
@@ -334,15 +410,15 @@ impl NoctuneApp {
                                 let badge_col = self.quality_badge_color();
                                 d.child(
                                     div()
-                                        .h(px(24.))
+                                        .h(self.spx(24.))
                                         .px_2()
-                                        .rounded(px(6.))
+                                        .rounded(self.spx(6.))
                                         .bg(theme::with_alpha(badge_col, 0.16))
                                         .border_1()
                                         .border_color(theme::with_alpha(badge_col, 0.40))
                                         .flex()
                                         .items_center()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(badge_col)
                                         .whitespace_nowrap()
@@ -354,16 +430,16 @@ impl NoctuneApp {
                                 d.child(
                                     div()
                                         .id("mp_sleep_top")
-                                        .h(px(24.))
+                                        .h(self.spx(24.))
                                         .px_2()
-                                        .rounded(px(6.))
+                                        .rounded(self.spx(6.))
                                         .bg(theme::with_alpha(accent, 0.14))
                                         .hover(|s| s.bg(theme::with_alpha(accent, 0.24)))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(accent)
                                         .whitespace_nowrap()
@@ -383,7 +459,7 @@ impl NoctuneApp {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(icon(Icon::History, 11.0, accent))
+                                        .child(icon(Icon::History, self.s(11.0), accent))
                                         .child(lbl),
                                 )
                             })
@@ -391,9 +467,9 @@ impl NoctuneApp {
                                 d.child(
                                     div()
                                         .id("mp_sleep_quick_top")
-                                        .h(px(24.))
+                                        .h(self.spx(24.))
                                         .px_2()
-                                        .rounded(px(6.))
+                                        .rounded(self.spx(6.))
                                         .bg(theme::bg_chip())
                                         .border_1()
                                         .border_color(theme::hairline())
@@ -404,7 +480,7 @@ impl NoctuneApp {
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_secondary())
                                         .whitespace_nowrap()
@@ -413,7 +489,7 @@ impl NoctuneApp {
                                             this.expanded_module = Some("sleep_timer");
                                             this.navigate(Page::Modules, cx);
                                         }))
-                                        .child(icon(Icon::History, 11.0, theme::text_secondary()))
+                                        .child(icon(Icon::History, self.s(11.0), theme::text_secondary()))
                                         .child("Сон"),
                                 )
                             }),
@@ -432,11 +508,11 @@ impl NoctuneApp {
                                     bpm,
                                     self.ui.is_playing,
                                     accent,
-                                    24.0,
+                                    self.s(24.0),
                                 ))
                             })
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mp_top_eq",
                                     ic: Icon::Eq,
                                     ic_col: if eq_highlighted {
@@ -464,7 +540,7 @@ impl NoctuneApp {
                                 })),
                             )
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mp_top_fs",
                                     ic: Icon::Fullscreen,
                                     ic_col: if self.fullscreen {
@@ -562,7 +638,7 @@ impl NoctuneApp {
             }
 
             let wave_sq = if is_wave {
-                sq_btn(HubSqBtn {
+                self.sq_btn(HubSqBtn {
                     id: "mp_save_wave",
                     ic: Icon::StarFilled,
                     ic_col: accent,
@@ -577,7 +653,7 @@ impl NoctuneApp {
                     this.open_save_current_wave_modal(window, cx);
                 }))
             } else {
-                sq_btn(HubSqBtn {
+                self.sq_btn(HubSqBtn {
                     id: "mp_continue_wave",
                     ic: Icon::Wave,
                     ic_col: if is_gen { accent } else { theme::text_secondary() },
@@ -663,10 +739,10 @@ impl NoctuneApp {
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()
                                                     .px_1p5()
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
+                                                    .py(self.spx(1.))
+                                                    .rounded(self.spx(4.))
                                                     .bg(theme::with_alpha(pc, 0.14))
-                                                    .text_size(px(9.0))
+                                                    .text_size(self.spx(9.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(pc)
                                                     .child(badge),
@@ -683,7 +759,7 @@ impl NoctuneApp {
                             .items_center()
                             .gap_1p5()
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mp_like",
                                     ic: if liked {
                                         Icon::HeartFilled
@@ -721,7 +797,7 @@ impl NoctuneApp {
                                 })),
                             )
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mp_dislike",
                                     ic: Icon::Dislike,
                                     ic_col: if disliked {
@@ -781,7 +857,11 @@ impl NoctuneApp {
 
         // 3. Full-width Mobile Seekbar + timestamps / AI DJ mix bar
         let seek_section = if dj_mixing {
-            let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
+            let p = if self.dj_mix_visual_prog.is_finite() {
+                self.dj_mix_visual_prog.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let pct = (p * 100.0).round() as u32;
             div()
                 .w_full()
@@ -791,7 +871,7 @@ impl NoctuneApp {
                 .child(
                     div()
                         .w_full()
-                        .h(px(6.))
+                        .h(self.spx(6.))
                         .rounded_full()
                         .bg(rgba(0xffffff1e))
                         .overflow_hidden()
@@ -813,7 +893,7 @@ impl NoctuneApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(self.spx(11.0))
                         .child(
                             div()
                                 .font_weight(FontWeight::BOLD)
@@ -842,18 +922,12 @@ impl NoctuneApp {
                         .child(bar_slider(
                             "mp_seek_bar",
                             prog,
-                            16.0,
+                            self.s(16.0),
                             theme::white(),
                             rgba(0xffffff28).into(),
                             None,
                             cx.listener(move |this, &ratio: &f32, _, cx| {
-                                let target = ratio as f64 * this.ui.duration_secs;
-                                this.ui.position_secs = target;
-                                this.live_pos_secs = target;
-                                this.lyrics_user_cooldown = 0.0;
-                                let c = this.core.clone();
-                                this.rt.spawn(async move { c.seek_secs(target).await });
-                                cx.notify();
+                                this.request_seek_ratio(ratio, cx);
                             }),
                         ))
                         .when(
@@ -870,10 +944,10 @@ impl NoctuneApp {
                                     wrap.child(
                                         div()
                                             .absolute()
-                                            .top(px(6.))
+                                            .top(self.spx(6.))
                                             .left(relative(lo))
                                             .w(relative(span))
-                                            .h(px(4.))
+                                            .h(self.spx(4.))
                                             .rounded_full()
                                             .bg(theme::with_alpha(accent, 0.36)),
                                     )
@@ -881,10 +955,10 @@ impl NoctuneApp {
                                     wrap.child(
                                         div()
                                             .absolute()
-                                            .top(px(2.))
+                                            .top(self.spx(2.))
                                             .left(relative(a_f))
-                                            .w(px(2.))
-                                            .h(px(12.))
+                                            .w(self.spx(2.))
+                                            .h(self.spx(12.))
                                             .rounded_full()
                                             .bg(accent),
                                     )
@@ -898,7 +972,7 @@ impl NoctuneApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(11.0))
+                        .text_size(self.spx(11.0))
                         .text_color(theme::text_muted())
                         .child(format_mmss(self.live_pos_secs))
                         .when(ab_enabled, |d| {
@@ -906,15 +980,15 @@ impl NoctuneApp {
                                 div()
                                     .id("mp_ab_loop")
                                     .px_1p5()
-                                    .py(px(1.))
-                                    .rounded(px(4.))
+                                    .py(self.spx(1.))
+                                    .rounded(self.spx(4.))
                                     .cursor_pointer()
                                     .bg(if ab_active || ab_pending {
                                         theme::with_alpha(accent, 0.16)
                                     } else {
                                         rgba(0x00000000).into()
                                     })
-                                    .text_size(px(10.0))
+                                    .text_size(self.spx(10.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(if ab_active || ab_pending {
                                         accent
@@ -960,10 +1034,10 @@ impl NoctuneApp {
                 .child(
                     div()
                         .id("mp_shuf")
-                        .h(px(34.))
-                        .min_w(px(34.))
+                        .h(self.spx(34.))
+                        .min_w(self.spx(34.))
                         .px_1p5()
-                        .rounded(px(9.))
+                        .rounded(self.spx(9.))
                         .when(self.ui.smart_shuffle, |d| {
                             d.bg(theme::with_alpha(accent2, 0.14))
                         })
@@ -981,7 +1055,7 @@ impl NoctuneApp {
                         }))
                         .child(icon(
                             Icon::Shuffle,
-                            16.5,
+                            self.s(16.5),
                             if self.ui.smart_shuffle {
                                 accent2
                             } else if self.ui.shuffle {
@@ -991,11 +1065,11 @@ impl NoctuneApp {
                             },
                         ))
                         .when(self.ui.smart_shuffle, |d| {
-                            d.child(icon(Icon::StarFilled, 9.0, accent2))
+                            d.child(icon(Icon::StarFilled, self.s(9.0), accent2))
                         }),
                 )
                 .child(
-                    sq_btn(HubSqBtn {
+                    self.sq_btn(HubSqBtn {
                         id: "mp_prev",
                         ic: Icon::Prev,
                         ic_col: theme::white(),
@@ -1014,7 +1088,7 @@ impl NoctuneApp {
                 .child(
                     div()
                         .id("mp_play")
-                        .size(px(50.))
+                        .size(self.spx(50.))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(theme::white())
@@ -1038,12 +1112,12 @@ impl NoctuneApp {
                             } else {
                                 Icon::Play
                             },
-                            20.0,
+                            self.s(20.0),
                             theme::text_dark(),
                         )),
                 )
                 .child(
-                    sq_btn(HubSqBtn {
+                    self.sq_btn(HubSqBtn {
                         id: "mp_next",
                         ic: Icon::Next,
                         ic_col: theme::white(),
@@ -1060,7 +1134,7 @@ impl NoctuneApp {
                     })),
                 )
                 .child(
-                    sq_btn(HubSqBtn {
+                    self.sq_btn(HubSqBtn {
                         id: "mp_rep",
                         ic: repeat_ic,
                         ic_col: if self.ui.repeat != RepeatMode::None {
@@ -1091,7 +1165,7 @@ impl NoctuneApp {
                 .w_full()
                 .px_2p5()
                 .py_1p5()
-                .rounded(px(9.))
+                .rounded(self.spx(9.))
                 .bg(theme::bg_card())
                 .border_1()
                 .border_color(theme::hairline())
@@ -1099,32 +1173,10 @@ impl NoctuneApp {
                 .items_center()
                 .gap_2()
                 .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                    let dy = match ev.delta {
-                        gpui::ScrollDelta::Lines(d) => d.y,
-                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
-                    };
-                    if dy.abs() > 0.01 {
-                        cx.stop_propagation();
-                        let cur_v = if this.ui.connect.target.is_remote() {
-                            this.ui.connect.active_device_volume
-                        } else {
-                            this.ui.volume
-                        };
-                        let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
-                        let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
-                        this.core.set_volume(next);
-                        if this.ui.connect.target.is_remote() {
-                            this.ui.connect.active_device_volume = next;
-                            this.ui.connect.active_device_muted = false;
-                        } else {
-                            this.ui.volume = next;
-                            this.ui.muted = false;
-                        }
-                        cx.notify();
-                    }
+                    this.adjust_volume_on_scroll(ev, cx);
                 }))
                 .child(
-                    sq_btn(HubSqBtn {
+                    self.sq_btn(HubSqBtn {
                         id: "mp_mute",
                         ic: vol_ic,
                         ic_col: theme::white(),
@@ -1144,7 +1196,7 @@ impl NoctuneApp {
                     div().flex_1().min_w_0().flex().items_center().child(bar_slider(
                         "mp_vol_bar",
                         vol_visual_eff.clamp(0.0, 1.0),
-                        16.0,
+                        self.s(16.0),
                         theme::white(),
                         rgba(0xffffff26).into(),
                         None,
@@ -1168,19 +1220,19 @@ impl NoctuneApp {
                 )
                 .child(
                     div()
-                        .w(px(32.))
+                        .w(self.spx(32.))
                         .flex_shrink_0()
                         .flex()
                         .justify_end()
-                        .text_size(px(11.0))
+                        .text_size(self.spx(11.0))
                         .text_color(theme::text_muted())
                         .child(format!("{vol_pct}%")),
                 )
                 .child(self.render_devices_button(
                     "mp_devices".into(),
-                    24.0,
-                    14.0,
-                    6.0,
+                    self.s(24.0),
+                    self.s(14.0),
+                    self.s(6.0),
                     false,
                     cx,
                 )),
@@ -1195,7 +1247,7 @@ impl NoctuneApp {
                     .w_full()
                     .px_2()
                     .py_1()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .bg(theme::bg_recessed())
                     .border_1()
                     .border_color(theme::hairline())
@@ -1218,7 +1270,7 @@ impl NoctuneApp {
                         &cur_style,
                         accent,
                         accent2,
-                        36.0,
+                        self.s(36.0),
                         true,
                     )),
             );
@@ -1244,15 +1296,15 @@ impl NoctuneApp {
                                 let badge_col = self.quality_badge_color();
                                 d.child(
                                     div()
-                                        .h(px(26.))
+                                        .h(self.spx(26.))
                                         .px_2()
-                                        .rounded(px(7.))
+                                        .rounded(self.spx(7.))
                                         .bg(theme::with_alpha(badge_col, 0.16))
                                         .border_1()
                                         .border_color(theme::with_alpha(badge_col, 0.40))
                                         .flex()
                                         .items_center()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(badge_col)
                                         .whitespace_nowrap()
@@ -1265,16 +1317,16 @@ impl NoctuneApp {
                                 d.child(
                                     div()
                                         .id("mp_sleep_rp")
-                                        .h(px(26.))
+                                        .h(self.spx(26.))
                                         .px_2()
-                                        .rounded(px(7.))
+                                        .rounded(self.spx(7.))
                                         .bg(theme::with_alpha(accent, 0.14))
                                         .hover(|s| s.bg(theme::with_alpha(accent, 0.24)))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(accent)
                                         .whitespace_nowrap()
@@ -1294,7 +1346,7 @@ impl NoctuneApp {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(icon(Icon::History, 11.0, accent))
+                                        .child(icon(Icon::History, self.s(11.0), accent))
                                         .child(lbl),
                                 )
                             })
@@ -1302,9 +1354,9 @@ impl NoctuneApp {
                                 d.child(
                                     div()
                                         .id("mp_sleep_quick_rp")
-                                        .h(px(26.))
+                                        .h(self.spx(26.))
                                         .px_2()
-                                        .rounded(px(7.))
+                                        .rounded(self.spx(7.))
                                         .bg(theme::bg_chip())
                                         .border_1()
                                         .border_color(theme::hairline())
@@ -1315,7 +1367,7 @@ impl NoctuneApp {
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme::text_secondary())
                                         .whitespace_nowrap()
@@ -1324,7 +1376,7 @@ impl NoctuneApp {
                                             this.expanded_module = Some("sleep_timer");
                                             this.navigate(Page::Modules, cx);
                                         }))
-                                        .child(icon(Icon::History, 11.0, theme::text_secondary()))
+                                        .child(icon(Icon::History, self.s(11.0), theme::text_secondary()))
                                         .child("Сон"),
                                 )
                             }),
@@ -1341,11 +1393,11 @@ impl NoctuneApp {
                                     bpm,
                                     self.ui.is_playing,
                                     accent,
-                                    24.0,
+                                    self.s(24.0),
                                 ))
                             })
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mp_rp_fs",
                                     ic: Icon::Fullscreen,
                                     ic_col: if self.fullscreen {
@@ -1391,9 +1443,9 @@ impl NoctuneApp {
             .child(
                 div()
                     .id("mp_dj_btn")
-                    .h(px(26.))
+                    .h(self.spx(26.))
                     .px_2()
-                    .rounded(px(7.))
+                    .rounded(self.spx(7.))
                     .bg(if dj_mixing {
                         accent
                     } else if dj_on {
@@ -1418,7 +1470,7 @@ impl NoctuneApp {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .text_size(px(10.5))
+                    .text_size(self.spx(10.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(if dj_mixing {
                         theme::text_on_accent()
@@ -1453,7 +1505,7 @@ impl NoctuneApp {
                     }))
                     .child(icon(
                         Icon::Sparkles,
-                        11.5,
+                        self.s(11.5),
                         if dj_mixing {
                             theme::text_on_accent()
                         } else if dj_on {
@@ -1468,15 +1520,15 @@ impl NoctuneApp {
                 row.child(
                     div()
                         .id("mp_dj_now")
-                        .h(px(26.))
+                        .h(self.spx(26.))
                         .px_1p5()
-                        .rounded(px(7.))
+                        .rounded(self.spx(7.))
                         .bg(theme::with_alpha(accent, 0.16))
                         .hover(|s| s.bg(accent).text_color(theme::text_on_accent()))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .text_size(px(10.5))
+                        .text_size(self.spx(10.5))
                         .font_weight(FontWeight::EXTRA_BOLD)
                         .text_color(accent)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1494,8 +1546,7 @@ impl NoctuneApp {
     pub(super) fn render_mobile_mini_player(&self, cx: &mut Context<Self>) -> gpui::Div {
         let cur = self.ui.current_track.as_ref();
         let has_track = cur.is_some();
-        let dur = self.ui.duration_secs.max(0.001);
-        let prog = ((self.live_pos_secs / dur) as f32).clamp(0.0, 1.0);
+        let prog = self.seek_progress();
         let accent = theme::accent_gold();
 
         let (title, sub, cover_url, liked, tr_like) = if let Some(tr) = cur {
@@ -1526,7 +1577,7 @@ impl NoctuneApp {
                 div()
                     .id("mini_pl_card")
                     .w_full()
-                    .rounded(px(10.))
+                    .rounded(self.spx(10.))
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::hairline())
@@ -1534,29 +1585,7 @@ impl NoctuneApp {
                     .flex()
                     .flex_col()
                     .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                        let dy = match ev.delta {
-                            gpui::ScrollDelta::Lines(d) => d.y,
-                            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
-                        };
-                        if dy.abs() > 0.01 {
-                            cx.stop_propagation();
-                            let cur_v = if this.ui.connect.target.is_remote() {
-                                this.ui.connect.active_device_volume
-                            } else {
-                                this.ui.volume
-                            };
-                            let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
-                            let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
-                            this.core.set_volume(next);
-                            if this.ui.connect.target.is_remote() {
-                                this.ui.connect.active_device_volume = next;
-                                this.ui.connect.active_device_muted = false;
-                            } else {
-                                this.ui.volume = next;
-                                this.ui.muted = false;
-                            }
-                            cx.notify();
-                        }
+                        this.adjust_volume_on_scroll(ev, cx);
                     }))
                     .when_some(self.render_remote_banner("mini", true, cx), |d, banner| {
                         d.child(banner)
@@ -1609,7 +1638,7 @@ impl NoctuneApp {
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(10.5))
+                                                    .text_size(self.spx(10.5))
                                                     .text_color(theme::text_secondary())
                                                     .child(sub),
                                             ),
@@ -1618,15 +1647,15 @@ impl NoctuneApp {
                             ))
                             .child(self.render_devices_button(
                                 "mini_pl_devices".into(),
-                                26.0,
-                                13.5,
-                                7.0,
+                                self.s(26.0),
+                                self.s(13.5),
+                                self.s(7.0),
                                 true,
                                 cx,
                             ))
                             .when_some(tr_like, |d, tr_l| {
                                 d.child(
-                                    sq_btn(HubSqBtn {
+                                    self.sq_btn(HubSqBtn {
                                         id: "mini_pl_like",
                                         ic: if liked {
                                             Icon::HeartFilled
@@ -1663,7 +1692,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("mini_pl_play")
-                                    .size(px(30.))
+                                    .size(self.spx(30.))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(theme::white())
@@ -1687,12 +1716,12 @@ impl NoctuneApp {
                                         } else {
                                             Icon::Play
                                         },
-                                        13.0,
+                                        self.s(13.0),
                                         theme::text_dark(),
                                     )),
                             )
                             .child(
-                                sq_btn(HubSqBtn {
+                                self.sq_btn(HubSqBtn {
                                     id: "mini_pl_next",
                                     ic: Icon::Next,
                                     ic_col: theme::white(),
@@ -1714,26 +1743,18 @@ impl NoctuneApp {
                             .w_full()
                             .px_2()
                             .pb_0p5()
-                            .rounded_b(px(10.))
+                            .rounded_b(self.spx(10.))
                             .flex()
                             .items_center()
                             .child(bar_slider(
                                 "mh_mini_seek",
                                 prog,
-                                16.0,
+                                self.s(16.0),
                                 accent,
                                 rgba(0xffffff1a).into(),
                                 None,
                                 cx.listener(move |this, &ratio: &f32, _, cx| {
-                                    if this.ui.duration_secs > 0.0 {
-                                        let target = ratio as f64 * this.ui.duration_secs;
-                                        this.ui.position_secs = target;
-                                        this.live_pos_secs = target;
-                                        this.lyrics_user_cooldown = 0.0;
-                                        let c = this.core.clone();
-                                        this.rt.spawn(async move { c.seek_secs(target).await });
-                                        cx.notify();
-                                    }
+                                    this.request_seek_ratio(ratio, cx);
                                 }),
                             )),
                     ),
@@ -1798,7 +1819,7 @@ impl NoctuneApp {
                     .flex_1()
                     .min_w_0()
                     .p_1()
-                    .rounded(px(10.))
+                    .rounded(self.spx(10.))
                     .when(self.page == Page::Profile, |d| d.bg(theme::bg_row_active()))
                     .hover(|s| s.bg(theme::bg_row_hover()))
                     .cursor_pointer()
@@ -1830,7 +1851,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .text_color(theme::text_muted())
                                     .child(plus_lbl),
                             ),
@@ -1865,9 +1886,9 @@ impl NoctuneApp {
                         d.child(
                             div()
                                 .id("mh_menu_yt_status")
-                                .h(px(30.))
+                                .h(self.spx(30.))
                                 .px_2()
-                                .rounded(px(8.))
+                                .rounded(self.spx(8.))
                                 .bg(yt_bg)
                                 .border_1()
                                 .border_color(yt_border)
@@ -1879,10 +1900,10 @@ impl NoctuneApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.navigate(Page::Settings, cx);
                                 }))
-                                .child(div().size(px(6.5)).rounded_full().bg(yt_tint))
+                                .child(div().size(self.spx(6.5)).rounded_full().bg(yt_tint))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme::white())
                                         .whitespace_nowrap()
@@ -1891,7 +1912,7 @@ impl NoctuneApp {
                         )
                     })
                     .child(
-                        sq_btn(HubSqBtn {
+                        self.sq_btn(HubSqBtn {
                             id: "mh_menu_settings",
                             ic: Icon::Settings,
                             ic_col: if self.settings_open {
@@ -1928,7 +1949,7 @@ impl NoctuneApp {
         let wave_hero = div()
             .w_full()
             .p_1p5()
-            .rounded(px(12.))
+            .rounded(self.spx(12.))
             .bg(theme::bg_card())
             .border_1()
             .border_color(if wave_active {
@@ -1946,7 +1967,7 @@ impl NoctuneApp {
                     .flex_1()
                     .min_w_0()
                     .p_1p5()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .hover(|s| s.bg(theme::bg_card_hover()))
                     .cursor_pointer()
                     .flex()
@@ -1955,17 +1976,17 @@ impl NoctuneApp {
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Wave, cx)))
                     .child(
                         div()
-                            .size(px(38.))
+                            .size(self.spx(38.))
                             .flex_shrink_0()
-                            .rounded(px(9.))
+                            .rounded(self.spx(9.))
                             .bg(theme::with_alpha(accent, 0.16))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(if wave_playing {
-                                eq_bars(true, accent, 16.0).into_any_element()
+                                eq_bars(true, accent, self.s(16.0)).into_any_element()
                             } else {
-                                icon(Icon::Wave, 18.0, accent).into_any_element()
+                                icon(Icon::Wave, self.s(18.0), accent).into_any_element()
                             }),
                     )
                     .child(
@@ -1985,7 +2006,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .text_color(theme::text_secondary())
                                     .child(if default_wave_playing {
                                         "Персональный поток · играет"
@@ -1999,7 +2020,7 @@ impl NoctuneApp {
                 div()
                     .id("mh_wave_play")
                     .mr_1p5()
-                    .size(px(34.))
+                    .size(self.spx(34.))
                     .flex_shrink_0()
                     .rounded_full()
                     .bg(accent)
@@ -2018,7 +2039,7 @@ impl NoctuneApp {
                         } else {
                             Icon::Play
                         },
-                        13.5,
+                        self.s(13.5),
                         theme::text_on_accent(),
                     )),
             );
@@ -2036,7 +2057,7 @@ impl NoctuneApp {
                 .flex_1()
                 .min_w_0()
                 .p_3()
-                .rounded(px(11.))
+                .rounded(self.spx(11.))
                 .bg(if active {
                     theme::bg_card_hover()
                 } else {
@@ -2058,8 +2079,8 @@ impl NoctuneApp {
                 }))
                 .child(
                     div()
-                        .size(px(28.))
-                        .rounded(px(8.))
+                        .size(self.spx(28.))
+                        .rounded(self.spx(8.))
                         .bg(if active {
                             theme::with_alpha(accent, 0.16)
                         } else {
@@ -2068,7 +2089,7 @@ impl NoctuneApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(ic, 14.5, if active { accent } else { theme::white() })),
+                        .child(icon(ic, self.s(14.5), if active { accent } else { theme::white() })),
                 )
                 .child(
                     div()
@@ -2086,7 +2107,7 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(10.5))
+                                .text_size(self.spx(10.5))
                                 .text_color(theme::text_muted())
                                 .child(sub),
                         ),
@@ -2164,9 +2185,9 @@ impl NoctuneApp {
                 div()
                     .id("mh_tool_eq")
                     .flex_1()
-                    .h(px(34.))
+                    .h(self.spx(34.))
                     .px_2p5()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(if self.page == Page::Eq || self.ui.settings.eq.enabled {
@@ -2181,7 +2202,7 @@ impl NoctuneApp {
                     .justify_center()
                     .gap_1p5()
                     .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Eq, cx)))
-                    .child(icon(Icon::Eq, 13.5, accent))
+                    .child(icon(Icon::Eq, self.s(13.5), accent))
                     .child(
                         div()
                             .text_xs()
@@ -2195,9 +2216,9 @@ impl NoctuneApp {
                 div()
                     .id("mh_tool_search")
                     .flex_1()
-                    .h(px(34.))
+                    .h(self.spx(34.))
                     .px_2p5()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::hairline())
@@ -2210,7 +2231,7 @@ impl NoctuneApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_mobile_search_or_power_bar(window, cx);
                     }))
-                    .child(icon(Icon::Search, 13.5, theme::text_secondary()))
+                    .child(icon(Icon::Search, self.s(13.5), theme::text_secondary()))
                     .child(
                         div()
                             .text_xs()
@@ -2226,9 +2247,9 @@ impl NoctuneApp {
                     div()
                         .id("mh_tool_stats")
                         .flex_1()
-                        .h(px(34.))
+                        .h(self.spx(34.))
                         .px_2p5()
-                        .rounded(px(9.))
+                        .rounded(self.spx(9.))
                         .bg(if stats_active {
                             theme::bg_card_hover()
                         } else {
@@ -2249,7 +2270,7 @@ impl NoctuneApp {
                         .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Stats, cx)))
                         .child(icon(
                             Icon::ChartBar,
-                            13.5,
+                            self.s(13.5),
                             if stats_active {
                                 accent
                             } else {
@@ -2306,7 +2327,7 @@ impl NoctuneApp {
                     .child(
                         div()
                             .id("mh_waves_all")
-                            .text_size(px(11.0))
+                            .text_size(self.spx(11.0))
                             .text_color(theme::text_muted())
                             .hover(|s| s.text_color(theme::white()))
                             .cursor_pointer()
@@ -2321,7 +2342,7 @@ impl NoctuneApp {
                     .id("mh_waves_empty")
                     .w_full()
                     .p_3()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .bg(theme::bg_card())
                     .border_1()
                     .border_color(theme::hairline())
@@ -2352,7 +2373,7 @@ impl NoctuneApp {
                         .id(SharedString::from(format!("mh_qwave_{wi}")))
                         .w_full()
                         .p_2()
-                        .rounded(px(9.))
+                        .rounded(self.spx(9.))
                         .bg(theme::bg_card())
                         .border_1()
                         .border_color(if is_active_wave {
@@ -2387,21 +2408,21 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(10.5))
+                                        .text_size(self.spx(10.5))
                                         .text_color(theme::text_muted())
                                         .child(sub),
                                 ),
                         )
                         .child(
                             div()
-                                .size(px(26.))
+                                .size(self.spx(26.))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(theme::bg_chip())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(Icon::Play, 10.5, theme::white())),
+                                .child(icon(Icon::Play, self.s(10.5), theme::white())),
                         ),
                 );
             }
@@ -2458,7 +2479,7 @@ impl NoctuneApp {
         let mut bar = div()
             .w_full()
             .flex_shrink_0()
-            .rounded_b(px(10.))
+            .rounded_b(self.spx(10.))
             .bg(theme::bg_recessed())
             .border_t_1()
             .border_color(theme::hairline())
@@ -2477,7 +2498,7 @@ impl NoctuneApp {
                     .flex_1()
                     .min_w_0()
                     .py_0p5()
-                    .rounded(px(8.))
+                    .rounded(self.spx(8.))
                     .cursor_pointer()
                     .hover(|s| {
                         if active {
@@ -2489,14 +2510,14 @@ impl NoctuneApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(2.5))
+                    .gap(self.spx(2.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_right_tab(target, cx);
                     }))
                     .child(
                         div()
-                            .w(px(20.))
-                            .h(px(2.5))
+                            .w(self.spx(20.))
+                            .h(self.spx(2.5))
                             .rounded_full()
                             .bg(if active {
                                 accent
@@ -2506,9 +2527,9 @@ impl NoctuneApp {
                     )
                     .child(
                         div()
-                            .w(px(34.))
-                            .h(px(22.))
-                            .rounded(px(7.))
+                            .w(self.spx(34.))
+                            .h(self.spx(22.))
+                            .rounded(self.spx(7.))
                             .bg(if active {
                                 theme::with_alpha(accent, 0.16)
                             } else {
@@ -2519,7 +2540,7 @@ impl NoctuneApp {
                             .justify_center()
                             .child(icon(
                                 ic,
-                                15.0,
+                                self.s(15.0),
                                 if active {
                                     accent
                                 } else {
@@ -2532,7 +2553,7 @@ impl NoctuneApp {
                             .max_w_full()
                             .truncate()
                             .text_center()
-                            .text_size(px(10.0))
+                            .text_size(self.spx(10.0))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {

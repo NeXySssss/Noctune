@@ -10,13 +10,34 @@ use crate::screens::{
 };
 use crate::state::{dj_style_name, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
-use crate::widgets::primitives::{
-    set_seg_active, set_switch_visual, set_tab_visual, tint, PLAYER_RAIL_ITEMS,
-};
+use crate::widgets::primitives::{set_seg_active, set_switch_visual, tint};
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_audio::{DjConfig, DjSetMode, DjTransitionStyle};
 use noctune_core::{JamRole, PlayerCore, PlayerUiState};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static DJ_CONFIG_SEQ: AtomicU64 = AtomicU64::new(0);
+static DJ_CONFIG_APPLY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MIX_DISPATCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct MixDispatchGuard;
+
+impl Drop for MixDispatchGuard {
+    fn drop(&mut self) {
+        MIX_DISPATCH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn can_mix_next(st: &PlayerUiState) -> bool {
+    st.jam.role != JamRole::Guest
+        && !st.dj_mixing
+        && MobileState::current_in_queue(st)
+        && st
+            .queue_index
+            .checked_add(1)
+            .is_some_and(|next| next < st.queue.len())
+}
 
 const DJ_STYLES: [(&[LiveId], DjTransitionStyle); 5] = [
     (ids!(dj_style_0), DjTransitionStyle::Auto),
@@ -276,10 +297,6 @@ pub(crate) fn sync_state(
     ui.label(cx, ids!(dj_guest_help)).set_visible(cx, guest);
 
     set_player_rail_active(ui, cx, ids!(dj_rail), PlayerRailTarget::Dj);
-    let rail = ui.widget(cx, ids!(dj_rail));
-    for (item_id, target) in PLAYER_RAIL_ITEMS {
-        set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Dj);
-    }
 
     if guest {
         return;
@@ -288,7 +305,8 @@ pub(crate) fn sync_state(
     let has_current = MobileState::current_in_queue(st);
     let upcoming =
         MobileState::visible_queue_range(st.queue.len(), st.queue_index, has_current, false).len();
-    let ready = st.current_track.is_some() && upcoming > 0 && !st.dj_mixing;
+    let mixing = st.dj_mixing || MIX_DISPATCH_IN_FLIGHT.load(Ordering::Acquire);
+    let ready = can_mix_next(st) && !mixing;
 
     ui.view(cx, ids!(btn_dj_mix_now)).set_visible(cx, ready);
     ui.view(cx, ids!(btn_sort_mix)).set_visible(cx, upcoming > 1);
@@ -318,7 +336,7 @@ pub(crate) fn sync_state(
     ui.label(cx, ids!(dj_curve.summary)).set_text(cx, &summary);
     ui.widget(cx, ids!(dj_curve.curve)).redraw(cx);
 
-    let status = if st.dj_mixing {
+    let status = if mixing {
         "ОЧЕРЕДЬ · ИДЁТ ПЕРЕХОД МЕЖДУ ТРЕКАМИ"
     } else if !ready {
         "ОЧЕРЕДЬ · ДОБАВЬТЕ СЛЕДУЮЩИЙ ТРЕК ДЛЯ СВЕДЕНИЯ"
@@ -343,10 +361,6 @@ pub(crate) fn sync(
         sync_state(ui, cx, state, &st);
     } else if state.route == NavRoute::DjMix {
         set_player_rail_active(ui, cx, ids!(dj_rail), PlayerRailTarget::Dj);
-        let rail = ui.widget(cx, ids!(dj_rail));
-        for (item_id, target) in PLAYER_RAIL_ITEMS {
-            set_tab_visual(&rail, cx, item_id, target == PlayerRailTarget::Dj);
-        }
     }
 }
 
@@ -355,6 +369,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         classic::apply_palette(ui, cx, palette);
         return;
     }
+    ui.label(cx, ids!(dj_guest_help))
+        .set_text_color(cx, palette.text_secondary);
     ui.label(cx, ids!(dj_title)).set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(dj_subtitle))
         .set_text_color(cx, palette.text_secondary);
@@ -426,18 +442,42 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
 pub(crate) fn apply_dj_update(f: impl FnOnce(&mut DjConfig)) {
     if let Some(core) = runtime::get_core() {
-        let mut cfg = {
-            let st = core.state.read();
-            DjConfig {
+        let is_local = !core.playback_target().is_remote();
+        let cfg = {
+            let mut st = core.state.write();
+            let mut cfg = DjConfig {
                 enabled: st.dj_enabled,
                 style: st.dj_style,
                 set_mode: st.dj_set_mode,
                 transition_secs: st.dj_transition_secs,
                 beatmatch: st.dj_beatmatch,
+            };
+            f(&mut cfg);
+            cfg.transition_secs = if cfg.transition_secs.is_finite() {
+                cfg.transition_secs.clamp(4.0, 16.0)
+            } else {
+                8.0
+            };
+            st.dj_enabled = cfg.enabled;
+            st.dj_style = cfg.style;
+            st.dj_set_mode = cfg.set_mode;
+            st.dj_transition_secs = cfg.transition_secs;
+            st.dj_beatmatch = cfg.beatmatch;
+            if is_local {
+                st.settings.dj_enabled = cfg.enabled;
+                st.settings.dj_style = cfg.style.as_str_id().to_string();
+                st.settings.dj_set_mode = cfg.set_mode.as_str_id().to_string();
+                st.settings.dj_transition_secs = cfg.transition_secs;
+                st.settings.dj_beatmatch = cfg.beatmatch;
             }
+            cfg
         };
-        f(&mut cfg);
+        let seq = DJ_CONFIG_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         runtime::spawn(async move {
+            let _guard = DJ_CONFIG_APPLY_LOCK.lock().await;
+            if DJ_CONFIG_SEQ.load(Ordering::Acquire) != seq {
+                return;
+            }
             core.set_dj_config(
                 cfg.enabled,
                 cfg.style,
@@ -456,19 +496,22 @@ pub(crate) fn mix_next_track() -> UiAction {
     };
     let available = {
         let st = core.state.read();
-        st.jam.role != JamRole::Guest
-            && !st.dj_mixing
-            && MobileState::current_in_queue(&st)
-            && st.queue_index + 1 < st.queue.len()
+        can_mix_next(&st)
     };
-    if available {
-        runtime::spawn(async move {
-            core.trigger_dj_mix_now().await;
-        });
-        UiAction::ShowToast("Сводим следующий трек…".into())
-    } else {
-        UiAction::ShowToast("Нет доступного следующего трека для сведения".into())
+    if !available {
+        return UiAction::ShowToast("Нет доступного следующего трека для сведения".into());
     }
+    if MIX_DISPATCH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return UiAction::ShowToast("Переход уже запускается…".into());
+    }
+    runtime::spawn(async move {
+        let _guard = MixDispatchGuard;
+        core.trigger_dj_mix_now().await;
+    });
+    UiAction::ShowToast("Сводим следующий трек…".into())
 }
 
 pub(crate) fn handle_actions(
@@ -535,7 +578,8 @@ pub(crate) fn handle_actions(
         }
     }
     if tap!(btn_dj_mix_now) {
-        return vec![mix_next_track()];
+        state.playback_stamp = None;
+        return vec![mix_next_track(), UiAction::SyncUi];
     }
     if tap!(btn_sort_mix) {
         let core = core.clone();

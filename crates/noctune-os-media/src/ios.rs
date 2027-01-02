@@ -1,13 +1,12 @@
 use crate::{MediaEvent, MediaEventReceiver, MediaEventSender, MediaStateSnapshot, PlaybackStatus};
 use anyhow::Result;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::sync::OnceLock;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
-static EVENT_TX: OnceLock<MediaEventSender> = OnceLock::new();
+static EVENT_TX: RwLock<Option<MediaEventSender>> = RwLock::new(None);
 
 unsafe extern "C" {
     fn noctune_ios_media_init(cb: extern "C" fn(i32, i64));
@@ -29,7 +28,9 @@ unsafe extern "C" {
 }
 
 extern "C" fn on_ios_media_event(kind: i32, arg: i64) {
-    let Some(tx) = EVENT_TX.get() else { return };
+    let Some(tx) = EVENT_TX.read().clone() else {
+        return;
+    };
     let ev = match kind {
         1 => MediaEvent::Play,
         2 => MediaEvent::Pause,
@@ -62,7 +63,7 @@ impl OsMediaController {
         _enable_tray: bool,
     ) -> Result<(Self, MediaEventReceiver)> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let _ = EVENT_TX.set(tx);
+        *EVENT_TX.write() = Some(tx);
         unsafe {
             noctune_ios_media_init(on_ios_media_event);
         }
@@ -86,38 +87,36 @@ impl OsMediaController {
             .unwrap_or("")
             .to_string();
 
-        let (should_push, art_changed) = {
-            let guard = self.last.lock();
-            match guard.as_ref() {
-                None => (true, true),
-                Some(prev) => {
-                    let art_changed = prev.art_path != art_path;
-                    let meta_changed = prev.snap.status != next.status
-                        || prev.snap.track_id != next.track_id
-                        || prev.snap.title != next.title
-                        || prev.snap.artists != next.artists
-                        || prev.snap.album != next.album
-                        || art_changed
-                        || prev.snap.duration_us != next.duration_us
-                        || (prev.snap.playback_speed - next.playback_speed).abs() > 0.01
-                        || prev.snap.can_go_next != next.can_go_next
-                        || prev.snap.can_go_previous != next.can_go_previous
-                        || prev.snap.is_liked != next.is_liked
-                        || prev.snap.origin != next.origin;
-                    if meta_changed {
-                        (true, art_changed)
-                    } else if next.status == PlaybackStatus::Playing {
-                        let rate = if next.playback_speed > 0.05 {
-                            next.playback_speed
-                        } else {
-                            1.0
-                        };
-                        let expected_us = prev.snap.position_us
-                            + (prev.at.elapsed().as_secs_f64() * rate * 1_000_000.0) as i64;
-                        ((next.position_us - expected_us).abs() > 1_500_000, false)
-                    } else {
-                        ((next.position_us - prev.snap.position_us).abs() > 500_000, false)
-                    }
+        // Hold the async mutex across the blocking FFI call so `self.last` updates
+        // and `dispatch_async(main_queue, ...)` submissions stay strictly ordered.
+        let mut guard = self.last.lock().await;
+        let next_speed = sanitize_playback_speed(next.playback_speed);
+        let (should_push, art_changed) = match guard.as_ref() {
+            None => (true, true),
+            Some(prev) => {
+                let art_changed = prev.art_path != art_path;
+                let prev_speed = sanitize_playback_speed(prev.snap.playback_speed);
+                let meta_changed = prev.snap.status != next.status
+                    || prev.snap.track_id != next.track_id
+                    || prev.snap.title != next.title
+                    || prev.snap.artists != next.artists
+                    || prev.snap.album != next.album
+                    || art_changed
+                    || prev.snap.duration_us != next.duration_us
+                    || (prev_speed - next_speed).abs() > 0.01
+                    || prev.snap.can_go_next != next.can_go_next
+                    || prev.snap.can_go_previous != next.can_go_previous
+                    || prev.snap.is_liked != next.is_liked
+                    || prev.snap.origin != next.origin;
+                if meta_changed {
+                    (true, art_changed)
+                } else if next.status == PlaybackStatus::Playing {
+                    let expected_us = prev.snap.position_us.saturating_add(
+                        (prev.at.elapsed().as_secs_f64() * next_speed * 1_000_000.0) as i64,
+                    );
+                    (next.position_us.abs_diff(expected_us) > 1_500_000, false)
+                } else {
+                    (next.position_us.abs_diff(prev.snap.position_us) > 500_000, false)
                 }
             }
         };
@@ -145,8 +144,15 @@ impl OsMediaController {
         };
         let album_c = to_cstring(&album_display);
         let art_c = to_cstring(&art_path);
+        let duration_secs = safe_non_negative_secs(next.duration_us);
+        let position_secs = safe_non_negative_secs(next.position_us);
+        let can_next = next.can_go_next;
+        let can_prev = next.can_go_previous;
+        let is_liked = next.is_liked;
 
-        unsafe {
+        // `noctune_ios_media_update` synchronously reads and decodes cover art from disk;
+        // run it on Tokio's blocking pool so async worker threads are never stalled.
+        let join_res = tokio::task::spawn_blocking(move || unsafe {
             noctune_ios_media_update(
                 status_code,
                 title_c.as_ptr(),
@@ -154,16 +160,21 @@ impl OsMediaController {
                 album_c.as_ptr(),
                 art_c.as_ptr(),
                 art_changed,
-                next.duration_us as f64 / 1_000_000.0,
-                next.position_us as f64 / 1_000_000.0,
-                next.playback_speed,
-                next.can_go_next,
-                next.can_go_previous,
-                next.is_liked,
+                duration_secs,
+                position_secs,
+                next_speed,
+                can_next,
+                can_prev,
+                is_liked,
             );
+        })
+        .await;
+        if let Err(err) = join_res {
+            tracing::warn!(error = %err, "iOS media update blocking task failed");
+            return;
         }
 
-        *self.last.lock() = Some(LastPushed {
+        *guard = Some(LastPushed {
             snap: next,
             art_path,
             at: Instant::now(),
@@ -171,14 +182,33 @@ impl OsMediaController {
     }
 
     pub async fn emit_seeked(&self, position_us: i64) {
-        let secs = (position_us.max(0) as f64) / 1_000_000.0;
+        let mut guard = self.last.lock().await;
+        let clamped = position_us.max(0);
+        let secs = safe_non_negative_secs(clamped);
         unsafe {
             noctune_ios_media_seeked(secs);
         }
-        if let Some(ref mut prev) = *self.last.lock() {
-            prev.snap.position_us = position_us.max(0);
+        if let Some(ref mut prev) = *guard {
+            prev.snap.position_us = clamped;
             prev.at = Instant::now();
         }
+    }
+}
+
+fn sanitize_playback_speed(speed: f64) -> f64 {
+    if speed.is_finite() && speed > 0.05 && speed <= 4.0 {
+        speed
+    } else {
+        1.0
+    }
+}
+
+fn safe_non_negative_secs(us: i64) -> f64 {
+    let secs = (us.max(0) as f64) / 1_000_000.0;
+    if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
     }
 }
 

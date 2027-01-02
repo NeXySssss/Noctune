@@ -3,7 +3,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::PathBuf;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(feature = "native-js-solver")]
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,6 +38,8 @@ const TV_SAMSUNG_UA: &str = "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWeb
 const TV_PLAYER_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 #[cfg(feature = "native-js-solver")]
 const TV_DISK_CACHE_MAX_AGE_SECS: i64 = 6 * 3600;
+#[cfg(feature = "native-js-solver")]
+const TV_AD_FREE_SKIP_PYV_THRESHOLD: u8 = 3;
 
 #[cfg(feature = "native-js-solver")]
 #[derive(Debug, Clone)]
@@ -49,6 +52,7 @@ pub struct NativeYtStreamResolver {
     router: Arc<YtGatewayRouter>,
     endpoints: YtEndpointConfig,
     auth: RwLock<Option<YtCookieAuth>>,
+    auth_gen: AtomicUsize,
     visitor_data: RwLock<Option<String>>,
     clients: Vec<InnerTubeClientKind>,
     cookie_rotated_cb: Arc<RwLock<Option<CookieRotatedCallback>>>,
@@ -58,6 +62,8 @@ pub struct NativeYtStreamResolver {
     tv_player: Arc<RwLock<Option<LoadedTvPlayer>>>,
     #[cfg(feature = "native-js-solver")]
     tv_init_lock: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(feature = "native-js-solver")]
+    tv_account_ad_free_streak: AtomicU8,
 }
 
 impl std::fmt::Debug for NativeYtStreamResolver {
@@ -79,6 +85,7 @@ impl NativeYtStreamResolver {
             router,
             endpoints,
             auth: RwLock::new(None),
+            auth_gen: AtomicUsize::new(0),
             visitor_data: RwLock::new(None),
             clients: vec![
                 InnerTubeClientKind::AndroidVr,
@@ -93,6 +100,8 @@ impl NativeYtStreamResolver {
             tv_player: Arc::new(RwLock::new(None)),
             #[cfg(feature = "native-js-solver")]
             tv_init_lock: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(feature = "native-js-solver")]
+            tv_account_ad_free_streak: AtomicU8::new(0),
         }
     }
 
@@ -104,7 +113,11 @@ impl NativeYtStreamResolver {
     }
 
     pub fn set_auth(&self, auth: Option<YtCookieAuth>) {
-        *self.auth.write() = auth;
+        let mut guard = self.auth.write();
+        *guard = auth;
+        self.auth_gen.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "native-js-solver")]
+        self.tv_account_ad_free_streak.store(0, Ordering::Release);
     }
 
     pub fn set_cookie_rotated_cb(&self, cb: Option<CookieRotatedCallback>) {
@@ -123,12 +136,31 @@ impl NativeYtStreamResolver {
             || base.eq_ignore_ascii_case("https://youtubei.googleapis.com")
     }
 
+    #[cfg(any(
+        feature = "native-js-solver",
+        not(any(target_os = "android", target_os = "ios"))
+    ))]
+    fn has_authenticated_tv_auth(&self) -> bool {
+        #[cfg(feature = "native-js-solver")]
+        {
+            self.is_real_youtube_endpoint()
+                && self
+                    .auth
+                    .read()
+                    .as_ref()
+                    .is_some_and(YtCookieAuth::is_authenticated)
+        }
+        #[cfg(not(feature = "native-js-solver"))]
+        {
+            false
+        }
+    }
+
     /// Pre-warm the embedded QuickJS `TVHTML5` cipher/`n` solver in the background at app startup
     /// (loading from disk cache in ~10 ms or fetching `tv-player-ias.js` once if stale).
     pub async fn warm_tv_player(&self) {
         #[cfg(feature = "native-js-solver")]
-        if self.is_real_youtube_endpoint()
-            && self.auth.read().is_some()
+        if self.has_authenticated_tv_auth()
             && let Err(e) = self.ensure_tv_player_ready(false).await
         {
             tracing::debug!("Background TV player JS pre-warm skipped: {e}");
@@ -154,8 +186,10 @@ impl NativeYtStreamResolver {
 
         // Fast path: restore pre-processed solver from disk cache (~10 ms, zero network!).
         if !force_refresh
-            && let Some(disk) =
+            && let Ok(Some(disk)) = tokio::task::spawn_blocking(|| {
                 crate::js_solver::load_disk_cached_tv_player(TV_DISK_CACHE_MAX_AGE_SECS)
+            })
+            .await
         {
             match self.js_solver.load_prepared(disk.preprocessed_player).await {
                 Ok(()) => {
@@ -215,12 +249,16 @@ impl NativeYtStreamResolver {
             "Preprocessed YouTube TV player JS natively in embedded QuickJS"
         );
 
-        crate::js_solver::save_disk_cached_tv_player(&crate::js_solver::DiskCachedTvPlayer {
+        let cache_entry = crate::js_solver::DiskCachedTvPlayer {
             player_url: js_url,
             sts,
             preprocessed_player: prepared,
             saved_at_unix: Utc::now().timestamp(),
-        });
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::js_solver::save_disk_cached_tv_player(&cache_entry);
+        })
+        .await;
 
         *self.tv_player.write() = Some(LoadedTvPlayer {
             sts,
@@ -229,8 +267,7 @@ impl NativeYtStreamResolver {
         Ok(sts)
     }
 
-    #[cfg(feature = "native-js-solver")]
-    fn persist_set_cookie_rotations(&self, headers: &reqwest::header::HeaderMap, orig_cookie: &str) {
+    fn persist_set_cookie_rotations(&self, headers: &reqwest::header::HeaderMap, auth_gen: usize) {
         let mut rotated_pairs = Vec::new();
         for val in headers.get_all(reqwest::header::SET_COOKIE) {
             if let Ok(s) = val.to_str()
@@ -244,10 +281,28 @@ impl NativeYtStreamResolver {
             return;
         }
         let joined = rotated_pairs.join("; ");
-        if let Some(merged) = merge_rotated_cookies(orig_cookie, &joined)
-            && let Some(cb) = self.cookie_rotated_cb.read().clone()
-        {
-            tracing::info!("Persisting rotated YouTube cookies from native TVHTML5 response");
+        let merged = {
+            let mut auth_guard = self.auth.write();
+            if self.auth_gen.load(Ordering::Acquire) != auth_gen {
+                return;
+            }
+            let Some(current) = auth_guard.as_mut() else {
+                return;
+            };
+            if current.raw_cookie.is_empty() {
+                return;
+            }
+            let Some(merged) = merge_rotated_cookies(&current.raw_cookie, &joined) else {
+                return;
+            };
+            current.raw_cookie = merged.clone();
+            current.sapisid = crate::innertube::extract_sapisid_from_cookie(&merged);
+            merged
+        };
+
+        let cb = self.cookie_rotated_cb.read().clone();
+        if let Some(cb) = cb {
+            tracing::info!("Persisting rotated YouTube cookies from native YouTube response");
             cb(merged);
         }
     }
@@ -259,6 +314,7 @@ impl NativeYtStreamResolver {
         sts: u32,
         pyv: bool,
         auth: &YtCookieAuth,
+        auth_gen: usize,
     ) -> Result<Value> {
         let vd = self.visitor_data.read().clone();
         let mut client_obj = serde_json::Map::new();
@@ -326,7 +382,7 @@ impl NativeYtStreamResolver {
             )
             .await?;
 
-        self.persist_set_cookie_rotations(resp.headers(), &auth.raw_cookie);
+        self.persist_set_cookie_rotations(resp.headers(), auth_gen);
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -384,19 +440,40 @@ impl NativeYtStreamResolver {
     /// playback (~65s buffer) while `url` (`pyv=false`) warms up for seamless `1 MiB..EOF` handoff.
     #[cfg(feature = "native-js-solver")]
     async fn probe_tv_authenticated_native(&self, video_id: &str) -> Result<YtResolvedStream> {
-        let auth = self.auth.read().clone().ok_or_else(|| {
-            YtMusicError::Unauthorized("YouTube cookies required for authenticated TVHTML5".into())
-        })?;
+        let (auth, auth_gen) = {
+            let guard = self.auth.read();
+            let cur_gen = self.auth_gen.load(Ordering::Acquire);
+            let auth = guard
+                .clone()
+                .filter(YtCookieAuth::is_authenticated)
+                .ok_or_else(|| {
+                    YtMusicError::Unauthorized(
+                        "YouTube cookies required for authenticated TVHTML5".into(),
+                    )
+                })?;
+            (auth, cur_gen)
+        };
         let mut sts = self.ensure_tv_player_ready(false).await?;
         let mut retried_stale_sts = false;
+        let skip_speculative_pyv = self.tv_account_ad_free_streak.load(Ordering::Acquire)
+            >= TV_AD_FREE_SKIP_PYV_THRESHOLD;
 
-        let (full_val, head_val): (Value, Option<Value>) = loop {
-            let (full_res, head_res) = tokio::join!(
-                self.send_tv_player_request(video_id, sts, false, &auth),
-                self.send_tv_player_request(video_id, sts, true, &auth),
-            );
+        let (full_val, mut head_val): (Value, Option<Value>) = loop {
+            let (full_res, head_res) = if skip_speculative_pyv {
+                (
+                    self.send_tv_player_request(video_id, sts, false, &auth, auth_gen)
+                        .await,
+                    None,
+                )
+            } else {
+                let (full_r, head_r) = tokio::join!(
+                    self.send_tv_player_request(video_id, sts, false, &auth, auth_gen),
+                    self.send_tv_player_request(video_id, sts, true, &auth, auth_gen),
+                );
+                (full_r, head_r.ok())
+            };
             match full_res {
-                Ok(v) => break (v, head_res.ok()),
+                Ok(v) => break (v, head_res),
                 Err(YtMusicError::StreamExtractionFailed(ref msg))
                     if !retried_stale_sts && msg.contains("page needs to be reloaded") =>
                 {
@@ -408,6 +485,23 @@ impl NativeYtStreamResolver {
         };
 
         let has_ads = tv_response_has_ads(&full_val);
+        if has_ads {
+            if self.auth_gen.load(Ordering::Acquire) == auth_gen {
+                self.tv_account_ad_free_streak.store(0, Ordering::Release);
+            }
+            if skip_speculative_pyv && head_val.is_none() {
+                head_val = self
+                    .send_tv_player_request(video_id, sts, true, &auth, auth_gen)
+                    .await
+                    .ok();
+            }
+        } else if self.auth_gen.load(Ordering::Acquire) == auth_gen {
+            let cur = self.tv_account_ad_free_streak.load(Ordering::Acquire);
+            if cur < TV_AD_FREE_SKIP_PYV_THRESHOLD {
+                self.tv_account_ad_free_streak
+                    .store(cur.saturating_add(1), Ordering::Release);
+            }
+        }
         let loudness_db = full_val
             .pointer("/playerConfig/audioConfig/loudnessDb")
             .or_else(|| full_val.pointer("/audioConfig/loudnessDb"))
@@ -576,6 +670,11 @@ impl NativeYtStreamResolver {
 
         let origin = if client_kind == InnerTubeClientKind::WebRemix {
             self.endpoints.music_base_url.trim_end_matches('/')
+        } else if client_kind == InnerTubeClientKind::Tv
+            && (base_url.eq_ignore_ascii_case("https://youtubei.googleapis.com")
+                || base_url.eq_ignore_ascii_case("https://www.youtube.com"))
+        {
+            "https://www.youtube.com"
         } else {
             base_url
         };
@@ -604,9 +703,15 @@ impl NativeYtStreamResolver {
         if let Some(ref v) = vd {
             headers.push(("X-Goog-Visitor-Id".to_string(), v.clone()));
         }
-        if matches!(client_kind, InnerTubeClientKind::WebRemix | InnerTubeClientKind::Tv)
-            && let Some(auth) = self.auth.read().clone()
-        {
+        let (auth_opt, auth_gen) =
+            if matches!(client_kind, InnerTubeClientKind::WebRemix | InnerTubeClientKind::Tv) {
+                let guard = self.auth.read();
+                let cur_gen = self.auth_gen.load(Ordering::Acquire);
+                (guard.clone().filter(YtCookieAuth::is_authenticated), cur_gen)
+            } else {
+                (None, 0)
+            };
+        if let Some(ref auth) = auth_opt {
             headers.extend(auth.build_auth_headers(origin, Utc::now().timestamp()));
         }
 
@@ -618,6 +723,10 @@ impl NativeYtStreamResolver {
             .router
             .send_routed(Method::POST, &url, &headers, Some(body_bytes))
             .await?;
+
+        if auth_opt.as_ref().is_some_and(|a| !a.raw_cookie.is_empty()) {
+            self.persist_set_cookie_rotations(resp.headers(), auth_gen);
+        }
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -671,13 +780,16 @@ impl YtStreamResolver for NativeYtStreamResolver {
             // Pure-Rust `TVHTML5` (`Samsung`) + `adPlaybackContext.pyv = true` (zero pre-roll ad
             // 403 gate!) + embedded QuickJS `sig`/`n` deciphering (~200 ms, zero Python/yt-dlp!).
             #[cfg(feature = "native-js-solver")]
-            if self.is_real_youtube_endpoint() && self.auth.read().is_some() {
+            let mut tv_opus_fallback: Option<YtResolvedStream> = None;
+            #[cfg(feature = "native-js-solver")]
+            if self.has_authenticated_tv_auth() {
                 match self.probe_tv_authenticated_native(video_id).await {
                     Ok(stream) if stream.preferred_m4a.is_some() => return Ok(stream),
                     Ok(stream) if stream.preferred_opus.is_some() => {
                         tracing::debug!(
                             "TVHTML5 native returned Opus-only for {video_id}; falling through for M4A"
                         );
+                        tv_opus_fallback = Some(stream);
                     }
                     Err(err @ YtMusicError::Unauthorized(_)) => {
                         return Err(err);
@@ -694,6 +806,12 @@ impl YtStreamResolver for NativeYtStreamResolver {
             let mut all_formats: Vec<YtAudioFormat> = Vec::new();
             let mut best_loudness: Option<f32> = None;
             let mut best_duration: Option<u64> = None;
+            #[cfg(feature = "native-js-solver")]
+            if let Some(stream) = tv_opus_fallback {
+                best_loudness = stream.loudness_db;
+                best_duration = stream.duration_secs;
+                all_formats.extend(stream.formats);
+            }
             let mut last_err: Option<YtMusicError> = None;
             let mut login_err: Option<YtMusicError> = None;
 
@@ -1240,7 +1358,8 @@ impl YtDlpStreamResolver {
             })
         } else {
             while self.foreground_waiters.load(Ordering::Acquire) > 0 {
-                let notified = self.foreground_done.notified();
+                let mut notified = std::pin::pin!(self.foreground_done.notified());
+                notified.as_mut().enable();
                 if self.foreground_waiters.load(Ordering::Acquire) == 0 {
                     break;
                 }
@@ -1257,11 +1376,20 @@ impl YtDlpStreamResolver {
         };
 
         let watch_url = format!("https://www.youtube.com/watch?v={video_id}");
-        let temp_cookies = current_cookie
-            .as_deref()
-            .and_then(write_temp_netscape_cookies);
+        let mut temp_cookies = match current_cookie.clone() {
+            Some(cookie) => {
+                tokio::task::spawn_blocking(move || write_temp_netscape_cookies(&cookie))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
 
-        let binary = resolve_yt_dlp_binary(&self.binary_path);
+        let configured_binary = self.binary_path.clone();
+        let binary = tokio::task::spawn_blocking(move || resolve_yt_dlp_binary(&configured_binary))
+            .await
+            .unwrap_or_else(|_| self.binary_path.clone());
         let run_yt_dlp = |extractor_args: Option<&str>| {
             let mut cmd = tokio::process::Command::new(&binary);
             cmd.args(["-j", "--no-playlist", "--no-warnings"]);
@@ -1270,8 +1398,8 @@ impl YtDlpStreamResolver {
             }
             if let Some(ref cookies) = self.cookies_file {
                 cmd.arg("--cookies").arg(cookies);
-            } else if let Some(ref temp) = temp_cookies {
-                cmd.arg("--cookies").arg(&temp.0);
+            } else if let Some(path) = temp_cookies.as_ref().and_then(TempCookieFileGuard::path) {
+                cmd.arg("--cookies").arg(path);
             }
             if let Some(ea) = extractor_args {
                 cmd.args(["--extractor-args", ea]);
@@ -1312,9 +1440,10 @@ impl YtDlpStreamResolver {
             }
         }
 
-        let rotated_merged = if let (Some(temp), Some(orig_cookie)) =
-            (temp_cookies.as_ref(), current_cookie.as_deref())
-            && let Ok(jar_text) = std::fs::read_to_string(&temp.0)
+        let rotated_merged = if let (Some(path), Some(orig_cookie)) = (
+            temp_cookies.as_ref().and_then(TempCookieFileGuard::path),
+            current_cookie.as_deref(),
+        ) && let Ok(jar_text) = tokio::fs::read_to_string(path).await
         {
             let updated_header = crate::auth::parse_netscape_cookies_str(&jar_text);
             merge_rotated_cookies(orig_cookie, &updated_header)
@@ -1325,7 +1454,9 @@ impl YtDlpStreamResolver {
             *self.cookie_header.write() = Some(merged.clone());
         }
         let cb_opt = self.cookie_rotated_cb.read().clone();
-        drop(temp_cookies);
+        if let Some(temp) = temp_cookies.take() {
+            temp.remove().await;
+        }
         drop(_exec_guard);
         if let (Some(merged), Some(cb)) = (rotated_merged, cb_opt) {
             tracing::info!("Persisting rotated YouTube cookies updated by yt-dlp");
@@ -1358,12 +1489,27 @@ impl YtDlpStreamResolver {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-struct TempCookieFileGuard(PathBuf);
+struct TempCookieFileGuard(Option<PathBuf>);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl TempCookieFileGuard {
+    fn path(&self) -> Option<&std::path::Path> {
+        self.0.as_deref()
+    }
+
+    async fn remove(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+    }
+}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Drop for TempCookieFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -1411,7 +1557,7 @@ fn write_temp_netscape_cookies(raw_cookie: &str) -> Option<TempCookieFileGuard> 
     {
         std::fs::write(&path, out.as_bytes()).ok()?;
     }
-    Some(TempCookieFileGuard(path))
+    Some(TempCookieFileGuard(Some(path)))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1504,7 +1650,8 @@ fn parse_yt_dlp_json(video_id: &str, val: &Value) -> Result<YtResolvedStream> {
             let itag = entry
                 .get("format_id")
                 .and_then(Value::as_str)
-                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(|s| s.split('-').next())
+                .and_then(|s| s.trim().parse::<u32>().ok())
                 .unwrap_or(0);
             let bitrate_bps = entry
                 .get("abr")
@@ -1639,18 +1786,23 @@ impl ChainedYtStreamResolver {
             None
         };
 
-        // Only bypass native if it previously hit IP bot-check AND had no native QuickJS TV auth.
+        // Only bypass native if it previously hit IP bot-check AND has no native QuickJS TV auth.
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let skip_native = yt_dlp_opt.is_some()
+            && !self.native.has_authenticated_tv_auth()
             && self
                 .native_bot_blocked_until
                 .read()
                 .is_some_and(|until| Instant::now() < until);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let mut yt_dlp_attempted = false;
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if skip_native
             && let Some(ref yt_dlp) = yt_dlp_opt
         {
+            yt_dlp_attempted = true;
             match yt_dlp.resolve_streams_with_priority(video_id, foreground).await {
                 Ok(stream) => return Ok(stream),
                 Err(err @ YtMusicError::Unauthorized(_)) => {
@@ -1682,10 +1834,13 @@ impl ChainedYtStreamResolver {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            if let Some(yt_dlp) = yt_dlp_opt {
+            if !yt_dlp_attempted
+                && let Some(yt_dlp) = yt_dlp_opt
+            {
                 match yt_dlp.resolve_streams_with_priority(video_id, foreground).await {
                     Ok(mut fallback_stream) => {
-                        if let Err(ref native_err) = native_res
+                        if !self.native.has_authenticated_tv_auth()
+                            && let Err(ref native_err) = native_res
                             && native_err.to_string().contains("LOGIN_REQUIRED")
                         {
                             *self.native_bot_blocked_until.write() =

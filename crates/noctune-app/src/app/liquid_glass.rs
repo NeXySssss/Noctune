@@ -92,40 +92,46 @@ pub(super) fn compute_liquid_glass_geometry(
     let scale = ui_scale.max(0.5);
     let eff_vw = vw / scale;
     let s = |v: f32| v * scale;
+    let cp = if collapse_progress.is_finite() {
+        collapse_progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let auto_compact = eff_vw < LG_COLLAPSE_BREAKPOINT_W;
-    let sidebar_collapsed = auto_compact || collapse_progress >= 0.5;
+    let sidebar_collapsed = auto_compact || cp >= 0.5;
 
     let mut sidebar_w = if auto_compact {
         s(LG_SIDEBAR_COLLAPSED_W)
     } else {
-        s(sidebar_pref_w.clamp(190.0, 400.0))
+        let expanded_w = s(sidebar_pref_w.clamp(190.0, 400.0));
+        expanded_w + (s(LG_SIDEBAR_COLLAPSED_W) - expanded_w) * theme::smoothstep(cp)
     };
 
-    let slide = right_slide.clamp(0.0, 1.0);
+    let slide = if right_slide.is_finite() {
+        right_slide.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let mut right_w = if slide > 0.01 {
         s(right_pref_w.clamp(280.0, 520.0)) * slide
     } else {
         0.0
     };
 
-    // Never let expanded sidebar + inspector crush the center reading width below 340dp (or 42% on narrow viewports).
+    // Never let sidebar + inspector crush the center reading width below 340dp (or 42% on narrow viewports).
     let min_center = s(340.0).min(vw * 0.42);
     let max_chrome_budget = (vw - min_center - LG_MARGIN * 4.0).max(200.0);
     if sidebar_w + right_w > max_chrome_budget {
-        if auto_compact {
+        if auto_compact || cp >= 0.5 {
             right_w = (max_chrome_budget - sidebar_w).clamp(0.0, right_w);
         } else {
             let ratio = max_chrome_budget / (sidebar_w + right_w).max(1.0);
-            sidebar_w = (sidebar_w * ratio).max(s(176.0).min(max_chrome_budget * 0.45));
+            let min_sb = s(176.0).min(max_chrome_budget * 0.45).min(sidebar_w);
+            sidebar_w = (sidebar_w * ratio).max(min_sb);
             if slide > 0.01 {
-                right_w = (max_chrome_budget - sidebar_w)
-                    .max(s(220.0).min(max_chrome_budget - sidebar_w) * slide);
+                right_w = (max_chrome_budget - sidebar_w).clamp(0.0, right_w);
             }
         }
-    }
-
-    if !auto_compact {
-        sidebar_w += (s(LG_SIDEBAR_COLLAPSED_W) - sidebar_w) * theme::smoothstep(collapse_progress);
     }
     let viz_h = if viz_open {
         s(LG_VIZ_H) + LG_VIZ_GAP
@@ -191,6 +197,57 @@ pub(super) fn compute_liquid_glass_geometry(
         top_scrim_h,
         bottom_scrim_h,
     }
+}
+
+/// Computes `(eff_vol_w, show_dj, show_viz)` for the Liquid Glass bottom dock's right zone
+/// using a cumulative unscaled-dp width budget so controls never overflow or clip.
+fn lg_right_dock_visibility(
+    eff_dock_w: f32,
+    eff_side_budget: f32,
+    transport_btn_sz: f32,
+    eff_gap: f32,
+    dj_active: bool,
+    viz_module_enabled: bool,
+) -> (f32, bool, bool) {
+    let compact = eff_dock_w < 780.0;
+    let very_narrow = eff_dock_w < 640.0;
+    let ultra_compact = eff_dock_w < 460.0;
+    let eff_vol_w = if eff_side_budget < 180.0 {
+        44.0
+    } else if eff_side_budget < 190.0 {
+        48.0
+    } else if eff_side_budget < 260.0 {
+        66.0
+    } else {
+        80.0
+    };
+    let mut used_eff_w = transport_btn_sz * 2.0 + eff_gap; // devices + mute
+    if !ultra_compact {
+        used_eff_w += (transport_btn_sz + eff_gap) * 2.0; // lyrics + queue
+    }
+    if !very_narrow {
+        used_eff_w += eff_vol_w + eff_gap; // volume slider
+    }
+    let dj_est_eff_w = if compact { 30.0 } else { 52.0 };
+    let viz_est_eff_w = transport_btn_sz;
+    let mut show_dj = false;
+    if dj_active && !very_narrow && used_eff_w + dj_est_eff_w + eff_gap <= eff_side_budget {
+        used_eff_w += dj_est_eff_w + eff_gap;
+        show_dj = true;
+    }
+    let show_viz = if viz_module_enabled
+        && !very_narrow
+        && used_eff_w + viz_est_eff_w + eff_gap <= eff_side_budget
+    {
+        used_eff_w += viz_est_eff_w + eff_gap;
+        true
+    } else {
+        false
+    };
+    if !dj_active && !very_narrow && used_eff_w + dj_est_eff_w + eff_gap <= eff_side_budget {
+        show_dj = true;
+    }
+    (eff_vol_w, show_dj, show_viz)
 }
 
 impl NoctuneApp {
@@ -508,10 +565,16 @@ impl NoctuneApp {
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    let scale = this.ui_scale.max(0.5);
+                    let eff_w = this.liquid_glass_geometry().sidebar_w / scale;
                     this.dragging_resize = Some(ResizeDrag {
                         edge: ResizeEdge::Left,
                         start_x: f32::from(ev.position.x),
-                        start_width: this.sidebar_width,
+                        start_width: if eff_w.is_finite() {
+                            eff_w
+                        } else {
+                            this.sidebar_width
+                        },
                     });
                     cx.notify();
                 }),
@@ -541,7 +604,7 @@ impl NoctuneApp {
         div()
             .id("resize_right_handle")
             .absolute()
-            .top(px(top_inset + 70.0 + 18.0))
+            .top(px(top_inset + LG_MARGIN + self.s(LG_CAPSULE_H) + 12.0 + 18.0))
             .bottom(px(geom.right_bottom + 18.0))
             .right(px(LG_MARGIN + geom.right_w - 3.0))
             .w(px(10.0 * slide))
@@ -554,10 +617,22 @@ impl NoctuneApp {
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    let scale = this.ui_scale.max(0.5);
+                    let cur_slide = theme::smoothstep(this.right_width_anim);
+                    let start_width = if cur_slide > 0.01 {
+                        let eff_w = this.liquid_glass_geometry().right_w / (scale * cur_slide);
+                        if eff_w.is_finite() {
+                            eff_w
+                        } else {
+                            this.right_panel_width
+                        }
+                    } else {
+                        this.right_panel_width
+                    };
                     this.dragging_resize = Some(ResizeDrag {
                         edge: ResizeEdge::Right,
                         start_x: f32::from(ev.position.x),
-                        start_width: this.right_panel_width,
+                        start_width,
                     });
                     cx.notify();
                 }),
@@ -587,6 +662,8 @@ impl NoctuneApp {
         let pad = 8.0;
         let inner_r = inner_radius(LG_ISLAND_RADIUS, pad);
         let collapsed = geom.sidebar_collapsed;
+        let auto_compact =
+            self.viewport_w.max(640.0) / self.ui_scale.max(0.5) < LG_COLLAPSE_BREAKPOINT_W;
         let wave_playing = self.ui.wave_active && self.ui.is_playing;
         let default_wave_playing = self.is_default_wave_active() && self.ui.is_playing;
         let accent = theme::accent_gold();
@@ -601,6 +678,7 @@ impl NoctuneApp {
             div()
                 .id(id)
                 .h(self.spx(38.0))
+                .flex_shrink_0()
                 .when(collapsed, |d| d.w(self.spx(46.0)).justify_center())
                 .when(!collapsed, |d| d.w_full().px_3().gap_3())
                 .rounded(px(inner_r))
@@ -690,37 +768,55 @@ impl NoctuneApp {
                         ),
                 )
             })
-            .child(
-                div()
-                    .id("lg_sb_collapse_btn")
-                    .size(self.spx(28.0))
-                    .rounded_full()
-                    .bg(rgba(0xffffff10))
-                    .hover(|s| s.bg(rgba(0xffffff1e)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_sidebar_collapsed(!this.sidebar_collapsed);
-                        cx.notify();
-                    }))
-                    .child(icon(
-                        if collapsed {
-                            Icon::Forward
-                        } else {
-                            Icon::Back
-                        },
-                        self.s(13.0),
-                        fg_secondary,
-                    )),
-            );
+            .when(!auto_compact, |d| {
+                d.child(
+                    div()
+                        .id("lg_sb_collapse_btn")
+                        .size(self.spx(28.0))
+                        .rounded_full()
+                        .bg(rgba(0xffffff10))
+                        .hover(|s| s.bg(rgba(0xffffff1e)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let eff_vw = this.viewport_w.max(640.0) / this.ui_scale.max(0.5);
+                            if eff_vw >= LG_COLLAPSE_BREAKPOINT_W {
+                                this.set_sidebar_collapsed(!this.sidebar_collapsed);
+                                cx.notify();
+                            }
+                        }))
+                        .child(icon(
+                            if collapsed {
+                                Icon::Forward
+                            } else {
+                                Icon::Back
+                            },
+                            self.s(13.0),
+                            fg_secondary,
+                        )),
+                )
+            })
+            .when(auto_compact, |d| {
+                d.child(
+                    div()
+                        .size(self.spx(28.0))
+                        .rounded(self.spx(8.0))
+                        .bg(theme::with_alpha(accent, 0.22))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Note, self.s(14.0), accent)),
+                )
+            });
 
         let wave_nav_row = if collapsed {
             div()
                 .id("nav_wave")
                 .w(self.spx(46.0))
                 .h(self.spx(38.0))
+                .flex_shrink_0()
                 .rounded(px(inner_r))
                 .cursor_pointer()
                 .bg(if self.page == Page::Wave || self.ui.wave_active {
@@ -905,8 +1001,7 @@ impl NoctuneApp {
             let likes_active = self.page == Page::Collection(CollectionTab::Likes);
             let off_active = self.page == Page::Collection(CollectionTab::Offline);
             div()
-                .flex_1()
-                .min_h_0()
+                .flex_shrink_0()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -919,6 +1014,7 @@ impl NoctuneApp {
                     div()
                         .id("lg_sb_col_likes")
                         .size(self.spx(42.0))
+                        .flex_shrink_0()
                         .rounded(px(12.0))
                         .cursor_pointer()
                         .when(likes_active, |d| d.border_1().border_color(accent))
@@ -934,6 +1030,7 @@ impl NoctuneApp {
                     div()
                         .id("lg_sb_col_off")
                         .size(self.spx(42.0))
+                        .flex_shrink_0()
                         .rounded(px(12.0))
                         .bg(rgb(0x163826))
                         .when(off_active, |d| {
@@ -953,6 +1050,7 @@ impl NoctuneApp {
                         div()
                             .id("lg_sb_col_yt_imp")
                             .size(self.spx(42.0))
+                            .flex_shrink_0()
                             .rounded(px(12.0))
                             .bg(rgba(0xffffff10))
                             .hover(|s| s.bg(rgba(0xffffff1c)))
@@ -972,20 +1070,69 @@ impl NoctuneApp {
                 .into_any_element()
         };
 
-        let inner = div()
-            .id("lg_sidebar_inner")
-            .size_full()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .p(px(pad))
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .child(header_row)
-            .child(nav_col.opacity(self.sidebar_content_alpha()))
-            .child(div().flex().flex_col().flex_1().min_h_0()
-                .opacity(self.sidebar_content_alpha()).child(lib_section));
+        let inner = if collapsed {
+            div()
+                .id("lg_sidebar_inner")
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .p(px(pad))
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(header_row)
+                .child(
+                    div()
+                        .id("lg_sidebar_collapsed_scroll")
+                        .track_scroll(&self.sidebar_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h_full()
+                                .pb_1()
+                                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                                    if this.sidebar_scroll.on_wheel(ev) {
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }
+                                }))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2p5()
+                                .opacity(self.sidebar_content_alpha())
+                                .child(nav_col.flex_shrink_0())
+                                .child(lib_section),
+                        ),
+                )
+        } else {
+            div()
+                .id("lg_sidebar_inner")
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .p(px(pad))
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(header_row)
+                .child(nav_col.opacity(self.sidebar_content_alpha()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .opacity(self.sidebar_content_alpha())
+                        .child(lib_section),
+                )
+        };
 
         div()
             .absolute()
@@ -1043,7 +1190,7 @@ impl NoctuneApp {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_size(px(11.0))
+                .text_size(self.spx(11.0))
                 .font_weight(if active {
                     FontWeight::BOLD
                 } else {
@@ -1067,7 +1214,10 @@ impl NoctuneApp {
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.sidebar_filter = f;
+                    if this.sidebar_filter != f {
+                        this.sidebar_filter = f;
+                        this.sidebar_scroll.reset();
+                    }
                     match f {
                         SidebarFilter::Albums => {
                             let albs = this.ui.liked_albums.clone();
@@ -1143,7 +1293,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .text_color(fg_secondary)
                                     .child(format!("{} треков", self.ui.liked_tracks.len())),
                             ),
@@ -1196,7 +1346,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .text_color(fg_secondary)
                                     .child(format!("Скачано • {}", self.ui.offline_tracks.len())),
                             ),
@@ -1333,7 +1483,7 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(11.0))
+                                        .text_size(self.spx(11.0))
                                         .text_color(fg_secondary)
                                         .child(format!("Папка • {item_count}")),
                                 ),
@@ -1567,7 +1717,7 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .text_color(fg_secondary)
                                             .child(subtitle),
                                     ),
@@ -1611,6 +1761,7 @@ impl NoctuneApp {
                                 }),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_all_popovers();
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))
                             .child(self.cover_img(a.cover_url(100), 42.0, 21.0))
@@ -1632,7 +1783,7 @@ impl NoctuneApp {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .text_color(fg_secondary)
                                             .child("Исполнитель"),
                                     ),
@@ -1688,7 +1839,7 @@ impl NoctuneApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(10.0))
+                                .text_size(self.spx(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::white())
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1727,7 +1878,11 @@ impl NoctuneApp {
                                     this.focus_handle.focus(window, cx);
                                     this.active_field = ActiveField::NewPlaylist;
                                 } else {
-                                    this.active_field = ActiveField::None;
+                                    this.new_playlist_name.clear();
+                                    if this.active_field == ActiveField::NewPlaylist {
+                                        this.active_field = ActiveField::None;
+                                        this.input_select_all = false;
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -1853,8 +2008,11 @@ impl NoctuneApp {
         let disabled_arrow: gpui::Hsla = theme::with_alpha(rgb(0xe2e4ec).into(), 0.70);
         let avail_top_w = (self.viewport_w - geom.top_left - geom.top_right).max(320.0);
         let narrow = avail_top_w < self.s(660.0);
-        let show_context_capsule = avail_top_w >= self.s(860.0)
-            && matches!(self.page, Page::Collection(_) | Page::Search);
+        let show_context_capsule = match self.page {
+            Page::Collection(_) => avail_top_w >= self.s(1000.0),
+            Page::Search => avail_top_w >= self.s(860.0),
+            _ => false,
+        };
 
         // 1. Left Navigation Capsule (symmetric concentric glass pill for Back / Forward)
         let cap_r = self.spx(LG_CAPSULE_RADIUS);
@@ -1938,7 +2096,7 @@ impl NoctuneApp {
             match self.page {
                 Page::Collection(active_tab) => {
                     let tabs = [
-                        (CollectionTab::Likes, "Треки"),
+                        (CollectionTab::Likes, "Мне нравится"),
                         (CollectionTab::Playlists, "Плейлисты"),
                         (CollectionTab::Albums, "Альбомы"),
                         (CollectionTab::Artists, "Артисты"),
@@ -2105,10 +2263,11 @@ impl NoctuneApp {
             self.search_query.clone().into()
         };
 
+        let search_min_w = self.s(160.0).min((avail_top_w * 0.30).max(96.0));
         let search_capsule = div()
             .relative()
             .flex_1()
-            .min_w(px(160.0))
+            .min_w(px(search_min_w))
             .max_w(self.spx(440.0))
             .h(cap_h)
             .child(
@@ -2202,7 +2361,7 @@ impl NoctuneApp {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .text_size(px(10.5))
+                                .text_size(self.spx(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg_secondary)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2501,7 +2660,12 @@ impl NoctuneApp {
             (eff_dock_w * 0.37).clamp(228.0, 372.0)
         };
         let center_w = self.s(eff_center_w).min(geom.dock_w * 0.43);
-        let eff_side_budget = ((eff_dock_w - eff_center_w - 36.0) * 0.5).max(80.0);
+        let eff_inner_chrome = if very_narrow {
+            10.0 * 2.0 + 8.0 * 2.0
+        } else {
+            14.0 * 2.0 + 12.0 * 2.0
+        };
+        let eff_side_budget = ((eff_dock_w - eff_center_w - eff_inner_chrome) * 0.5).max(80.0);
 
         let ambient_overlay = self
             .current_ambient()
@@ -2893,7 +3057,7 @@ impl NoctuneApp {
                         .py(px(1.0))
                         .rounded_full()
                         .bg(theme::with_alpha(accent, 0.22))
-                        .text_size(px(10.0))
+                        .text_size(self.spx(10.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(accent)
                         .child("AI DJ"),
@@ -2920,7 +3084,7 @@ impl NoctuneApp {
                 .child(
                     div()
                         .font_features(tnum.clone())
-                        .text_size(px(10.5))
+                        .text_size(self.spx(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(accent)
                         .child(format!("{pct}%")),
@@ -2940,7 +3104,7 @@ impl NoctuneApp {
                             .flex_shrink_0()
                             .text_right()
                             .font_features(tnum.clone())
-                            .text_size(px(11.0))
+                            .text_size(self.spx(11.0))
                             .text_color(fg_secondary)
                             .child(format_mmss(self.live_pos_secs)),
                     )
@@ -2949,7 +3113,7 @@ impl NoctuneApp {
                     div()
                         .relative()
                         .flex_1()
-                        .min_w(px(if very_narrow { 44.0 } else { 60.0 }))
+                        .min_w(self.spx(if very_narrow { 44.0 } else { 60.0 }))
                         .flex()
                         .items_center()
                         .child(bar_slider(
@@ -3010,7 +3174,7 @@ impl NoctuneApp {
                             .w(self.spx(if very_narrow { 32.0 } else { 38.0 }))
                             .flex_shrink_0()
                             .font_features(tnum)
-                            .text_size(px(11.0))
+                            .text_size(self.spx(11.0))
                             .text_color(fg_secondary)
                             .child(format_mmss(self.ui.duration_secs)),
                     )
@@ -3157,7 +3321,7 @@ impl NoctuneApp {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .text_size(px(10.0))
+                                .text_size(self.spx(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if ab_active || ab_pending {
                                     accent
@@ -3195,13 +3359,17 @@ impl NoctuneApp {
         } else {
             Icon::VolHigh
         };
-        let vol_w = if eff_side_budget < 190.0 {
-            self.s(48.0)
-        } else if eff_side_budget < 260.0 {
-            self.s(66.0)
-        } else {
-            self.s(80.0)
-        };
+        let eff_gap = if very_narrow { 2.0 } else { 4.0 };
+        let dj_on = self.ui.dj_enabled;
+        let (eff_vol_w, show_dj, show_viz) = lg_right_dock_visibility(
+            eff_dock_w,
+            eff_side_budget,
+            transport_btn_sz,
+            eff_gap,
+            dj_on || self.ui.dj_mixing,
+            self.ui.settings.modules.visualizer,
+        );
+        let vol_w = self.s(eff_vol_w);
         let toggle_inspector_tab = |tab: RightTab, this: &mut Self, cx: &mut Context<Self>| {
             if this.right_open && this.right_tab == tab {
                 this.right_open = false;
@@ -3215,10 +3383,6 @@ impl NoctuneApp {
             }
         };
 
-        let dj_on = self.ui.dj_enabled;
-        let show_dj = (eff_side_budget >= 210.0 || dj_on || self.ui.dj_mixing) && !very_narrow;
-        let show_viz = self.ui.settings.modules.visualizer && eff_side_budget >= 180.0 && !very_narrow;
-
         let right_zone = div()
             .flex_1()
             .min_w_0()
@@ -3226,14 +3390,14 @@ impl NoctuneApp {
             .flex()
             .items_center()
             .justify_end()
-            .when(very_narrow, |d| d.gap_0p5())
-            .when(!very_narrow, |d| d.gap_1())
+            .gap(self.spx(eff_gap))
             .when(show_dj, |d| {
                 d.child(
                     div()
                         .id("lg_pb_dj")
                         .h(self.spx(26.0))
-                        .px_2()
+                        .flex_shrink_0()
+                        .px(self.spx(8.0))
                         .rounded_full()
                         .bg(if self.ui.dj_mixing {
                             accent
@@ -3246,8 +3410,8 @@ impl NoctuneApp {
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .text_size(px(10.5))
+                        .gap(self.spx(4.0))
+                        .text_size(self.spx(10.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if self.ui.dj_mixing {
                             theme::text_on_accent()
@@ -3341,9 +3505,9 @@ impl NoctuneApp {
             })
             .child(self.render_devices_button(
                 "lg_pb_devices".into(),
-                transport_btn_sz,
-                if very_narrow { 13.5 } else { 15.0 },
-                if very_narrow { 13.0 } else { 14.0 },
+                self.s(transport_btn_sz),
+                self.s(if very_narrow { 13.5 } else { 15.0 }),
+                self.s(if very_narrow { 13.0 } else { 14.0 }),
                 false,
                 cx,
             ))
@@ -3476,7 +3640,7 @@ impl NoctuneApp {
                     .py_0p5()
                     .rounded_full()
                     .cursor_pointer()
-                    .text_size(px(10.0))
+                    .text_size(self.spx(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(if active {
                         accent
@@ -3523,6 +3687,8 @@ impl NoctuneApp {
                             .relative()
                             .size_full()
                             .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .px_4()
                             .flex()
                             .items_center()
@@ -3560,7 +3726,7 @@ impl NoctuneApp {
                                                 this.visualizer_dock_open = false;
                                                 cx.notify();
                                             }))
-                                            .child(icon(Icon::Close, 11.0, fg_secondary)),
+                                            .child(icon(Icon::Close, self.s(11.0), fg_secondary)),
                                     ),
                             ),
                     ),
@@ -3812,5 +3978,79 @@ mod tests {
             .map(|(_, l)| l),
             Some("YT !")
         );
+    }
+
+    #[test]
+    fn collapsing_sidebar_preserves_right_inspector_budget() {
+        let expanded = compute_liquid_glass_geometry(
+            1080.0, 1.0, 400.0, 520.0, 0.0, 1.0, 0.0, 0.0, false, false, false,
+        );
+        let collapsed = compute_liquid_glass_geometry(
+            1080.0, 1.0, 400.0, 520.0, 1.0, 1.0, 0.0, 0.0, false, false, false,
+        );
+        assert!(collapsed.sidebar_collapsed);
+        assert_eq!(collapsed.sidebar_w, LG_SIDEBAR_COLLAPSED_W);
+        assert_eq!(collapsed.right_w, 520.0);
+        assert!(collapsed.right_w > expanded.right_w);
+
+        let mid = compute_liquid_glass_geometry(
+            1080.0, 1.0, 400.0, 520.0, 0.8, 1.0, 0.0, 0.0, false, false, false,
+        );
+        assert!(mid.sidebar_w < 176.0, "clamping must not inflate collapsing sidebar");
+        assert_eq!(mid.right_w, 520.0);
+    }
+
+    #[test]
+    fn lg_right_dock_controls_never_exceed_side_budget() {
+        for eff_dock_w in [400.0_f32, 460.0, 639.0, 640.0, 700.0, 780.0, 840.0, 960.0, 1020.0] {
+            let very_narrow = eff_dock_w < 640.0;
+            let ultra_compact = eff_dock_w < 460.0;
+            let compact = eff_dock_w < 780.0;
+            let eff_center_w = if ultra_compact {
+                (eff_dock_w * 0.40).clamp(146.0, 200.0)
+            } else if very_narrow {
+                (eff_dock_w * 0.36).clamp(184.0, 250.0)
+            } else {
+                (eff_dock_w * 0.37).clamp(228.0, 372.0)
+            };
+            let eff_inner_chrome = if very_narrow {
+                10.0 * 2.0 + 8.0 * 2.0
+            } else {
+                14.0 * 2.0 + 12.0 * 2.0
+            };
+            let eff_side_budget =
+                ((eff_dock_w - eff_center_w - eff_inner_chrome) * 0.5).max(80.0);
+            let btn_sz = if very_narrow { 24.0 } else { 28.0 };
+            let gap = if very_narrow { 2.0 } else { 4.0 };
+            for dj_active in [false, true] {
+                let (vol_w, show_dj, show_viz) =
+                    lg_right_dock_visibility(eff_dock_w, eff_side_budget, btn_sz, gap, dj_active, true);
+                let mut total = btn_sz * 2.0 + gap;
+                if !ultra_compact {
+                    total += (btn_sz + gap) * 2.0;
+                }
+                if !very_narrow {
+                    total += vol_w + gap;
+                }
+                if show_dj {
+                    total += if compact { 30.0 } else { 52.0 } + gap;
+                }
+                if show_viz {
+                    total += btn_sz + gap;
+                }
+                if eff_dock_w >= 640.0 {
+                    assert!(
+                        total <= eff_side_budget + 0.01,
+                        "overflow at eff_dock_w={eff_dock_w} dj_active={dj_active}: {total} > {eff_side_budget}"
+                    );
+                }
+            }
+        }
+        let (_, show_dj_640, show_viz_640) =
+            lg_right_dock_visibility(640.0, 175.6, 28.0, 4.0, true, true);
+        assert!(!show_dj_640 && !show_viz_640);
+        let (_, show_dj_1020, show_viz_1020) =
+            lg_right_dock_visibility(1020.0, 298.0, 28.0, 4.0, false, true);
+        assert!(show_dj_1020 && show_viz_1020);
     }
 }

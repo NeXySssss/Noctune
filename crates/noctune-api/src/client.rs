@@ -18,33 +18,32 @@ fn parse_maybe_wrapped_json<T: DeserializeOwned>(text: &str) -> Result<T> {
         format!("Invalid JSON from Yandex API: {preview}")
     })?;
     if let Some(obj) = val.as_object() {
+        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+            let is_error_envelope = err_val.is_object()
+                || obj.contains_key("invocationInfo")
+                || obj.contains_key("result")
+                || obj
+                    .keys()
+                    .all(|k| k == "error" || k == "invocationInfo" || k == "result");
+            if is_error_envelope {
+                let name = err_val
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| err_val.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("api-error");
+                let msg = err_val
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if msg.is_empty() {
+                    anyhow::bail!("Yandex API error: {name}");
+                }
+                anyhow::bail!("Yandex API error ({name}): {msg}");
+            }
+        }
         if let Some(inner) = obj.get("result") {
-            let is_yandex_envelope = obj
-                .keys()
-                .all(|k| k == "result" || k == "invocationInfo");
-            if is_yandex_envelope {
-                return Ok(serde_json::from_value(inner.clone())?);
-            }
-            if let Ok(parsed) = serde_json::from_value::<T>(inner.clone()) {
-                return Ok(parsed);
-            }
-        } else if let Some(err_val) = obj.get("error")
-            && obj
-                .keys()
-                .all(|k| k == "error" || k == "invocationInfo")
-        {
-            let name = err_val
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("api-error");
-            let msg = err_val
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if msg.is_empty() {
-                anyhow::bail!("Yandex API error: {name}");
-            }
-            anyhow::bail!("Yandex API error ({name}): {msg}");
+            return Ok(serde_json::from_value(inner.clone())?);
         }
     }
     Ok(serde_json::from_value(val)?)
@@ -137,10 +136,27 @@ impl NoctuneApiClient {
             .header("Accept-Language", "ru")
     }
 
+    async fn send_json_no_retry<T: DeserializeOwned>(&self, rb: RequestBuilder) -> Result<T> {
+        self.send_json_inner(rb, false).await
+    }
+
     async fn send_json<T: DeserializeOwned>(&self, rb: RequestBuilder) -> Result<T> {
+        self.send_json_inner(rb, true).await
+    }
+
+    async fn send_json_inner<T: DeserializeOwned>(
+        &self,
+        rb: RequestBuilder,
+        allow_retry: bool,
+    ) -> Result<T> {
         const BACKOFF_MS: [u64; 2] = [250, 700];
         let mut pending = Some(rb);
-        for (attempt, delay_ms) in BACKOFF_MS.iter().copied().map(Some).chain([None]).enumerate() {
+        let schedule: &[Option<u64>] = if allow_retry {
+            &[Some(BACKOFF_MS[0]), Some(BACKOFF_MS[1]), None]
+        } else {
+            &[None]
+        };
+        for (attempt, &delay_ms) in schedule.iter().enumerate() {
             let can_retry = delay_ms.is_some();
             let req = if can_retry {
                 match pending.as_ref().and_then(|r| r.try_clone()) {
@@ -484,7 +500,6 @@ impl NoctuneApiClient {
             .await?;
         let ids: Vec<String> = entries
             .into_iter()
-            .take(300)
             .map(|e| e.id.to_string())
             .collect();
         self.get_albums_by_ids(&ids).await
@@ -518,7 +533,7 @@ impl NoctuneApiClient {
 
     pub async fn create_playlist(&self, title: &str, visibility: &str) -> Result<Playlist> {
         let path = format!("users/{}/playlists/create", self.uid);
-        self.send_json(
+        self.send_json_no_retry(
             self.request(Method::POST, &path)
                 .query(&[("title", title), ("visibility", visibility)]),
         )
@@ -672,8 +687,61 @@ impl NoctuneApiClient {
         self.send_json(self.request(Method::GET, &path)).await
     }
 
+    async fn fetch_text_with_retry(&self, url: &str) -> Result<String> {
+        const BACKOFF_MS: [u64; 2] = [200, 500];
+        for (attempt, delay_ms) in BACKOFF_MS.iter().copied().map(Some).chain([None]).enumerate() {
+            let resp = match self.http.get(url).send().await {
+                Ok(r) => r,
+                Err(e) if is_retryable_reqwest_err(&e) => {
+                    if let Some(ms) = delay_ms {
+                        tracing::debug!(
+                            "Lyrics download transient error (attempt {}): {e}",
+                            attempt + 1
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                if is_retryable_http_status(status.as_u16())
+                    && let Some(ms) = delay_ms
+                {
+                    tracing::debug!(
+                        "Lyrics download HTTP {} (attempt {}), retrying",
+                        status.as_u16(),
+                        attempt + 1
+                    );
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    continue;
+                }
+                anyhow::bail!("Lyrics download HTTP {}", status.as_u16());
+            }
+            match resp.text().await {
+                Ok(t) => return Ok(t),
+                Err(e) if is_retryable_reqwest_err(&e) => {
+                    if let Some(ms) = delay_ms {
+                        tracing::debug!(
+                            "Lyrics download body read error (attempt {}): {e}",
+                            attempt + 1
+                        );
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        continue;
+                    }
+                    return Err(e.into());
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("Lyrics download failed after retries")
+    }
+
     /// Fetch synced LRC lyrics (falls back to plain TEXT if synced isn't available).
     pub async fn get_lyrics(&self, track_id: &str) -> Result<TrackLyrics> {
+        let mut last_err: Option<anyhow::Error> = None;
         for (fmt, synced) in [("LRC", true), ("TEXT", false)] {
             let ts = Utc::now().timestamp();
             let sign = sign_lyrics(track_id, ts);
@@ -683,31 +751,69 @@ impl NoctuneApiClient {
                 ("timeStamp", ts.to_string()),
                 ("format", fmt.to_string()),
             ]);
-            if let Ok(meta) = self.send_json::<LyricsApiResponse>(rb).await
-                && let Some(url) = meta.download_url
-                && let Ok(resp) = self.http.get(&url).send().await
-                && let Ok(ok_resp) = resp.error_for_status()
-                && let Ok(text) = ok_resp.text().await
-            {
-                let lines = if synced {
-                    parse_lrc(&text)
-                } else {
-                    text.lines()
-                        .map(|l| LyricLine {
-                            time_secs: 0.0,
-                            text: l.trim().to_string(),
-                        })
-                        .collect()
-                };
-                if !lines.is_empty() {
-                    return Ok(TrackLyrics {
-                        track_id: track_id.to_string(),
-                        synced,
-                        lines,
-                        writers: meta.writers,
-                    });
+            let meta = match self.send_json::<LyricsApiResponse>(rb).await {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("HTTP 401")
+                        || msg.contains("HTTP 403")
+                        || msg.contains("HTTP 429")
+                    {
+                        tracing::warn!(
+                            track_id,
+                            format = fmt,
+                            "Lyrics metadata request failed: {msg}"
+                        );
+                        return Err(e).context("Failed to fetch lyrics metadata");
+                    }
+                    if msg.contains("HTTP 404")
+                        || msg.contains("not-found")
+                        || msg.contains("no-lyrics")
+                    {
+                        tracing::debug!(
+                            track_id,
+                            format = fmt,
+                            "Lyrics format unavailable: {msg}"
+                        );
+                    } else {
+                        tracing::warn!(track_id, format = fmt, "Lyrics metadata error: {msg}");
+                        last_err = Some(e);
+                    }
+                    continue;
                 }
+            };
+            let Some(url) = meta.download_url.filter(|u| !u.trim().is_empty()) else {
+                continue;
+            };
+            let text = match self.fetch_text_with_retry(&url).await {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(track_id, format = fmt, "Lyrics download failed: {e}");
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let lines = if synced {
+                parse_lrc(&text)
+            } else {
+                text.lines()
+                    .map(|l| LyricLine {
+                        time_secs: 0.0,
+                        text: l.trim().to_string(),
+                    })
+                    .collect()
+            };
+            if !lines.is_empty() {
+                return Ok(TrackLyrics {
+                    track_id: track_id.to_string(),
+                    synced,
+                    lines,
+                    writers: meta.writers,
+                });
             }
+        }
+        if let Some(err) = last_err {
+            return Err(err).context("Не удалось загрузить текст песни");
         }
         anyhow::bail!("Текст песни недоступен")
     }
@@ -952,10 +1058,11 @@ impl NoctuneApiClient {
                     "Достигнут лимит совместных волн в Яндекс Музыке — удали лишнюю комнату"
                 );
             }
+            let snippet: String = text.chars().take(300).collect();
             anyhow::bail!(
                 "Yandex API HTTP {}: {}",
                 status.as_u16(),
-                &text[..text.len().min(300)]
+                snippet
             );
         }
         parse_maybe_wrapped_json(&text)
@@ -986,10 +1093,11 @@ impl NoctuneApiClient {
                     _ => {}
                 }
             }
+            let snippet: String = text.chars().take(300).collect();
             anyhow::bail!(
                 "Yandex API HTTP {}: {}",
                 status.as_u16(),
-                &text[..text.len().min(300)]
+                snippet
             );
         }
         let room: MultivibeRoom = parse_maybe_wrapped_json(&text)?;
@@ -1015,10 +1123,11 @@ impl NoctuneApiClient {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(300).collect();
             anyhow::bail!(
                 "Yandex API HTTP {}: {}",
                 status.as_u16(),
-                &text[..text.len().min(300)]
+                snippet
             );
         }
         Ok(())
@@ -1083,14 +1192,14 @@ impl NoctuneApiClient {
                 .join("\n");
             let resp = self
                 .http
-                .get("https://translate.googleapis.com/translate_a/single")
+                .post("https://translate.googleapis.com/translate_a/single")
                 .query(&[
                     ("client", "gtx"),
                     ("sl", "auto"),
                     ("tl", tl),
                     ("dt", "t"),
-                    ("q", joined.as_str()),
                 ])
+                .form(&[("q", joined.as_str())])
                 .send()
                 .await
                 .context("translate request failed")?;
@@ -1134,11 +1243,22 @@ impl NoctuneApiClient {
         if let Some(aid) = track.album_id() {
             form.push(("album-id", aid.to_string()));
         }
-        let _ = self
+        let resp = self
             .request(Method::POST, "play-audio")
             .form(&form)
             .send()
             .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(200).collect();
+            tracing::warn!(
+                track_id = %track.id,
+                status = status.as_u16(),
+                "play-audio returned non-success status: {snippet}"
+            );
+            anyhow::bail!("play-audio HTTP {}: {snippet}", status.as_u16());
+        }
         Ok(())
     }
 }
@@ -1156,6 +1276,11 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             let tag = &rest[1..close];
             if let Some((m, sec)) = tag.split_once(':')
                 && let (Ok(mins), Ok(secs)) = (m.trim().parse::<f64>(), sec.trim().parse::<f64>())
+                && mins.is_finite()
+                && mins >= 0.0
+                && secs.is_finite()
+                && secs >= 0.0
+                && (mins * 60.0 + secs).is_finite()
             {
                 timestamps.push(mins * 60.0 + secs);
                 rest = rest[close + 1..].trim_start();
@@ -1165,6 +1290,7 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
                     && let Some((key, val)) = tag.split_once(':')
                     && key.trim().eq_ignore_ascii_case("offset")
                     && let Ok(ms) = val.trim().parse::<f64>()
+                    && ms.is_finite()
                 {
                     offset_secs = ms / 1000.0;
                 }
@@ -1178,10 +1304,13 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
         if !timestamps.is_empty() {
             let text = rest.trim();
             for t in timestamps {
-                lines.push(LyricLine {
-                    time_secs: (t - offset_secs).max(0.0),
-                    text: text.to_string(),
-                });
+                let adjusted = t - offset_secs;
+                if adjusted.is_finite() {
+                    lines.push(LyricLine {
+                        time_secs: adjusted.max(0.0),
+                        text: text.to_string(),
+                    });
+                }
             }
         }
     }
@@ -1363,6 +1492,12 @@ mod tests {
         assert_eq!(shifted.len(), 2);
         assert!((shifted[0].time_secs - 0.0).abs() < 1e-6);
         assert!((shifted[1].time_secs - 9.5).abs() < 1e-6);
+
+        let malformed = "[offset:inf]\n[inf:00.00]Bad inf\n[-01:00.00]Negative min\n[00:-5.00]Negative sec\n[00:NaN]Bad nan\n[1e308:00.00]Overflow\n[00:05.00]Valid";
+        let filtered = parse_lrc(malformed);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].text, "Valid");
+        assert!((filtered[0].time_secs - 5.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1411,6 +1546,37 @@ mod tests {
         let err = parse_maybe_wrapped_json::<ArtistBriefInfo>(error_envelope).unwrap_err();
         assert!(err.to_string().contains("not-found"));
         assert!(err.to_string().contains("Artist not found"));
+
+        let error_with_null_result = r#"{
+            "result": null,
+            "error": {"name": "validate", "message": "Bad param"}
+        }"#;
+        let err2 = parse_maybe_wrapped_json::<ArtistBriefInfo>(error_with_null_result).unwrap_err();
+        assert!(err2.to_string().contains("validate"));
+        assert!(err2.to_string().contains("Bad param"));
+
+        let error_with_extra_key = r#"{
+            "error": {"name": "rate-limit", "message": "Too many requests"},
+            "extra": true
+        }"#;
+        let err3 = parse_maybe_wrapped_json::<ArtistBriefInfo>(error_with_extra_key).unwrap_err();
+        assert!(err3.to_string().contains("rate-limit"));
+
+        let mismatched_result_with_extra = r#"{
+            "result": "unexpected-string",
+            "extra": 1
+        }"#;
+        assert!(parse_maybe_wrapped_json::<ArtistBriefInfo>(mismatched_result_with_extra).is_err());
+
+        let unavailable_track = r#"{
+            "id": 123,
+            "title": "Blocked",
+            "available": false,
+            "error": "no-rights"
+        }"#;
+        let tr: Track = parse_maybe_wrapped_json(unavailable_track).unwrap();
+        assert_eq!(tr.id, "123");
+        assert_eq!(tr.error.as_deref(), Some("no-rights"));
     }
 
     #[test]
@@ -1487,5 +1653,135 @@ mod tests {
             parse_like_revision(&serde_json::json!({"revision": 99})),
             Some(99)
         );
+    }
+
+    #[tokio::test]
+    async fn create_playlist_does_not_retry_on_500_and_send_play_audio_checks_status() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"error":"boom"}"#;
+                let resp = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cli =
+            NoctuneApiClient::new_with_base_url("test-token", 42, format!("http://{addr}"))
+                .unwrap();
+        assert!(cli.create_playlist("Test", "private").await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let track = Track {
+            id: "1".into(),
+            duration_ms: 10_000,
+            ..Default::default()
+        };
+        assert!(cli.send_play_audio(&track, "pid", "test", 5.0, 5.0).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_lyrics_propagates_auth_error_instead_of_unavailable() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":"unauthorized"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let cli =
+            NoctuneApiClient::new_with_base_url("test-token", 42, format!("http://{addr}"))
+                .unwrap();
+        let err = cli.get_lyrics("123").await.unwrap_err();
+        let full = format!("{err:#}");
+        assert!(
+            full.contains("401"),
+            "expected HTTP 401 error to propagate, got: {full}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_liked_albums_fetches_beyond_300() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1 GET for liked album IDs (305 items) + 4 chunked POST /albums calls
+            let ids_body = serde_json::to_string(
+                &(1..=305u64)
+                    .map(|id| serde_json::json!({ "id": id }))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let mut post_count = 0usize;
+            for i in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let body = if i == 0 {
+                    ids_body.clone()
+                } else {
+                    assert!(raw.starts_with("POST /albums HTTP/1.1"));
+                    post_count += 1;
+                    let start = (i - 1) * 100 + 1;
+                    let end = (i * 100).min(305);
+                    serde_json::to_string(
+                        &(start..=end)
+                            .map(|id| serde_json::json!({ "id": id, "title": format!("A{id}") }))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            post_count
+        });
+
+        let cli =
+            NoctuneApiClient::new_with_base_url("test-token", 42, format!("http://{addr}"))
+                .unwrap();
+        let albums = cli.get_liked_albums().await.unwrap();
+        assert_eq!(albums.len(), 305);
+        assert_eq!(server.await.unwrap(), 4);
     }
 }

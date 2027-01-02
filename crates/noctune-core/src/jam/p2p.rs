@@ -1,8 +1,12 @@
 use super::JamWireMessage;
 use anyhow::{Context, Result, anyhow};
+use hmac::{Hmac, KeyInit, Mac};
 use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, presets};
 use iroh::{Endpoint, EndpointAddr};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
 
 pub const JAM_ALPN: &[u8] = b"noctune-jam/1";
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -11,8 +15,43 @@ const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "p2p", rename_all = "camelCase")]
 pub enum P2pFrame {
-    GuestHello { peer_id: String },
+    GuestHello {
+        peer_id: String,
+        #[serde(default)]
+        auth_token: String,
+    },
     Wire(Box<JamWireMessage>),
+}
+
+/// Derives a room-bound HMAC-SHA256 token proving the P2P guest knows the Jam room code.
+pub fn compute_p2p_auth_token(room_code: &str, peer_id: &str) -> String {
+    let mut key_hasher = Sha256::new();
+    key_hasher.update(b"noctune-jam-v1:p2p-auth:");
+    key_hasher.update(room_code.as_bytes());
+    let key = key_hasher.finalize();
+    let Ok(mut mac) = HmacSha256::new_from_slice(&key) else {
+        return String::new();
+    };
+    mac.update(peer_id.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Constant-time verification of a guest's P2P room authentication token.
+pub fn verify_p2p_auth_token(room_code: &str, peer_id: &str, token: &str) -> bool {
+    let expected = compute_p2p_auth_token(room_code, peer_id);
+    if expected.is_empty() {
+        return false;
+    }
+    let a = expected.as_bytes();
+    let b = token.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Lazily binds a host `iroh` QUIC endpoint.
@@ -137,7 +176,14 @@ mod tests {
             let (mut send, mut recv) = conn.accept_bi().await.expect("accept bi");
             let hello = read_frame(&mut recv).await.unwrap().expect("hello");
             match hello {
-                P2pFrame::GuestHello { peer_id } => assert_eq!(peer_id, "guest-1"),
+                P2pFrame::GuestHello {
+                    peer_id,
+                    auth_token,
+                } => {
+                    assert_eq!(peer_id, "guest-1");
+                    assert!(verify_p2p_auth_token("NOCT-7K4M-9P2X", &peer_id, &auth_token));
+                    assert!(!verify_p2p_auth_token("NOCT-AAAA-BBBB", &peer_id, &auth_token));
+                }
                 other => panic!("unexpected frame: {other:?}"),
             }
             write_frame(
@@ -168,6 +214,7 @@ mod tests {
             &mut send,
             &P2pFrame::GuestHello {
                 peer_id: "guest-1".into(),
+                auth_token: compute_p2p_auth_token("NOCT-7K4M-9P2X", "guest-1"),
             },
         )
         .await

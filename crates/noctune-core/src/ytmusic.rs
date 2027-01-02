@@ -61,9 +61,17 @@ pub struct ResolvedYtPlayback {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct ActiveLanGateway {
-    port: u16,
+    requested_port: u16,
     egress_proxy_url: Option<String>,
     server: YtLanGatewayServer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthDigest {
+    cookie_len: usize,
+    cookie_hash: u64,
+    oauth_len: usize,
+    oauth_hash: u64,
 }
 
 type InflightResolveRx =
@@ -72,7 +80,6 @@ type InflightResolveRx =
 pub struct YtService {
     router: Arc<YtGatewayRouter>,
     client: Arc<YtMusicClient>,
-    native_resolver: Arc<NativeYtStreamResolver>,
     chained_resolver: Arc<ChainedYtStreamResolver>,
     custom_resolver: Option<Arc<dyn YtStreamResolver>>,
     stream_cache: RwLock<HashMap<String, CachedYtStream>>,
@@ -85,6 +92,11 @@ pub struct YtService {
     cached_gateway_addrs: RwLock<Option<(Vec<String>, String)>>,
     last_lan_peers: RwLock<Vec<YtLanPeer>>,
     last_group_key: RwLock<Option<[u8; 32]>>,
+    last_use_lan_gateway: RwLock<bool>,
+    last_auth_digest: RwLock<Option<AuthDigest>>,
+    /// `None` = uninitialized or last init failed; `Some(proxy)` = initialized with that proxy.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    last_dlp_proxy: RwLock<Option<Option<String>>>,
 }
 
 impl std::fmt::Debug for YtService {
@@ -106,10 +118,16 @@ impl YtService {
                 fallback.proxy_url.clear();
                 Self::try_new(&fallback, None).unwrap_or_else(|e| {
                     tracing::error!("Fallback YtService init error: {e}");
-                    let router = Arc::new(
-                        YtGatewayRouter::new(YtTransportConfig::default())
-                            .unwrap_or_else(|_| unreachable_fallback_router()),
-                    );
+                    let router = match YtGatewayRouter::new(YtTransportConfig::default()) {
+                        Ok(r) => Arc::new(r),
+                        Err(err) => {
+                            // Only reachable if reqwest TLS backend fails completely at process init.
+                            tracing::error!(
+                                "Fatal: failed to initialize default YtGatewayRouter: {err}"
+                            );
+                            std::process::abort();
+                        }
+                    };
                     Self::from_parts(router, YtEndpointConfig::default(), false, None)
                 })
             }
@@ -131,13 +149,22 @@ impl YtService {
             effective_yt_dlp_flag(settings),
             None,
         );
+        *svc.last_use_lan_gateway.write() = settings.use_lan_gateway;
         svc.apply_auth_from_settings(settings);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Ok(dlp) = YtDlpStreamResolver::new(effective_proxy, None) {
-            let cookie = (!settings.cookie_header.trim().is_empty())
-                .then(|| settings.cookie_header.trim().to_string());
-            svc.chained_resolver
-                .set_yt_dlp_resolver(Some(dlp.with_cookie_header(cookie)));
+        match YtDlpStreamResolver::new(effective_proxy.clone(), None) {
+            Ok(dlp) => {
+                let cookie = (!settings.cookie_header.trim().is_empty())
+                    .then(|| settings.cookie_header.trim().to_string());
+                svc.chained_resolver
+                    .set_yt_dlp_resolver(Some(dlp.with_cookie_header(cookie)));
+                *svc.last_dlp_proxy.write() = Some(effective_proxy);
+            }
+            Err(err) => {
+                tracing::warn!("Failed to initialize YtDlpStreamResolver: {err}");
+                svc.chained_resolver.set_yt_dlp_resolver(None);
+                *svc.last_dlp_proxy.write() = None;
+            }
         }
         Ok(svc)
     }
@@ -161,13 +188,9 @@ impl YtService {
             Arc::clone(&router),
             endpoints.clone(),
         ));
-        let native_resolver = Arc::new(NativeYtStreamResolver::with_endpoints(
-            Arc::clone(&router),
-            endpoints,
-        ));
         let chained_native = NativeYtStreamResolver::with_endpoints(
             Arc::clone(&router),
-            client.endpoints().clone(),
+            endpoints,
         );
         let chained_resolver = Arc::new(ChainedYtStreamResolver::new(
             chained_native,
@@ -176,7 +199,6 @@ impl YtService {
         Self {
             router,
             client,
-            native_resolver,
             chained_resolver,
             custom_resolver,
             stream_cache: RwLock::new(HashMap::new()),
@@ -187,6 +209,10 @@ impl YtService {
             cached_gateway_addrs: RwLock::new(None),
             last_lan_peers: RwLock::new(Vec::new()),
             last_group_key: RwLock::new(None),
+            last_use_lan_gateway: RwLock::new(false),
+            last_auth_digest: RwLock::new(None),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            last_dlp_proxy: RwLock::new(None),
         }
     }
 
@@ -215,13 +241,35 @@ impl YtService {
     }
 
     pub fn update_lan_peers(&self, peers: Vec<YtLanPeer>) {
-        *self.last_lan_peers.write() = peers.clone();
+        let changed = {
+            let mut last = self.last_lan_peers.write();
+            if *last != peers {
+                *last = peers.clone();
+                true
+            } else {
+                false
+            }
+        };
         self.router.update_lan_peers(peers);
+        if changed {
+            self.clear_stream_cache();
+        }
     }
 
     pub fn set_group_key(&self, group_key: Option<[u8; 32]>) {
-        *self.last_group_key.write() = group_key;
+        let changed = {
+            let mut last = self.last_group_key.write();
+            if *last != group_key {
+                *last = group_key;
+                true
+            } else {
+                false
+            }
+        };
         self.router.set_group_key(group_key);
+        if changed {
+            self.clear_stream_cache();
+        }
     }
 
     pub fn group_key(&self) -> Option<[u8; 32]> {
@@ -231,6 +279,7 @@ impl YtService {
     pub fn bump_network_generation(&self) {
         self.router.bump_network_generation();
         self.chained_resolver.reset_native_cooldown();
+        self.clear_stream_cache();
     }
 
     pub fn apply_settings(
@@ -251,27 +300,54 @@ impl YtService {
         lan_peers: Vec<YtLanPeer>,
     ) -> Result<()> {
         let effective_proxy = resolve_effective_proxy(settings, proxy_override)?;
-        *self.last_lan_peers.write() = lan_peers.clone();
+        let prev_proxy = self.router.active_proxy_url();
+        let prev_use_lan = *self.last_use_lan_gateway.read();
+        let prev_peers = self.last_lan_peers.read().clone();
+
+        let proxy_changed = prev_proxy != effective_proxy;
+        let lan_changed = prev_use_lan != settings.use_lan_gateway || prev_peers != lan_peers;
+
         let cfg = YtTransportConfig {
             proxy_url: effective_proxy.clone(),
             use_lan_gateway: settings.use_lan_gateway,
-            lan_peers,
+            lan_peers: lan_peers.clone(),
             ..Default::default()
         };
         self.router.update_config(cfg)?;
-        self.apply_auth_from_settings(settings);
+        *self.last_lan_peers.write() = lan_peers;
+        *self.last_use_lan_gateway.write() = settings.use_lan_gateway;
+
+        let auth_changed = self.apply_auth_from_settings(settings);
 
         let dlp_enabled = yt_dlp_override.unwrap_or_else(|| effective_yt_dlp_flag(settings));
         self.chained_resolver.set_yt_dlp_enabled(dlp_enabled);
+
+        if proxy_changed || lan_changed || auth_changed {
+            self.clear_stream_cache();
+        }
+
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            if let Ok(dlp) = YtDlpStreamResolver::new(effective_proxy, None) {
-                let cookie = (!settings.cookie_header.trim().is_empty())
-                    .then(|| settings.cookie_header.trim().to_string());
-                let cb = self.cookie_rotated_cb.read().clone();
-                self.chained_resolver.set_yt_dlp_resolver(Some(
-                    dlp.with_cookie_header(cookie).with_cookie_rotated_cb(cb),
-                ));
+            let cookie_trim = settings.cookie_header.trim();
+            let cookie = (!cookie_trim.is_empty()).then(|| cookie_trim.to_string());
+            let need_recreate = *self.last_dlp_proxy.read() != Some(effective_proxy.clone());
+            if need_recreate {
+                match YtDlpStreamResolver::new(effective_proxy.clone(), None) {
+                    Ok(dlp) => {
+                        let cb = self.cookie_rotated_cb.read().clone();
+                        self.chained_resolver.set_yt_dlp_resolver(Some(
+                            dlp.with_cookie_header(cookie).with_cookie_rotated_cb(cb),
+                        ));
+                        *self.last_dlp_proxy.write() = Some(effective_proxy);
+                    }
+                    Err(err) => {
+                        self.chained_resolver.set_yt_dlp_resolver(None);
+                        *self.last_dlp_proxy.write() = None;
+                        return Err(err.into());
+                    }
+                }
+            } else if auth_changed {
+                self.chained_resolver.update_yt_dlp_cookie_header(cookie);
             }
         }
         Ok(())
@@ -279,7 +355,6 @@ impl YtService {
 
     pub fn set_cookie_rotated_callback(&self, cb: Option<CookieRotatedCallback>) {
         *self.cookie_rotated_cb.write() = cb.clone();
-        self.native_resolver.set_cookie_rotated_cb(cb.clone());
         self.chained_resolver.set_cookie_rotated_cb(cb);
     }
 
@@ -290,31 +365,36 @@ impl YtService {
     /// Update the active YouTube Music cookie header in-place after Google rotates
     /// `__Secure-1PSIDTS` / `SIDCC`, preserving HTTP keep-alive pools, the `yt-dlp`
     /// serialization lock, and the native InnerTube cooldown state.
+    /// Clears cached stream URLs when auth actually changes so stale session URLs are not reused.
     pub fn update_cookie_header_in_place(&self, cookie_header: &str, oauth_token: &str) {
         let cookie = cookie_header.trim();
         let oauth = oauth_token.trim();
-        let auth = if cookie.is_empty() && oauth.is_empty() {
-            None
-        } else {
-            let mut a = YtCookieAuth::from_cookie_str(cookie);
-            if !oauth.is_empty() {
-                a = a.with_oauth_bearer(oauth);
-            }
-            Some(a)
-        };
-        self.client.set_auth(auth.clone());
-        self.native_resolver.set_auth(auth.clone());
-        self.chained_resolver.native().set_auth(auth);
+        let auth_changed = self.set_auth_internal(cookie, oauth);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let opt = (!cookie.is_empty()).then(|| cookie.to_string());
             self.chained_resolver.update_yt_dlp_cookie_header(opt);
         }
+        if auth_changed {
+            self.clear_stream_cache();
+        }
     }
 
-    fn apply_auth_from_settings(&self, settings: &YouTubeMusicSettings) {
-        let cookie = settings.cookie_header.trim();
-        let oauth = settings.oauth_token.trim();
+    fn apply_auth_from_settings(&self, settings: &YouTubeMusicSettings) -> bool {
+        self.set_auth_internal(settings.cookie_header.trim(), settings.oauth_token.trim())
+    }
+
+    fn set_auth_internal(&self, cookie: &str, oauth: &str) -> bool {
+        let new_digest = compute_auth_digest(cookie, oauth);
+        let auth_changed = {
+            let mut last = self.last_auth_digest.write();
+            if *last != new_digest {
+                *last = new_digest;
+                true
+            } else {
+                false
+            }
+        };
         let auth = if cookie.is_empty() && oauth.is_empty() {
             None
         } else {
@@ -325,8 +405,8 @@ impl YtService {
             Some(a)
         };
         self.client.set_auth(auth.clone());
-        self.native_resolver.set_auth(auth.clone());
         self.chained_resolver.native().set_auth(auth);
+        auth_changed
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -357,7 +437,7 @@ impl YtService {
 
         let mut guard = self.lan_gateway.lock().await;
         if let Some(active) = guard.as_ref()
-            && active.port == port
+            && active.requested_port == port
             && active.egress_proxy_url == normalized_egress
         {
             active.server.update_group_key(&key)?;
@@ -378,10 +458,9 @@ impl YtService {
         let server = YtLanGatewayServer::start(cfg).await?;
         let addrs = server.lan_addrs();
         let egress = server.egress_description().to_string();
-        let bound_port = server.port();
         *self.cached_gateway_addrs.write() = Some((addrs.clone(), egress));
         *guard = Some(ActiveLanGateway {
-            port: if port == 0 { bound_port } else { port },
+            requested_port: port,
             egress_proxy_url: normalized_egress,
             server,
         });
@@ -461,6 +540,9 @@ impl YtService {
         foreground: bool,
     ) -> Result<YtResolvedStream> {
         let clean_id = clean_video_id(video_id);
+        if clean_id.is_empty() {
+            return Err(anyhow::anyhow!("empty YouTube video_id"));
+        }
         let now = Utc::now().timestamp();
         {
             let cache = self.stream_cache.read();
@@ -591,6 +673,9 @@ impl YtService {
         foreground: bool,
     ) -> Result<ResolvedYtPlayback> {
         let clean_id = clean_video_id(video_id);
+        if clean_id.is_empty() {
+            return Err(anyhow::anyhow!("empty YouTube video_id"));
+        }
         let mut resolved = self.resolve_streams_priority(clean_id, foreground).await?;
         let now = Utc::now().timestamp();
 
@@ -652,12 +737,34 @@ impl YtService {
     }
 }
 
-fn unreachable_fallback_router() -> YtGatewayRouter {
-    // Only reachable if reqwest TLS backend fails completely at process init.
-    // `YtGatewayRouter::new(Default)` only builds direct client with standard rustls.
-    YtGatewayRouter::new(YtTransportConfig::default()).unwrap_or_else(|e| {
-        panic!("failed to initialize default YtGatewayRouter: {e}");
+fn compute_auth_digest(cookie: &str, oauth: &str) -> Option<AuthDigest> {
+    if cookie.is_empty() && oauth.is_empty() {
+        return None;
+    }
+    Some(AuthDigest {
+        cookie_len: cookie.len(),
+        cookie_hash: fnv1a_64_nonzero(cookie),
+        oauth_len: oauth.len(),
+        oauth_hash: fnv1a_64_nonzero(oauth),
     })
+}
+
+fn clean_playlist_id(yt: &YtPlaylist) -> &str {
+    let raw_pid = yt.playlist_id.trim();
+    let pid = raw_pid.strip_prefix("VL").unwrap_or(raw_pid).trim();
+    if !pid.is_empty() {
+        return pid;
+    }
+    let raw_bid = yt.browse_id.trim();
+    raw_bid.strip_prefix("VL").unwrap_or(raw_bid).trim()
+}
+
+fn playlist_record_id(yt: &YtPlaylist, clean_pid: &str) -> String {
+    if clean_pid.is_empty() {
+        format!("ytpl:title:{}", normalize_match_text(&yt.title))
+    } else {
+        format!("ytpl:{clean_pid}")
+    }
 }
 
 fn clean_video_id(raw: &str) -> &str {
@@ -861,12 +968,8 @@ pub fn yt_artist_to_brief_info(yt: &YtArtistDetail) -> ArtistBriefInfo {
 }
 
 pub fn yt_playlist_to_hybrid_record(yt: &YtPlaylist) -> HybridPlaylistRecord {
-    let clean_pid = yt
-        .playlist_id
-        .trim()
-        .strip_prefix("VL")
-        .unwrap_or(yt.playlist_id.trim());
-    let record_id = format!("ytpl:{clean_pid}");
+    let clean_pid = clean_playlist_id(yt);
+    let record_id = playlist_record_id(yt, clean_pid);
     let kind = fnv1a_64_nonzero(&record_id);
     let tracks: Vec<Track> = yt.tracks.iter().map(yt_track_to_model).collect();
     let cover_url = yt
@@ -878,14 +981,21 @@ pub fn yt_playlist_to_hybrid_record(yt: &YtPlaylist) -> HybridPlaylistRecord {
     } else {
         yt.title.trim().to_string()
     };
-    let description = Some(match yt.author.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(author) => format!(
-            "Импорт из YouTube Music ({author}) • https://music.youtube.com/playlist?list={clean_pid}"
-        ),
-        None => format!(
-            "Импорт из YouTube Music • https://music.youtube.com/playlist?list={clean_pid}"
-        ),
-    });
+    let description = Some(
+        match (
+            yt.author.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            !clean_pid.is_empty(),
+        ) {
+            (Some(author), true) => format!(
+                "Импорт из YouTube Music ({author}) • https://music.youtube.com/playlist?list={clean_pid}"
+            ),
+            (None, true) => format!(
+                "Импорт из YouTube Music • https://music.youtube.com/playlist?list={clean_pid}"
+            ),
+            (Some(author), false) => format!("Импорт из YouTube Music ({author})"),
+            (None, false) => "Импорт из YouTube Music".to_string(),
+        },
+    );
     HybridPlaylistRecord {
         id: record_id,
         kind,
@@ -899,12 +1009,8 @@ pub fn yt_playlist_to_hybrid_record(yt: &YtPlaylist) -> HybridPlaylistRecord {
 }
 
 pub fn yt_playlist_to_model(yt: &YtPlaylist) -> Playlist {
-    let clean_pid = yt
-        .playlist_id
-        .trim()
-        .strip_prefix("VL")
-        .unwrap_or(yt.playlist_id.trim());
-    let kind = fnv1a_64_nonzero(&format!("ytpl:{clean_pid}"));
+    let clean_pid = clean_playlist_id(yt);
+    let kind = fnv1a_64_nonzero(&playlist_record_id(yt, clean_pid));
     let tracks: Vec<PlaylistTrackEntry> = yt
         .tracks
         .iter()
@@ -924,9 +1030,8 @@ pub fn yt_playlist_to_model(yt: &YtPlaylist) -> Playlist {
         uid: 0,
         kind,
         title: yt.title.clone(),
-        description: Some(format!(
-            "https://music.youtube.com/playlist?list={clean_pid}"
-        )),
+        description: (!clean_pid.is_empty())
+            .then(|| format!("https://music.youtube.com/playlist?list={clean_pid}")),
         track_count: tracks.len() as u32,
         revision: 1,
         visibility: Some("public".to_string()),
@@ -1146,6 +1251,7 @@ pub fn deduplicate_unified_tracks(
 ) -> Vec<UnifiedTrackGroup> {
     let mut used_yt = vec![false; yt_tracks.len()];
     let mut seen_ym_ids: HashSet<String> = HashSet::new();
+    let mut seen_yt_vids: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(ym_tracks.len() + yt_tracks.len());
 
     for ym in ym_tracks {
@@ -1170,6 +1276,10 @@ pub fn deduplicate_unified_tracks(
 
         let yt_model = matched_idx.map(|idx| {
             used_yt[idx] = true;
+            let trimmed_vid = yt_tracks[idx].video_id.trim();
+            if !trimmed_vid.is_empty() {
+                seen_yt_vids.insert(trimmed_vid.to_string());
+            }
             yt_track_to_model(&yt_tracks[idx])
         });
 
@@ -1186,7 +1296,7 @@ pub fn deduplicate_unified_tracks(
             (None, _) => (TrackSource::Yandex, "YM"),
         };
 
-        let canonical_key = canonical_group_key(&ym_artist, &ym.title, &ym.id);
+        let canonical_key = canonical_group_key(&ym_artist, &ym_title, &ym.id);
         out.push(UnifiedTrackGroup {
             canonical_key,
             ym_track: Some(ym),
@@ -1197,12 +1307,12 @@ pub fn deduplicate_unified_tracks(
         });
     }
 
-    let mut seen_yt_vids: HashSet<String> = HashSet::new();
     for (idx, yt) in yt_tracks.into_iter().enumerate() {
-        if used_yt[idx] || yt.video_id.trim().is_empty() {
+        let trimmed_vid = yt.video_id.trim();
+        if used_yt[idx] || trimmed_vid.is_empty() {
             continue;
         }
-        if !seen_yt_vids.insert(yt.video_id.clone()) {
+        if !seen_yt_vids.insert(trimmed_vid.to_string()) {
             continue;
         }
         let artist_str = yt.artist_names();
@@ -1930,5 +2040,137 @@ mod tests {
             1,
             "5 concurrent requests for the same video_id must collapse into 1 resolver call"
         );
+    }
+
+    #[test]
+    fn deduplicate_unified_tracks_skips_duplicate_matched_yt_vids_and_uses_display_title() {
+        let mut remix = mk_ym_track("201", "Artist", "Track", 200_000, true);
+        remix.version = Some("Remix".to_string());
+        let orig = mk_ym_track("202", "Artist", "Track", 200_000, true);
+        let yt = vec![
+            mk_yt_track("dup_vid", "Artist", "Track", 200),
+            mk_yt_track("dup_vid", "Artist", "Track", 200),
+            mk_yt_track("uniq_vid", "Artist", "Other", 180),
+        ];
+
+        let groups = deduplicate_unified_tracks(vec![orig, remix], yt);
+        assert_eq!(
+            groups.len(),
+            3,
+            "duplicate matched YT video_id must not leak as a standalone YT group"
+        );
+        assert_ne!(
+            groups[0].canonical_key, groups[1].canonical_key,
+            "canonical_key must include track version from display_title()"
+        );
+        assert_eq!(groups[2].badge, "YT");
+        assert_eq!(groups[2].active_track().unwrap().id, "yt:uniq_vid");
+    }
+
+    #[test]
+    fn yt_playlist_falls_back_to_browse_id_and_avoids_empty_collision() {
+        let from_browse = YtPlaylist {
+            playlist_id: String::new(),
+            browse_id: "VLPL_FALLBACK_1".to_string(),
+            title: "Fallback".to_string(),
+            author: None,
+            cover_url: None,
+            tracks: Vec::new(),
+            continuation: None,
+        };
+        let rec = yt_playlist_to_hybrid_record(&from_browse);
+        let model = yt_playlist_to_model(&from_browse);
+        assert_eq!(rec.id, "ytpl:PL_FALLBACK_1");
+        assert_eq!(rec.source_yt_playlist_id.as_deref(), Some("PL_FALLBACK_1"));
+        assert_eq!(rec.kind, model.kind);
+        assert!(
+            model
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("list=PL_FALLBACK_1"))
+        );
+
+        let empty_a = YtPlaylist {
+            title: "Alpha Mix".to_string(),
+            ..Default::default()
+        };
+        let empty_b = YtPlaylist {
+            title: "Beta Mix".to_string(),
+            ..Default::default()
+        };
+        let rec_a = yt_playlist_to_hybrid_record(&empty_a);
+        let rec_b = yt_playlist_to_hybrid_record(&empty_b);
+        assert_ne!(rec_a.kind, rec_b.kind);
+        assert!(rec_a.source_yt_playlist_id.is_none());
+        assert!(yt_playlist_to_model(&empty_a).description.is_none());
+        assert!(
+            rec_a
+                .description
+                .as_deref()
+                .is_some_and(|d| !d.contains("?list="))
+        );
+    }
+
+    #[tokio::test]
+    async fn yt_service_clears_stream_cache_on_network_cookie_and_settings_changes() {
+        let router = Arc::new(YtGatewayRouter::new(YtTransportConfig::default()).expect("router"));
+        let resolver = Arc::new(MockResolver {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let svc = YtService::with_endpoints_and_resolver(
+            router,
+            YtEndpointConfig::default(),
+            false,
+            Some(resolver),
+        );
+
+        // Reject empty video_id
+        assert!(svc.resolve_playable_m4a_or_opus("").await.is_err());
+        assert!(svc.resolve_playable_m4a_or_opus("yt:   ").await.is_err());
+
+        // Populate cache
+        let _ = svc.resolve_streams("vidA").await.expect("resolve");
+        assert_eq!(svc.stream_cache_len(), 1);
+
+        // bump_network_generation clears stream cache
+        svc.bump_network_generation();
+        assert_eq!(svc.stream_cache_len(), 0);
+
+        // update_cookie_header_in_place clears only when auth changes
+        let _ = svc.resolve_streams("vidA").await.expect("resolve");
+        assert_eq!(svc.stream_cache_len(), 1);
+        svc.update_cookie_header_in_place("SID=abc", "");
+        assert_eq!(svc.stream_cache_len(), 0);
+
+        let _ = svc.resolve_streams("vidA").await.expect("resolve");
+        svc.update_cookie_header_in_place("SID=abc", "");
+        assert_eq!(svc.stream_cache_len(), 1);
+
+        // apply_settings clears when proxy changes (keep use_lan_gateway: false to isolate proxy_changed)
+        let settings = YouTubeMusicSettings {
+            cookie_header: "SID=abc".to_string(),
+            proxy_url: "socks5://127.0.0.1:1080".to_string(),
+            use_lan_gateway: false,
+            ..Default::default()
+        };
+        svc.apply_settings(&settings, None, None)
+            .expect("apply proxy settings");
+        assert_eq!(svc.stream_cache_len(), 0);
+
+        // apply_settings with identical settings preserves cache
+        let _ = svc.resolve_streams("vidA").await.expect("resolve");
+        assert_eq!(svc.stream_cache_len(), 1);
+        svc.apply_settings(&settings, None, None)
+            .expect("re-apply identical settings");
+        assert_eq!(svc.stream_cache_len(), 1);
+
+        // apply_settings clears when use_lan_gateway changes
+        let lan_settings = YouTubeMusicSettings {
+            use_lan_gateway: true,
+            ..settings
+        };
+        svc.apply_settings(&lan_settings, None, None)
+            .expect("apply lan_gateway change");
+        assert_eq!(svc.stream_cache_len(), 0);
     }
 }

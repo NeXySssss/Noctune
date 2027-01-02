@@ -138,13 +138,39 @@ impl AtlasBackend for DirectXAtlasTextures {
         size: Size<DevicePixels>,
         bytes: &[u8],
     ) -> anyhow::Result<AtlasTile> {
+        let width = usize::try_from(size.width.0)
+            .map_err(|_| anyhow::anyhow!("invalid atlas tile width: {}", size.width.0))?;
+        let height = usize::try_from(size.height.0)
+            .map_err(|_| anyhow::anyhow!("invalid atlas tile height: {}", size.height.0))?;
+        anyhow::ensure!(
+            width > 0 && height > 0,
+            "invalid atlas tile size: {width}x{height}"
+        );
+        let bytes_per_pixel: usize = match kind {
+            AtlasTextureKind::Monochrome => 1,
+            AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
+        };
+        let row_bytes = width
+            .checked_mul(bytes_per_pixel)
+            .ok_or_else(|| anyhow::anyhow!("atlas row byte size overflow"))?;
+        let expected = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| anyhow::anyhow!("atlas byte size overflow"))?;
+        anyhow::ensure!(
+            bytes.len() >= expected,
+            "DirectXAtlasTextures::insert: source slice is {} bytes but the {width}x{height} region requires {expected} bytes",
+            bytes.len(),
+        );
         let tile = self
             .allocate(size, kind, is_image)
             .ok_or_else(|| anyhow::anyhow!("failed to allocate"))?;
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        if let Err(err) = texture.upload(&self.device_context, tile.bounds, bytes) {
+            self.remove(tile);
+            return Err(err);
+        }
         Ok(tile)
     }
 
@@ -269,14 +295,8 @@ impl DirectXAtlasTextures {
                 .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                 .ok()?;
         }
-        let texture = texture.unwrap();
+        let texture = texture?;
 
-        let texture_list = match kind {
-            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
-            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
-            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
-        };
-        let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
             self.device
@@ -284,6 +304,12 @@ impl DirectXAtlasTextures {
                 .ok()?;
             [view]
         };
+        let texture_list = match kind {
+            AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+            AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+            AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+        };
+        let index = texture_list.free_list.pop();
         let byte_size = (size.width.0 as usize)
             .saturating_mul(size.height.0 as usize)
             .saturating_mul(bytes_per_pixel as usize);
@@ -344,14 +370,25 @@ impl DirectXAtlasTexture {
         device_context: &ID3D11DeviceContext,
         bounds: Bounds<DevicePixels>,
         bytes: &[u8],
-    ) {
+    ) -> anyhow::Result<()> {
         // `UpdateSubresource` reads `row_pitch * height` bytes from `bytes` based on the
         // `D3D11_BOX` below. If the caller hands us a slice shorter than that, the driver would
         // over-read past the end of the source buffer (potentially by multiple megabytes), so bail
         // out instead. This is a first-insert path rather than a per-frame one, so the check is
         // effectively free.
-        let row_bytes = bounds.size.width.to_bytes(self.bytes_per_pixel as u8) as usize;
-        let expected = row_bytes * bounds.size.height.0.max(0) as usize;
+        let width = usize::try_from(bounds.size.width.0)
+            .map_err(|_| anyhow::anyhow!("negative atlas upload width: {}", bounds.size.width.0))?;
+        let height = usize::try_from(bounds.size.height.0).map_err(|_| {
+            anyhow::anyhow!("negative atlas upload height: {}", bounds.size.height.0)
+        })?;
+        let row_bytes = width
+            .checked_mul(self.bytes_per_pixel as usize)
+            .ok_or_else(|| anyhow::anyhow!("atlas upload row byte size overflow"))?;
+        let expected = row_bytes
+            .checked_mul(height)
+            .ok_or_else(|| anyhow::anyhow!("atlas upload byte size overflow"))?;
+        let row_pitch = u32::try_from(row_bytes)
+            .map_err(|_| anyhow::anyhow!("atlas upload row pitch exceeds u32: {row_bytes}"))?;
         if bytes.len() < expected {
             log::error!(
                 "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region \
@@ -361,7 +398,13 @@ impl DirectXAtlasTexture {
                 bounds.size.height.0,
                 expected,
             );
-            return;
+            anyhow::bail!(
+                "DirectXAtlasTexture::upload: source slice is {} bytes but the {}x{} region requires {} bytes",
+                bytes.len(),
+                bounds.size.width.0,
+                bounds.size.height.0,
+                expected,
+            );
         }
         unsafe {
             device_context.UpdateSubresource(
@@ -376,10 +419,11 @@ impl DirectXAtlasTexture {
                     back: 1,
                 }),
                 bytes.as_ptr() as _,
-                bounds.size.width.to_bytes(self.bytes_per_pixel as u8),
+                row_pitch,
                 0,
             );
         }
+        Ok(())
     }
 
     fn decrement_ref_count(&mut self) {

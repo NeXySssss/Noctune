@@ -1352,6 +1352,7 @@ impl MetalRenderer {
                 );
             }
         }
+        flush_core_video_texture_cache(&self.core_video_texture_cache);
         Ok(())
     }
 
@@ -1384,16 +1385,50 @@ impl MetalRenderer {
             _pad1: [f32; 2],
         }
 
-        for chunk in backdrops.chunks(glass_region::WINDOW) {
-            let lenses: Vec<glass_region::Lens> = chunk
-                .iter()
-                .map(|lens| {
-                    let params = glass_backdrop_params(lens);
-                    glass_region::Lens::from(&params)
-                })
-                .collect();
+        struct VisibleLens {
+            params: [f32; 28],
+            opacity: f32,
+            paint_rect: [f32; 4],
+            region_lens: glass_region::Lens,
+        }
 
-            for pass in glass_region::plan(viewport, lenses.iter().copied()) {
+        for chunk in backdrops.chunks(glass_region::WINDOW) {
+            let mut visible = Vec::with_capacity(chunk.len());
+            for lens in chunk {
+                let outset = if lens.inactive
+                    || lens.increased_contrast != 0
+                    || !(lens.members > 1 || lens.button || lens.spacing < 0.)
+                {
+                    0.0
+                } else {
+                    lens.scale
+                        .ceil()
+                        .max(lens.group_edge.shadow_outset(lens.scale))
+                };
+                let paint = lens.bounds.dilate(ScaledPixels(outset));
+                let rect = paint.intersect(&lens.content_mask.bounds);
+                let x0 = rect.origin.x.0.floor().max(0.0);
+                let y0 = rect.origin.y.0.floor().max(0.0);
+                let x1 = rect.right().0.ceil().min(viewport[0] as f32);
+                let y1 = rect.bottom().0.ceil().min(viewport[1] as f32);
+                let opacity = lens.opacity.clamp(0.0, 1.0);
+                if !(x1 > x0) || !(y1 > y0) || !(opacity > 0.0) {
+                    continue;
+                }
+                let params = glass_backdrop_params(lens);
+                let region_lens = glass_region::Lens::from(&params);
+                visible.push(VisibleLens {
+                    params,
+                    opacity,
+                    paint_rect: [x0, y0, x1, y1],
+                    region_lens,
+                });
+            }
+            if visible.is_empty() {
+                continue;
+            }
+
+            for pass in glass_region::plan(viewport, visible.iter().map(|lens| lens.region_lens)) {
                 let snapshot = match self.snapshot_backdrop(
                     texture,
                     command_buffer,
@@ -1421,37 +1456,17 @@ impl MetalRenderer {
 
                 let origin = [pass.copy[0] as f32, pass.copy[1] as f32];
                 for i in pass.indices() {
-                    let lens = &chunk[i];
-                    let outset = if lens.inactive
-                        || lens.increased_contrast != 0
-                        || !(lens.members > 1 || lens.button || lens.spacing < 0.)
-                    {
-                        0.0
-                    } else {
-                        lens.scale
-                            .ceil()
-                            .max(lens.group_edge.shadow_outset(lens.scale))
-                    };
-                    let paint = lens.bounds.dilate(ScaledPixels(outset));
-                    let rect = paint.intersect(&lens.content_mask.bounds);
-                    let x0 = rect.origin.x.0.floor().max(0.0);
-                    let y0 = rect.origin.y.0.floor().max(0.0);
-                    let x1 = rect.right().0.ceil().min(viewport[0] as f32);
-                    let y1 = rect.bottom().0.ceil().min(viewport[1] as f32);
-                    let opacity = lens.opacity.clamp(0.0, 1.0);
-                    if x1 <= x0 || y1 <= y0 || opacity <= 0.0 {
-                        continue;
-                    }
+                    let lens = &visible[i];
                     let uniforms = GlassUniforms {
-                        params: glass_backdrop_params(lens),
+                        params: lens.params,
                         snapshot_origin: origin,
-                        opacity,
+                        opacity: lens.opacity,
                         _pad0: 0.0,
-                        paint_rect: [x0, y0, x1, y1],
+                        paint_rect: lens.paint_rect,
                         viewport_size: [viewport[0] as f32, viewport[1] as f32],
                         _pad1: [0.0; 2],
                     };
-                    glass_encoder.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, opacity);
+                    glass_encoder.setBlendColorRed_green_blue_alpha(0.0, 0.0, 0.0, lens.opacity);
                     unsafe {
                         glass_encoder.setVertexBytes_length_atIndex(
                             ptr::NonNull::from(&uniforms).cast(),
@@ -1557,6 +1572,16 @@ impl MetalRenderer {
         blit.endEncoding();
         Ok(backdrop)
     }
+}
+
+fn flush_core_video_texture_cache(cache: &CVMetalTextureCache) {
+    // `CVMetalTextureCache::flush` is gated behind `objc2-core-video/CVBase`, which is only
+    // enabled under dev-dependencies in `gpui_platform_apple/Cargo.toml`.
+    unsafe extern "C-unwind" {
+        fn CVMetalTextureCacheFlush(texture_cache: &CVMetalTextureCache, options: u64);
+    }
+    // SAFETY: `cache` is a live CVMetalTextureCache and option flags must be 0 per CoreVideo docs.
+    unsafe { CVMetalTextureCacheFlush(cache, 0) };
 }
 
 fn glass_backdrop_params(lens: &gpui::GlassBackdrop) -> [f32; 28] {

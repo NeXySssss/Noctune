@@ -6,7 +6,7 @@ pub(crate) mod classic;
 use crate::runtime;
 use crate::state::render_snapshot;
 use crate::theme::{srgba, ThemePalette};
-use crate::widgets::touch_pad::tapped;
+use crate::widgets::touch_pad::{tapped, TouchPad};
 use makepad_widgets::makepad_draw::svg::{
     parse_path_data, LineCap, LineJoin, SvgDocument, SvgNode, SvgPaint, SvgPath, SvgStyle,
     Transform2d, ViewBox,
@@ -155,18 +155,27 @@ pub fn set_seg_active(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) 
     let seg = ui.view(cx, id);
     seg.view(cx, ids!(idle)).set_visible(cx, !active);
     seg.view(cx, ids!(active)).set_visible(cx, active);
+    if let Some(mut pad) = seg.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>() {
+        pad.set_selected_state(active);
+    }
 }
 
 pub fn set_tab_visual(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], active: bool) {
     let tab = ui.view(cx, id);
     tab.view(cx, ids!(idle)).set_visible(cx, !active);
     tab.view(cx, ids!(selected)).set_visible(cx, active);
+    if let Some(mut pad) = tab.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>() {
+        pad.set_selected_state(active);
+    }
 }
 
 pub fn set_switch_visual(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], enabled: bool) {
     let control = ui.widget(cx, id);
     control.view(cx, ids!(switch_off)).set_visible(cx, !enabled);
     control.view(cx, ids!(switch_on)).set_visible(cx, enabled);
+    if let Some(mut pad) = control.widget(cx, ids!(press_pad)).borrow_mut::<TouchPad>() {
+        pad.set_switch_state(enabled);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,13 +277,14 @@ script_mod! {
             if h > 8.0 {
                 let px = self.pos * self.rect_size
                 let half = self.rect_size * 0.5
-                let radius = min(24.0, half.y)
+                let radius = min(24.0, min(half.x, half.y))
                 let q = abs(px - half) - half + vec2(radius, radius)
                 let edge = length(max(q, vec2(0.0, 0.0)))
                 let mask = 1.0 - smoothstep(radius - 1.5, radius - 0.5, edge)
-                let fill = clamp(self.progress * w - px.x + 0.5, 0.0, 1.0)
+                let p = clamp(self.progress, 0.0, 1.0)
+                let fill = clamp(p * w - px.x + 0.5, 0.0, 1.0)
                 let alpha = fill * mask * 0.22
-                return vec4(alpha, alpha, alpha, alpha)
+                return vec4(self.accent.rgb * alpha, alpha)
             }
             let bar_h = min(2.0, h)
             let inset = 0.0
@@ -315,22 +325,37 @@ script_mod! {
 
             // Smooth fade-out (amber: top-left -> bottom-right) and fade-in (mint: bottom-left -> top-right)
             let s_out = u * u * (3.0 - 2.0 * u)
-            let s_in = s_out
+            let u_safe = max(u, 1e-5)
+            let qp = clamp((u - 0.25) / 0.50, 0.0, 1.0)
+            let s_phrase = qp * qp * (3.0 - 2.0 * qp)
             let curve_out = if self.style_mode > 3.5 {
                 // RollDrop: quick late drop
                 let q = clamp((u - 0.35) / 0.50, 0.0, 1.0)
                 0.08 + 0.84 * (q * q * (3.0 - 2.0 * q))
-            } else if self.style_mode > 1.5 && self.style_mode < 2.5 {
+            } else if self.style_mode > 2.5 {
+                // FilterSweep: gradual early roll-off into steeper low-pass cut
+                0.08 + 0.84 * pow(u_safe, 1.65)
+            } else if self.style_mode > 1.5 {
                 // EchoDrop: gentle early decay with long tail
-                0.08 + 0.84 * pow(u, 0.65)
+                0.08 + 0.84 * pow(u_safe, 0.65)
+            } else if self.style_mode > 0.5 {
+                // ClubPhrase: tight phrase-aligned swap
+                0.08 + 0.84 * s_phrase
             } else {
+                // Auto: balanced smooth crossfade
                 0.08 + 0.84 * s_out
             }
             let curve_in = if self.style_mode > 3.5 {
                 let q = clamp((u - 0.25) / 0.50, 0.0, 1.0)
                 0.92 - 0.84 * (q * q * (3.0 - 2.0 * q))
+            } else if self.style_mode > 2.5 {
+                // FilterSweep: early sweeping rise
+                0.92 - 0.84 * pow(u_safe, 0.60)
+            } else if self.style_mode > 0.5 && self.style_mode <= 1.5 {
+                // ClubPhrase: tight phrase-aligned swap
+                0.92 - 0.84 * s_phrase
             } else {
-                0.92 - 0.84 * s_in
+                0.92 - 0.84 * s_out
             }
 
             let px_v = v * h
@@ -338,13 +363,16 @@ script_mod! {
             let in_dist = abs(px_v - curve_in * h)
             let base_dist = abs(px_v - h * 0.5)
 
-            let a_base = (1.0 - smoothstep(0.4, 1.2, base_dist)) * self.line.w
-            let a_out = 1.0 - smoothstep(0.8, 2.2, out_dist)
-            let a_in = 1.0 - smoothstep(0.8, 2.2, in_dist)
+            let a_base = clamp((1.0 - smoothstep(0.4, 1.2, base_dist)) * self.line.w, 0.0, 1.0)
+            let a_out = clamp(1.0 - smoothstep(0.8, 2.2, out_dist), 0.0, 1.0)
+            let a_in = clamp(1.0 - smoothstep(0.8, 2.2, in_dist), 0.0, 1.0)
 
-            let col = self.line.rgb * a_base + self.amber.rgb * a_out + self.mint.rgb * a_in
-            let alpha = clamp(a_base + a_out + a_in, 0.0, 1.0)
-            return vec4(col.x, col.y, col.z, alpha)
+            let c0 = self.line.rgb * a_base
+            let c1 = self.amber.rgb * a_out + c0 * (1.0 - a_out)
+            let alpha1 = a_out + a_base * (1.0 - a_out)
+            let col = c1 * (1.0 - a_in) + self.mint.rgb * a_in
+            let alpha = clamp(a_in + alpha1 * (1.0 - a_in), 0.0, 1.0)
+            return vec4(min(col, vec3(alpha)), alpha)
         }
     }
 
@@ -448,7 +476,9 @@ script_mod! {
         pixel: fn() {
             let p = (self.pos - vec2(0.5, 0.5)) * self.rect_size / max(min(self.rect_size.x, self.rect_size.y), 1.0)
             let r = length(p)
-            let angle = atan2(p.y, p.x)
+            let px_safe = if r < 1e-5 { 1.0 } else { p.x }
+            let py_safe = if r < 1e-5 { 0.0 } else { p.y }
+            let angle = atan2(py_safe, px_safe)
             let edge = 0.445 + 0.018 * cos(12.0 * angle)
             let vinyl = vec3(0.067, 0.067, 0.078)
             let grooves = (0.5 + 0.5 * cos(r * 240.0)) * 0.032
@@ -1087,7 +1117,7 @@ script_mod! {
                 indicator := RoundedView{ width: 32 height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
             }
         }
-        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_is_tab: true }
     }
 
     mod.widgets.SegChip = View{
@@ -1143,7 +1173,7 @@ script_mod! {
                 indicator := RoundedView{ width: 32 height: 2 draw_bg.color: #xff6b2c draw_bg.border_radius: 0.5 }
             }
         }
-        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 }
+        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_is_tab: true }
     }
 
     // ===== FRAMELESS TEXT FIELD (1dp BOTTOM HAIRLINE + AMBER CURSOR) =====
@@ -1282,7 +1312,7 @@ script_mod! {
     }
 
     mod.widgets.TrackAction = View{
-        width: 38 height: 48 flow: Overlay align: Center cursor: MouseCursor.Hand
+        width: 48 height: 48 flow: Overlay align: Center cursor: MouseCursor.Hand
         press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 }
     }
 
@@ -1562,27 +1592,61 @@ script_mod! {
     mod.widgets.ActionPreference = mod.widgets.Preference{
         pref_col.row.disclosure.visible: false
     }
-    mod.widgets.TogglePreference = mod.widgets.Preference{
-        pref_col.row.value.visible: false
-        pref_col.row.disclosure.visible: false
-        switch_decoration := View{
-            width: Fill height: Fill flow: Right align: Align{x: 1.0 y: 0.5}
-            switch_off := RoundedView{
-                width: 44 height: 24 align: Align{x: 0.0 y: 0.5}
-                padding: Inset{left: 3}
-                draw_bg.color: #xffffff1e draw_bg.border_radius: 6.0
-                draw_bg.border_size: 0.0 draw_bg.border_color: #x00000000
-                RoundedView{ width: 18 height: 18 draw_bg.color: #xf3efe8 draw_bg.border_radius: 4.5 }
+    mod.widgets.TogglePreference = View{
+        width: Fill height: 52 flow: Overlay cursor: MouseCursor.Hand
+        pref_col := View{
+            width: Fill height: Fill flow: Down spacing: 0
+            row := View{
+                width: Fill height: Fill flow: Right align: Align{y: 0.5} spacing: 8
+                title_col := View{
+                    width: Fill height: Fit flow: Down spacing: 2
+                    name := Label{
+                        width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_regular{font_size: 11.0}
+                    }
+                    sub := Label{
+                        visible: false width: Fill padding: 0 max_lines: 1 text_overflow: Ellipsis
+                        text: "" draw_text.color: #x9c9891 draw_text.text_style: theme.font_regular{font_size: 8.75}
+                    }
+                }
+                swatch := RoundedView{
+                    visible: false
+                    width: 10 height: 10
+                    draw_bg.color: #xff6b2c
+                    draw_bg.border_radius: 2.5
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #xffffff4d
+                }
+                value := Label{
+                    visible: false
+                    width: Fit padding: 0 max_lines: 1 text_overflow: Ellipsis align: Align{x: 1.0}
+                    text: "" draw_text.color: #x9c9891 draw_text.text_style: theme.font_code{font_size: 8.25}
+                }
+                disclosure := View{ visible: false width: Fit height: Fit mod.widgets.IconChevronRight{} }
+                switch_decoration := View{
+                    width: Fit height: Fill flow: Right align: Align{x: 1.0 y: 0.5}
+                    switch_off := RoundedView{
+                        width: 44 height: 24 align: Align{x: 0.0 y: 0.5}
+                        padding: Inset{left: 3}
+                        draw_bg.color: #xffffff1e draw_bg.border_radius: 6.0
+                        draw_bg.border_size: 0.0 draw_bg.border_color: #x00000000
+                        RoundedView{ width: 18 height: 18 draw_bg.color: #xf3efe8 draw_bg.border_radius: 4.5 }
+                    }
+                    switch_on := RoundedView{
+                        visible: false width: 44 height: 24 align: Align{x: 1.0 y: 0.5}
+                        padding: Inset{right: 3}
+                        draw_bg.color: #xff6b2c draw_bg.border_radius: 6.0
+                        draw_bg.border_size: 0.0 draw_bg.border_color: #x00000000
+                        RoundedView{ width: 18 height: 18 draw_bg.color: #x08080a draw_bg.border_radius: 4.5 }
+                    }
+                }
             }
-            switch_on := RoundedView{
-                visible: false width: 44 height: 24 align: Align{x: 1.0 y: 0.5}
-                padding: Inset{right: 3}
-                draw_bg.color: #xff6b2c draw_bg.border_radius: 6.0
-                draw_bg.border_size: 0.0 draw_bg.border_color: #x00000000
-                RoundedView{ width: 18 height: 18 draw_bg.color: #x08080a draw_bg.border_radius: 4.5 }
-            }
+            pref_div := SolidView{ width: Fill height: 1 draw_bg.color: #xffffff0f }
         }
-        pref_col.row.padding: Inset{right: 54}
+        press_pad := mod.widgets.TouchPad{
+            width: Fill height: Fill radius: 4.0
+            a11y_is_switch: true
+        }
     }
     mod.widgets.DjSwitchRow = mod.widgets.TogglePreference{}
 
@@ -1674,7 +1738,7 @@ script_mod! {
                     caption := Label{ width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5} text: "Плеер" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                     dot := RoundedView{ width: 4 height: 4 draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0 }
                 }
-                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Плеер" }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_is_tab: true a11y_name: "Плеер" }
             }
             rail_lyrics := mod.widgets.TabItem{
                 height: 48
@@ -1687,7 +1751,7 @@ script_mod! {
                     caption := Label{ width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5} text: "Текст" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                     dot := RoundedView{ width: 4 height: 4 draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0 }
                 }
-                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Текст" }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_is_tab: true a11y_name: "Текст" }
             }
             rail_queue := mod.widgets.TabItem{
                 height: 48
@@ -1700,7 +1764,7 @@ script_mod! {
                     caption := Label{ width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5} text: "Очередь" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                     dot := RoundedView{ width: 4 height: 4 draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0 }
                 }
-                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Очередь" }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_is_tab: true a11y_name: "Очередь" }
             }
             rail_dj := mod.widgets.TabItem{
                 height: 48
@@ -1713,7 +1777,7 @@ script_mod! {
                     caption := Label{ width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5} text: "DJ" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                     dot := RoundedView{ width: 4 height: 4 draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0 }
                 }
-                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "DJ-сведение" }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_is_tab: true a11y_name: "DJ-сведение" }
             }
             rail_eq := mod.widgets.TabItem{
                 height: 48
@@ -1726,7 +1790,7 @@ script_mod! {
                     caption := Label{ width: Fill padding: 0 max_lines: 1 align: Align{x: 0.5} text: "EQ" draw_text.color: #xf3efe8 draw_text.text_style: theme.font_bold{font_size: 9.0} }
                     dot := RoundedView{ width: 4 height: 4 draw_bg.color: #xff6b2c draw_bg.border_radius: 1.0 }
                 }
-                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_name: "Эквалайзер" }
+                press_pad := mod.widgets.TouchPad{ width: Fill height: Fill a11y_is_tab: true a11y_name: "Эквалайзер" }
             }
         }
     }
@@ -2112,11 +2176,13 @@ fn draw_svg_doc_in_walk(
     draw_svg: &mut DrawSvg,
 ) -> DrawStep {
     if doc.root.is_empty() {
+        cx.walk_turtle(walk);
         return DrawStep::done();
     }
     let sw = draw_svg.content_size.x;
     let sh = draw_svg.content_size.y;
-    if sw <= 0.0 || sh <= 0.0 {
+    if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0 {
+        cx.walk_turtle(walk);
         return DrawStep::done();
     }
     let walk = cx.resolve_walk(walk, ResolveAt::BeforeBegin);
@@ -2164,6 +2230,8 @@ pub struct TintVector {
     pub draw_svg: DrawSvg,
     #[rust]
     doc: SvgDocument,
+    #[rust]
+    prev_tint_active: bool,
 }
 
 impl TintVector {
@@ -2173,6 +2241,7 @@ impl TintVector {
             return;
         }
         self.tint = color;
+        self.prev_tint_active = color.x >= 0.0;
         self.draw_svg.color = color;
         self.draw_svg.draw_super.draw_vars.set_instance_on_area(
             cx,
@@ -2236,9 +2305,13 @@ impl ScriptHook for TintVector {
         if !apply.is_eval() {
             build_vector_svg_doc(vm, value, self.viewbox, &mut self.doc, &mut self.draw_svg);
         }
-        if self.tint.x >= 0.0 {
+        let tint_active = self.tint.x >= 0.0;
+        if tint_active {
             self.draw_svg.color = self.tint;
+        } else if apply.is_eval() && self.prev_tint_active {
+            self.draw_svg.color = NO_TINT_SENTINEL;
         }
+        self.prev_tint_active = tint_active;
     }
 }
 
@@ -2638,11 +2711,19 @@ impl Widget for EnergyArcViz {
 
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
-        if rect.size.x > 0.0 && rect.size.y > 0.0 {
+        if rect.pos.x.is_finite()
+            && rect.pos.y.is_finite()
+            && rect.size.x.is_finite()
+            && rect.size.y.is_finite()
+            && rect.size.x > 0.0
+            && rect.size.y > 0.0
+        {
             let pitch = rect.size.x / 20.0;
-            let bar_w = (pitch * 0.64).max(4.0);
+            let bar_w = (pitch * 0.64).max(4.0).min(pitch);
             for (i, &amp) in bars.iter().enumerate() {
-                let bh = (rect.size.y * amp).max(3.0);
+                let bh = (rect.size.y * amp)
+                    .clamp(0.0, rect.size.y)
+                    .max(3.0_f64.min(rect.size.y));
                 let bx = rect.pos.x + i as f64 * pitch + (pitch - bar_w) * 0.5;
                 let by = rect.pos.y + rect.size.y - bh;
                 self.draw_bg.color = if (hi_start..=hi_end).contains(&i) {

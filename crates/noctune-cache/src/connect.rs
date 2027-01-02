@@ -210,6 +210,20 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_port(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    let host = authority.split_once(':').map_or(authority, |(h, _)| h);
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
 /// Normalize a relay/coordinator URL into an `http://` or `https://` base URL without trailing `/`
 /// or `/v1/ws` suffix. Accepts `https://`, `http://`, `wss://`, `ws://`, or bare `host[:port]`.
 pub fn normalize_relay_http_base(raw: &str) -> Option<String> {
@@ -227,24 +241,22 @@ pub fn normalize_relay_http_base(raw: &str) -> Option<String> {
             "wss" => format!("https://{rest}"),
             _ => return None,
         }
-    } else if trimmed.contains(':')
-        && !trimmed.starts_with("localhost")
-        && !trimmed.starts_with("127.0.0.1")
-        && !trimmed.starts_with('[')
-        && trimmed
-            .split(':')
-            .next()
-            .is_some_and(|prefix| !prefix.contains('.'))
-    {
-        // Reject non-HTTP schemes like `mailto:...` or `javascript:...` while keeping `host:port`.
-        return None;
-    } else if trimmed.starts_with("localhost")
-        || trimmed.starts_with("127.0.0.1")
-        || trimmed.starts_with("[::1]")
-    {
-        format!("http://{trimmed}")
     } else {
-        format!("https://{trimmed}")
+        let authority = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+        if !authority.starts_with('[')
+            && let Some((host, port_or_rest)) = authority.split_once(':')
+            && !host.contains('.')
+            && !is_valid_port(port_or_rest)
+        {
+            // Reject non-HTTP schemes like `mailto:...` or `javascript:...` while keeping
+            // bare `host:port` (including single-label hosts like `nas:8787`).
+            return None;
+        }
+        if is_loopback_authority(authority) {
+            format!("http://{trimmed}")
+        } else {
+            format!("https://{trimmed}")
+        }
     };
 
     let mut url = reqwest::Url::parse(&candidate).ok()?;
@@ -363,6 +375,50 @@ mod tests {
             Some("http://127.0.0.1:8787")
         );
         assert_eq!(
+            normalize_relay_http_base("localhost").as_deref(),
+            Some("http://localhost")
+        );
+        assert_eq!(
+            normalize_relay_http_base("localhost:8787/v1/ws").as_deref(),
+            Some("http://localhost:8787")
+        );
+        assert_eq!(
+            normalize_relay_http_base("localhost/v1/ws").as_deref(),
+            Some("http://localhost")
+        );
+        assert_eq!(
+            normalize_relay_http_base("[::1]").as_deref(),
+            Some("http://[::1]")
+        );
+        assert_eq!(
+            normalize_relay_http_base("[::1]:8787/v1/ws").as_deref(),
+            Some("http://[::1]:8787")
+        );
+        assert_eq!(
+            normalize_relay_http_base("localhost.example.com").as_deref(),
+            Some("https://localhost.example.com")
+        );
+        assert_eq!(
+            normalize_relay_http_base("localhost.example.com:8443/v1/ws").as_deref(),
+            Some("https://localhost.example.com:8443")
+        );
+        assert_eq!(
+            normalize_relay_http_base("127.0.0.1.sslip.io").as_deref(),
+            Some("https://127.0.0.1.sslip.io")
+        );
+        assert_eq!(
+            normalize_relay_http_base("127.0.0.1.sslip.io:8443").as_deref(),
+            Some("https://127.0.0.1.sslip.io:8443")
+        );
+        assert_eq!(
+            normalize_relay_http_base("nas:8787").as_deref(),
+            Some("https://nas:8787")
+        );
+        assert_eq!(
+            normalize_relay_http_base("relay:8080/v1/ws").as_deref(),
+            Some("https://relay:8080")
+        );
+        assert_eq!(
             normalize_relay_http_base("relay.example.org").as_deref(),
             Some("https://relay.example.org")
         );
@@ -404,6 +460,14 @@ mod tests {
         assert!(normalize_relay_http_base("ftp://example.com").is_none());
         assert!(normalize_relay_http_base("https://user:pass@example.com").is_none());
         assert!(normalize_relay_http_base("https://example.com/with space").is_none());
+        assert!(normalize_relay_http_base("mailto:user@example.com").is_none());
+        assert!(normalize_relay_http_base("javascript:alert(1)").is_none());
+        assert!(normalize_relay_http_base("tel:+15551234567").is_none());
+        assert!(normalize_relay_http_base("nas:notaport").is_none());
+        assert!(normalize_relay_http_base("nas:99999").is_none());
+        assert!(normalize_relay_http_base("nas:0").is_none());
+        assert!(normalize_relay_http_base("nas:8080abc").is_none());
+        assert!(normalize_relay_http_base("localhost:0").is_none());
     }
 
     #[test]

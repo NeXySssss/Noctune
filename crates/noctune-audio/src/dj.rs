@@ -135,9 +135,18 @@ pub struct TrackDjAnalysis {
 
 impl TrackDjAnalysis {
     pub fn fallback(duration_secs: f64) -> Self {
-        let mid = (duration_secs * 0.48)
-            .clamp(42.0, 72.0)
-            .min((duration_secs - 12.0).max(16.0));
+        let dur = if duration_secs.is_finite() {
+            duration_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let max_mid = (dur - 2.0).max(0.0);
+        let mid = if dur <= 16.0 {
+            (dur * 0.5).clamp(0.0, max_mid)
+        } else {
+            let cap = (dur - 12.0).max(0.0).min(max_mid);
+            (dur * 0.48).clamp(42.0_f64.min(cap), 72.0_f64.min(cap))
+        };
         Self {
             bpm: 124.0,
             camelot: String::new(),
@@ -145,7 +154,7 @@ impl TrackDjAnalysis {
             intro_cue_secs: 0.0,
             drop_cue_secs: 0.0,
             mid_exit_secs: mid,
-            outro_cue_secs: (duration_secs - 10.0).max(0.0),
+            outro_cue_secs: (dur - 10.0).max(0.0),
             beat_offset_secs: 0.0,
             energy: 0.6,
         }
@@ -177,12 +186,12 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
         .as_ref()
         .and_then(|cp| cp.audio())
         .ok_or_else(|| anyhow::anyhow!("No audio codec parameters for DJ analysis"))?;
-    let sample_rate = audio_params.sample_rate.unwrap_or(44_100);
+    let mut sample_rate = audio_params.sample_rate.filter(|&r| r > 0).unwrap_or(44_100);
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
     // Decode up to 44 seconds of mono PCM (lean RAM + fast ~120ms analysis)
-    let max_samples = (sample_rate as usize).saturating_mul(44);
+    let mut max_samples = (sample_rate as usize).saturating_mul(44);
     let mut mono = Vec::with_capacity(max_samples.min(44_100 * 44));
     let mut interleaved = Vec::<f32>::new();
 
@@ -207,6 +216,15 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
         };
+        let pkt_rate = decoded.spec().rate();
+        if pkt_rate > 0 && pkt_rate != sample_rate {
+            if mono.len() >= (sample_rate as usize).saturating_mul(4) {
+                break;
+            }
+            sample_rate = pkt_rate;
+            max_samples = (sample_rate as usize).saturating_mul(44);
+            mono.clear();
+        }
         let channels = decoded.spec().channels().count().max(1);
         decoded.copy_to_vec_interleaved(&mut interleaved);
         let inv_ch = 1.0 / channels as f32;
@@ -219,8 +237,9 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
         }
     }
 
-    let duration_secs = (duration_ms as f64 / 1000.0).max(mono.len() as f64 / sample_rate as f64);
-    if mono.len() < sample_rate as usize * 4 {
+    let duration_secs =
+        (duration_ms as f64 / 1000.0).max(mono.len() as f64 / sample_rate.max(1) as f64);
+    if mono.len() < (sample_rate as usize).saturating_mul(4) {
         return Ok(TrackDjAnalysis::fallback(duration_secs));
     }
 
@@ -259,13 +278,18 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
         None => (String::new(), String::new()),
     };
 
-    let beat_offset_secs = res
+    let raw_beat_offset = res
         .beat_grid
         .downbeats
         .first()
         .or_else(|| res.beat_grid.beats.first())
         .copied()
         .unwrap_or(0.0) as f64;
+    let beat_offset_secs = if raw_beat_offset.is_finite() {
+        raw_beat_offset.max(0.0)
+    } else {
+        0.0
+    };
 
     let snap_to_bar = |target: f64| -> f64 {
         if bpm > 45.0 {
@@ -277,23 +301,33 @@ pub fn analyze_track_media(media: &TrackMediaInput, duration_ms: u64) -> Result<
     };
 
     // Never skip more than 5 seconds of leading silence at start of track
-    intro_secs = intro_secs.clamp(0.0, 5.0);
+    intro_secs = if intro_secs.is_finite() {
+        intro_secs.clamp(0.0, 5.0)
+    } else {
+        0.0
+    };
 
     // Mid-Track Party Exit Cue: play ~50–68 seconds of the track, snapped to a 4-bar downbeat!
-    let raw_mid = (duration_secs * 0.48)
-        .clamp(45.0, 68.0)
-        .min((duration_secs - 12.0).max(20.0));
-    let mid_exit_secs = snap_to_bar(raw_mid).clamp(
-        (intro_secs + 32.0).min((duration_secs * 0.60).max(15.0)),
-        (duration_secs - 10.0).max(16.0),
-    );
+    let max_mid = (duration_secs - 2.0).max(0.0);
+    let mid_exit_secs = if duration_secs <= 16.0 {
+        snap_to_bar(duration_secs * 0.5).clamp(0.0, max_mid)
+    } else {
+        let mid_cap = (duration_secs - 10.0).max(0.0).min(max_mid);
+        let raw_cap = (duration_secs - 12.0).max(0.0).min(mid_cap);
+        let raw_mid = (duration_secs * 0.48).clamp(45.0_f64.min(raw_cap), 68.0_f64.min(raw_cap));
+        let min_mid = (intro_secs + 32.0)
+            .min((duration_secs * 0.60).max(0.0))
+            .min(mid_cap);
+        snap_to_bar(raw_mid).clamp(min_mid, mid_cap)
+    };
 
     // Full-Track Outro Cue: ~10–12s before end, snapped to bar
+    let max_outro = (duration_secs - 4.0).max(0.0);
+    let min_outro = (duration_secs - 16.0)
+        .max(intro_secs + 8.0)
+        .min(max_outro);
     let raw_outro = (duration_secs - 11.0).max(intro_secs + 12.0);
-    let outro_cue_secs = snap_to_bar(raw_outro).clamp(
-        (duration_secs - 16.0).max(intro_secs + 8.0),
-        (duration_secs - 4.0).max(0.0),
-    );
+    let outro_cue_secs = snap_to_bar(raw_outro).clamp(min_outro, max_outro);
 
     Ok(TrackDjAnalysis {
         bpm,
@@ -545,6 +579,8 @@ impl StereoBiquad {
 
     #[inline]
     fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         let ol = self.b0 * l + self.z1_l;
         self.z1_l = self.b1 * l - self.a1 * ol + self.z2_l;
         self.z2_l = self.b2 * l - self.a2 * ol;
@@ -599,10 +635,19 @@ impl VelvetWashReverb {
 
     #[inline]
     fn process(&mut self, in_l: f32, in_r: f32, send: f32, decay: f32) -> (f32, f32) {
+        let in_l = if in_l.is_finite() { in_l } else { 0.0 };
+        let in_r = if in_r.is_finite() { in_r } else { 0.0 };
+        let send = if send.is_finite() { send } else { 0.0 };
         let (fl, fr) = self.hp.process(in_l * send, in_r * send);
         let (fl, fr) = self.lp.process(fl, fr);
+        let fl = if fl.is_finite() { fl } else { 0.0 };
+        let fr = if fr.is_finite() { fr } else { 0.0 };
 
-        let fb = decay.clamp(0.45, 0.86);
+        let fb = if decay.is_finite() {
+            decay.clamp(0.45, 0.86)
+        } else {
+            0.72
+        };
         let damp = 0.35f32;
         let mut sum_l = 0.0f32;
         let mut sum_r = 0.0f32;
@@ -610,6 +655,7 @@ impl VelvetWashReverb {
         for c in 0..4 {
             let pl = self.pos_l[c];
             let yl = self.combs_l[c][pl];
+            let yl = if yl.is_finite() { yl } else { 0.0 };
             self.damp_l[c] = yl * (1.0 - damp) + self.damp_l[c] * damp;
             self.combs_l[c][pl] = fl + self.damp_l[c] * fb;
             self.pos_l[c] = (pl + 1) % self.combs_l[c].len();
@@ -617,6 +663,7 @@ impl VelvetWashReverb {
 
             let pr = self.pos_r[c];
             let yr = self.combs_r[c][pr];
+            let yr = if yr.is_finite() { yr } else { 0.0 };
             self.damp_r[c] = yr * (1.0 - damp) + self.damp_r[c] * damp;
             self.combs_r[c][pr] = fr + self.damp_r[c] * fb;
             self.pos_r[c] = (pr + 1) % self.combs_r[c].len();
@@ -626,16 +673,26 @@ impl VelvetWashReverb {
         // Subtle rhythmic 1/2-beat echo layered into the velvet wash
         let el = self.echo_l[self.echo_pos];
         let er = self.echo_r[self.echo_pos];
+        let el = if el.is_finite() { el } else { 0.0 };
+        let er = if er.is_finite() { er } else { 0.0 };
         self.echo_l[self.echo_pos] = fl * 0.55 + (el * 0.6 + er * 0.4) * (fb * 0.62);
         self.echo_r[self.echo_pos] = fr * 0.55 + (er * 0.6 + el * 0.4) * (fb * 0.62);
         self.echo_pos = (self.echo_pos + 1) % self.echo_l.len();
 
-        (sum_l * 0.24 + el * 0.30, sum_r * 0.24 + er * 0.30)
+        let out_l = sum_l * 0.24 + el * 0.30;
+        let out_r = sum_r * 0.24 + er * 0.30;
+        (
+            if out_l.is_finite() { out_l } else { 0.0 },
+            if out_r.is_finite() { out_r } else { 0.0 },
+        )
     }
 }
 
 #[inline]
 fn smoothstep(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     let t = x.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -668,18 +725,38 @@ impl DjTransitionProcessor {
         deck_b_gain: f32,
     ) -> Self {
         let sr = OUTPUT_SAMPLE_RATE as f32;
+        let safe_secs = if transition_secs.is_finite() {
+            transition_secs
+        } else {
+            8.0
+        };
+        let safe_ratio = if beatmatch_ratio.is_finite() {
+            beatmatch_ratio.clamp(0.94, 1.06)
+        } else {
+            1.0
+        };
+        let safe_gain_a = if deck_a_gain.is_finite() {
+            deck_a_gain.max(0.0)
+        } else {
+            1.0
+        };
+        let safe_gain_b = if deck_b_gain.is_finite() {
+            deck_b_gain.max(0.0)
+        } else {
+            1.0
+        };
         let (effective_secs, fx_label) = match style {
-            DjTransitionStyle::EchoDrop => (transition_secs.clamp(5.0, 11.0), "WASH-OUT MIX"),
+            DjTransitionStyle::EchoDrop => (safe_secs.clamp(5.0, 11.0), "WASH-OUT MIX"),
             DjTransitionStyle::ClubPhrase | DjTransitionStyle::Auto => (
-                transition_secs.clamp(6.0, 14.0),
-                if (beatmatch_ratio - 1.0).abs() > 0.002 {
+                safe_secs.clamp(6.0, 14.0),
+                if (safe_ratio - 1.0).abs() > 0.002 {
                     "BASS-SWAP SYNC"
                 } else {
                     "CLUB BASS-SWAP"
                 },
             ),
-            DjTransitionStyle::FilterSweep => (transition_secs.clamp(5.0, 12.0), "FILTER SWEEP"),
-            DjTransitionStyle::RollDrop => (transition_secs.clamp(3.5, 5.0), "QUICK MIX"),
+            DjTransitionStyle::FilterSweep => (safe_secs.clamp(5.0, 12.0), "FILTER SWEEP"),
+            DjTransitionStyle::RollDrop => (safe_secs.clamp(3.5, 5.0), "QUICK MIX"),
         };
 
         Self {
@@ -687,9 +764,9 @@ impl DjTransitionProcessor {
             fx_label,
             total_frames: (effective_secs * sr) as u64,
             elapsed_frames: 0,
-            start_beatmatch_ratio: beatmatch_ratio.clamp(0.94, 1.06),
-            deck_a_gain,
-            deck_b_gain,
+            start_beatmatch_ratio: safe_ratio,
+            deck_a_gain: safe_gain_a,
+            deck_b_gain: safe_gain_b,
             lp_a: StereoBiquad::lowpass(220.0, 0.707, sr),
             lp_b: StereoBiquad::lowpass(220.0, 0.707, sr),
             vocal_duck_a: StereoBiquad::peaking(1800.0, 0.75, 0.0, sr),
@@ -742,7 +819,10 @@ impl DjTransitionProcessor {
             + self.deck_b_buf[idx1 * 2 + 1] * frac)
             * self.deck_b_gain;
         self.deck_b_pos += step;
-        (l, r)
+        (
+            if l.is_finite() { l } else { 0.0 },
+            if r.is_finite() { r } else { 0.0 },
+        )
     }
 
     pub fn mix_frames(&mut self, deck_a: &[f32], out: &mut Vec<f32>) -> usize {
@@ -760,8 +840,10 @@ impl DjTransitionProcessor {
 
         for i in 0..n_frames {
             let t = self.progress();
-            let al = deck_a[i * 2] * self.deck_a_gain;
-            let ar = deck_a[i * 2 + 1] * self.deck_a_gain;
+            let raw_al = deck_a[i * 2] * self.deck_a_gain;
+            let raw_ar = deck_a[i * 2 + 1] * self.deck_a_gain;
+            let al = if raw_al.is_finite() { raw_al } else { 0.0 };
+            let ar = if raw_ar.is_finite() { raw_ar } else { 0.0 };
 
             let (ml, mr) = match self.style {
                 DjTransitionStyle::EchoDrop => {
@@ -883,7 +965,9 @@ impl DjTransitionProcessor {
             };
 
             let clip = |x: f32| {
-                if x.abs() <= 0.94 {
+                if !x.is_finite() {
+                    0.0
+                } else if x.abs() <= 0.94 {
                     x
                 } else {
                     x.signum() * (0.94 + 0.06 * ((x.abs() - 0.94) / 0.06).tanh())
@@ -981,5 +1065,57 @@ mod tests {
         let list = vec![mk(128.0, "8A"), mk(90.0, "2B"), mk(126.0, "9A")];
         let order = plan_dj_mix_order(&list, list[0].as_ref());
         assert_eq!(order, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn test_short_track_fallback_mid_exit_within_duration() {
+        for dur in [0.0, 1.0, 4.0, 8.0, 12.0, 15.9, 16.0, 20.0, 180.0, f64::NAN] {
+            let a = TrackDjAnalysis::fallback(dur);
+            assert!(a.mid_exit_secs.is_finite());
+            assert!(a.outro_cue_secs.is_finite());
+            if dur.is_finite() && dur > 2.0 {
+                assert!(
+                    a.mid_exit_secs <= dur - 2.0 + 1e-9,
+                    "dur={dur}, mid_exit_secs={}",
+                    a.mid_exit_secs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_dj_processor_sanitizes_nan_params_and_samples() {
+        for style in [
+            DjTransitionStyle::EchoDrop,
+            DjTransitionStyle::ClubPhrase,
+            DjTransitionStyle::FilterSweep,
+            DjTransitionStyle::RollDrop,
+        ] {
+            let mut proc =
+                DjTransitionProcessor::new(style, f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN);
+            assert!(proc.total_frames > 0);
+            assert!(!proc.is_done());
+            assert!(proc.start_beatmatch_ratio.is_finite());
+
+            let mut deck_a = vec![0.3f32; 4096];
+            let mut deck_b = vec![-0.3f32; 4096];
+            deck_a[0] = f32::NAN;
+            deck_a[1] = f32::INFINITY;
+            deck_b[2] = f32::NAN;
+            proc.push_deck_b(&deck_b);
+            let mut out = Vec::new();
+            let n = proc.mix_frames(&deck_a, &mut out);
+            assert!(n > 0);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+            // Subsequent finite block must not remain latched at NaN/0 from VelvetWashReverb
+            let clean_a = vec![0.25f32; 4096];
+            let clean_b = vec![0.25f32; 4096];
+            proc.push_deck_b(&clean_b);
+            out.clear();
+            let n2 = proc.mix_frames(&clean_a, &mut out);
+            assert!(n2 > 0);
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        }
     }
 }

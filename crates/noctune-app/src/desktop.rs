@@ -200,6 +200,7 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
         }
     })));
 
+    let core_quit = core.clone();
     // Install the veto only once there is a working way back into the app.
     window.on_window_should_close(cx, move |window, _| {
         let hide = core.state.read().settings.minimize_to_tray;
@@ -220,8 +221,19 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
                         }
                     }
                     Action::Quit => {
-                        // Bypass the close veto and use the normal session-saving path.
-                        let _ = cx.update(|window, _| window.remove_window());
+                        // Execute the full quit flow so auxiliary windows (e.g. PiP lyrics)
+                        // cannot keep the process alive after the tray icon is dropped.
+                        if cx
+                            .update(|_, app| {
+                                core_quit.kill_neural_worker();
+                                core_quit.save_session_now();
+                                app.quit();
+                            })
+                            .is_err()
+                        {
+                            core_quit.kill_neural_worker();
+                            core_quit.save_session_now();
+                        }
                         break;
                     }
                 }
@@ -232,93 +244,98 @@ pub(crate) fn install_tray(window: &Window, cx: &App, core: Arc<PlayerCore>) -> 
 }
 
 #[cfg(test)]
-#[test]
-#[ignore = "requires an interactive desktop with real display modes"]
-fn windows_display_clock_follows_window() {
-    use raw_window_handle::{Win32WindowHandle, WindowHandle};
-    use std::{num::NonZeroIsize, ptr::null_mut};
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, MoveWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-        },
-    };
-    unsafe extern "system" fn collect(m: HMONITOR, _: HDC, rect: *mut RECT, data: isize) -> i32 {
-        // SAFETY: EnumDisplayMonitors calls synchronously with a valid monitor rectangle.
-        unsafe { (*(data as *mut Vec<(HMONITOR, RECT)>)).push((m, *rect)) };
-        1
-    }
-    let mut displays: Vec<(HMONITOR, RECT)> = Vec::new();
-    let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
-    // SAFETY: only move this test's hidden popup, never the running player.
-    unsafe {
-        let data = &mut displays as *mut _ as isize;
-        assert_ne!(EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(collect), data), 0);
-        assert!(!displays.is_empty());
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP,
-            0, 0, 16, 16, null_mut(), null_mut(), null_mut(), std::ptr::null(),
-        );
-        let raw = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
-        let window = WindowHandle::borrow_raw(RawWindowHandle::Win32(raw));
-        let mut clock = DisplayClock::default();
-        for (monitor, bounds) in displays {
-            assert_ne!(MoveWindow(hwnd, bounds.left + 8, bounds.top + 8, 16, 16, 0), 0);
-            clock.checked = None;
-            clock.update(&window);
-            assert_eq!(clock.monitor, monitor as usize);
-            println!("Display at {}, {}: {} Hz", bounds.left, bounds.top, clock.hz.unwrap());
-        }
-        assert_ne!(DestroyWindow(hwnd), 0);
-    }
-}
+mod tests {
+    use super::*;
 
-#[test]
-#[ignore = "requires an interactive Windows desktop with Explorer"]
-fn windows_tray_hide_and_restore() -> anyhow::Result<()> {
-    use raw_window_handle::{Win32WindowHandle, WindowHandle};
-    use std::{num::NonZeroIsize, ptr::null_mut};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE,
-        PeekMessageW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    };
-
-    let open = MenuItem::new("Открыть", true, None);
-    let quit = MenuItem::new("Выйти", true, None);
-    let tray = create_tray(&open, &quit)?;
-    let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
-    // SAFETY: this test owns a zero-sized non-activating window on its own
-    // thread. Only this window's messages are pumped until it is destroyed.
-    unsafe {
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class.as_ptr(),
-            std::ptr::null(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            std::ptr::null(),
-        );
-        let raw = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
-        let window = WindowHandle::borrow_raw(RawWindowHandle::Win32(raw));
-        let visible = || {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
-                DispatchMessageW(&msg);
-            }
-            IsWindowVisible(hwnd) != 0
+    #[test]
+    #[ignore = "requires an interactive desktop with real display modes"]
+    fn windows_display_clock_follows_window() {
+        use raw_window_handle::{Win32WindowHandle, WindowHandle};
+        use std::{num::NonZeroIsize, ptr::null_mut};
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, MoveWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_POPUP,
+            },
         };
-        assert!(set_visible(&window, true) && visible());
-        assert!(should_close(&window, &tray, false) && visible());
-        assert!(!should_close(&window, &tray, true) && !visible());
-        assert!(set_visible(&window, true) && visible());
-        assert_ne!(DestroyWindow(hwnd), 0);
+        unsafe extern "system" fn collect(m: HMONITOR, _: HDC, rect: *mut RECT, data: isize) -> i32 {
+            // SAFETY: EnumDisplayMonitors calls synchronously with a valid monitor rectangle.
+            unsafe { (*(data as *mut Vec<(HMONITOR, RECT)>)).push((m, *rect)) };
+            1
+        }
+        let mut displays: Vec<(HMONITOR, RECT)> = Vec::new();
+        let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+        // SAFETY: only move this test's hidden popup, never the running player.
+        unsafe {
+            let data = &mut displays as *mut _ as isize;
+            assert_ne!(EnumDisplayMonitors(null_mut(), std::ptr::null(), Some(collect), data), 0);
+            assert!(!displays.is_empty());
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP,
+                0, 0, 16, 16, null_mut(), null_mut(), null_mut(), std::ptr::null(),
+            );
+            let raw = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
+            let window = WindowHandle::borrow_raw(RawWindowHandle::Win32(raw));
+            let mut clock = DisplayClock::default();
+            for (monitor, bounds) in displays {
+                assert_ne!(MoveWindow(hwnd, bounds.left + 8, bounds.top + 8, 16, 16, 0), 0);
+                clock.checked = None;
+                clock.update(&window);
+                assert_eq!(clock.monitor, monitor as usize);
+                println!("Display at {}, {}: {} Hz", bounds.left, bounds.top, clock.hz.unwrap());
+            }
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
     }
-    Ok(())
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with Explorer"]
+    fn windows_tray_hide_and_restore() -> anyhow::Result<()> {
+        use raw_window_handle::{Win32WindowHandle, WindowHandle};
+        use std::{num::NonZeroIsize, ptr::null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindowVisible, MSG, PM_REMOVE,
+            PeekMessageW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        let open = MenuItem::new("Открыть", true, None);
+        let quit = MenuItem::new("Выйти", true, None);
+        let tray = create_tray(&open, &quit)?;
+        let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+        // SAFETY: this test owns a zero-sized non-activating window on its own
+        // thread. Only this window's messages are pumped until it is destroyed.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                std::ptr::null(),
+            );
+            let raw = Win32WindowHandle::new(NonZeroIsize::new(hwnd as isize).unwrap());
+            let window = WindowHandle::borrow_raw(RawWindowHandle::Win32(raw));
+            let visible = || {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&msg);
+                }
+                IsWindowVisible(hwnd) != 0
+            };
+            assert!(set_visible(&window, true) && visible());
+            assert!(should_close(&window, &tray, false) && visible());
+            assert!(!should_close(&window, &tray, true) && !visible());
+            assert!(set_visible(&window, true) && visible());
+            assert_ne!(DestroyWindow(hwnd), 0);
+        }
+        Ok(())
+    }
 }

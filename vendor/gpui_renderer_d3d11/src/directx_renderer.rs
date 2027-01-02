@@ -83,6 +83,7 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    disable_direct_composition: bool,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
@@ -234,6 +235,7 @@ impl D3D11Renderer {
             globals,
             pipelines,
             direct_composition,
+            disable_direct_composition,
             font_rendering_params,
             invalidate_devices,
             width: 1,
@@ -248,11 +250,11 @@ impl D3D11Renderer {
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
+        let resources = self.resources.as_ref().context("resources missing")?;
         let device_context = &self
             .devices
             .as_ref()
-            .expect("devices missing")
+            .context("devices missing")?
             .device_context;
         let FontRenderingParams {
             gamma_ratios,
@@ -262,7 +264,10 @@ impl D3D11Renderer {
         } = self.font_rendering_params;
         update_buffer(
             device_context,
-            self.globals.global_params_buffer.as_ref().unwrap(),
+            self.globals
+                .global_params_buffer
+                .as_ref()
+                .context("global params buffer missing")?,
             &[GlobalParams {
                 gamma_ratios,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
@@ -314,13 +319,12 @@ impl D3D11Renderer {
 
     #[inline]
     fn present(&mut self, sync_to_display: bool) -> Result<()> {
-        let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(u32::from(sync_to_display), DXGI_PRESENT(0))
-        };
+        let swap_chain = &self
+            .resources
+            .as_ref()
+            .context("resources missing")?
+            .swap_chain;
+        let result = unsafe { swap_chain.Present(u32::from(sync_to_display), DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -332,7 +336,7 @@ impl D3D11Renderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        let disable_direct_composition = self.disable_direct_composition;
 
         unsafe {
             #[cfg(debug_assertions)]
@@ -375,8 +379,10 @@ impl D3D11Renderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+            let composition = DirectComposition::new(
+                devices.dxgi_device.as_ref().context("DXGI device missing")?,
+                self.hwnd,
+            )?;
             composition.set_swap_chain(&resources.swap_chain)?;
             Some(composition)
         };
@@ -647,6 +653,12 @@ impl D3D11Renderer {
     }
 
     fn draw_opaque_quads_range(&self, last_quad_index: usize, quad_count: usize) -> Result<()> {
+        if quad_count == 0 {
+            return Ok(());
+        }
+        // Restore the full depth range in case a prior non-quad batch (or a
+        // culled backdrop window that returned early) left it collapsed.
+        self.set_viewport_depth_range(0.0, 1.0)?;
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -672,11 +684,15 @@ impl D3D11Renderer {
     fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if self.width == width && self.height == height {
+        if self.width == width
+            && self.height == height
+            && self
+                .resources
+                .as_ref()
+                .is_some_and(|resources| resources.render_target.is_some())
+        {
             return Ok(());
         }
-        self.width = width;
-        self.height = height;
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -710,6 +726,9 @@ impl D3D11Renderer {
                 resources.depth_stencil_view.as_ref(),
             );
         }
+
+        self.width = width;
+        self.height = height;
 
         Ok(())
     }

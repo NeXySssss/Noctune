@@ -17,6 +17,7 @@ use noctune_core::{
     UnifiedSearchResponse, YtTrack, YtTransportStatus,
 };
 use parking_lot::RwLock;
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -509,18 +510,28 @@ impl RenderSnapshot {
     /// Returns `true` if the caller should immediately issue a single retry download.
     /// Further failures back off and cap total retries at `MAX_COVER_DECODE_RETRIES` per session.
     pub fn record_cover_decode_failure(&mut self, url: &str, now: std::time::Instant) -> bool {
-        if self.cover_decode_retries.len() >= 512 && !self.cover_decode_retries.contains_key(url) {
-            self.cover_decode_retries
-                .retain(|_, st| st.retries_issued >= MAX_COVER_DECODE_RETRIES);
-            if self.cover_decode_retries.len() >= 512
-                && let Some(oldest_key) = self
-                    .cover_decode_retries
-                    .iter()
-                    .min_by_key(|(_, st)| st.retry_after)
-                    .map(|(k, _)| k.clone())
-            {
-                self.cover_decode_retries.remove(&oldest_key);
-            }
+        while self.cover_decode_retries.len() >= 512
+            && !self.cover_decode_retries.contains_key(url)
+        {
+            let approx_failure_time = |st: &CoverRetryState| -> std::time::Instant {
+                let offset = if st.retries_issued >= MAX_COVER_DECODE_RETRIES {
+                    std::time::Duration::from_secs(24 * 60 * 60)
+                } else if st.failures <= 1 {
+                    std::time::Duration::from_secs(15)
+                } else {
+                    std::time::Duration::from_secs(30)
+                };
+                st.retry_after.checked_sub(offset).unwrap_or(st.retry_after)
+            };
+            let Some(oldest_key) = self
+                .cover_decode_retries
+                .iter()
+                .min_by_key(|(_, st)| approx_failure_time(st))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.cover_decode_retries.remove(&oldest_key);
         }
         let state = self
             .cover_decode_retries
@@ -561,11 +572,19 @@ impl RenderSnapshot {
         {
             return false;
         }
-        if self.cover_requests.len() >= 512 {
+        if self.cover_requests.len() >= 512 && !self.cover_requests.contains_key(url) {
             self.cover_requests
                 .retain(|_, t| now.duration_since(*t).as_secs() < 15);
-            if self.cover_requests.len() >= 512 {
-                return false;
+            while self.cover_requests.len() >= 512 {
+                let Some(oldest_key) = self
+                    .cover_requests
+                    .iter()
+                    .min_by_key(|(_, t)| **t)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.cover_requests.remove(&oldest_key);
             }
         }
         self.cover_requests.insert(url.to_owned(), now);
@@ -985,10 +1004,13 @@ impl MobileConnectState {
 
     pub fn format_device_fingerprint(device_id: &str) -> String {
         let trimmed = device_id.trim();
-        if trimmed.len() <= 12 {
+        let count = trimmed.chars().count();
+        if count <= 12 {
             trimmed.to_owned()
         } else {
-            format!("{}…{}", &trimmed[..6], &trimmed[trimmed.len() - 4..])
+            let head: String = trimmed.chars().take(6).collect();
+            let tail: String = trimmed.chars().skip(count - 4).collect();
+            format!("{head}…{tail}")
         }
     }
 
@@ -1042,7 +1064,12 @@ impl MobileConnectState {
         self.spake2_code = snap.spake2_code;
         self.spake2_expires_at_ms = snap.spake2_expires_at_ms;
         self.last_error = snap.last_error;
-        if self.spake2_code.is_some() || self.last_error.is_some() {
+        if !self.enabled
+            || self.connected
+            || self.room_id.is_some()
+            || self.spake2_code.is_some()
+            || self.last_error.is_some()
+        {
             self.busy = false;
         }
     }
@@ -1102,8 +1129,8 @@ pub enum PendingDetailLoad {
 impl PendingDetailLoad {
     pub fn matches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Artist(a), Self::Artist(b)) => a == b || a.is_empty() || b.is_empty(),
-            (Self::Album(a), Self::Album(b)) => a == b || a.is_empty() || b.is_empty(),
+            (Self::Artist(a), Self::Artist(b)) => !a.is_empty() && a == b,
+            (Self::Album(a), Self::Album(b)) => !a.is_empty() && a == b,
             (
                 Self::Playlist {
                     owner_uid: a_uid,
@@ -1113,7 +1140,7 @@ impl PendingDetailLoad {
                     owner_uid: b_uid,
                     kind: b_kind,
                 },
-            ) => a_kind == b_kind && (*a_uid == *b_uid || *a_uid == 0 || *b_uid == 0),
+            ) => a_kind == b_kind && a_uid == b_uid,
             _ => false,
         }
     }
@@ -1474,7 +1501,9 @@ impl MobileState {
             return false;
         }
         let matched = self.pending_detail_request.as_ref().is_some_and(|pending| {
-            pending.request_id == self.detail_request_id && pending.target.matches(target)
+            pending.request_id == self.detail_request_id
+                && self.route == pending.origin_route
+                && pending.target.matches(target)
         });
         if matched {
             self.pending_detail_request = None;
@@ -1667,7 +1696,7 @@ impl MobileState {
             for block in &landing.blocks {
                 if block.block_type == "new-releases" {
                     for ent in &block.entities {
-                        if let Ok(alb) = serde_json::from_value::<Album>(ent.data.clone())
+                        if let Ok(alb) = Album::deserialize(&ent.data)
                             && !alb.id.is_empty()
                             && !alb.title.is_empty()
                             && seen_nr.insert(alb.id.clone())
@@ -1698,9 +1727,8 @@ impl MobileState {
                         let tr_opt: Option<Track> = ent
                             .data
                             .get("track")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .or_else(|| serde_json::from_value(ent.data.clone()).ok());
+                            .and_then(|v| Track::deserialize(v).ok())
+                            .or_else(|| Track::deserialize(&ent.data).ok());
                         if let Some(tr) = tr_opt
                             && !tr.id.is_empty()
                             && !tr.title.is_empty()
@@ -1720,9 +1748,8 @@ impl MobileState {
                     let pl_opt: Option<Playlist> = ent
                         .data
                         .get("data")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .or_else(|| serde_json::from_value(ent.data.clone()).ok());
+                        .and_then(|v| Playlist::deserialize(v).ok())
+                        .or_else(|| Playlist::deserialize(&ent.data).ok());
                     if let Some(pl) = pl_opt.filter(|p| !p.title.is_empty() && p.kind > 0)
                         && seen_ed.insert((pl.owner_uid(), pl.kind))
                     {
@@ -1812,18 +1839,37 @@ impl MobileState {
                     || (st.settings.yt_music.enabled && st.settings.yt_music.unified_search)
                     || self.search_resp.is_none())
         });
-        let use_unified_tab = unified_active.is_some()
-            && self.search_pages.get(self.search_filter).copied().unwrap_or(0) == 0;
-        if let Some(unified) = unified_active.filter(|_| use_unified_tab) {
+        if let Some(unified) = unified_active {
             match self.search_filter {
                 0 if !unified.tracks.is_empty() || self.search_resp.is_none() => {
-                    let all_tracks = Arc::new(
-                        unified
-                            .tracks
-                            .iter()
-                            .filter_map(|g| g.active_track().cloned())
-                            .collect::<Vec<_>>(),
-                    );
+                    let mut all_tracks_vec = Vec::with_capacity(unified.tracks.len());
+                    let mut seen_ids: HashSet<&str> = HashSet::new();
+                    for group in &unified.tracks {
+                        if let Some(ref ym) = group.ym_track
+                            && !ym.id.is_empty()
+                        {
+                            seen_ids.insert(ym.id.as_str());
+                        }
+                        if let Some(ref yt) = group.yt_track
+                            && !yt.id.is_empty()
+                        {
+                            seen_ids.insert(yt.id.as_str());
+                        }
+                        if let Some(t) = group.active_track() {
+                            all_tracks_vec.push(t.clone());
+                        }
+                    }
+                    let unified_count = all_tracks_vec.len();
+                    if self.search_pages[0] > 0
+                        && let Some(trs) = self.search_resp.as_ref().and_then(|r| r.tracks.as_ref())
+                    {
+                        for t in &trs.results {
+                            if t.id.is_empty() || seen_ids.insert(t.id.as_str()) {
+                                all_tracks_vec.push(t.clone());
+                            }
+                        }
+                    }
+                    let all_tracks = Arc::new(all_tracks_vec);
                     let mut idx = 0usize;
                     for group in &unified.tracks {
                         let Some(t) = group.active_track() else {
@@ -1854,7 +1900,7 @@ impl MobileState {
                                     canonical_key: group.canonical_key.clone(),
                                 }
                             }),
-                            yt_versions_track: Some(t.clone()),
+                            yt_versions_track: None,
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: idx,
@@ -1862,11 +1908,33 @@ impl MobileState {
                         });
                         idx += 1;
                     }
+                    for (i, t) in all_tracks.iter().enumerate().skip(unified_count) {
+                        search.push(ListEntry {
+                            title: t.display_title(),
+                            subtitle: crate::uncensor_ui::track_list_subtitle(st, t),
+                            meta: fmt_time(t.duration_secs()),
+                            is_ai: false,
+                            cover_url: t.cover_url(200),
+                            is_liked: st.liked_ids.contains(&t.id),
+                            can_like: true,
+                            source_badge: track_source_badge(st, t),
+                            alt_switch_action: None,
+                            yt_versions_track: None,
+                            action: EntryAction::PlayTrackInList {
+                                tracks: Arc::clone(&all_tracks),
+                                index: i,
+                            },
+                        });
+                    }
                 }
                 1 if !unified.artists.is_empty() || self.search_resp.is_none() => {
-                    for artist in &unified.artists {
+                    let mut seen_artists: HashSet<String> = HashSet::new();
+                    let mut push_artist = |list: &mut Vec<ListEntry>, artist: &noctune_api::Artist| {
+                        if !artist.id.is_empty() && !seen_artists.insert(artist.id.clone()) {
+                            return;
+                        }
                         let is_yt = artist.is_youtube();
-                        search.push(ListEntry {
+                        list.push(ListEntry {
                             title: artist.name.clone(),
                             subtitle: if is_yt {
                                 "Исполнитель · YouTube".into()
@@ -1883,10 +1951,24 @@ impl MobileState {
                             yt_versions_track: None,
                             action: EntryAction::Artist(artist.id.clone()),
                         });
+                    };
+                    for artist in &unified.artists {
+                        push_artist(&mut search, artist);
+                    }
+                    if self.search_pages[1] > 0
+                        && let Some(bucket) = self.search_resp.as_ref().and_then(|r| r.artists.as_ref())
+                    {
+                        for artist in &bucket.results {
+                            push_artist(&mut search, artist);
+                        }
                     }
                 }
                 2 if !unified.albums.is_empty() || self.search_resp.is_none() => {
-                    for album in &unified.albums {
+                    let mut seen_albums: HashSet<String> = HashSet::new();
+                    let mut push_album = |list: &mut Vec<ListEntry>, album: &Album| {
+                        if !album.id.is_empty() && !seen_albums.insert(album.id.clone()) {
+                            return;
+                        }
                         let is_yt = album.is_youtube();
                         let artists = album.artist_names();
                         let subtitle = match (artists.is_empty(), album.release_date_short()) {
@@ -1895,7 +1977,7 @@ impl MobileState {
                             (true, Some(d)) => d,
                             (true, None) => String::new(),
                         };
-                        search.push(ListEntry {
+                        list.push(ListEntry {
                             title: album.display_title(),
                             subtitle,
                             meta: album.kind_label().to_owned(),
@@ -1908,12 +1990,26 @@ impl MobileState {
                             yt_versions_track: None,
                             action: EntryAction::Album(album.id.clone()),
                         });
+                    };
+                    for album in &unified.albums {
+                        push_album(&mut search, album);
+                    }
+                    if self.search_pages[2] > 0
+                        && let Some(bucket) = self.search_resp.as_ref().and_then(|r| r.albums.as_ref())
+                    {
+                        for album in &bucket.results {
+                            push_album(&mut search, album);
+                        }
                     }
                 }
                 3 if !unified.playlists.is_empty() || self.search_resp.is_none() => {
-                    for pl in &unified.playlists {
+                    let mut seen_playlists: HashSet<(u64, u64)> = HashSet::new();
+                    let mut push_playlist = |list: &mut Vec<ListEntry>, pl: &Playlist| {
+                        if !seen_playlists.insert((pl.owner_uid(), pl.kind)) {
+                            return;
+                        }
                         let is_yt = pl.is_hybrid_or_youtube() || pl.owner_uid() == 0;
-                        search.push(ListEntry {
+                        list.push(ListEntry {
                             title: pl.title.clone(),
                             subtitle: playlist_subtitle(pl, true),
                             meta: String::new(),
@@ -1930,6 +2026,17 @@ impl MobileState {
                                 title: pl.title.clone(),
                             },
                         });
+                    };
+                    for pl in &unified.playlists {
+                        push_playlist(&mut search, pl);
+                    }
+                    if self.search_pages[3] > 0
+                        && let Some(bucket) =
+                            self.search_resp.as_ref().and_then(|r| r.playlists.as_ref())
+                    {
+                        for pl in &bucket.results {
+                            push_playlist(&mut search, pl);
+                        }
                     }
                 }
                 _ => {}
@@ -1944,10 +2051,11 @@ impl MobileState {
                 if trimmed_query.is_empty() {
                     return;
                 }
+                let display_total = (total as usize).max(loaded);
                 let subtitle = if self.search_loading_more {
                     "Загружаем…".into()
                 } else {
-                    format!("Показано {loaded} из {total}")
+                    format!("Показано {loaded} из {display_total}")
                 };
                 list.push(ListEntry {
                     title: "Показать ещё".into(),
@@ -1982,7 +2090,7 @@ impl MobileState {
                             can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
-                            yt_versions_track: Some(t.clone()),
+                            yt_versions_track: None,
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -1991,7 +2099,8 @@ impl MobileState {
                     }
                 }
                 if !self.search_exhausted[0] && trs.has_more(self.search_pages[0]) {
-                    push_more(&mut search, 0, "track", trs.results.len(), trs.total);
+                    let rendered_loaded = search.len();
+                    push_more(&mut search, 0, "track", rendered_loaded, trs.total);
                 }
             }
             if let Some(bucket) = resp.artists.as_ref().filter(|_| self.search_filter == 1) {
@@ -2018,7 +2127,8 @@ impl MobileState {
                     }
                 }
                 if !self.search_exhausted[1] && bucket.has_more(self.search_pages[1]) {
-                    push_more(&mut search, 1, "artist", bucket.results.len(), bucket.total);
+                    let rendered_loaded = search.len();
+                    push_more(&mut search, 1, "artist", rendered_loaded, bucket.total);
                 }
             }
             if let Some(bucket) = resp.albums.as_ref().filter(|_| self.search_filter == 2) {
@@ -2048,7 +2158,8 @@ impl MobileState {
                     }
                 }
                 if !self.search_exhausted[2] && bucket.has_more(self.search_pages[2]) {
-                    push_more(&mut search, 2, "album", bucket.results.len(), bucket.total);
+                    let rendered_loaded = search.len();
+                    push_more(&mut search, 2, "album", rendered_loaded, bucket.total);
                 }
             }
             if let Some(pls_bucket) = resp.playlists.as_ref().filter(|_| self.search_filter == 3) {
@@ -2075,11 +2186,12 @@ impl MobileState {
                     }
                 }
                 if !self.search_exhausted[3] && pls_bucket.has_more(self.search_pages[3]) {
+                    let rendered_loaded = search.len();
                     push_more(
                         &mut search,
                         3,
                         "playlist",
-                        pls_bucket.results.len(),
+                        rendered_loaded,
                         pls_bucket.total,
                     );
                 }
@@ -2101,7 +2213,7 @@ impl MobileState {
                     can_like: true,
                     source_badge: track_source_badge(st, t),
                     alt_switch_action: None,
-                    yt_versions_track: Some(t.clone()),
+                    yt_versions_track: None,
                     action: EntryAction::PlayTrackInList {
                         tracks: Arc::clone(&all_tracks),
                         index: i,
@@ -2186,7 +2298,7 @@ impl MobileState {
                         can_like: true,
                         source_badge: track_source_badge(st, t),
                         alt_switch_action: None,
-                        yt_versions_track: Some(t.clone()),
+                        yt_versions_track: None,
                         action: EntryAction::PlayTrackInList {
                             tracks: Arc::clone(&all_tracks),
                             index: i,
@@ -2209,7 +2321,7 @@ impl MobileState {
                             can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
-                            yt_versions_track: Some(t.clone()),
+                            yt_versions_track: None,
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -2326,7 +2438,7 @@ impl MobileState {
                             can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
-                            yt_versions_track: Some(t.clone()),
+                            yt_versions_track: None,
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -2347,7 +2459,7 @@ impl MobileState {
                             can_like: true,
                             source_badge: track_source_badge(st, t),
                             alt_switch_action: None,
-                            yt_versions_track: Some(t.clone()),
+                            yt_versions_track: None,
                             action: EntryAction::PlayTrackInList {
                                 tracks: Arc::clone(&all_tracks),
                                 index: i,
@@ -2372,7 +2484,7 @@ impl MobileState {
                 can_like: true,
                 source_badge: track_source_badge(st, t),
                 alt_switch_action: None,
-                yt_versions_track: Some(t.clone()),
+                yt_versions_track: None,
                 action: EntryAction::JumpQueue {
                     index: i,
                     revision: st.queue_revision,
@@ -3026,7 +3138,11 @@ mod tests {
             row.alt_switch_action,
             Some(UiAction::YtSearchSwitchSource { ref canonical_key }) if canonical_key == "artist::test track"
         ));
-        assert!(row.yt_versions_track.is_some());
+        assert!(matches!(
+            row.action,
+            EntryAction::PlayTrackInList { ref tracks, index }
+                if tracks.get(index).is_some()
+        ));
     }
 
     #[test]
@@ -3135,6 +3251,241 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn format_device_fingerprint_handles_multibyte_utf8() {
+        assert_eq!(MobileConnectState::format_device_fingerprint("short"), "short");
+        assert_eq!(
+            MobileConnectState::format_device_fingerprint("0123456789ab"),
+            "0123456789ab"
+        );
+        // 10 Cyrillic chars = 20 UTF-8 bytes (char count <= 12 -> keep intact).
+        assert_eq!(
+            MobileConnectState::format_device_fingerprint("абвгдежзий"),
+            "абвгдежзий"
+        );
+        // 14 Cyrillic chars = 28 UTF-8 bytes -> first 6 chars + "…" + last 4 chars.
+        assert_eq!(
+            MobileConnectState::format_device_fingerprint("абвгдежзийклмн"),
+            "абвгде…клмн"
+        );
+        assert_eq!(
+            MobileConnectState::format_device_fingerprint("🎵🎶🎸🎹🎺🎻🥁🎷🎙🎧🎤📻📺"),
+            "🎵🎶🎸🎹🎺🎻…🎧🎤📻📺"
+        );
+    }
+
+    #[test]
+    fn mobile_connect_apply_core_snapshot_clears_busy_on_terminal_states() {
+        let make_snap = |enabled: bool, connected: bool, room_id: Option<&str>| {
+            noctune_core::types::ConnectUiSnapshot {
+                enabled,
+                connected,
+                relay_mode: ConnectRelayMode::Official,
+                coordinator_url: "https://connect.noctune.app".into(),
+                private_relay_url: String::new(),
+                status_text: String::new(),
+                room_id: room_id.map(str::to_owned),
+                self_device_id: "self".into(),
+                self_device_name: "Phone".into(),
+                target: noctune_core::types::PlaybackTarget::Local,
+                active_device_id: None,
+                active_device_name: None,
+                active_device_volume: 1.0,
+                active_device_muted: false,
+                devices: Vec::new(),
+                trusted_devices: Vec::new(),
+                pairing_qr_uri: None,
+                spake2_code: None,
+                spake2_expires_at_ms: None,
+                last_error: None,
+            }
+        };
+
+        let mut connect = MobileConnectState::default();
+        connect.busy = true;
+        connect.apply_core_snapshot(make_snap(true, true, None));
+        assert!(!connect.busy);
+
+        connect.busy = true;
+        connect.apply_core_snapshot(make_snap(true, false, Some("room-1")));
+        assert!(!connect.busy);
+
+        connect.busy = true;
+        connect.apply_core_snapshot(make_snap(false, false, None));
+        assert!(!connect.busy);
+
+        // Still pending while enabled, disconnected, no room, no code, no error.
+        connect.busy = true;
+        connect.apply_core_snapshot(make_snap(true, false, None));
+        assert!(connect.busy);
+    }
+
+    #[test]
+    fn pending_detail_load_rejects_wildcards_and_failure_checks_origin_route() {
+        assert!(!PendingDetailLoad::Artist(String::new())
+            .matches(&PendingDetailLoad::Artist("123".into())));
+        assert!(!PendingDetailLoad::Artist(String::new())
+            .matches(&PendingDetailLoad::Artist(String::new())));
+        assert!(PendingDetailLoad::Artist("123".into())
+            .matches(&PendingDetailLoad::Artist("123".into())));
+        assert!(!PendingDetailLoad::Album(String::new())
+            .matches(&PendingDetailLoad::Album("456".into())));
+        assert!(!PendingDetailLoad::Playlist {
+            owner_uid: 0,
+            kind: 3,
+        }
+        .matches(&PendingDetailLoad::Playlist {
+            owner_uid: 99,
+            kind: 3,
+        }));
+        assert!(PendingDetailLoad::Playlist {
+            owner_uid: 0,
+            kind: 42,
+        }
+        .matches(&PendingDetailLoad::Playlist {
+            owner_uid: 0,
+            kind: 42,
+        }));
+
+        let mut state = MobileState::new();
+        state.route = NavRoute::Search;
+        state.begin_detail_request(PendingDetailLoad::Artist("art-1".into()));
+        state.route = NavRoute::Home;
+        assert!(!state.take_matching_detail_failure(&PendingDetailLoad::Artist("art-1".into())));
+        state.route = NavRoute::Search;
+        assert!(state.take_matching_detail_failure(&PendingDetailLoad::Artist("art-1".into())));
+    }
+
+    #[test]
+    fn cover_retry_and_request_caps_preserve_active_retries_and_allow_new_urls() {
+        let mut snap = RenderSnapshot::default();
+        let t0 = std::time::Instant::now();
+        // Seed 1 active retry at t0 + 100s and 511 older exhausted entries at t0..t0+511ms.
+        for i in 0..511 {
+            let url = format!("https://example.com/old/{i}.jpg");
+            snap.cover_decode_retries.insert(
+                url,
+                CoverRetryState {
+                    failures: 2,
+                    retries_issued: MAX_COVER_DECODE_RETRIES,
+                    retry_after: t0
+                        + std::time::Duration::from_millis(i)
+                        + std::time::Duration::from_secs(24 * 60 * 60),
+                },
+            );
+        }
+        let active_url = "https://example.com/active.jpg";
+        snap.record_cover_decode_failure(active_url, t0 + std::time::Duration::from_secs(100));
+        assert_eq!(snap.cover_decode_retries.len(), 512);
+
+        let new_url = "https://example.com/new.jpg";
+        assert!(snap.record_cover_decode_failure(new_url, t0 + std::time::Duration::from_secs(101)));
+        assert_eq!(snap.cover_decode_retries.len(), 512);
+        assert!(snap.cover_decode_retries.contains_key(active_url));
+        assert!(!snap.cover_decode_retries.contains_key("https://example.com/old/0.jpg"));
+
+        let mut req_snap = RenderSnapshot::default();
+        for i in 0..512 {
+            assert!(req_snap.allow_cover_request(
+                &format!("https://example.com/req/{i}.jpg"),
+                t0 + std::time::Duration::from_millis(i),
+            ));
+        }
+        assert!(req_snap.allow_cover_request(
+            "https://example.com/req/overflow.jpg",
+            t0 + std::time::Duration::from_secs(1),
+        ));
+        assert_eq!(req_snap.cover_requests.len(), 512);
+        assert!(!req_snap.cover_requests.contains_key("https://example.com/req/0.jpg"));
+    }
+
+    #[test]
+    fn unified_search_pagination_preserves_unified_results_and_counts_rendered_rows() {
+        let _guard = snapshot_test_guard();
+        let st = PlayerUiState::default();
+        let ym1 = Track {
+            id: "ym1".into(),
+            title: "Track 1".into(),
+            ..Default::default()
+        };
+        let ym2 = Track {
+            id: "ym2".into(),
+            title: "Track 2".into(),
+            ..Default::default()
+        };
+        let yt1 = Track {
+            id: "yt:v1".into(),
+            title: "YT Only".into(),
+            ..Default::default()
+        };
+
+        let mut mobile = MobileState::new();
+        mobile.search_query = "song".into();
+        mobile.unified_search = Some(UnifiedSearchResponse {
+            query: "song".into(),
+            tracks: vec![
+                noctune_core::UnifiedTrackGroup {
+                    canonical_key: "a::track 1".into(),
+                    ym_track: Some(ym1.clone()),
+                    yt_track: None,
+                    default_source: TrackSource::Yandex,
+                    selected_source: TrackSource::Yandex,
+                    badge: "YM",
+                },
+                noctune_core::UnifiedTrackGroup {
+                    canonical_key: "a::yt only".into(),
+                    ym_track: None,
+                    yt_track: Some(yt1.clone()),
+                    default_source: TrackSource::YouTube {
+                        video_id: "v1".into(),
+                    },
+                    selected_source: TrackSource::YouTube {
+                        video_id: "v1".into(),
+                    },
+                    badge: "YT",
+                },
+            ],
+            albums: Vec::new(),
+            artists: Vec::new(),
+            playlists: Vec::new(),
+        });
+        mobile.search_resp = Some(SearchResponse {
+            text: "song".into(),
+            tracks: Some(noctune_api::SearchBucket {
+                total: 10,
+                per_page: 1,
+                results: vec![ym1.clone()],
+            }),
+            ..Default::default()
+        });
+
+        // Page 0: rendered count is 2 (ym1 + yt1), NOT YM bucket len (1).
+        mobile.rebuild_lists(&st);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.search_entries.len(), 3);
+            assert_eq!(snap.search_entries[2].subtitle, "Показано 2 из 10");
+        }
+
+        // Page 1: unified results stay visible and ym2 is appended without duplicating ym1.
+        mobile.search_pages[0] = 1;
+        if let Some(ref mut resp) = mobile.search_resp
+            && let Some(ref mut bucket) = resp.tracks
+        {
+            bucket.results.push(ym2);
+        }
+        mobile.rebuild_lists(&st);
+        {
+            let snap = render_snapshot().read();
+            assert_eq!(snap.search_entries.len(), 4);
+            assert_eq!(snap.search_entries[0].title, "Track 1");
+            assert_eq!(snap.search_entries[1].title, "YT Only");
+            assert_eq!(snap.search_entries[1].source_badge.as_deref(), Some("YT"));
+            assert_eq!(snap.search_entries[2].title, "Track 2");
+            assert_eq!(snap.search_entries[3].subtitle, "Показано 3 из 10");
         }
     }
 }

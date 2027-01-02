@@ -447,10 +447,16 @@ pub(crate) fn sync(
         let label = if state.connect.active_device_name.trim().is_empty() {
             "Играет на другом устройстве".to_owned()
         } else {
-            format!("Играет на {}", state.connect.active_device_name)
+            format!("Играет на {}", state.connect.active_device_name.trim())
         };
         ui.label(cx, ids!(np_remote_label)).set_text(cx, &label);
     }
+    ui.view(cx, ids!(np_lyrics_off))
+        .set_visible(cx, !state.lyrics_open);
+    ui.view(cx, ids!(np_lyrics_on))
+        .set_visible(cx, state.lyrics_open);
+    // Keep btn_np_more visible even for Jam Guest so Guest can open TrackActionsSheet (M15).
+    ui.view(cx, ids!(btn_np_more)).set_visible(cx, true);
     let Some(core) = core else {
         if let Some(tr) = render_snapshot().read().current_track.clone() {
             let title = tr.display_title();
@@ -463,7 +469,10 @@ pub(crate) fn sync(
                 .set_text(cx, &title);
             ui.label(cx, ids!(caption_current.np_artist))
                 .set_text(cx, &artist);
+        } else {
+            clear_now_playing_ui(ui, cx);
         }
+        ui.label(cx, ids!(np_eq.label)).set_text(cx, "EQ");
         return;
     };
     let clock = core.playback_clock_snapshot();
@@ -527,8 +536,13 @@ pub(crate) fn sync(
         } else {
             tr.artist_names()
         };
-        let mini_artist = if state.connect.is_remote && !state.connect.active_device_name.is_empty() {
-            format!("На {} · {artist_line}", state.connect.active_device_name)
+        let mini_artist = if state.connect.is_remote
+            && !state.connect.active_device_name.trim().is_empty()
+        {
+            format!(
+                "На {} · {artist_line}",
+                state.connect.active_device_name.trim()
+            )
         } else {
             artist_line
         };
@@ -563,10 +577,6 @@ pub(crate) fn sync(
             .set_visible(cx, !st.is_playing);
         ui.view(cx, ids!(np_ico_pause))
             .set_visible(cx, st.is_playing);
-        ui.view(cx, ids!(np_lyrics_off))
-            .set_visible(cx, !state.lyrics_open);
-        ui.view(cx, ids!(np_lyrics_on))
-            .set_visible(cx, state.lyrics_open);
 
         let shuf_on = st.shuffle || st.smart_shuffle;
         ui.view(cx, ids!(np_shuf_off)).set_visible(cx, !shuf_on);
@@ -604,7 +614,6 @@ pub(crate) fn sync(
         None
     };
 
-    let guest = st.jam.role == JamRole::Guest;
     let eq_enabled = st.settings.eq.enabled;
     drop(st);
 
@@ -645,11 +654,53 @@ pub(crate) fn sync(
                 .set_texture(cx, None);
             ui.image(cx, ids!(queue_now_cover)).set_texture(cx, None);
         }
+    } else {
+        clear_now_playing_ui(ui, cx);
     }
 
-    ui.view(cx, ids!(btn_np_more)).set_visible(cx, !guest);
     ui.label(cx, ids!(np_eq.label))
         .set_text(cx, if eq_enabled { "EQ •" } else { "EQ" });
+}
+
+fn clear_now_playing_ui(ui: &WidgetRef, cx: &mut Cx) {
+    render_snapshot().write().progress_frac = 0.0;
+    ui.label(cx, ids!(mini_current.mini_title))
+        .set_text(cx, "");
+    ui.label(cx, ids!(mini_current.mini_artist))
+        .set_text(cx, "");
+    ui.label(cx, ids!(caption_current.np_title))
+        .set_text(cx, "");
+    ui.label(cx, ids!(caption_current.np_artist))
+        .set_text(cx, "");
+    ui.label(cx, ids!(np_pos_label)).set_text(cx, "0:00");
+    ui.label(cx, ids!(np_dur_label)).set_text(cx, "0:00");
+    ui.label(cx, ids!(np_quality_label)).set_text(cx, "");
+    ui.label(cx, ids!(np_source_label)).set_text(cx, "");
+    ui.label(cx, ids!(btn_np_offline.label))
+        .set_text(cx, "Скачать");
+    ui.view(cx, ids!(btn_mini_like.liked))
+        .set_visible(cx, false);
+    ui.view(cx, ids!(btn_mini_like.unliked))
+        .set_visible(cx, true);
+    ui.view(cx, ids!(np_heart_off)).set_visible(cx, true);
+    ui.view(cx, ids!(np_heart_on)).set_visible(cx, false);
+    ui.view(cx, ids!(mini_ico_play)).set_visible(cx, true);
+    ui.view(cx, ids!(mini_ico_pause)).set_visible(cx, false);
+    ui.view(cx, ids!(np_ico_play)).set_visible(cx, true);
+    ui.view(cx, ids!(np_ico_pause)).set_visible(cx, false);
+    ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
+        .set_visible(cx, true);
+    ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
+        .set_visible(cx, false);
+    ui.widget(cx, ids!(art_current.np_cover))
+        .set_visible(cx, false);
+    ui.view(cx, ids!(art_current.np_placeholder))
+        .set_visible(cx, true);
+    ui.image(cx, ids!(mini_current.cover_wrap.mini_cover))
+        .set_texture(cx, None);
+    ui.image(cx, ids!(art_current.np_cover))
+        .set_texture(cx, None);
+    ui.image(cx, ids!(queue_now_cover)).set_texture(cx, None);
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
@@ -697,6 +748,18 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(np_quality_label))
         .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(np_source_label))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(caption_current.np_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(caption_current.np_artist))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(caption_neighbor.np_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(caption_neighbor.np_artist))
+        .set_text_color(cx, palette.text_secondary);
+    ui.label(cx, ids!(np_pos_label))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(np_dur_label))
         .set_text_color(cx, palette.text_muted);
 
     tint_with_border(

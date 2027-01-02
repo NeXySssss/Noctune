@@ -1,7 +1,7 @@
 //! Seasonal artist radio. The desktop and mobile views share the ranked artists in PlayerCore.
 use crate::runtime;
 use crate::state::{MobileState, UiAction};
-use crate::widgets::{lists::visible_cover, tapped};
+use crate::widgets::{lists::visible_cover, tapped, tint};
 use makepad_widgets::*;
 use noctune_core::{HolidayTreeArtist, JamRole};
 
@@ -56,6 +56,8 @@ script_mod! {
         scroll_bars.scroll_bar_y.bounce_at_start: false
         scroll_bars.scroll_bar_y.bounce_at_end: false
         visible: false width: Fill height: Fill flow: Down
+        show_bg: true
+        draw_bg.color: #x08080a
         tree_scroll_body := View{
             width: Fill height: Fit flow: Down align: Align{x: 0.5}
             padding: Inset{top: 8 bottom: 24}
@@ -66,7 +68,7 @@ script_mod! {
                     IconBack{}
                     press_pad := TouchPad{a11y_name: "На главную"}
                 }
-                Label{
+                tree_title := Label{
                     width: Fill padding: 0 text: "Музыкальная ёлка"
                     align: Align{x: 0.5} draw_text.color: #xf3efe8
                     draw_text.text_style: theme.font_bold{font_size: 12.75}
@@ -233,6 +235,34 @@ pub(crate) fn render(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, loading: 
     }
 }
 
+fn artist_wave_matches(st: &noctune_core::PlayerUiState, artist: &HolidayTreeArtist) -> bool {
+    if !st.wave_active || st.wave_seeds.len() != 1 {
+        return false;
+    }
+    let Some(seed) = st.wave_seeds.first() else {
+        return false;
+    };
+    if !artist.artist_id.is_empty() {
+        return seed.strip_prefix("artist:") == Some(artist.artist_id.as_str());
+    }
+    if !(seed.starts_with("artist:") || seed.starts_with("track:yt:")) {
+        return false;
+    }
+    let target = artist.name.trim().to_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    let title = st.wave_title.trim().to_lowercase();
+    let normalized = title
+        .strip_prefix("похоже на ")
+        .or_else(|| title.strip_prefix("волна по "))
+        .or_else(|| title.strip_prefix("похоже на:"))
+        .or_else(|| title.strip_prefix("волна по:"))
+        .unwrap_or(&title)
+        .trim();
+    normalized == target
+}
+
 pub(crate) fn sync(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -241,16 +271,11 @@ pub(crate) fn sync(
 ) {
     let st = core.state.read();
     for (i, id) in BALLS.iter().enumerate() {
-        let active = st.wave_active
-            && st.is_playing
-            && state.tree_artists.get(i).is_some_and(|a| {
-                !a.artist_id.is_empty()
-                    && st.wave_seeds.len() == 1
-                    && st
-                        .wave_seeds
-                        .first()
-                        .is_some_and(|s| s.strip_prefix("artist:") == Some(a.artist_id.as_str()))
-            });
+        let active = st.is_playing
+            && state
+                .tree_artists
+                .get(i)
+                .is_some_and(|a| artist_wave_matches(&st, a));
         ui.widget(cx, id)
             .view(cx, ids!(active))
             .set_visible(cx, active);
@@ -262,8 +287,13 @@ pub(crate) fn apply_palette(
     cx: &mut Cx,
     palette: &crate::theme::ThemePalette,
 ) {
+    tint(cx, ui.widget(cx, ids!(page_tree)), palette.bg_outer);
+    ui.label(cx, ids!(tree_title))
+        .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(tree_hint))
         .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(tree_names))
+        .set_text_color(cx, palette.text_secondary);
 }
 
 pub(crate) fn handle_actions(
@@ -299,6 +329,14 @@ pub(crate) fn handle_actions(
         ("user:onyourwave".to_owned(), wave_name.to_owned())
     } else if let Some(artist) = ball.and_then(|i| state.tree_artists.get(i)) {
         if artist.artist_id.is_empty() {
+            let selected = {
+                let st = core.state.read();
+                st.current_track.is_some() && artist_wave_matches(&st, artist)
+            };
+            if selected {
+                core.toggle_play_pause();
+                return vec![UiAction::SyncUi];
+            }
             core.start_artist_wave_by_name(artist.name.clone());
             return vec![UiAction::ShowToast(format!("Волна по {}", artist.name))];
         }
@@ -337,5 +375,61 @@ mod tests {
         assert_eq!(initials("Кино"), "КИ");
         assert_eq!(initials("  Моя   Мишель "), "ММ");
         assert_eq!(initials(""), "♪");
+    }
+
+    #[test]
+    fn artist_wave_matches_handles_id_and_name_only_artists() {
+        let mut st = noctune_core::PlayerUiState {
+            wave_active: true,
+            ..Default::default()
+        };
+
+        let by_id = HolidayTreeArtist {
+            artist_id: "123".into(),
+            name: "Кино".into(),
+            cover_url: None,
+            plays: 0,
+            from_history: false,
+        };
+        st.wave_seeds = vec!["artist:123".into()];
+        assert!(artist_wave_matches(&st, &by_id));
+        st.wave_seeds = vec!["artist:999".into()];
+        assert!(!artist_wave_matches(&st, &by_id));
+
+        let name_only = HolidayTreeArtist {
+            artist_id: String::new(),
+            name: "Моя Мишель".into(),
+            cover_url: None,
+            plays: 0,
+            from_history: false,
+        };
+        st.wave_seeds = vec!["artist:yt:UCabc".into()];
+        st.wave_title = "Похоже на Моя Мишель".into();
+        assert!(artist_wave_matches(&st, &name_only));
+
+        st.wave_seeds = vec!["artist:42".into()];
+        st.wave_title = "моя мишель".into();
+        assert!(artist_wave_matches(&st, &name_only));
+
+        st.wave_seeds = vec!["track:yt:vid1".into()];
+        st.wave_title = "Волна по Моя Мишель".into();
+        assert!(artist_wave_matches(&st, &name_only));
+
+        st.wave_seeds = vec!["user:onyourwave".into()];
+        assert!(!artist_wave_matches(&st, &name_only));
+
+        st.wave_seeds = vec!["artist:42".into()];
+        st.wave_title = "Похоже на Кино".into();
+        assert!(!artist_wave_matches(&st, &name_only));
+
+        let empty_name = HolidayTreeArtist {
+            artist_id: String::new(),
+            name: "   ".into(),
+            cover_url: None,
+            plays: 0,
+            from_history: false,
+        };
+        st.wave_title = String::new();
+        assert!(!artist_wave_matches(&st, &empty_name));
     }
 }

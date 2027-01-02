@@ -37,6 +37,8 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Pure Android Framework MediaBrowserService + MediaSession bridge for Android Auto
@@ -52,6 +54,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     private static final int NOTIF_ID = 7401;
     private static final String ACTION_TOGGLE_DISLIKE = "ru.nexys.ymrust.ACTION_TOGGLE_DISLIKE";
     private static final String ACTION_TOGGLE_LIKE = "ru.nexys.ymrust.ACTION_TOGGLE_LIKE";
+    private static final long TRANSIENT_STOP_GRACE_MS = 5000L;
 
     static {
         System.loadLibrary("makepad");
@@ -98,8 +101,17 @@ public class YmAutoMediaService extends MediaBrowserService {
     private Handler handler;
     private boolean foregroundStarted = false;
     private String lastTrackId = "";
+    private String lastTitle = "";
+    private String lastArtist = "";
+    private String lastAlbum = "";
     private String lastArtPath = "";
     private Bitmap cachedArt = null;
+    private int artGeneration = 0;
+    private final ExecutorService artExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "NoctuneArtLoader");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final String commandAction = "ru.nexys.ymrust.media." + java.util.UUID.randomUUID();
     private AudioManager audio;
@@ -107,10 +119,14 @@ public class YmAutoMediaService extends MediaBrowserService {
     private boolean focused;
     private boolean resumeOnGain;
     private boolean stopped;
+    private boolean lastActive;
     private boolean userPausedPending;
     private long userPauseGraceUntilMs;
+    private boolean focusPausePending;
+    private long focusPauseGraceUntilMs;
+    private long stoppedSinceMs;
     private int shownState = -1;
-    private int lastDuration = -1;
+    private long lastDuration = -1L;
     private int lastPbState = -1;
     private long lastPosMs = -1L;
     private float lastSpeed = -1.0f;
@@ -175,6 +191,8 @@ public class YmAutoMediaService extends MediaBrowserService {
 
     private void pauseByUser() {
         resumeOnGain = false;
+        focusPausePending = false;
+        focusPauseGraceUntilMs = 0L;
         prepareUntil = 0;
         userPausedPending = true;
         userPauseGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 3000;
@@ -185,9 +203,12 @@ public class YmAutoMediaService extends MediaBrowserService {
 
     private void playByUser() {
         stopped = false;
+        stoppedSinceMs = 0L;
         resumeOnGain = false;
         userPausedPending = false;
         userPauseGraceUntilMs = 0L;
+        focusPausePending = false;
+        focusPauseGraceUntilMs = 0L;
         prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
         nativeMediaAction("play", 0);
         scheduleSyncSoon();
@@ -196,6 +217,8 @@ public class YmAutoMediaService extends MediaBrowserService {
     private void onFocusChange(int change) {
         if (change == AudioManager.AUDIOFOCUS_GAIN) {
             focused = true;
+            focusPausePending = false;
+            focusPauseGraceUntilMs = 0L;
             if (resumeOnGain) playByUser();
         } else if (change == AudioManager.AUDIOFOCUS_LOSS ||
                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
@@ -206,6 +229,8 @@ public class YmAutoMediaService extends MediaBrowserService {
             focused = false;
             resumeOnGain = change != AudioManager.AUDIOFOCUS_LOSS && (resumeOnGain || wasPlaying);
             if (wasPlaying) {
+                focusPausePending = true;
+                focusPauseGraceUntilMs = android.os.SystemClock.elapsedRealtime() + 3000;
                 nativeMediaAction("pause", 0);
                 scheduleSyncSoon();
             }
@@ -217,12 +242,24 @@ public class YmAutoMediaService extends MediaBrowserService {
         if (focus != null && audio != null) audio.abandonAudioFocusRequest(focus);
         focused = false;
         resumeOnGain = false;
+        focusPausePending = false;
+        focusPauseGraceUntilMs = 0L;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         // Commands only come from the MediaSession or our private receiver.
         stopped = false;
+        stoppedSinceMs = 0L;
         prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
+        // On Android 8+ (API 26+), callers use startForegroundService(), so post a
+        // foreground notification synchronously before returning from onStartCommand().
+        if (Build.VERSION.SDK_INT >= 26 && !foregroundStarted) {
+            try {
+                updateForegroundNotification(lastTitle, lastArtist);
+            } catch (Throwable t) {
+                Log.e(TAG, "Failed to start foreground in onStartCommand", t);
+            }
+        }
         syncPlaybackState();
         return START_NOT_STICKY;
     }
@@ -291,9 +328,20 @@ public class YmAutoMediaService extends MediaBrowserService {
                 stopped = true;
                 userPausedPending = false;
                 userPauseGraceUntilMs = 0L;
+                focusPausePending = false;
+                focusPauseGraceUntilMs = 0L;
+                lastActive = false;
+                stoppedSinceMs = 0L;
                 prepareUntil = 0;
                 if (handler != null) handler.removeCallbacks(syncLoop);
                 nativeMediaAction("stop", 0);
+                publishStoppedState();
+                clearArtCache();
+                lastTrackId = "";
+                lastTitle = "";
+                lastArtist = "";
+                lastAlbum = "";
+                lastDuration = -1L;
                 releaseFocus();
                 stopForegroundCompat();
                 stopSelf();
@@ -321,8 +369,11 @@ public class YmAutoMediaService extends MediaBrowserService {
             public void onPlayFromMediaId(String mediaId, Bundle extras) {
                 if (mediaId != null && !mediaId.isEmpty()) {
                     stopped = false;
+                    stoppedSinceMs = 0L;
                     userPausedPending = false;
                     userPauseGraceUntilMs = 0L;
+                    focusPausePending = false;
+                    focusPauseGraceUntilMs = 0L;
                     prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
                     nativePlayMediaId(mediaId);
                     scheduleSyncSoon();
@@ -332,8 +383,11 @@ public class YmAutoMediaService extends MediaBrowserService {
             @Override
             public void onPlayFromSearch(String query, Bundle extras) {
                 stopped = false;
+                stoppedSinceMs = 0L;
                 userPausedPending = false;
                 userPauseGraceUntilMs = 0L;
+                focusPausePending = false;
+                focusPauseGraceUntilMs = 0L;
                 prepareUntil = android.os.SystemClock.elapsedRealtime() + 5000;
                 nativeSearchAndPlay(query != null ? query : "");
                 scheduleSyncSoon();
@@ -357,8 +411,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
         if (level >= TRIM_MEMORY_MODERATE) {
-            cachedArt = null;
-            lastArtPath = "";
+            clearArtCache();
         }
         if (!appTrimRegistered) {
             try {
@@ -370,8 +423,7 @@ public class YmAutoMediaService extends MediaBrowserService {
     @Override
     public void onLowMemory() {
         super.onLowMemory();
-        cachedArt = null;
-        lastArtPath = "";
+        clearArtCache();
         if (!appTrimRegistered) {
             try {
                 nativeTrimMemory(TRIM_MEMORY_COMPLETE);
@@ -398,9 +450,14 @@ public class YmAutoMediaService extends MediaBrowserService {
             session.setActive(false);
             session.release();
         }
-        cachedArt = null;
+        clearArtCache();
+        artExecutor.shutdownNow();
         lastTrackId = "";
-        lastArtPath = "";
+        lastTitle = "";
+        lastArtist = "";
+        lastAlbum = "";
+        lastActive = false;
+        stoppedSinceMs = 0L;
         stopForegroundCompat();
         try {
             nativeServiceDestroyed();
@@ -437,8 +494,9 @@ public class YmAutoMediaService extends MediaBrowserService {
                             .setMediaId(id)
                             .setTitle(title)
                             .setSubtitle(subtitle);
-                    if (!artUrl.isEmpty()) {
-                        desc.setIconUri(Uri.parse(artUrl));
+                    Uri artUri = normalizeArtUri(artUrl);
+                    if (artUri != null) {
+                        desc.setIconUri(artUri);
                     }
                     int flags = 0;
                     if (browsable) flags |= MediaBrowser.MediaItem.FLAG_BROWSABLE;
@@ -459,6 +517,108 @@ public class YmAutoMediaService extends MediaBrowserService {
         return icon != 0 ? icon : (like ? android.R.drawable.ic_input_add : android.R.drawable.ic_delete);
     }
 
+    private void publishStoppedState() {
+        if (session == null) return;
+        long actions = PlaybackState.ACTION_PLAY
+                | PlaybackState.ACTION_PLAY_PAUSE
+                | PlaybackState.ACTION_PLAY_FROM_MEDIA_ID
+                | PlaybackState.ACTION_PLAY_FROM_SEARCH;
+        lastPbState = PlaybackState.STATE_STOPPED;
+        lastPosMs = 0L;
+        lastSpeed = 0.0f;
+        lastActions = actions;
+        shownState = PlaybackState.STATE_STOPPED;
+        PlaybackState.Builder pb = new PlaybackState.Builder()
+                .setActions(actions)
+                .setState(PlaybackState.STATE_STOPPED, 0L, 0.0f);
+        pb.addCustomAction(new PlaybackState.CustomAction.Builder(
+                ACTION_TOGGLE_DISLIKE,
+                lastIsDisliked ? "Убрать дизлайк" : "Не нравится",
+                ratingIcon(false, lastIsDisliked)
+        ).build());
+        pb.addCustomAction(new PlaybackState.CustomAction.Builder(
+                ACTION_TOGGLE_LIKE,
+                lastIsLiked ? "Убрать лайк" : "Нравится",
+                ratingIcon(true, lastIsLiked)
+        ).build());
+        session.setPlaybackState(pb.build());
+    }
+
+    private void clearArtCache() {
+        artGeneration++;
+        cachedArt = null;
+        lastArtPath = "";
+    }
+
+    private void publishMetadata(
+            String trackId,
+            String title,
+            String artist,
+            String album,
+            String artUrl,
+            long durMs,
+            Bitmap art
+    ) {
+        if (session == null || trackId == null || trackId.isEmpty()) return;
+        MediaMetadata.Builder md = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, trackId)
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title != null ? title : "")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, artist != null ? artist : "")
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, album != null ? album : "")
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs);
+        Uri artUri = normalizeArtUri(artUrl);
+        if (artUri != null) {
+            md.putString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, artUri.toString());
+        }
+        if (art != null) {
+            md.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art);
+        }
+        session.setMetadata(md.build());
+    }
+
+    private void requestArtLoad(String trackId, String artUrl) {
+        final int gen = ++artGeneration;
+        if (artUrl == null || artUrl.isEmpty() || (!artUrl.startsWith("file://") && !artUrl.startsWith("/"))) {
+            return;
+        }
+        final String tid = trackId;
+        final String url = artUrl;
+        try {
+            artExecutor.execute(() -> {
+                Bitmap bmp = loadLocalArt(url);
+                Handler h = handler;
+                if (h == null) {
+                    if (bmp != null) bmp.recycle();
+                    return;
+                }
+                h.post(() -> {
+                    if (stopped || activeInstance != YmAutoMediaService.this
+                            || gen != artGeneration
+                            || !url.equals(lastArtPath)
+                            || !tid.equals(lastTrackId)) {
+                        if (bmp != null) bmp.recycle();
+                        return;
+                    }
+                    cachedArt = bmp;
+                    if (bmp != null) {
+                        publishMetadata(lastTrackId, lastTitle, lastArtist, lastAlbum, lastArtPath, lastDuration, bmp);
+                        if (foregroundStarted) {
+                            updateForegroundNotification(lastTitle, lastArtist);
+                        }
+                    }
+                });
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static Uri normalizeArtUri(String artUrl) {
+        if (artUrl == null || artUrl.isEmpty()) return null;
+        if (artUrl.startsWith("/")) {
+            return Uri.fromFile(new File(artUrl));
+        }
+        return Uri.parse(artUrl);
+    }
+
     private void syncPlaybackState() {
         if (session == null) return;
         if (handler != null) {
@@ -466,7 +626,12 @@ public class YmAutoMediaService extends MediaBrowserService {
         }
         try {
             String json = nativeGetPlaybackState();
-            if (json == null || json.isEmpty()) return;
+            if (json == null || json.isEmpty()) {
+                if (!stopped && handler != null && (foregroundStarted || prepareUntil != 0)) {
+                    handler.postDelayed(syncLoop, 500);
+                }
+                return;
+            }
             JSONObject st = new JSONObject(json);
 
             String stateStr = st.optString("state", "stopped");
@@ -534,41 +699,37 @@ public class YmAutoMediaService extends MediaBrowserService {
                 session.setPlaybackState(pb.build());
             }
 
-            if (pbState == PlaybackState.STATE_STOPPED) {
-                cachedArt = null;
-                lastTrackId = "";
-                lastArtPath = "";
-                lastDuration = -1;
-            }
-
-            boolean changed = !trackId.equals(lastTrackId) || !artUrl.equals(lastArtPath);
+            boolean artChanged = !artUrl.equals(lastArtPath);
+            boolean changed = !trackId.equals(lastTrackId) || artChanged;
             if (!trackId.isEmpty() && (changed || durMs != lastDuration)) {
-                lastDuration = (int) durMs;
+                lastDuration = durMs;
                 lastTrackId = trackId;
+                lastTitle = title;
+                lastArtist = artist;
+                lastAlbum = album;
                 lastArtPath = artUrl;
-                if (changed) cachedArt = loadLocalArt(artUrl);
-
-                MediaMetadata.Builder md = new MediaMetadata.Builder()
-                        .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, trackId)
-                        .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                        .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                        .putString(MediaMetadata.METADATA_KEY_ALBUM, album)
-                        .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs);
-                if (!artUrl.isEmpty()) {
-                    md.putString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI, artUrl);
+                if (artChanged) {
+                    cachedArt = null;
+                    requestArtLoad(trackId, artUrl);
                 }
-                if (cachedArt != null) {
-                    md.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, cachedArt);
-                }
-                session.setMetadata(md.build());
+                publishMetadata(trackId, title, artist, album, artUrl, durMs, cachedArt);
             }
 
+            long now = android.os.SystemClock.elapsedRealtime();
             boolean active = pbState == PlaybackState.STATE_PLAYING || pbState == PlaybackState.STATE_BUFFERING;
+            boolean prevActive = lastActive;
+            lastActive = active;
             if (active) {
                 stopped = false;
+                stoppedSinceMs = 0L;
             } else {
                 userPausedPending = false;
                 userPauseGraceUntilMs = 0L;
+                focusPausePending = false;
+                focusPauseGraceUntilMs = 0L;
+                if (pbState == PlaybackState.STATE_PAUSED) {
+                    stoppedSinceMs = 0L;
+                }
             }
             if (stopped) return;
             if (active || (foregroundStarted && pbState == PlaybackState.STATE_PAUSED)) {
@@ -577,47 +738,91 @@ public class YmAutoMediaService extends MediaBrowserService {
                     shownState = pbState;
                     updateForegroundNotification(title, artist);
                 }
-                boolean pauseGraceActive = userPausedPending
-                        && android.os.SystemClock.elapsedRealtime() < userPauseGraceUntilMs;
+                boolean pauseGraceActive = userPausedPending && now < userPauseGraceUntilMs;
                 if (!pauseGraceActive) {
                     userPausedPending = false;
                 }
-                if (active && !focused && !resumeOnGain && !pauseGraceActive) {
-                    focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-                    if (!focused) nativeMediaAction("pause", 0);
+                boolean focusPauseGraceActive = focusPausePending && now < focusPauseGraceUntilMs;
+                if (!focusPauseGraceActive) {
+                    focusPausePending = false;
+                }
+                // In-app resume during transient focus loss transitions active false -> true.
+                // Clear resumeOnGain and request audio focus immediately instead of playing unfocused.
+                if (active && !prevActive && resumeOnGain) {
+                    resumeOnGain = false;
+                    focusPausePending = false;
+                    focusPauseGraceUntilMs = 0L;
+                    focusPauseGraceActive = false;
+                }
+                if (active && !focused && !pauseGraceActive && !focusPauseGraceActive) {
+                    resumeOnGain = false;
+                    if (audio != null && focus != null) {
+                        focused = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                        if (!focused) {
+                            nativeMediaAction("pause", 0);
+                        }
+                    }
                 } else if (!active && focused) {
                     releaseFocus();
                 }
                 if (handler != null) {
-                    if (pauseGraceActive && active) {
+                    if ((pauseGraceActive || focusPauseGraceActive) && active) {
                         handler.postDelayed(syncLoop, 200);
                     } else if (active) {
                         handler.postDelayed(syncLoop, 1000);
-                    } else if (prepareUntil != 0 && android.os.SystemClock.elapsedRealtime() < prepareUntil) {
+                    } else if (prepareUntil != 0 && now < prepareUntil) {
                         handler.postDelayed(syncLoop, 500);
                     } else {
                         prepareUntil = 0;
                     }
                 }
-            } else if (android.os.SystemClock.elapsedRealtime() >= prepareUntil &&
-                    (foregroundStarted || prepareUntil != 0)) {
-                prepareUntil = 0;
-                cachedArt = null;
-                releaseFocus();
-                stopForegroundCompat();
-                stopSelf();
-            } else if (prepareUntil != 0 && android.os.SystemClock.elapsedRealtime() < prepareUntil && handler != null) {
-                handler.postDelayed(syncLoop, 500);
+            } else {
+                // Keep foreground service alive across transient STATE_STOPPED transitions
+                // (e.g. track switch or brief empty current_track) until grace expires.
+                if (foregroundStarted && stoppedSinceMs == 0L) {
+                    stoppedSinceMs = now;
+                }
+                boolean transientStopGrace = foregroundStarted
+                        && stoppedSinceMs != 0L
+                        && (now - stoppedSinceMs) < TRANSIENT_STOP_GRACE_MS;
+                boolean prepareGrace = prepareUntil != 0 && now < prepareUntil;
+                if ((transientStopGrace || prepareGrace) && handler != null) {
+                    handler.postDelayed(syncLoop, 500);
+                } else if (now >= prepareUntil && (foregroundStarted || prepareUntil != 0)) {
+                    prepareUntil = 0;
+                    stoppedSinceMs = 0L;
+                    clearArtCache();
+                    lastTrackId = "";
+                    lastTitle = "";
+                    lastArtist = "";
+                    lastAlbum = "";
+                    lastDuration = -1L;
+                    releaseFocus();
+                    stopForegroundCompat();
+                    stopSelf();
+                }
             }
         } catch (Throwable t) {
             Log.e(TAG, "syncPlaybackState failed", t);
+            if (!stopped && foregroundStarted && handler != null) {
+                handler.postDelayed(syncLoop, 1000);
+            }
         }
     }
 
     private Bitmap loadLocalArt(String artUrl) {
-        if (artUrl == null || !artUrl.startsWith("file://")) return null;
+        if (artUrl == null || artUrl.isEmpty()) return null;
         try {
-            File f = new File(artUrl.substring("file://".length()));
+            File f;
+            if (artUrl.startsWith("/")) {
+                f = new File(artUrl);
+            } else {
+                Uri uri = Uri.parse(artUrl);
+                if (uri == null || !"file".equalsIgnoreCase(uri.getScheme())) return null;
+                String path = uri.getPath();
+                if (path == null || path.isEmpty()) return null;
+                f = new File(path);
+            }
             if (f.isFile()) {
                 String path = f.getAbsolutePath();
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
@@ -656,6 +861,11 @@ public class YmAutoMediaService extends MediaBrowserService {
         return PendingIntent.getBroadcast(this, id, action, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
+    private int notificationSmallIcon() {
+        int icon = getResources().getIdentifier("ic_stat_noctune", "drawable", getPackageName());
+        return icon != 0 ? icon : android.R.drawable.ic_media_play;
+    }
+
     private void updateForegroundNotification(String title, String artist) {
         Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
         int piFlags = Build.VERSION.SDK_INT >= 23
@@ -664,13 +874,15 @@ public class YmAutoMediaService extends MediaBrowserService {
         PendingIntent contentIntent = launch != null
                 ? PendingIntent.getActivity(this, 0, launch, piFlags)
                 : null;
+        String safeTitle = (title != null && !title.isEmpty()) ? title : "Noctune";
+        String safeArtist = artist != null ? artist : "";
 
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        b.setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentTitle(title.isEmpty() ? "Яндекс Музыка" : title)
-                .setContentText(artist)
+        b.setSmallIcon(notificationSmallIcon())
+                .setContentTitle(safeTitle)
+                .setContentText(safeArtist)
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_TRANSPORT)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
@@ -683,9 +895,11 @@ public class YmAutoMediaService extends MediaBrowserService {
         else b.addAction(android.R.drawable.ic_media_pause, "Пауза", command("pause", 3));
         b.addAction(android.R.drawable.ic_media_next, "Далее", command("next", 4))
                 .addAction(ratingIcon(true, lastIsLiked),
-                        lastIsLiked ? "Убрать лайк" : "Нравится", command("toggle_like", 5))
-                .setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
-                        .setShowActionsInCompactView(1, 2, 3));
+                        lastIsLiked ? "Убрать лайк" : "Нравится", command("toggle_like", 5));
+        if (session != null) {
+            b.setStyle(new Notification.MediaStyle().setMediaSession(session.getSessionToken())
+                    .setShowActionsInCompactView(1, 2, 3));
+        }
         if (cachedArt != null) {
             b.setLargeIcon(cachedArt);
         }

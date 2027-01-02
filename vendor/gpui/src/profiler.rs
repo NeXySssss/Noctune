@@ -927,6 +927,9 @@ impl FrameTiming {
     /// zero when its work fit within one refresh interval.
     pub fn missed_refreshes(&self, submitted_at: Instant) -> Option<u64> {
         let refresh_interval = self.refresh_interval?;
+        if refresh_interval.is_zero() {
+            return None;
+        }
         let work = self.work(submitted_at)?;
         let refreshes = work.as_nanos().div_ceil(refresh_interval.as_nanos()).max(1);
         Some(u64::try_from(refreshes - 1).unwrap_or(u64::MAX))
@@ -1355,7 +1358,7 @@ impl WindowProfiler {
     /// Sets the refresh interval of the window's display, which frames drawn
     /// from now on are attributed to.
     pub fn set_refresh_interval(&mut self, refresh_interval: Option<Duration>) {
-        self.refresh_interval = refresh_interval;
+        self.refresh_interval = refresh_interval.filter(|interval| !interval.is_zero());
     }
 
     /// Records the beginning of a window draw.

@@ -410,7 +410,7 @@ impl SpeakerTomlConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunCliOverrides {
     pub name: Option<String>,
     pub audio_device: Option<String>,
@@ -428,35 +428,9 @@ pub struct RunCliOverrides {
     pub local_audio_dir: Option<PathBuf>,
     pub headless_audio: bool,
     pub yt_proxy: Option<String>,
-    pub yt_lan_gateway: bool,
-    pub yt_lan_gateway_port: u16,
+    pub yt_lan_gateway: Option<bool>,
+    pub yt_lan_gateway_port: Option<u16>,
     pub provider_mode: Option<SpeakerProviderMode>,
-}
-
-impl Default for RunCliOverrides {
-    fn default() -> Self {
-        Self {
-            name: None,
-            audio_device: None,
-            quality: None,
-            volume: None,
-            max_volume: None,
-            idle_release_secs: None,
-            cache_mb: None,
-            cache_dir: None,
-            data_dir: None,
-            relay_mode: None,
-            relay_url: None,
-            uncensor: None,
-            uncensor_manifests: Vec::new(),
-            local_audio_dir: None,
-            headless_audio: false,
-            yt_proxy: None,
-            yt_lan_gateway: false,
-            yt_lan_gateway_port: DEFAULT_YT_LAN_GATEWAY_PORT,
-            provider_mode: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -589,12 +563,10 @@ impl ResolvedRunConfig {
             Some(raw) => normalize_optional_yt_proxy(Some(raw))?,
             None => normalize_optional_yt_proxy(toml_cfg.yt_proxy.as_deref())?,
         };
-        let yt_lan_gateway = cli.yt_lan_gateway || toml_cfg.yt_lan_gateway;
-        let yt_lan_gateway_port = if cli.yt_lan_gateway_port != DEFAULT_YT_LAN_GATEWAY_PORT {
-            cli.yt_lan_gateway_port
-        } else {
-            toml_cfg.yt_lan_gateway_port
-        };
+        let yt_lan_gateway = cli.yt_lan_gateway.unwrap_or(toml_cfg.yt_lan_gateway);
+        let yt_lan_gateway_port = cli
+            .yt_lan_gateway_port
+            .unwrap_or(toml_cfg.yt_lan_gateway_port);
         let provider_mode = cli.provider_mode.or(toml_cfg.provider_mode);
 
         Ok(Self {
@@ -677,7 +649,9 @@ impl SpeakerPaths {
 }
 
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
@@ -919,13 +893,13 @@ yt_lan_gateway_port = 48123
         assert!(resolved_toml.yt_lan_gateway);
         assert_eq!(resolved_toml.yt_lan_gateway_port, 48123);
 
-        // CLI overrides TOML proxy and port
+        // CLI overrides TOML proxy, gateway toggle, and port
         let resolved_cli = ResolvedRunConfig::resolve(
             &yt_toml,
             &RunCliOverrides {
                 yt_proxy: Some("http://10.0.0.2:3128".into()),
-                yt_lan_gateway: false,
-                yt_lan_gateway_port: 49000,
+                yt_lan_gateway: Some(false),
+                yt_lan_gateway_port: Some(49000),
                 ..Default::default()
             },
         )
@@ -934,7 +908,7 @@ yt_lan_gateway_port = 48123
             resolved_cli.yt_proxy.as_deref(),
             Some("http://10.0.0.2:3128")
         );
-        assert!(resolved_cli.yt_lan_gateway);
+        assert!(!resolved_cli.yt_lan_gateway);
         assert_eq!(resolved_cli.yt_lan_gateway_port, 49000);
 
         // CLI --yt-proxy "" clears TOML proxy
@@ -947,6 +921,31 @@ yt_lan_gateway_port = 48123
         )
         .unwrap();
         assert_eq!(cleared.yt_proxy, None);
+
+        // Port 0 is allowed as ephemeral OS-assigned port (used by LAN gateway tests)
+        let eph_toml = SpeakerTomlConfig {
+            yt_lan_gateway_port: 0,
+            ..Default::default()
+        };
+        assert!(eph_toml.validate().is_ok());
+        assert_eq!(
+            ResolvedRunConfig::resolve(&eph_toml, &RunCliOverrides::default())
+                .unwrap()
+                .yt_lan_gateway_port,
+            0
+        );
+        assert_eq!(
+            ResolvedRunConfig::resolve(
+                &SpeakerTomlConfig::default(),
+                &RunCliOverrides {
+                    yt_lan_gateway_port: Some(0),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .yt_lan_gateway_port,
+            0
+        );
 
         // Invalid proxy schemes / whitespace / missing port fail validation & resolution
         for bad in [

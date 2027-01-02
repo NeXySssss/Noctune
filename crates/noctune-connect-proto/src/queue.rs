@@ -113,8 +113,9 @@ impl QueueManifest {
                 };
                 self.items.splice(insert_pos..insert_pos, items.iter().cloned());
                 if let Some(order) = &mut self.shuffle_order {
+                    let mut existing: HashSet<u64> = order.iter().copied().collect();
                     for item in items {
-                        if !order.contains(&item.queue_item_id) {
+                        if existing.insert(item.queue_item_id) {
                             order.push(item.queue_item_id);
                         }
                     }
@@ -142,9 +143,8 @@ impl QueueManifest {
                                 "MoveAfter item_id {item_id} not found"
                             ))
                         })?;
-                    let moved = self.items.remove(from_idx);
-                    let to_idx = match after_item_id {
-                        None => 0,
+                    let target_idx = match after_item_id {
+                        None => None,
                         Some(target_id) => {
                             let idx = self
                                 .items
@@ -155,8 +155,14 @@ impl QueueManifest {
                                         "MoveAfter after_item_id {target_id} not found"
                                     ))
                                 })?;
-                            idx + 1
+                            Some(idx)
                         }
+                    };
+                    let moved = self.items.remove(from_idx);
+                    let to_idx = match target_idx {
+                        None => 0,
+                        Some(idx) if from_idx < idx => idx,
+                        Some(idx) => idx + 1,
                     };
                     self.items.insert(to_idx, moved);
                 }
@@ -469,9 +475,15 @@ impl BulkAssembler {
 
     pub fn push(&mut self, chunk: BulkChunk, now_ms: i64) -> Result<Option<(u64, Vec<u8>)>> {
         self.prune_expired(now_ms);
-        if chunk.total == 0 || chunk.idx >= chunk.total {
+        let max_chunks = MAX_DECOMPRESSED_BYTES.div_ceil(CHUNK_DATA_MAX);
+        if chunk.total == 0 || chunk.idx >= chunk.total || (chunk.total as usize) > max_chunks {
             return Err(ProtoError::Validation(
                 "invalid BulkChunk index or total".to_string(),
+            ));
+        }
+        if chunk.total > 1 && chunk.data.is_empty() {
+            return Err(ProtoError::Validation(
+                "empty BulkChunk data not allowed for multi-chunk transfer".to_string(),
             ));
         }
         if chunk.data.len() > CHUNK_DATA_MAX {
@@ -688,5 +700,150 @@ mod tests {
 
         let err = decode_manifest_compressed(&compressed).unwrap_err();
         assert!(matches!(err, ProtoError::PayloadTooLarge { .. }));
+    }
+
+    #[test]
+    fn move_after_missing_target_does_not_delete_item() {
+        let mut manifest = QueueManifest {
+            queue_rev: 1,
+            items: vec![
+                QueueItemRef {
+                    queue_item_id: 1,
+                    track_id: "a".to_string(),
+                },
+                QueueItemRef {
+                    queue_item_id: 2,
+                    track_id: "b".to_string(),
+                },
+                QueueItemRef {
+                    queue_item_id: 3,
+                    track_id: "c".to_string(),
+                },
+            ],
+            active_item_id: Some(1),
+            shuffle_order: Some(vec![1, 2]),
+            ..Default::default()
+        };
+
+        let err = manifest.apply_delta(&QueueDelta {
+            base_rev: 1,
+            new_rev: 2,
+            active_item_id: Some(1),
+            op: QueueDeltaOp::MoveAfter {
+                item_id: 1,
+                after_item_id: Some(999),
+            },
+        });
+        assert!(err.is_err());
+        assert_eq!(manifest.queue_rev, 1);
+        assert_eq!(
+            manifest.items.iter().map(|i| i.queue_item_id).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        manifest
+            .apply_delta(&QueueDelta {
+                base_rev: 1,
+                new_rev: 2,
+                active_item_id: Some(1),
+                op: QueueDeltaOp::MoveAfter {
+                    item_id: 1,
+                    after_item_id: Some(2),
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            manifest.items.iter().map(|i| i.queue_item_id).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+
+        manifest
+            .apply_delta(&QueueDelta {
+                base_rev: 2,
+                new_rev: 3,
+                active_item_id: Some(1),
+                op: QueueDeltaOp::InsertAfter {
+                    after_item_id: Some(3),
+                    items: vec![
+                        QueueItemRef {
+                            queue_item_id: 3,
+                            track_id: "c".to_string(),
+                        },
+                        QueueItemRef {
+                            queue_item_id: 4,
+                            track_id: "d".to_string(),
+                        },
+                        QueueItemRef {
+                            queue_item_id: 4,
+                            track_id: "d".to_string(),
+                        },
+                    ],
+                },
+            })
+            .unwrap();
+        assert_eq!(manifest.shuffle_order, Some(vec![1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn bulk_assembler_caps_total_chunks_and_rejects_empty_multichunk() {
+        let mut assembler = BulkAssembler::new();
+        let max_chunks = MAX_DECOMPRESSED_BYTES.div_ceil(CHUNK_DATA_MAX) as u16;
+        assert!(
+            assembler
+                .push(
+                    BulkChunk {
+                        transfer_id: 1,
+                        rev: 1,
+                        idx: 0,
+                        total: u16::MAX,
+                        data: vec![1],
+                    },
+                    1000,
+                )
+                .is_err()
+        );
+        assert!(
+            assembler
+                .push(
+                    BulkChunk {
+                        transfer_id: 2,
+                        rev: 1,
+                        idx: 0,
+                        total: max_chunks + 1,
+                        data: vec![1],
+                    },
+                    1000,
+                )
+                .is_err()
+        );
+        assert!(
+            assembler
+                .push(
+                    BulkChunk {
+                        transfer_id: 3,
+                        rev: 1,
+                        idx: 0,
+                        total: 2,
+                        data: Vec::new(),
+                    },
+                    1000,
+                )
+                .is_err()
+        );
+        assert!(
+            assembler
+                .push(
+                    BulkChunk {
+                        transfer_id: 4,
+                        rev: 1,
+                        idx: 0,
+                        total: 1,
+                        data: Vec::new(),
+                    },
+                    1000,
+                )
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -27,10 +27,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use noctune_cache::{
     AppSettings, CloudSyncBackend, CloudSyncConfig, HybridPlaylistRecord, LibraryFolder,
     PlayEventRecord, TrackBookmark, WavePreset,
@@ -63,6 +63,13 @@ const STATS_FILE_PREFIX: &str = "stats-";
 const STATS_FILE_SUFFIX: &str = ".json.gz";
 const MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_NOSTR_CONTENT_BYTES: usize = 58 * 1024;
+const PASSPHRASE_PBKDF2_SALT: &[u8] = b"noctune-sync-passphrase-pbkdf2-v1";
+const PASSPHRASE_PBKDF2_ITERS: u32 = 210_000;
+
+/// Seqlock-style generation counter bumped before and after `sync_dirty.store(true)`.
+/// Lets `run_cloud_sync` detect edits made concurrently while a sync is in flight without
+/// clearing `sync_dirty` on completion.
+static SYNC_DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudSyncStatus {
@@ -291,6 +298,33 @@ fn hkdf_sha256_32(salt: &[u8], ikm: &[u8], info: &[u8]) -> Result<Zeroizing<[u8;
     Ok(out)
 }
 
+fn pbkdf2_hmac_sha256_32(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+) -> Result<Zeroizing<[u8; 32]>> {
+    if iterations == 0 {
+        bail!("PBKDF2 iteration count must be positive");
+    }
+    let mut mac = HmacSha256::new_from_slice(password)
+        .map_err(|_| anyhow!("PBKDF2 HMAC init failed"))?;
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u = Zeroizing::new([0u8; 32]);
+    u.copy_from_slice(&mac.finalize().into_bytes());
+    let mut out = Zeroizing::new(*u);
+    for _ in 1..iterations {
+        let mut mac = HmacSha256::new_from_slice(password)
+            .map_err(|_| anyhow!("PBKDF2 HMAC init failed"))?;
+        mac.update(&*u);
+        u.copy_from_slice(&mac.finalize().into_bytes());
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= *b;
+        }
+    }
+    Ok(out)
+}
+
 fn decode_sync_secret_bytes(raw_key: &str, expected_prefix: &str) -> Result<Zeroizing<Vec<u8>>> {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
@@ -305,7 +339,12 @@ fn decode_sync_secret_bytes(raw_key: &str, expected_prefix: &str) -> Result<Zero
         }
         Ok(Zeroizing::new(decoded))
     } else if expected_prefix == NOSTR_SYNC_KEY_PREFIX && trimmed.len() >= 12 {
-        Ok(Zeroizing::new(trimmed.as_bytes().to_vec()))
+        let stretched = pbkdf2_hmac_sha256_32(
+            trimmed.as_bytes(),
+            PASSPHRASE_PBKDF2_SALT,
+            PASSPHRASE_PBKDF2_ITERS,
+        )?;
+        Ok(Zeroizing::new(stretched.to_vec()))
     } else {
         bail!("Неверный формат локального ключа E2E-шифрования (ожидается {expected_prefix}…)");
     }
@@ -417,11 +456,11 @@ struct SyncedProfile {
     wave_mood_level: u8,
     wave_energy_level: u8,
     pinned_items: Vec<String>,
-    custom_names: HashMap<String, String>,
+    custom_names: BTreeMap<String, String>,
     folders: Vec<LibraryFolder>,
     wave_presets: Vec<WavePreset>,
-    track_tags: HashMap<String, Vec<String>>,
-    track_ratings: HashMap<String, u8>,
+    track_tags: BTreeMap<String, Vec<String>>,
+    track_ratings: BTreeMap<String, u8>,
     bookmarks: Vec<TrackBookmark>,
     blocked_tracks: Vec<String>,
     blocked_artists: Vec<String>,
@@ -463,11 +502,11 @@ impl Default for SyncedProfile {
             wave_mood_level: s.wave_mood_level,
             wave_energy_level: s.wave_energy_level,
             pinned_items: Vec::new(),
-            custom_names: HashMap::new(),
+            custom_names: BTreeMap::new(),
             folders: Vec::new(),
             wave_presets: Vec::new(),
-            track_tags: HashMap::new(),
-            track_ratings: HashMap::new(),
+            track_tags: BTreeMap::new(),
+            track_ratings: BTreeMap::new(),
             bookmarks: Vec::new(),
             blocked_tracks: Vec::new(),
             blocked_artists: Vec::new(),
@@ -517,11 +556,15 @@ impl SyncedProfile {
             wave_mood_level: s.wave_mood_level,
             wave_energy_level: s.wave_energy_level,
             pinned_items: s.pinned_items.clone(),
-            custom_names: s.custom_names.clone(),
+            custom_names: s
+                .custom_names
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             folders: s.folders.clone(),
             wave_presets: s.wave_presets.clone(),
-            track_tags: tags,
-            track_ratings: ratings,
+            track_tags: tags.into_iter().collect(),
+            track_ratings: ratings.into_iter().collect(),
             bookmarks: s.modules.bookmarks.clone(),
             blocked_tracks: s.modules.blocked_tracks.clone(),
             blocked_artists: s.modules.blocked_artists.clone(),
@@ -566,6 +609,8 @@ impl SyncedProfile {
             copy.quality = remote.quality;
             if is_mobile {
                 copy.normalization = remote.normalization;
+                copy.layout_mode = remote.layout_mode;
+                copy.desktop_glass_material = remote.desktop_glass_material;
             }
             local_owned = copy;
             &local_owned
@@ -593,8 +638,12 @@ impl SyncedProfile {
             m.extend(effective_local.custom_names.clone());
             m
         };
-        // Union folders by id (and union their item lists)
-        merged.folders = merge_folders(&effective_local.folders, &remote.folders);
+        // Union folders by id (and union their item lists; newer profile wins on rename)
+        merged.folders = if adopt_remote_scalars {
+            merge_folders(&remote.folders, &effective_local.folders)
+        } else {
+            merge_folders(&effective_local.folders, &remote.folders)
+        };
         // Union wave presets by id
         merged.wave_presets = merge_wave_presets(&effective_local.wave_presets, &remote.wave_presets);
         // Union tags per track (sorted & deduped)
@@ -613,9 +662,12 @@ impl SyncedProfile {
         merged.bookmarks = merge_bookmarks(&effective_local.bookmarks, &remote.bookmarks);
         // Union trashbin lists & uncensor lists
         merged.blocked_tracks = merge_string_vec(&effective_local.blocked_tracks, &remote.blocked_tracks);
+        merged.blocked_tracks.sort();
         merged.blocked_artists = merge_string_vec(&effective_local.blocked_artists, &remote.blocked_artists);
+        merged.blocked_artists.sort();
         merged.uncensor_manifest_urls =
             merge_string_vec(&effective_local.uncensor_manifest_urls, &remote.uncensor_manifest_urls);
+        merged.uncensor_manifest_urls.sort();
         // LWW/union merge hybrid playlists by id + updated_at
         merged.hybrid_playlists =
             merge_hybrid_playlists(&effective_local.hybrid_playlists, &remote.hybrid_playlists);
@@ -667,7 +719,11 @@ impl SyncedProfile {
         s.wave_mood_level = self.wave_mood_level;
         s.wave_energy_level = self.wave_energy_level;
         s.pinned_items = self.pinned_items.clone();
-        s.custom_names = self.custom_names.clone();
+        s.custom_names = self
+            .custom_names
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         s.folders = self.folders.clone();
         s.wave_presets = self.wave_presets.clone();
         s.modules.bookmarks = self.bookmarks.clone();
@@ -696,13 +752,29 @@ impl SyncedProfile {
 }
 
 fn profiles_content_eq(a: &SyncedProfile, b: &SyncedProfile) -> bool {
-    let norm = |p: &SyncedProfile| -> String {
+    let norm = |p: &SyncedProfile| -> Option<String> {
         let mut c = p.clone();
         c.updated_at = 0;
+        c.pinned_items.sort();
+        c.blocked_tracks.sort();
+        c.blocked_artists.sort();
+        c.uncensor_manifest_urls.sort();
+        c.folders.sort_by(|x, y| x.id.cmp(&y.id));
+        for f in &mut c.folders {
+            f.items.sort();
+        }
+        c.wave_presets.sort_by(|x, y| x.id.cmp(&y.id));
+        c.bookmarks.sort_by(|x, y| x.id.cmp(&y.id));
         c.hybrid_playlists.sort_by(|x, y| x.id.cmp(&y.id));
-        serde_json::to_string(&c).unwrap_or_default()
+        for tags in c.track_tags.values_mut() {
+            tags.sort();
+        }
+        serde_json::to_string(&c).ok()
     };
-    norm(a) == norm(b)
+    match (norm(a), norm(b)) {
+        (Some(sa), Some(sb)) => sa == sb,
+        _ => false,
+    }
 }
 
 fn merge_hybrid_playlists(
@@ -750,13 +822,25 @@ fn merge_string_vec(primary: &[String], secondary: &[String]) -> Vec<String> {
 
 fn merge_folders(primary: &[LibraryFolder], secondary: &[LibraryFolder]) -> Vec<LibraryFolder> {
     let mut out: Vec<LibraryFolder> = primary.to_vec();
+    for f in &mut out {
+        f.items = merge_string_vec(&f.items, &[]);
+        f.items.sort();
+    }
     for f in secondary {
         if let Some(existing) = out.iter_mut().find(|e| e.id == f.id) {
+            if existing.name.trim().is_empty() && !f.name.trim().is_empty() {
+                existing.name = f.name.clone();
+            }
             existing.items = merge_string_vec(&existing.items, &f.items);
+            existing.items.sort();
         } else {
-            out.push(f.clone());
+            let mut cloned = f.clone();
+            cloned.items = merge_string_vec(&cloned.items, &[]);
+            cloned.items.sort();
+            out.push(cloned);
         }
     }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -770,13 +854,14 @@ fn merge_wave_presets(primary: &[WavePreset], secondary: &[WavePreset]) -> Vec<W
             out.push(p.clone());
         }
     }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
 fn merge_tags(
-    a: &HashMap<String, Vec<String>>,
-    b: &HashMap<String, Vec<String>>,
-) -> HashMap<String, Vec<String>> {
+    a: &BTreeMap<String, Vec<String>>,
+    b: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
     let mut out = a.clone();
     for (tid, list) in b {
         let entry = out.entry(tid.clone()).or_default();
@@ -798,6 +883,7 @@ fn merge_bookmarks(primary: &[TrackBookmark], secondary: &[TrackBookmark]) -> Ve
             out.push(bm.clone());
         }
     }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -1170,6 +1256,12 @@ struct SyncCrypto {
     pubkey_hex: String,
 }
 
+impl Drop for SyncCrypto {
+    fn drop(&mut self) {
+        self.aead_key.zeroize();
+    }
+}
+
 impl SyncCrypto {
     fn from_sync_key(raw_key: &str) -> Result<Self> {
         let trimmed = raw_key.trim();
@@ -1183,17 +1275,23 @@ impl SyncCrypto {
             if decoded.len() < 16 {
                 bail!("Ключ синхронизации слишком короткий");
             }
-            decoded
+            Zeroizing::new(decoded)
         } else if trimmed.len() >= 12 {
-            // Also accept custom user passphrase (>= 12 chars)
-            trimmed.as_bytes().to_vec()
+            // Custom user passphrase (>= 12 chars): stretch with PBKDF2-HMAC-SHA256
+            // to resist offline dictionary attacks against the public relay pubkey.
+            let stretched = pbkdf2_hmac_sha256_32(
+                trimmed.as_bytes(),
+                PASSPHRASE_PBKDF2_SALT,
+                PASSPHRASE_PBKDF2_ITERS,
+            )?;
+            Zeroizing::new(stretched.to_vec())
         } else {
             bail!("Ключ должен быть не короче 12 символов");
         };
 
         let mut sk_hasher = Sha256::new();
         sk_hasher.update(b"noctune-sync-nostr-sk-v1:");
-        sk_hasher.update(&secret_bytes);
+        sk_hasher.update(secret_bytes.as_slice());
         let sk_digest = sk_hasher.finalize();
         let signing_key = SigningKey::from_bytes(&sk_digest)
             .map_err(|_| anyhow!("Не удалось обработать ключ синхронизации"))?;
@@ -1201,7 +1299,7 @@ impl SyncCrypto {
 
         let mut aead_hasher = Sha256::new();
         aead_hasher.update(b"noctune-sync-aead-v1:");
-        aead_hasher.update(&secret_bytes);
+        aead_hasher.update(secret_bytes.as_slice());
         let aead_digest = aead_hasher.finalize();
         let mut aead_key = [0u8; 32];
         aead_key.copy_from_slice(&aead_digest);
@@ -1213,7 +1311,12 @@ impl SyncCrypto {
         })
     }
 
+    #[cfg(test)]
     fn seal_slot(&self, d_tag: &str, plaintext: &[u8]) -> Result<NostrEvent> {
+        self.seal_slot_after(d_tag, plaintext, 0)
+    }
+
+    fn seal_slot_after(&self, d_tag: &str, plaintext: &[u8], min_exclusive_ts: i64) -> Result<NostrEvent> {
         let mut nonce_bytes = [0u8; 12];
         UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut nonce_bytes);
         let cipher = ChaCha20Poly1305::new(&Key::from(self.aead_key));
@@ -1238,7 +1341,7 @@ impl SyncCrypto {
             );
         }
 
-        let created_at = Utc::now().timestamp();
+        let created_at = Utc::now().timestamp().max(min_exclusive_ts.saturating_add(1));
         let tags = vec![vec!["d".to_string(), d_tag.to_string()]];
         let id_bytes = compute_event_id(&self.pubkey_hex, created_at, NOSTR_SYNC_KIND, &tags, &content)?;
         let id = hex::encode(id_bytes);
@@ -1352,14 +1455,21 @@ async fn nostr_fetch_from_relay(
     ws.send(Message::Text(req.to_string().into())).await?;
 
     let mut events = Vec::new();
+    let mut got_eose = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let Ok(Some(msg)) = tokio::time::timeout(remaining, ws.next()).await else {
             break;
         };
-        let Ok(Message::Text(txt)) = msg else {
-            continue;
+        let txt = match msg {
+            Ok(Message::Text(txt)) => txt,
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(Message::Ping(payload)) => {
+                let _ = ws.send(Message::Pong(payload)).await;
+                continue;
+            }
+            Ok(_) => continue,
         };
         let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
             continue;
@@ -1372,13 +1482,20 @@ async fn nostr_fetch_from_relay(
                     events.push(ev);
                 }
             }
-            Some("EOSE") => break,
+            Some("EOSE") => {
+                got_eose = true;
+                break;
+            }
+            Some("CLOSED") => break,
             _ => {}
         }
     }
     let close = serde_json::json!(["CLOSE", sub_id]);
     let _ = ws.send(Message::Text(close.to_string().into())).await;
     let _ = ws.close(None).await;
+    if !got_eose {
+        bail!("Relay {relay_url} did not complete EOSE");
+    }
     Ok(events)
 }
 
@@ -1408,8 +1525,14 @@ async fn nostr_publish_to_relay(relay_url: String, events: Vec<NostrEvent>) -> R
         let Ok(Some(msg)) = tokio::time::timeout(remaining, ws.next()).await else {
             break;
         };
-        let Ok(Message::Text(txt)) = msg else {
-            continue;
+        let txt = match msg {
+            Ok(Message::Text(txt)) => txt,
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(Message::Ping(payload)) => {
+                let _ = ws.send(Message::Pong(payload)).await;
+                continue;
+            }
+            Ok(_) => continue,
         };
         let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&txt) else {
             continue;
@@ -1429,7 +1552,7 @@ async fn nostr_publish_to_relay(relay_url: String, events: Vec<NostrEvent>) -> R
 async fn nostr_fetch_all_slots(
     relays: &[String],
     crypto: &SyncCrypto,
-) -> Result<(HashMap<String, Vec<u8>>, usize)> {
+) -> Result<(HashMap<String, Vec<u8>>, HashMap<String, i64>, usize)> {
     let mut handles = Vec::with_capacity(relays.len());
     for relay in relays {
         let r = relay.clone();
@@ -1438,7 +1561,7 @@ async fn nostr_fetch_all_slots(
     }
 
     let mut relays_ok = 0usize;
-    let mut best_by_slot: HashMap<String, (i64, Vec<u8>)> = HashMap::new();
+    let mut best_by_slot: HashMap<String, (i64, String, Vec<u8>)> = HashMap::new();
     for h in handles {
         if let Ok(Ok(events)) = h.await {
             relays_ok += 1;
@@ -1446,13 +1569,17 @@ async fn nostr_fetch_all_slots(
                 if let Some((d_tag, plaintext)) = crypto.open_slot(&ev) {
                     best_by_slot
                         .entry(d_tag)
-                        .and_modify(|(ts, bytes)| {
-                            if ev.created_at > *ts {
+                        .and_modify(|(ts, best_id, bytes)| {
+                            // NIP-01/33 tie-breaker: newer created_at wins; on tie, lowest id wins.
+                            if ev.created_at > *ts
+                                || (ev.created_at == *ts && ev.id < *best_id)
+                            {
                                 *ts = ev.created_at;
+                                *best_id = ev.id.clone();
                                 *bytes = plaintext.clone();
                             }
                         })
-                        .or_insert((ev.created_at, plaintext));
+                        .or_insert_with(|| (ev.created_at, ev.id, plaintext));
                 }
             }
         }
@@ -1461,24 +1588,28 @@ async fn nostr_fetch_all_slots(
     if relays_ok == 0 {
         bail!("Не удалось подключиться к серверам синхронизации (проверь интернет или VPN)");
     }
-    let slots = best_by_slot
-        .into_iter()
-        .map(|(k, (_, v))| (k, v))
-        .collect();
-    Ok((slots, relays_ok))
+    let mut slots = HashMap::with_capacity(best_by_slot.len());
+    let mut slot_timestamps = HashMap::with_capacity(best_by_slot.len());
+    for (k, (ts, _id, v)) in best_by_slot {
+        slot_timestamps.insert(k.clone(), ts);
+        slots.insert(k, v);
+    }
+    Ok((slots, slot_timestamps, relays_ok))
 }
 
 async fn nostr_publish_slots(
     relays: &[String],
     crypto: &SyncCrypto,
     slots: Vec<(String, Vec<u8>)>,
+    slot_timestamps: &HashMap<String, i64>,
 ) -> Result<usize> {
     if slots.is_empty() {
         return Ok(relays.len());
     }
     let mut signed = Vec::with_capacity(slots.len());
     for (d_tag, plaintext) in slots {
-        signed.push(crypto.seal_slot(&d_tag, &plaintext)?);
+        let prev_ts = slot_timestamps.get(&d_tag).copied().unwrap_or(0);
+        signed.push(crypto.seal_slot_after(&d_tag, &plaintext, prev_ts)?);
     }
     let mut handles = Vec::with_capacity(relays.len());
     for relay in relays {
@@ -1508,7 +1639,9 @@ impl PlayerCore {
     }
 
     pub fn mark_sync_dirty(&self) {
-        self.sync_dirty.store(true, Ordering::Release);
+        SYNC_DIRTY_GEN.fetch_add(1, Ordering::SeqCst);
+        self.sync_dirty.store(true, Ordering::SeqCst);
+        SYNC_DIRTY_GEN.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn is_sync_dirty(&self) -> bool {
@@ -1524,7 +1657,9 @@ impl PlayerCore {
         {
             cfg.yt_auth_e2e_key = generate_yt_auth_e2e_key();
         }
-        cfg.save()?;
+        if !self.isolated_storage {
+            cfg.save()?;
+        }
         let status = CloudSyncStatus {
             backend: cfg.backend,
             configured: cfg.is_configured(),
@@ -1547,21 +1682,28 @@ impl PlayerCore {
                 Ok(client) => client.test_connection().await,
                 Err(e) => Err(e),
             },
-            CloudSyncBackend::Nostr => match SyncCrypto::from_sync_key(&cfg.nostr_sync_key) {
-                Ok(crypto) => {
-                    let relays = active_nostr_relays(&cfg);
-                    nostr_fetch_all_slots(&relays, &crypto)
-                        .await
-                        .map(|(slots, _ok)| {
-                            let months = slots
-                                .keys()
-                                .filter(|k| k.starts_with(STATS_SLOT_PREFIX))
-                                .count();
-                            format!("Подключение работает • в облаке {months} мес. истории")
-                        })
+            CloudSyncBackend::Nostr => {
+                let raw_key = cfg.nostr_sync_key.clone();
+                let crypto_res = tokio::task::spawn_blocking(move || SyncCrypto::from_sync_key(&raw_key))
+                    .await
+                    .map_err(|e| anyhow!("Ошибка обработки ключа синхронизации: {e}"))
+                    .and_then(|r| r);
+                match crypto_res {
+                    Ok(crypto) => {
+                        let relays = active_nostr_relays(&cfg);
+                        nostr_fetch_all_slots(&relays, &crypto).await.map(
+                            |(slots, _timestamps, _ok)| {
+                                let months = slots
+                                    .keys()
+                                    .filter(|k| k.starts_with(STATS_SLOT_PREFIX))
+                                    .count();
+                                format!("Подключение работает • в облаке {months} мес. истории")
+                            },
+                        )
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
         };
 
         match res {
@@ -1573,6 +1715,25 @@ impl PlayerCore {
     /// Execute a full lossless bidirectional sync (stats month chunks + optional profile).
     /// Safe to call concurrently: overlapping calls are deduplicated via `sync_inflight`.
     pub async fn run_cloud_sync(self: &Arc<Self>, silent: bool) {
+        struct SyncInflightGuard {
+            core: Arc<PlayerCore>,
+            completed: bool,
+        }
+
+        impl Drop for SyncInflightGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let snap = {
+                        let mut st = self.core.state.write();
+                        st.cloud_sync.syncing = false;
+                        st.cloud_sync.clone()
+                    };
+                    self.core.emit(CoreNotification::CloudSyncUpdated(snap));
+                }
+                self.core.sync_inflight.store(false, Ordering::Release);
+            }
+        }
+
         let cfg = self.sync_config.read().clone();
         if !cfg.is_configured() {
             if !silent {
@@ -1589,6 +1750,11 @@ impl PlayerCore {
         {
             return;
         }
+        let mut inflight_guard = SyncInflightGuard {
+            core: Arc::clone(self),
+            completed: false,
+        };
+        let dirty_gen_start = SYNC_DIRTY_GEN.load(Ordering::SeqCst);
 
         {
             let mut st = self.state.write();
@@ -1599,6 +1765,7 @@ impl PlayerCore {
             self.emit(CoreNotification::CloudSyncUpdated(snap));
         }
 
+        let mut local_mutated = false;
         let res = match cfg.backend {
             CloudSyncBackend::Disabled => Ok(SyncOutcome {
                 events_added_local: 0,
@@ -1609,22 +1776,26 @@ impl PlayerCore {
                 yt_auth_merged: false,
                 yt_auth_uploaded: false,
             }),
-            CloudSyncBackend::WebDav => self.sync_via_webdav(&cfg).await,
-            CloudSyncBackend::Nostr => self.sync_via_nostr(&cfg).await,
+            CloudSyncBackend::WebDav => self.sync_via_webdav(&cfg, &mut local_mutated).await,
+            CloudSyncBackend::Nostr => self.sync_via_nostr(&cfg, &mut local_mutated).await,
         };
-
-        self.sync_inflight.store(false, Ordering::Release);
 
         match res {
             Ok(outcome) => {
-                self.sync_dirty.store(false, Ordering::Release);
+                if dirty_gen_start.is_multiple_of(2)
+                    && SYNC_DIRTY_GEN.load(Ordering::SeqCst) == dirty_gen_start
+                {
+                    self.sync_dirty.store(false, Ordering::SeqCst);
+                }
                 let now = Utc::now().timestamp();
                 let summary = outcome.summary_ru();
                 {
                     let mut c = self.sync_config.write();
                     c.last_sync_ts = Some(now);
                     c.last_sync_summary = summary.clone();
-                    let _ = c.save();
+                    if !self.isolated_storage {
+                        let _ = c.save();
+                    }
                 }
                 let snap = {
                     let mut st = self.state.write();
@@ -1634,8 +1805,11 @@ impl PlayerCore {
                     st.cloud_sync.last_error = None;
                     st.cloud_sync.clone()
                 };
+                inflight_guard.completed = true;
+                drop(inflight_guard);
                 self.emit(CoreNotification::CloudSyncUpdated(snap));
-                if outcome.events_added_local > 0
+                if local_mutated
+                    || outcome.events_added_local > 0
                     || outcome.profile_merged
                     || outcome.yt_auth_merged
                 {
@@ -1653,7 +1827,12 @@ impl PlayerCore {
                     st.cloud_sync.last_error = Some(err_msg.clone());
                     st.cloud_sync.clone()
                 };
+                inflight_guard.completed = true;
+                drop(inflight_guard);
                 self.emit(CoreNotification::CloudSyncUpdated(snap));
+                if local_mutated {
+                    self.emit(CoreNotification::LibraryUpdated);
+                }
                 if !silent {
                     self.emit(CoreNotification::Toast(format!(
                         "Сбой синхронизации: {err_msg}"
@@ -1665,7 +1844,11 @@ impl PlayerCore {
         }
     }
 
-    async fn sync_via_webdav(self: &Arc<Self>, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
+    async fn sync_via_webdav(
+        self: &Arc<Self>,
+        cfg: &CloudSyncConfig,
+        local_mutated: &mut bool,
+    ) -> Result<SyncOutcome> {
         let client = WebDavClient::from_config(cfg)?;
         client.ensure_dir().await?;
         let remote_files = client.list_files().await?;
@@ -1699,8 +1882,8 @@ impl PlayerCore {
             let remote_list = if remote_month_set.contains(&month) {
                 match client.get_bytes(&filename).await? {
                     Some(bytes) => gzip_decode_json::<StatsMonthChunk>(&bytes)
-                        .map(|c| c.events)
-                        .unwrap_or_default(),
+                        .with_context(|| format!("Повреждён файл статистики {filename}"))?
+                        .events,
                     None => Vec::new(),
                 }
             } else {
@@ -1713,6 +1896,9 @@ impl PlayerCore {
 
             if added_local > 0 {
                 let inserted = self.cache.merge_play_events(&merged)?;
+                if inserted > 0 {
+                    *local_mutated = true;
+                }
                 total_added_local += inserted;
             }
             if remote_needs_upload && !merged.is_empty() {
@@ -1731,16 +1917,22 @@ impl PlayerCore {
         let mut profile_uploaded = false;
         if cfg.sync_profile {
             let remote_profile = if remote_files.iter().any(|f| f == PROFILE_FILENAME) {
-                client
-                    .get_bytes(PROFILE_FILENAME)
-                    .await?
-                    .and_then(|b| gzip_decode_json::<SyncedProfile>(&b).ok())
+                match client.get_bytes(PROFILE_FILENAME).await? {
+                    Some(bytes) => Some(
+                        gzip_decode_json::<SyncedProfile>(&bytes)
+                            .context("Повреждён файл профиля синхронизации")?,
+                    ),
+                    None => None,
+                }
             } else {
                 None
             };
             let (merged_profile, changed_local, needs_push) = self
                 .reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))
                 .await?;
+            if changed_local {
+                *local_mutated = true;
+            }
             profile_merged = changed_local;
             if needs_push {
                 let gz = gzip_encode_json(&merged_profile)?;
@@ -1762,6 +1954,9 @@ impl PlayerCore {
                 None
             };
             let (to_push, changed_local, needs_push) = self.reconcile_yt_auth(remote_auth);
+            if changed_local {
+                *local_mutated = true;
+            }
             yt_auth_merged = changed_local;
             if needs_push
                 && let Some(payload) = to_push
@@ -1789,10 +1984,25 @@ impl PlayerCore {
         })
     }
 
-    async fn sync_via_nostr(self: &Arc<Self>, cfg: &CloudSyncConfig) -> Result<SyncOutcome> {
-        let crypto = SyncCrypto::from_sync_key(&cfg.nostr_sync_key)?;
+    async fn sync_via_nostr(
+        self: &Arc<Self>,
+        cfg: &CloudSyncConfig,
+        local_mutated: &mut bool,
+    ) -> Result<SyncOutcome> {
+        let raw_key = cfg.nostr_sync_key.clone();
+        let crypto = tokio::task::spawn_blocking(move || SyncCrypto::from_sync_key(&raw_key))
+            .await
+            .map_err(|e| anyhow!("Ошибка обработки ключа синхронизации: {e}"))??;
         let relays = active_nostr_relays(cfg);
-        let (remote_slots, _relays_ok) = nostr_fetch_all_slots(&relays, &crypto).await?;
+        let (remote_slots, slot_timestamps, relays_ok) =
+            nostr_fetch_all_slots(&relays, &crypto).await?;
+        let quorum_reached = relays.len() <= 1 || relays_ok >= 2;
+
+        if cfg.last_sync_ts.is_some() && !quorum_reached && remote_slots.is_empty() {
+            bail!(
+                "Ответил только 1 сервер синхронизации и облако выглядит пустым — отмена записи для защиты данных"
+            );
+        }
 
         let local_events = self.cache.load_all_play_events();
         let local_by_month = group_events_by_month(&local_events);
@@ -1816,11 +2026,12 @@ impl PlayerCore {
         for month in months_sorted {
             let slot_key = format!("{STATS_SLOT_PREFIX}{month}");
             let local_list = local_by_month.get(&month).map_or(&[][..], Vec::as_slice);
-            let remote_list = remote_slots
-                .get(&slot_key)
-                .and_then(|gz| gzip_decode_json::<StatsMonthChunk>(gz).ok())
-                .map(|c| c.events)
-                .unwrap_or_default();
+            let remote_list = match remote_slots.get(&slot_key) {
+                Some(gz) => gzip_decode_json::<StatsMonthChunk>(gz)
+                    .with_context(|| format!("Повреждён слот статистики {slot_key}"))?
+                    .events,
+                None => Vec::new(),
+            };
 
             let (merged, added_local, remote_needs_upload) =
                 merge_event_lists(local_list, &remote_list);
@@ -1828,6 +2039,9 @@ impl PlayerCore {
 
             if added_local > 0 {
                 let inserted = self.cache.merge_play_events(&merged)?;
+                if inserted > 0 {
+                    *local_mutated = true;
+                }
                 total_added_local += inserted;
             }
             if remote_needs_upload && !merged.is_empty() {
@@ -1844,12 +2058,26 @@ impl PlayerCore {
         let mut profile_merged = false;
         let mut profile_uploaded = false;
         if cfg.sync_profile {
-            let remote_profile = remote_slots
-                .get(PROFILE_SLOT)
-                .and_then(|gz| gzip_decode_json::<SyncedProfile>(gz).ok());
+            let remote_profile = match remote_slots.get(PROFILE_SLOT) {
+                Some(gz) => Some(
+                    gzip_decode_json::<SyncedProfile>(gz)
+                        .context("Повреждён слот профиля синхронизации")?,
+                ),
+                None => {
+                    if !quorum_reached {
+                        bail!(
+                            "Ответил только 1 сервер синхронизации и профиль не найден — отмена записи для защиты данных"
+                        );
+                    }
+                    None
+                }
+            };
             let (merged_profile, changed_local, needs_push) = self
                 .reconcile_profile(remote_profile, cfg.last_sync_ts.unwrap_or(0))
                 .await?;
+            if changed_local {
+                *local_mutated = true;
+            }
             profile_merged = changed_local;
             if needs_push {
                 to_publish.push((PROFILE_SLOT.to_string(), gzip_encode_json(&merged_profile)?));
@@ -1860,12 +2088,28 @@ impl PlayerCore {
         let mut yt_auth_merged = false;
         let mut yt_auth_uploaded = false;
         if cfg.sync_yt_auth {
-            let e2e_key = derive_yt_auth_key_for_config(cfg)?;
+            let e2e_key = {
+                let cfg_clone = cfg.clone();
+                tokio::task::spawn_blocking(move || derive_yt_auth_key_for_config(&cfg_clone))
+                    .await
+                    .map_err(|e| anyhow!("Ошибка получения E2E-ключа YouTube: {e}"))??
+            };
             let remote_auth = match remote_slots.get(YT_AUTH_SLOT) {
                 Some(bytes) if !bytes.is_empty() => Some(open_yt_auth_envelope(bytes, &e2e_key)?),
-                _ => None,
+                Some(_) => None,
+                None => {
+                    if !quorum_reached {
+                        bail!(
+                            "Ответил только 1 сервер синхронизации и слот входа YouTube не найден — отмена записи для защиты данных"
+                        );
+                    }
+                    None
+                }
             };
             let (to_push, changed_local, needs_push) = self.reconcile_yt_auth(remote_auth);
+            if changed_local {
+                *local_mutated = true;
+            }
             yt_auth_merged = changed_local;
             if needs_push
                 && let Some(payload) = to_push
@@ -1877,7 +2121,7 @@ impl PlayerCore {
         }
 
         if !to_publish.is_empty() {
-            nostr_publish_slots(&relays, &crypto, to_publish).await?;
+            nostr_publish_slots(&relays, &crypto, to_publish, &slot_timestamps).await?;
         }
 
         Ok(SyncOutcome {
@@ -1901,10 +2145,10 @@ impl PlayerCore {
         let local_ratings = self.cache.load_all_ratings();
         let local_hybrids = self.cache.load_hybrid_playlists();
         let now = Utc::now().timestamp();
-        let local_updated = if self.sync_dirty.load(Ordering::Acquire) || local_ts_hint == 0 {
+        let local_updated = if self.sync_dirty.load(Ordering::Acquire) {
             now
         } else {
-            local_ts_hint
+            local_ts_hint.max(0)
         };
         let local_profile = {
             let st = self.state.read();
@@ -1918,7 +2162,11 @@ impl PlayerCore {
         };
 
         let Some(remote_profile) = remote else {
-            return Ok((local_profile, false, true));
+            let mut initial = local_profile;
+            if initial.updated_at <= 0 {
+                initial.updated_at = now.max(1);
+            }
+            return Ok((initial, false, true));
         };
 
         let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
@@ -1931,8 +2179,17 @@ impl PlayerCore {
         );
 
         if changed_local {
-            self.cache
-                .merge_tags_and_ratings(&merged.track_tags, &merged.track_ratings)?;
+            let tags_map: HashMap<String, Vec<String>> = merged
+                .track_tags
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let ratings_map: HashMap<String, u8> = merged
+                .track_ratings
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            self.cache.merge_tags_and_ratings(&tags_map, &ratings_map)?;
             for hp in &merged.hybrid_playlists {
                 let _ = self.cache.save_hybrid_playlist(hp);
             }
@@ -1948,6 +2205,12 @@ impl PlayerCore {
                 if let Some(locked_q) = self.locked_quality {
                     st.settings.quality = locked_q;
                 }
+                st.wave_ai_reduced = st.settings.wave_ai_reduced;
+                st.wave_incognito = st.settings.wave_incognito;
+                st.wave_allow_explicit = st.settings.wave_allow_explicit;
+                st.wave_child_safe = st.settings.wave_child_safe;
+                st.wave_mood_level = st.settings.wave_mood_level;
+                st.wave_energy_level = st.settings.wave_energy_level;
                 let after_mode = st.settings.effective_provider_mode();
                 let after_unc = st.settings.modules.prefer_original_tracks;
                 let after_urls = st.settings.modules.effective_uncensor_manifest_urls();
@@ -1963,10 +2226,15 @@ impl PlayerCore {
                 }
                 self.sync_provider_atomics_from(&st.settings);
                 self.save_settings_if_persistent(&st.settings);
+                let crossfade = if st.settings.crossfade_secs.is_finite() {
+                    st.settings.crossfade_secs.clamp(0.0, 10.0)
+                } else {
+                    0.0
+                };
                 (
                     st.settings.eq.clone(),
                     st.settings.normalization,
-                    st.settings.crossfade_secs.clamp(0.0, 10.0),
+                    crossfade,
                     tagify,
                     !after_unc,
                     after_unc && !after_urls.is_empty() && (!before_unc || before_urls != after_urls),

@@ -420,8 +420,9 @@ impl Element for UniformList {
                         scroll_strict,
                     }) = shared_scroll_to_item
                     {
+                        item_index = item_index.min(self.item_count.saturating_sub(1));
                         if y_flipped {
-                            item_index = self.item_count.saturating_sub(item_index + 1);
+                            item_index = self.item_count.saturating_sub(1).saturating_sub(item_index);
                         }
                         let list_height = padded_bounds.size.height;
                         let mut updated_scroll_offset = shared_scroll_offset.borrow_mut();

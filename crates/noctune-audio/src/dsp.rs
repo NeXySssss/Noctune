@@ -30,7 +30,7 @@ fn default_eq_gains() -> Vec<f32> {
 /// - 10% -> ~-38 dB
 /// - 12%..100% -> smooth logarithmic curve (-35 dB .. 0 dB)
 pub fn studio_gain(v: f32) -> f32 {
-    if v <= 0.0005 {
+    if !v.is_finite() || v <= 0.0005 {
         return 0.0;
     }
     let c = v.clamp(0.0, 1.0);
@@ -104,12 +104,20 @@ impl EqSettings {
             const LEGACY_HZ: [f32; 10] = [
                 32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
             ];
+            let gain_at = |idx: usize| -> f32 {
+                let v = self.gains_db[idx];
+                if v.is_finite() {
+                    v.clamp(-12.0, 12.0)
+                } else {
+                    0.0
+                }
+            };
             for (i, &hz) in EQ_BANDS_HZ.iter().enumerate() {
                 let lf = hz.log2();
                 let val = if lf <= LEGACY_HZ[0].log2() {
-                    self.gains_db[0]
+                    gain_at(0)
                 } else if lf >= LEGACY_HZ[9].log2() {
-                    self.gains_db[9]
+                    gain_at(9)
                 } else {
                     let mut v = 0.0;
                     for k in 0..9 {
@@ -117,13 +125,19 @@ impl EqSettings {
                         let b = LEGACY_HZ[k + 1].log2();
                         if lf >= a && lf <= b {
                             let t = (lf - a) / (b - a);
-                            v = self.gains_db[k] + (self.gains_db[k + 1] - self.gains_db[k]) * t;
+                            let g0 = gain_at(k);
+                            let g1 = gain_at(k + 1);
+                            v = g0 + (g1 - g0) * t;
                             break;
                         }
                     }
                     v
                 };
-                out[i] = val.clamp(-12.0, 12.0);
+                out[i] = if val.is_finite() {
+                    val.clamp(-12.0, 12.0)
+                } else {
+                    0.0
+                };
             }
         } else {
             for (dst, &src) in out.iter_mut().zip(self.gains_db.iter()) {
@@ -146,7 +160,11 @@ impl EqSettings {
     pub fn set_gain(&mut self, i: usize, db: f32) {
         self.ensure_32();
         if i < EQ_BANDS_COUNT {
-            self.gains_db[i] = db.clamp(-12.0, 12.0);
+            self.gains_db[i] = if db.is_finite() {
+                db.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
         }
     }
 
@@ -266,7 +284,14 @@ impl Biquad {
     }
 
     fn set_peaking(&mut self, freq_hz: f32, sample_rate: f32, q: f32, gain_db: f32) {
-        if gain_db.abs() < 0.05 {
+        if !gain_db.is_finite()
+            || !freq_hz.is_finite()
+            || !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !q.is_finite()
+            || q <= 0.0
+            || gain_db.abs() < 0.05
+        {
             self.active = false;
             self.b0 = 1.0;
             self.b1 = 0.0;
@@ -504,7 +529,7 @@ pub struct DspProcessor {
 
 impl DspProcessor {
     pub fn new(sample_rate: u32, initial_volume: f32) -> Self {
-        let gain = studio_gain(initial_volume.clamp(0.0, 1.0));
+        let gain = studio_gain(initial_volume);
         Self {
             sample_rate: sample_rate as f32,
             eq_enabled: false,
@@ -539,7 +564,8 @@ impl DspProcessor {
     }
 
     pub fn set_volume(&mut self, vol: f32, muted: bool) {
-        self.target_gain = if muted { 0.0 } else { studio_gain(vol) };
+        let g = if muted { 0.0 } else { studio_gain(vol) };
+        self.target_gain = if g.is_finite() { g } else { 0.0 };
     }
 
     pub fn set_playing(&mut self, playing: bool) {
@@ -626,6 +652,13 @@ impl DspProcessor {
         } else {
             TRANSPARENT_LIMITER_THRESHOLD
         };
+
+        if !self.target_gain.is_finite() {
+            self.target_gain = 0.0;
+        }
+        if !self.current_gain.is_finite() {
+            self.current_gain = self.target_gain;
+        }
 
         for frame in samples.as_chunks_mut::<2>().0 {
             let diff_g = self.target_gain - self.current_gain;

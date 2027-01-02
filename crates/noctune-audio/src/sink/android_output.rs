@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 use super::{
-    cpal_output::CpalOutput, render_audio_block_blocking, AudioSinkHandle, OutputShared,
+    cpal_output::CpalOutput, render_audio_block_blocking, AudioSinkHandle, ConsReturnGuard,
+    OutputShared,
 };
 use crate::dsp::OUTPUT_SAMPLE_RATE;
 #[cfg(target_os = "android")]
@@ -17,6 +18,8 @@ use jni::JNIEnv;
 use ringbuf::traits::Observer;
 #[cfg(target_os = "android")]
 use ringbuf::HeapCons;
+#[cfg(target_os = "android")]
+use parking_lot::Mutex;
 #[cfg(target_os = "android")]
 use std::sync::atomic::Ordering;
 #[cfg(target_os = "android")]
@@ -339,6 +342,13 @@ impl NativeAudioTrack {
         Err(last_err)
     }
 
+    fn release_raw_track(env: &mut JNIEnv, track: &JObject) {
+        clear_exception(env);
+        if env.call_method(track, "release", "()V", &[]).is_err() {
+            clear_exception(env);
+        }
+    }
+
     fn try_open_candidate(
         env: &mut JNIEnv,
         target_rate: u32,
@@ -446,41 +456,56 @@ impl NativeAudioTrack {
                     .call_method(&track_b, "build", "()Landroid/media/AudioTrack;", &[])?
                     .l()?;
 
-                let state = env.call_method(&track, "getState", "()I", &[])?.i()?;
+                let state = match env
+                    .call_method(&track, "getState", "()I", &[])
+                    .and_then(|v| v.i())
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        Self::release_raw_track(env, &track);
+                        return Err(err.into());
+                    }
+                };
                 if state != STATE_INITIALIZED {
-                    let _ = env.call_method(&track, "release", "()V", &[]);
+                    Self::release_raw_track(env, &track);
                     anyhow::bail!("AudioTrack failed to initialize (state={state})");
                 }
 
-                let session_id = env
-                    .call_method(&track, "getAudioSessionId", "()I", &[])?
-                    .i()?;
-                let actual_rate = env
-                    .call_method(&track, "getSampleRate", "()I", &[])?
-                    .i()?
-                    .max(1) as u32;
+                let setup: Result<(GlobalRef, GlobalRef, JMethodID, i32, u32)> = (|| {
+                    let session_id = env
+                        .call_method(&track, "getAudioSessionId", "()I", &[])?
+                        .i()?;
+                    let actual_rate = env
+                        .call_method(&track, "getSampleRate", "()I", &[])?
+                        .i()?
+                        .max(1) as u32;
 
-                // Cache `AudioTrack.write` JMethodID once so hot-path writes do zero JNI reflection
-                // and zero heap allocations on the audio writer thread.
-                let track_cls = env.get_object_class(&track)?;
-                let write_mid = env.get_method_id(
-                    &track_cls,
-                    "write",
-                    encoding.write_signature(),
-                )?;
+                    // Cache `AudioTrack.write` JMethodID once so hot-path writes do zero JNI reflection
+                    // and zero heap allocations on the audio writer thread.
+                    let track_cls = env.get_object_class(&track)?;
+                    let write_mid = env.get_method_id(
+                        &track_cls,
+                        "write",
+                        encoding.write_signature(),
+                    )?;
 
-                let array_ref = match encoding {
-                    TrackEncoding::Float => {
-                        let arr = env.new_float_array(CHUNK_SAMPLES as jint)?;
-                        env.new_global_ref(arr)?
-                    }
-                    TrackEncoding::I16 => {
-                        let arr = env.new_short_array(CHUNK_SAMPLES as jint)?;
-                        env.new_global_ref(arr)?
-                    }
-                };
-                let track_ref = env.new_global_ref(track)?;
-                Ok((track_ref, array_ref, write_mid, session_id, actual_rate))
+                    let array_ref = match encoding {
+                        TrackEncoding::Float => {
+                            let arr = env.new_float_array(CHUNK_SAMPLES as jint)?;
+                            env.new_global_ref(arr)?
+                        }
+                        TrackEncoding::I16 => {
+                            let arr = env.new_short_array(CHUNK_SAMPLES as jint)?;
+                            env.new_global_ref(arr)?
+                        }
+                    };
+                    let track_ref = env.new_global_ref(&track)?;
+                    Ok((track_ref, array_ref, write_mid, session_id, actual_rate))
+                })();
+                if setup.is_err() {
+                    Self::release_raw_track(env, &track);
+                }
+                setup
             },
         )?;
 
@@ -488,7 +513,13 @@ impl NativeAudioTrack {
             tracing::info!(
                 "Android AudioTrack opened at native {actual_rate} Hz (engine {OUTPUT_SAMPLE_RATE} Hz); engaging blocking sinc rate adapter"
             );
-            Some(CpalOutput::new(actual_rate, 2)?)
+            match CpalOutput::new(actual_rate, 2) {
+                Ok(adapter) => Some(adapter),
+                Err(err) => {
+                    Self::release_raw_track(env, track_ref.as_obj());
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -663,18 +694,39 @@ fn has_pending_flush(shared: &OutputShared, last_flush_gen: u64) -> bool {
 /// to official Yandex Music).
 #[cfg(target_os = "android")]
 pub(super) fn start_android_sink(
-    mut cons: HeapCons<f32>,
+    cons: HeapCons<f32>,
     shared: Arc<OutputShared>,
-) -> Result<AudioSinkHandle> {
+) -> std::result::Result<AudioSinkHandle, (anyhow::Error, HeapCons<f32>)> {
     const REOPEN_BACKOFF_MS: [u64; 4] = [40, 100, 250, 500];
 
     let (ready_tx, ready_rx) = sync_channel::<Result<()>>(1);
     let (stop_tx, stop_rx) = channel();
     let shared_handle = shared.clone();
+    let cons_slot = Arc::new(Mutex::new(Some(cons)));
+    let cons_thread = cons_slot.clone();
 
-    let thread = std::thread::Builder::new()
+    let take_fallback = |slot: &Arc<Mutex<Option<HeapCons<f32>>>>| -> HeapCons<f32> {
+        slot.lock()
+            .take()
+            .unwrap_or_else(|| ringbuf::HeapRb::<f32>::new(4).split().1)
+    };
+
+    let thread = match std::thread::Builder::new()
         .name("ym-media-route".into())
         .spawn(move || {
+            let Some(raw_cons) = cons_thread.lock().take() else {
+                let _ = ready_tx.send(Err(anyhow::anyhow!(
+                    "Android audio consumer missing at thread start"
+                )));
+                return;
+            };
+            let mut cons_guard = ConsReturnGuard::new(raw_cons, cons_thread.clone());
+            let Some(cons) = cons_guard.get_mut() else {
+                let _ = ready_tx.send(Err(anyhow::anyhow!(
+                    "Android audio consumer unavailable"
+                )));
+                return;
+            };
             let ctx = ndk_context::android_context();
             let vm_ptr = ctx.vm();
             let ctx_ptr = ctx.context();
@@ -727,7 +779,7 @@ pub(super) fn start_android_sink(
                 if !shared.playing.load(Ordering::Acquire) {
                     if has_pending_flush(&shared, last_flush_gen) {
                         last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
-                        render_audio_block_blocking(&mut cons, &shared, &mut []);
+                        render_audio_block_blocking(cons, &shared, &mut []);
                     }
                     shared.prepare_sink_wait();
                     if !matches!(stop_rx.try_recv(), Err(TryRecvError::Empty)) {
@@ -784,7 +836,7 @@ pub(super) fn start_android_sink(
                             track.flush(&mut env);
                             has_buffered_audio = false;
                             last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
-                            render_audio_block_blocking(&mut cons, &shared, &mut []);
+                            render_audio_block_blocking(cons, &shared, &mut []);
                         }
                         if shared.stopped.load(Ordering::Acquire) {
                             // Release AudioTrack & close AudioEffect session cleanly on Stop / queue end.
@@ -816,7 +868,7 @@ pub(super) fn start_android_sink(
                         has_buffered_audio = false;
                         last_flush_gen = shared.flush_generation.load(Ordering::Acquire);
                         shared.dsp.lock().reset_play_env();
-                        render_audio_block_blocking(&mut cons, &shared, &mut []);
+                        render_audio_block_blocking(cons, &shared, &mut []);
                     }
 
                     if !track_playing {
@@ -870,7 +922,7 @@ pub(super) fn start_android_sink(
                                 }
                                 if let Err(code) = track.render_and_write(
                                     &mut env,
-                                    &mut cons,
+                                    cons,
                                     &shared,
                                     &mut pcm_buf,
                                 ) {
@@ -911,7 +963,7 @@ pub(super) fn start_android_sink(
                     }
 
                     if let Err(code) =
-                        track.render_and_write(&mut env, &mut cons, &shared, &mut pcm_buf)
+                        track.render_and_write(&mut env, cons, &shared, &mut pcm_buf)
                     {
                         tracing::warn!(
                             "Android AudioTrack.write() failed (code={code}); recreating AudioTrack"
@@ -938,16 +990,29 @@ pub(super) fn start_android_sink(
                 }
                 shared.wait_sink_if_not_signaled(Some(delay));
             }
-        })?;
+        }) {
+        Ok(thread) => thread,
+        Err(err) => return Err((err.into(), take_fallback(&cons_slot))),
+    };
 
-    ready_rx
+    match ready_rx
         .recv()
-        .context("Android AudioTrack thread exited before signaling readiness")??;
-    Ok(AudioSinkHandle::Android {
-        stop_tx,
-        shared: shared_handle,
-        _thread: thread,
-    })
+        .context("Android AudioTrack thread exited before signaling readiness")
+        .and_then(|r| r)
+    {
+        Ok(()) => Ok(AudioSinkHandle::Android {
+            stop_tx,
+            shared: shared_handle,
+            cons_slot,
+            thread: Some(thread),
+        }),
+        Err(err) => {
+            let _ = stop_tx.send(());
+            shared_handle.wake_sink();
+            let _ = thread.join();
+            Err((err, take_fallback(&cons_slot)))
+        }
+    }
 }
 
 #[cfg(test)]

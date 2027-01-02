@@ -69,17 +69,22 @@ struct NoctuneLiveActivityWidget: Widget {
                         }
 
                         if !context.state.lyricCurrent.isEmpty {
-                            Link(destination: URL(string: "noctune://lyrics")!) {
-                                HStack(spacing: 6) {
-                                    RoundedRectangle(cornerRadius: 1)
-                                        .fill(Color(rgbHex: context.state.accentHex))
-                                        .frame(width: 2, height: 14)
-                                    Text(context.state.lyricCurrent)
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.94))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 0)
+                            let lyricRow = HStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 1)
+                                    .fill(Color(rgbHex: context.state.accentHex))
+                                    .frame(width: 2, height: 14)
+                                Text(context.state.lyricCurrent)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.94))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            if let url = NoctuneLiveActivityURLs.lyrics {
+                                Link(destination: url) {
+                                    lyricRow
                                 }
+                            } else {
+                                lyricRow
                             }
                         }
 
@@ -103,6 +108,14 @@ struct NoctuneLiveActivityWidget: Widget {
             .keylineTint(Color(rgbHex: context.state.accentHex))
             .widgetURL(URL(string: "noctune://player"))
         }
+    }
+}
+
+private enum NoctuneLiveActivityURLs {
+    static let lyrics = URL(string: "noctune://lyrics")
+
+    static func action(_ action: NoctuneLiveActivityAction) -> URL? {
+        URL(string: "noctune://la/\(action.rawValue)")
     }
 }
 
@@ -152,30 +165,36 @@ private struct NoctuneLockScreenView: View {
                     }
                 }
 
-                Link(destination: URL(string: "noctune://lyrics")!) {
-                    HStack(alignment: .top, spacing: 9) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(accent)
-                            .frame(width: 3)
-                            .padding(.vertical, 2)
-                        VStack(alignment: .leading, spacing: 3) {
-                            if !state.lyricCurrent.isEmpty {
-                                Text(state.lyricCurrent)
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundColor(.white)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
-                            }
-                            if !state.lyricNext.isEmpty {
-                                Text(state.lyricNext)
-                                    .font(.system(size: 14))
-                                    .foregroundColor(.white.opacity(0.55))
-                                    .lineLimit(1)
-                            }
+                let lyricsBlock = HStack(alignment: .top, spacing: 9) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(accent)
+                        .frame(width: 3)
+                        .padding(.vertical, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        if !state.lyricCurrent.isEmpty {
+                            Text(state.lyricCurrent)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
-                        Spacer(minLength: 0)
+                        if !state.lyricNext.isEmpty {
+                            Text(state.lyricNext)
+                                .font(.system(size: 14))
+                                .foregroundColor(.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let url = NoctuneLiveActivityURLs.lyrics {
+                    Link(destination: url) {
+                        lyricsBlock
+                    }
+                } else {
+                    lyricsBlock
                 }
 
                 if !state.nextTrack.isEmpty {
@@ -188,29 +207,35 @@ private struct NoctuneLockScreenView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
         } else {
+            let modeLine = noctuneModeLine(for: state)
+            let trackLine = state.artist.isEmpty ? state.title : "\(state.title) — \(state.artist)"
             HStack(alignment: .center, spacing: 12) {
                 NoctuneArtworkView(state: state, size: 46, cornerRadius: 10)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        if !state.qualityBadge.isEmpty {
-                            NoctuneQualityPill(text: state.qualityBadge)
-                        }
-                        if let modeLine = noctuneModeLine(for: state) {
-                            Text(modeLine)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundColor(accent)
-                                .lineLimit(1)
+                    if !state.qualityBadge.isEmpty || modeLine != nil {
+                        HStack(spacing: 6) {
+                            if !state.qualityBadge.isEmpty {
+                                NoctuneQualityPill(text: state.qualityBadge)
+                            }
+                            if let modeLine {
+                                Text(modeLine)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundColor(accent)
+                                    .lineLimit(1)
+                            }
                         }
                     }
-                    Text(
-                        state.nextTrack.isEmpty
-                            ? "\(state.title) — \(state.artist)"
-                            : "Далее: \(state.nextTrack)"
-                    )
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundColor(.white.opacity(0.86))
-                    .lineLimit(1)
+                    Text(trackLine)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.86))
+                        .lineLimit(1)
+                    if !state.nextTrack.isEmpty {
+                        Text("Далее · \(state.nextTrack)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.white.opacity(0.50))
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 6)
@@ -250,17 +275,77 @@ private struct NoctuneQualityPill: View {
     }
 }
 
+private final class NoctuneCachedCover: NSObject {
+    let image: UIImage?
+    let createdAt: CFAbsoluteTime
+
+    init(image: UIImage?) {
+        self.image = image
+        self.createdAt = CFAbsoluteTimeGetCurrent()
+    }
+}
+
+private enum NoctuneArtworkCache {
+    private static let missTTLSeconds: CFAbsoluteTime = 2.0
+    private static let maxKeyUTF8Bytes = 16_384
+    private static let cache: NSCache<NSString, NoctuneCachedCover> = {
+        let c = NSCache<NSString, NoctuneCachedCover>()
+        c.countLimit = 8
+        c.totalCostLimit = 4 * 1024 * 1024
+        return c
+    }()
+
+    static func load(trackId: String, fileName: String?, thumbBase64: String?) -> UIImage? {
+        let f = fileName ?? ""
+        let t = thumbBase64 ?? ""
+        guard !f.isEmpty || !t.isEmpty else { return nil }
+
+        let keyString = "\(trackId.utf8.count):\(trackId)|\(f.utf8.count):\(f)|\(t.utf8.count):\(t)"
+        let cacheKey: NSString? = keyString.utf8.count <= maxKeyUTF8Bytes ? (keyString as NSString) : nil
+
+        if let cacheKey, let cached = cache.object(forKey: cacheKey) {
+            if let image = cached.image {
+                return image
+            }
+            if CFAbsoluteTimeGetCurrent() - cached.createdAt < missTTLSeconds {
+                return nil
+            }
+        }
+
+        let loaded = NoctuneLiveActivityAppGroup.loadCover(fileName: fileName, thumbBase64: thumbBase64)
+        if let cacheKey {
+            let cost: Int
+            if let loaded {
+                let maxCost = 4 * 1024 * 1024
+                let pixels = Double(loaded.size.width) * Double(loaded.size.height) * Double(loaded.scale) * Double(loaded.scale) * 4.0
+                cost = pixels.isFinite && pixels > 0 ? Int(min(pixels, Double(maxCost))) : 0
+            } else {
+                cost = 0
+            }
+            cache.setObject(NoctuneCachedCover(image: loaded), forKey: cacheKey, cost: cost)
+        }
+        return loaded
+    }
+}
+
 private struct NoctuneArtworkView: View {
-    let state: NoctunePlaybackAttributes.ContentState
-    let size: CGFloat
-    let cornerRadius: CGFloat
+    private let cover: UIImage?
+    private let size: CGFloat
+    private let cornerRadius: CGFloat
+
+    init(state: NoctunePlaybackAttributes.ContentState, size: CGFloat, cornerRadius: CGFloat) {
+        self.cover = NoctuneArtworkCache.load(
+            trackId: state.trackId,
+            fileName: state.coverFileName,
+            thumbBase64: state.coverThumbBase64
+        )
+        self.size = size
+        self.cornerRadius = cornerRadius
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        if let cover = NoctuneLiveActivityAppGroup.loadCover(
-            fileName: state.coverFileName,
-            thumbBase64: state.coverThumbBase64
-        ) {
+        if let cover {
             Image(uiImage: cover)
                 .resizable()
                 .aspectRatio(contentMode: .fill)
@@ -308,14 +393,27 @@ private struct NoctuneWaveformGlyph: View {
 private struct NoctuneInlineProgressRow: View {
     let state: NoctunePlaybackAttributes.ContentState
 
+    private var minTimestampWidth: CGFloat {
+        let maxSecs = max(
+            state.durationSecs.isFinite ? state.durationSecs : 0,
+            state.elapsedSecs.isFinite ? state.elapsedSecs : 0
+        )
+        if maxSecs >= 3600 { return 48 }
+        if maxSecs >= 600 { return 38 }
+        return 34
+    }
+
     var body: some View {
+        let minWidth = minTimestampWidth
         HStack(spacing: 8) {
             if let range = state.timerInterval {
                 Text(timerInterval: range, countsDown: false)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.62))
                     .monospacedDigit()
-                    .frame(width: 34, alignment: .leading)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: minWidth, alignment: .leading)
 
                 ProgressView(timerInterval: range, countsDown: false) {
                     EmptyView()
@@ -325,13 +423,16 @@ private struct NoctuneInlineProgressRow: View {
                 .progressViewStyle(.linear)
                 .tint(.white)
             } else {
-                let total = max(1.0, state.durationSecs)
-                let value = min(max(0.0, state.elapsedSecs), total)
+                let total = max(1.0, state.durationSecs.isFinite ? state.durationSecs : 0.0)
+                let elapsed = state.elapsedSecs.isFinite ? state.elapsedSecs : 0.0
+                let value = min(max(0.0, elapsed), total)
                 Text(formatTime(state.elapsedSecs))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.62))
                     .monospacedDigit()
-                    .frame(width: 34, alignment: .leading)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: minWidth, alignment: .leading)
 
                 ProgressView(value: value, total: total)
                     .progressViewStyle(.linear)
@@ -342,14 +443,23 @@ private struct NoctuneInlineProgressRow: View {
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundColor(.white.opacity(0.50))
                 .monospacedDigit()
-                .frame(width: 34, alignment: .trailing)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: minWidth, alignment: .trailing)
         }
     }
 
     private func formatTime(_ secs: Double) -> String {
         guard secs.isFinite, secs > 0 else { return "0:00" }
-        let whole = Int(secs.rounded(.down))
-        return String(format: "%d:%02d", whole / 60, whole % 60)
+        let clamped = min(secs, Double(Int.max / 2))
+        let whole = Int(clamped.rounded(.down))
+        let hours = whole / 3600
+        let minutes = (whole % 3600) / 60
+        let seconds = whole % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
     }
 }
 
@@ -393,7 +503,11 @@ private struct NoctuneActionButton<Label: View>: View {
             }
             .buttonStyle(.plain)
         } else {
-            Link(destination: URL(string: "noctune://la/\(action.rawValue)")!) {
+            if let url = NoctuneLiveActivityURLs.action(action) {
+                Link(destination: url) {
+                    label()
+                }
+            } else {
                 label()
             }
         }

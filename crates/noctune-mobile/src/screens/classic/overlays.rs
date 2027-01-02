@@ -50,32 +50,57 @@ script_mod! {
                 right: mod.widgets.SAFE_INSET_PAD_RIGHT + 18.0
             }
             View{
-                width: Fill height: Fit flow: Down spacing: 2
-                btn_action_title := View{
-                    width: Fill height: Fit
-                    flow: Overlay
-                    align: Align{y: 0.5}
+                width: Fill height: Fit
+                flow: Right spacing: 12
+                align: Align{y: 0.5}
+
+                action_cover_wrap := RoundedView{
+                    width: 48 height: 48 flow: Overlay align: Center padding: 0
                     cursor: MouseCursor.Hand
-                    action_title := Label{
-                        width: Fill padding: Inset{top: 4 bottom: 4}
-                        max_lines: 2 text_overflow: Ellipsis
-                        text: "" draw_text.color: #xffffff
-                        draw_text.text_style: theme.font_bold{font_size: 15.75}
+                    draw_bg.color: #x1d1922
+                    draw_bg.border_radius: 6.0
+                    draw_bg.border_size: 1.0
+                    draw_bg.border_color: #x342f3c
+                    placeholder := View{
+                        visible: true width: Fit height: Fit
+                        mod.widgets.ClassicRecord{ width: 30 height: 30 }
+                    }
+                    action_cover := Image{
+                        visible: false
+                        width: Fill height: Fill
+                        fit: ImageFit.CropToFill
+                        draw_bg.border_radius: 6.0
                     }
                     press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                 }
-                btn_action_artist := View{
-                    width: Fill height: 26
-                    flow: Overlay
-                    align: Align{y: 0.5}
-                    cursor: MouseCursor.Hand
-                    action_artist := Label{
-                        width: Fill padding: 0
-                        max_lines: 1 text_overflow: Ellipsis
-                        text: "" draw_text.color: #xb7b4cd
-                        draw_text.text_style: theme.font_regular{font_size: 11.25}
+                View{
+                    width: Fill height: Fit flow: Down spacing: 2
+                    btn_action_title := View{
+                        width: Fill height: Fit
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_title := Label{
+                            width: Fill padding: Inset{top: 4 bottom: 4}
+                            max_lines: 2 text_overflow: Ellipsis
+                            text: "" draw_text.color: #xffffff
+                            draw_text.text_style: theme.font_bold{font_size: 15.75}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть альбом трека" }
                     }
-                    press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
+                    btn_action_artist := View{
+                        width: Fill height: 26
+                        flow: Overlay
+                        align: Align{y: 0.5}
+                        cursor: MouseCursor.Hand
+                        action_artist := Label{
+                            width: Fill padding: 0
+                            max_lines: 1 text_overflow: Ellipsis
+                            text: "" draw_text.color: #xb7b4cd
+                            draw_text.text_style: theme.font_regular{font_size: 11.25}
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 6.0 a11y_name: "Открыть артиста" }
+                    }
                 }
             }
             actions_scroll := ScrollYView{
@@ -86,10 +111,56 @@ script_mod! {
                     btn_send_jam := ClassicVioletBtn{ visible: false width: Fill height: 50 content.label.text: "Добавить в Jam" }
                     btn_next_up := ClassicAccentBtn{ width: Fill height: 50 content.label.text: "Играть следующим" }
                     btn_append := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "В конец очереди" }
+                    btn_track_wave := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Волна по треку" press_pad.a11y_name: "Волна по треку" }
+                    btn_mix_now := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Свести со следующим" press_pad.a11y_name: "Свести со следующим" }
                     btn_go_artist := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к артисту" press_pad.a11y_name: "Перейти к артисту" }
                     btn_go_album := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Перейти к альбому" press_pad.a11y_name: "Перейти к альбому" }
-                    btn_track_like := ClassicSubtleBtn{ visible: false width: Fill height: 50 content.label.text: "В избранное" }
+                    btn_track_like := RoundedView{
+                        visible: false
+                        flow: Overlay
+                        width: Fill height: 50
+                        padding: 0
+                        align: Center
+                        cursor: MouseCursor.Hand
+                        draw_bg.color: #x282828
+                        draw_bg.border_radius: 8.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #x3a3a46
+                        content := View{
+                            width: Fit height: Fill
+                            padding: Inset{left: 12 right: 12}
+                            flow: Right spacing: 8
+                            align: Center
+                            heart_off := View{ visible: true width: Fit height: Fit mod.widgets.ClassicIconHeartOutline{} }
+                            heart_on := View{ visible: false width: Fit height: Fit mod.widgets.ClassicIconHeartFilled{} }
+                            label := Label{
+                                padding: 0
+                                max_lines: 1 text_overflow: Ellipsis
+                                text: "В избранное"
+                                draw_text.color: #xf2f2f6
+                                draw_text.text_style: theme.font_bold{font_size: 10.25}
+                            }
+                        }
+                        press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 8.0 a11y_name: "Избранное" }
+                    }
                     btn_sleep_menu := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Таймер сна" press_pad.a11y_name: "Таймер сна" }
+                    sleep_strip := RoundedView{
+                        width: Fill height: 48
+                        margin: Inset{top: 2 bottom: 2}
+                        padding: Inset{left: 4 right: 4}
+                        flow: Right spacing: 2
+                        align: Align{y: 0.5}
+                        draw_bg.color: #x1d1922
+                        draw_bg.border_radius: 8.0
+                        draw_bg.border_size: 1.0
+                        draw_bg.border_color: #x342f3c
+
+                        sleep_after := mod.widgets.SleepStripBtn{ label.text: "ПОСЛЕ" press_pad.a11y_name: "Пауза после трека" }
+                        sleep_15 := mod.widgets.SleepStripBtn{ label.text: "15 М" press_pad.a11y_name: "Таймер сна 15 минут" }
+                        sleep_30 := mod.widgets.SleepStripBtn{ label.text: "30 М" press_pad.a11y_name: "Таймер сна 30 минут" }
+                        sleep_45 := mod.widgets.SleepStripBtn{ label.text: "45 М" press_pad.a11y_name: "Таймер сна 45 минут" }
+                        sleep_60 := mod.widgets.SleepStripBtn{ label.text: "60 М" press_pad.a11y_name: "Таймер сна 60 минут" }
+                    }
                     btn_save_track := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Скачать для офлайна" }
                     btn_track_uncensor := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Оригинал / Explicit" }
                     btn_track_yt_versions := ClassicSubtleBtn{ width: Fill height: 50 content.label.text: "Версии с YouTube" }
@@ -589,6 +660,10 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_elevated,
         palette.border_subtle,
     );
+    ui.label(cx, ids!(choice_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(choice_hint))
+        .set_text_color(cx, palette.text_secondary);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(choice_cancel)),
@@ -598,12 +673,25 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(choice_cancel.label))
         .set_text_color(cx, palette.text_primary);
 
+    let mut scrim_bg = palette.bg_outer;
+    scrim_bg.w = 0.60;
+    tint(cx, ui.widget(cx, ids!(track_actions)), scrim_bg);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(track_actions_panel)),
         palette.bg_elevated,
         palette.border_subtle,
     );
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(action_cover_wrap)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    ui.label(cx, ids!(action_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(action_artist))
+        .set_text_color(cx, palette.text_secondary);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_send_jam)),
@@ -622,6 +710,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         .set_text_color(cx, palette.on_accent);
     for id in [
         ids!(btn_append),
+        ids!(btn_track_wave),
+        ids!(btn_mix_now),
         ids!(btn_go_artist),
         ids!(btn_go_album),
         ids!(btn_track_like),
@@ -638,6 +728,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         );
         ui.label(cx, &[id[0], id!(label)])
             .set_text_color(cx, palette.text_primary);
+    }
+    tint_with_border(
+        cx,
+        ui.widget(cx, ids!(sleep_strip)),
+        palette.bg_card,
+        palette.border_subtle,
+    );
+    for (id, _) in SLEEP_STRIP_BTNS {
+        ui.widget(cx, id)
+            .label(cx, ids!(label))
+            .set_text_color(cx, palette.text_secondary);
     }
     tint_with_border(
         cx,
@@ -766,6 +867,24 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_input,
         palette.border_subtle,
     );
+    for input_id in [
+        ids!(connect_input_field.input) as &[LiveId],
+        ids!(yt_input_field.input),
+    ] {
+        let mut input = ui.widget(cx, input_id);
+        script_apply_eval!(cx, input, {
+            draw_text +: {
+                color: #(palette.text_primary),
+                color_hover: #(palette.text_primary),
+                color_focus: #(palette.text_primary),
+                color_down: #(palette.text_primary),
+                color_empty: #(palette.text_muted),
+                color_empty_hover: #(palette.text_muted),
+                color_empty_focus: #(palette.text_muted),
+            }
+            draw_cursor +: { color: #(palette.accent_primary) }
+        });
+    }
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_yt_modal_submit)),

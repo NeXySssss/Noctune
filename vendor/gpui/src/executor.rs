@@ -542,6 +542,7 @@ impl<'a> Scope<'a> {
 #[cfg(not(target_family = "wasm"))]
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
+        self.futures.clear();
         self.tx.take().unwrap();
 
         // Wait until the channel is closed, which means that all of the spawned

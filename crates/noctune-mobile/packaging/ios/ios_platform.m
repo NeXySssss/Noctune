@@ -10,6 +10,7 @@
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <os/lock.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -363,13 +364,16 @@ void noctune_ios_request_notification_permission(NoctuneIosPermCallback cb, bool
     }];
 }
 
+static os_unfair_lock g_mem_warning_lock = OS_UNFAIR_LOCK_INIT;
 static NoctuneIosVoidCallback g_mem_warning_cb = NULL;
 static id g_mem_warning_observer = nil;
 
 void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
     (void)[NoctuneSceneDelegate class];
     noctune_install_window_swizzle();
+    os_unfair_lock_lock(&g_mem_warning_lock);
     g_mem_warning_cb = cb;
+    os_unfair_lock_unlock(&g_mem_warning_lock);
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         g_mem_warning_observer = [[NSNotificationCenter defaultCenter]
@@ -378,8 +382,11 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
                          queue:nil
                     usingBlock:^(NSNotification *note) {
                         (void)note;
-                        if (g_mem_warning_cb) {
-                            g_mem_warning_cb();
+                        os_unfair_lock_lock(&g_mem_warning_lock);
+                        NoctuneIosVoidCallback localCb = g_mem_warning_cb;
+                        os_unfair_lock_unlock(&g_mem_warning_lock);
+                        if (localCb) {
+                            localCb();
                         }
                     }];
     });
@@ -497,17 +504,19 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
 @property (nonatomic, assign) NoctuneIosValidateQrCallback validateCb;
 @property (nonatomic, assign) NoctuneIosScannedQrCallback scannedCb;
 @property (nonatomic, assign) NoctuneIosPermCallback permCb;
-@property (nonatomic, strong) AVCaptureSession *session;
+@property (atomic, strong) AVCaptureSession *session;
 @property (nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
-@property (nonatomic, strong) AVCaptureDevice *videoDevice;
+@property (atomic, strong) AVCaptureDevice *videoDevice;
 @property (nonatomic, strong) dispatch_queue_t sessionQueue;
 @property (nonatomic, strong) NoctuneIosQrOverlayView *overlayView;
 @property (nonatomic, strong) UIButton *torchBtn;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UIStackView *deniedStack;
 @property (nonatomic, strong) UILabel *deniedLabel;
-@property (nonatomic, assign) BOOL handled;
-@property (nonatomic, assign) BOOL torchOn;
+@property (atomic, assign) BOOL handled;
+@property (atomic, assign) BOOL sessionCancelled;
+@property (atomic, assign) BOOL torchOn;
+@property (nonatomic, assign) BOOL hadDeniedPermission;
 @end
 
 @implementation NoctuneIosQrScannerController
@@ -630,15 +639,115 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
         [self.deniedStack.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-32.0],
     ]];
 
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onWillEnterForeground:)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+
     [self checkPermissionAndStart];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (UIInterfaceOrientation)currentInterfaceOrientation {
+    UIWindowScene *ws = self.view.window.windowScene;
+    if (!ws) {
+        ws = g_active_window_scene;
+    }
+    if (ws) {
+        return ws.interfaceOrientation;
+    }
+    return UIInterfaceOrientationPortrait;
+}
+
+- (void)updatePreviewOrientation {
+    AVCaptureConnection *conn = self.previewLayer.connection;
+    if (!conn) return;
+    UIInterfaceOrientation iface = [self currentInterfaceOrientation];
+
+    CGFloat angle = 90.0;
+    switch (iface) {
+        case UIInterfaceOrientationPortrait:
+            angle = 90.0;
+            break;
+        case UIInterfaceOrientationPortraitUpsideDown:
+            angle = 270.0;
+            break;
+        case UIInterfaceOrientationLandscapeLeft:
+            angle = 180.0;
+            break;
+        case UIInterfaceOrientationLandscapeRight:
+            angle = 0.0;
+            break;
+        case UIInterfaceOrientationUnknown:
+        default:
+            return;
+    }
+
+    // Avoid `@available(iOS 17.0, *)` so `-nodefaultlibs` linking stays clean.
+    SEL isSupportedSel = NSSelectorFromString(@"isVideoRotationAngleSupported:");
+    SEL setAngleSel = NSSelectorFromString(@"setVideoRotationAngle:");
+    if ([conn respondsToSelector:isSupportedSel] && [conn respondsToSelector:setAngleSel]) {
+        BOOL (*isSupportedFn)(id, SEL, CGFloat) =
+            (BOOL (*)(id, SEL, CGFloat))[conn methodForSelector:isSupportedSel];
+        void (*setAngleFn)(id, SEL, CGFloat) =
+            (void (*)(id, SEL, CGFloat))[conn methodForSelector:setAngleSel];
+        if (isSupportedFn && setAngleFn && isSupportedFn(conn, isSupportedSel, angle)) {
+            setAngleFn(conn, setAngleSel, angle);
+            return;
+        }
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (conn.isVideoOrientationSupported) {
+        AVCaptureVideoOrientation videoOrientation = AVCaptureVideoOrientationPortrait;
+        switch (iface) {
+            case UIInterfaceOrientationPortrait:
+                videoOrientation = AVCaptureVideoOrientationPortrait;
+                break;
+            case UIInterfaceOrientationPortraitUpsideDown:
+                videoOrientation = AVCaptureVideoOrientationPortraitUpsideDown;
+                break;
+            case UIInterfaceOrientationLandscapeLeft:
+                videoOrientation = AVCaptureVideoOrientationLandscapeLeft;
+                break;
+            case UIInterfaceOrientationLandscapeRight:
+                videoOrientation = AVCaptureVideoOrientationLandscapeRight;
+                break;
+            default:
+                break;
+        }
+        conn.videoOrientation = videoOrientation;
+    }
+#pragma clang diagnostic pop
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.previewLayer) {
         self.previewLayer.frame = self.view.bounds;
+        [self updatePreviewOrientation];
     }
     [self.overlayView setNeedsDisplay];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        if (self.previewLayer) {
+            self.previewLayer.frame = self.view.bounds;
+        }
+        [self updatePreviewOrientation];
+        [self.overlayView setNeedsDisplay];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        [self updatePreviewOrientation];
+    }];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -646,9 +755,30 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
     [self stopSessionAndTorch];
 }
 
+- (void)onWillEnterForeground:(NSNotification *)note {
+    (void)note;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.handled || self.sessionCancelled || self.isBeingDismissed) return;
+        if (self.session != nil) return;
+        AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+        if (st == AVAuthorizationStatusAuthorized) {
+            if (self.hadDeniedPermission) {
+                self.hadDeniedPermission = NO;
+                if (self.permCb) {
+                    self.permCb("camera", true);
+                }
+            }
+            [self showCameraState];
+            [self startCaptureSession];
+        }
+    });
+}
+
 - (void)checkPermissionAndStart {
     AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     if (st == AVAuthorizationStatusAuthorized) {
+        self.hadDeniedPermission = NO;
+        [self showCameraState];
         [self startCaptureSession];
     } else if (st == AVAuthorizationStatusNotDetermined) {
         __weak typeof(self) weakSelf = self;
@@ -660,18 +790,28 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
                     strongSelf.permCb("camera", granted ? true : false);
                 }
                 if (granted) {
+                    strongSelf.hadDeniedPermission = NO;
+                    [strongSelf showCameraState];
                     [strongSelf startCaptureSession];
                 } else {
+                    strongSelf.hadDeniedPermission = YES;
                     [strongSelf showDeniedState:@"Доступ к камере отклонён. Разрешите его в Настройках iOS."];
                 }
             });
         }];
     } else {
+        self.hadDeniedPermission = YES;
         if (self.permCb) {
             self.permCb("camera", false);
         }
         [self showDeniedState:@"Разрешите доступ к камере в Настройках iOS, чтобы сканировать QR-коды."];
     }
+}
+
+- (void)showCameraState {
+    self.deniedStack.hidden = YES;
+    self.overlayView.hidden = NO;
+    self.hintLabel.hidden = NO;
 }
 
 - (void)showDeniedState:(NSString *)message {
@@ -686,11 +826,13 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.sessionQueue, ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
+        if (!strongSelf || strongSelf.sessionCancelled || strongSelf.handled) return;
+        if (strongSelf.session != nil) return;
 
         AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
         if (!device) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (strongSelf.sessionCancelled || strongSelf.handled) return;
                 [strongSelf showDeniedState:@"Камера недоступна на этом устройстве."];
             });
             return;
@@ -700,6 +842,7 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
         AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&err];
         if (!input || err) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (strongSelf.sessionCancelled || strongSelf.handled) return;
                 [strongSelf showDeniedState:@"Не удалось инициализировать камеру."];
             });
             return;
@@ -720,27 +863,58 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
             }
         }
 
+        if (strongSelf.sessionCancelled || strongSelf.handled) {
+            return;
+        }
+
+        BOOL hasTorch = device.hasTorch;
         strongSelf.videoDevice = device;
         strongSelf.session = session;
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (strongSelf.sessionCancelled || strongSelf.handled) return;
+            if (strongSelf.previewLayer) {
+                [strongSelf.previewLayer removeFromSuperlayer];
+            }
             AVCaptureVideoPreviewLayer *layer = [AVCaptureVideoPreviewLayer layerWithSession:session];
             layer.videoGravity = AVLayerVideoGravityResizeAspectFill;
             layer.frame = strongSelf.view.bounds;
             [strongSelf.view.layer insertSublayer:layer atIndex:0];
             strongSelf.previewLayer = layer;
-            strongSelf.torchBtn.hidden = !device.hasTorch;
+            [strongSelf updatePreviewOrientation];
+            strongSelf.torchBtn.hidden = !hasTorch;
         });
 
+        if (strongSelf.sessionCancelled || strongSelf.handled) {
+            strongSelf.videoDevice = nil;
+            strongSelf.session = nil;
+            return;
+        }
         [session startRunning];
     });
 }
 
 - (void)stopSessionAndTorch {
-    AVCaptureDevice *dev = self.videoDevice;
-    AVCaptureSession *sess = self.session;
+    self.sessionCancelled = YES;
     self.torchOn = NO;
-    dispatch_async(self.sessionQueue, ^{
+
+    dispatch_block_t resetUi = ^{
+        UIColor *ivory = [UIColor colorWithRed:0.953 green:0.937 blue:0.910 alpha:1.0];
+        [self.torchBtn setTitleColor:ivory forState:UIControlStateNormal];
+    };
+    if ([NSThread isMainThread]) {
+        resetUi();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), resetUi);
+    }
+
+    dispatch_queue_t q = self.sessionQueue;
+    if (!q) return;
+    dispatch_async(q, ^{
+        AVCaptureDevice *dev = self.videoDevice;
+        AVCaptureSession *sess = self.session;
+        self.videoDevice = nil;
+        self.session = nil;
         if (dev && dev.hasTorch && dev.torchMode != AVCaptureTorchModeOff) {
             if ([dev lockForConfiguration:nil]) {
                 dev.torchMode = AVCaptureTorchModeOff;
@@ -763,15 +937,19 @@ void noctune_ios_register_memory_warning(NoctuneIosVoidCallback cb) {
 }
 
 - (void)onTorchTap {
-    AVCaptureDevice *dev = self.videoDevice;
-    if (!dev || !dev.hasTorch) return;
+    if (self.torchBtn.hidden) return;
     BOOL next = !self.torchOn;
     self.torchOn = next;
     UIColor *ivory = [UIColor colorWithRed:0.953 green:0.937 blue:0.910 alpha:1.0];
     UIColor *amber = [UIColor colorWithRed:1.0 green:0.42 blue:0.173 alpha:1.0];
     [self.torchBtn setTitleColor:(next ? amber : ivory) forState:UIControlStateNormal];
 
+    __weak typeof(self) weakSelf = self;
     dispatch_async(self.sessionQueue, ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.sessionCancelled) return;
+        AVCaptureDevice *dev = strongSelf.videoDevice;
+        if (!dev || !dev.hasTorch) return;
         if ([dev lockForConfiguration:nil]) {
             if (next && [dev isTorchModeSupported:AVCaptureTorchModeOn]) {
                 dev.torchMode = AVCaptureTorchModeOn;
@@ -834,18 +1012,26 @@ bool noctune_ios_open_qr_scanner(
     NoctuneIosScannedQrCallback scanned_cb,
     NoctuneIosPermCallback perm_cb
 ) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    __block bool presented = false;
+    dispatch_block_t presentBlock = ^{
         UIViewController *presenter = noctune_top_view_controller();
         if (!presenter) return;
         if ([presenter isKindOfClass:[NoctuneIosQrScannerController class]]) return;
+        if (presenter.isBeingDismissed || presenter.presentedViewController != nil) return;
         NoctuneIosQrScannerController *scanner = [[NoctuneIosQrScannerController alloc] init];
         scanner.validateCb = validate_cb;
         scanner.scannedCb = scanned_cb;
         scanner.permCb = perm_cb;
         scanner.modalPresentationStyle = UIModalPresentationFullScreen;
         [presenter presentViewController:scanner animated:YES completion:nil];
-    });
-    return true;
+        presented = true;
+    };
+    if ([NSThread isMainThread]) {
+        presentBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), presentBlock);
+    }
+    return presented;
 }
 
 // -----------------------------------------------------------------------------
@@ -866,8 +1052,13 @@ typedef bool (*NoctuneLaHostSupportedFn)(void);
 typedef void (*NoctuneLaHostUpdateFn)(const char *json_utf8);
 typedef void (*NoctuneLaHostEndFn)(bool immediate);
 
+#define NOCTUNE_LA_PENDING_CAP 16
+
+static os_unfair_lock g_la_lock = OS_UNFAIR_LOCK_INIT;
 static NoctuneIosLaActionCallback g_la_action_cb = NULL;
-static int32_t g_pending_la_action = 0;
+static int32_t g_pending_la_actions[NOCTUNE_LA_PENDING_CAP];
+static size_t g_pending_la_head = 0;
+static size_t g_pending_la_count = 0;
 static void *g_la_host_handle = NULL;
 static NoctuneLaHostInitFn g_la_host_init = NULL;
 static NoctuneLaHostSupportedFn g_la_host_is_supported = NULL;
@@ -877,11 +1068,21 @@ static BOOL g_la_darwin_registered = NO;
 
 static void noctune_dispatch_la_action(int32_t action) {
     if (action <= 0) return;
+    os_unfair_lock_lock(&g_la_lock);
     NoctuneIosLaActionCallback cb = g_la_action_cb;
+    if (cb == NULL) {
+        if (g_pending_la_count < NOCTUNE_LA_PENDING_CAP) {
+            size_t idx = (g_pending_la_head + g_pending_la_count) % NOCTUNE_LA_PENDING_CAP;
+            g_pending_la_actions[idx] = action;
+            g_pending_la_count++;
+        } else {
+            g_pending_la_actions[g_pending_la_head] = action;
+            g_pending_la_head = (g_pending_la_head + 1) % NOCTUNE_LA_PENDING_CAP;
+        }
+    }
+    os_unfair_lock_unlock(&g_la_lock);
     if (cb != NULL) {
         cb(action);
-    } else {
-        g_pending_la_action = action;
     }
 }
 
@@ -910,12 +1111,23 @@ static void noctune_on_la_darwin_notification(
 }
 
 static void noctune_register_la_darwin_observers(void) {
-    if (g_la_darwin_registered) return;
+    os_unfair_lock_lock(&g_la_lock);
+    if (g_la_darwin_registered) {
+        os_unfair_lock_unlock(&g_la_lock);
+        return;
+    }
     g_la_darwin_registered = YES;
+    os_unfair_lock_unlock(&g_la_lock);
+
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
     if (!bid || bid.length == 0) bid = @"ru.nexys.noctune";
     CFNotificationCenterRef center = CFNotificationCenterGetDarwinNotifyCenter();
-    if (!center) return;
+    if (!center) {
+        os_unfair_lock_lock(&g_la_lock);
+        g_la_darwin_registered = NO;
+        os_unfair_lock_unlock(&g_la_lock);
+        return;
+    }
     NSArray<NSString *> *suffixes = @[@"play_pause", @"next", @"prev", @"like"];
     for (NSString *suf in suffixes) {
         NSString *full = [NSString stringWithFormat:@"%@.la.%@", bid, suf];
@@ -992,16 +1204,34 @@ static NSString *noctune_resolved_app_group_id(void) {
 }
 
 void noctune_ios_live_activity_init(NoctuneIosLaActionCallback cb) {
+    os_unfair_lock_lock(&g_la_lock);
     g_la_action_cb = cb;
+    os_unfair_lock_unlock(&g_la_lock);
+
     noctune_register_la_darwin_observers();
     noctune_load_la_host_once();
     if (g_la_host_init != NULL) {
         g_la_host_init(noctune_dispatch_la_action);
     }
-    int32_t pending = g_pending_la_action;
-    g_pending_la_action = 0;
-    if (pending > 0 && cb != NULL) {
-        cb(pending);
+
+    if (cb == NULL) {
+        return;
+    }
+
+    int32_t drained[NOCTUNE_LA_PENDING_CAP];
+    size_t drainedCount = 0;
+    os_unfair_lock_lock(&g_la_lock);
+    while (g_pending_la_count > 0 && drainedCount < NOCTUNE_LA_PENDING_CAP) {
+        drained[drainedCount++] = g_pending_la_actions[g_pending_la_head];
+        g_pending_la_head = (g_pending_la_head + 1) % NOCTUNE_LA_PENDING_CAP;
+        g_pending_la_count--;
+    }
+    os_unfair_lock_unlock(&g_la_lock);
+
+    for (size_t i = 0; i < drainedCount; i++) {
+        if (drained[i] > 0) {
+            cb(drained[i]);
+        }
     }
 }
 
@@ -1061,7 +1291,11 @@ char *noctune_ios_live_activity_prepare_cover(const char *src_path_c, const char
         return NULL;
     }
     NSURL *dstUrl = [dirUrl URLByAppendingPathComponent:fileName isDirectory:NO];
-    if ([fm fileExistsAtPath:dstUrl.path]) {
+    BOOL isDir = NO;
+    if ([fm fileExistsAtPath:dstUrl.path isDirectory:&isDir] && !isDir) {
+        [fm setAttributes:@{NSFileModificationDate: [NSDate date]}
+             ofItemAtPath:dstUrl.path
+                    error:nil];
         return strdup([fileName UTF8String]);
     }
 
@@ -1115,6 +1349,8 @@ char *noctune_ios_live_activity_prepare_cover(const char *src_path_c, const char
 static NSString *g_la_thumb_lock = @"noctune_la_thumb_lock";
 static NSString *g_la_thumb_path = nil;
 static NSString *g_la_thumb_b64 = nil;
+static NSDate *g_la_thumb_mtime = nil;
+static unsigned long long g_la_thumb_size = 0;
 
 static NSData *noctune_encode_cgimage(CGImageRef cgImg, CFStringRef uti, CGFloat quality) {
     if (!cgImg || !uti) return nil;
@@ -1154,9 +1390,26 @@ char *noctune_ios_live_activity_encode_cover_thumb(const char *src_path_c) {
     NSString *srcPath = [NSString stringWithUTF8String:src_path_c];
     if (!srcPath || srcPath.length == 0) return NULL;
 
+    NSURL *srcUrl = [[NSURL fileURLWithPath:srcPath] URLByResolvingSymlinksInPath];
+    NSDate *mtime = nil;
+    NSNumber *sizeNum = nil;
+    if (![srcUrl getResourceValue:&mtime forKey:NSURLContentModificationDateKey error:nil]
+        || ![srcUrl getResourceValue:&sizeNum forKey:NSURLFileSizeKey error:nil]
+        || !mtime
+        || !sizeNum) {
+        return NULL;
+    }
+    unsigned long long fileSize = [sizeNum unsignedLongLongValue];
+
     @synchronized (g_la_thumb_lock) {
-        if (g_la_thumb_path != nil && [g_la_thumb_path isEqualToString:srcPath]) {
-            return g_la_thumb_b64 ? strdup([g_la_thumb_b64 UTF8String]) : NULL;
+        if (g_la_thumb_path != nil
+            && g_la_thumb_b64 != nil
+            && g_la_thumb_mtime != nil
+            && [g_la_thumb_path isEqualToString:srcPath]
+            && g_la_thumb_size == fileSize
+            && [g_la_thumb_mtime isEqualToDate:mtime]) {
+            const char *utf8 = [g_la_thumb_b64 UTF8String];
+            return utf8 ? strdup(utf8) : NULL;
         }
     }
 
@@ -1193,11 +1446,17 @@ char *noctune_ios_live_activity_encode_cover_thumb(const char *src_path_c) {
         }
     }
 
-    @synchronized (g_la_thumb_lock) {
-        g_la_thumb_path = [srcPath copy];
-        g_la_thumb_b64 = [bestB64 copy];
+    if (bestB64 != nil) {
+        @synchronized (g_la_thumb_lock) {
+            g_la_thumb_path = [srcPath copy];
+            g_la_thumb_b64 = [bestB64 copy];
+            g_la_thumb_mtime = [mtime copy];
+            g_la_thumb_size = fileSize;
+        }
+        const char *utf8 = [bestB64 UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
     }
-    return bestB64 ? strdup([bestB64 UTF8String]) : NULL;
+    return NULL;
 }
 
 // -----------------------------------------------------------------------------
@@ -1209,12 +1468,20 @@ char *noctune_ios_live_activity_encode_cover_thumb(const char *src_path_c) {
 static NSString *const kNoctuneConnectKeychainService = @"ru.nexys.noctune.connect";
 static NSString *const kNoctuneConnectKeychainAccount = @"secrets_v2";
 
+static void noctune_zero_bytes(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0; i < len; i++) {
+        p[i] = 0;
+    }
+}
+
 int32_t noctune_ios_keychain_seal(const uint8_t *data, size_t len) {
     if (!data || len == 0) {
         return (int32_t)errSecParam;
     }
     @autoreleasepool {
-        NSData *secretData = [NSData dataWithBytes:data length:len];
+        NSMutableData *secretData = [NSMutableData dataWithBytes:data length:len];
         if (!secretData) {
             return (int32_t)errSecAllocate;
         }
@@ -1236,6 +1503,7 @@ int32_t noctune_ios_keychain_seal(const uint8_t *data, size_t len) {
                 status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)updateAttrs);
             }
         }
+        noctune_zero_bytes(secretData.mutableBytes, secretData.length);
         return (int32_t)status;
     }
 }
@@ -1292,12 +1560,7 @@ int32_t noctune_ios_keychain_delete(void) {
 
 void noctune_ios_free_bytes(uint8_t *ptr, size_t len) {
     if (ptr) {
-        if (len > 0) {
-            volatile uint8_t *p = (volatile uint8_t *)ptr;
-            for (size_t i = 0; i < len; i++) {
-                p[i] = 0;
-            }
-        }
+        noctune_zero_bytes(ptr, len);
         free(ptr);
     }
 }
@@ -1305,8 +1568,16 @@ void noctune_ios_free_bytes(uint8_t *ptr, size_t len) {
 static UIBackgroundTaskIdentifier g_bg_task = 0;
 static BOOL g_bg_task_active = NO;
 
+static void noctune_init_bg_task_state(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        g_bg_task = UIBackgroundTaskInvalid;
+    });
+}
+
 void noctune_ios_begin_bg_task(void) {
     dispatch_block_t work = ^{
+        noctune_init_bg_task_state();
         UIApplication *app = [UIApplication sharedApplication];
         if (g_bg_task_active && g_bg_task != UIBackgroundTaskInvalid) {
             UIBackgroundTaskIdentifier prev = g_bg_task;
@@ -1338,6 +1609,7 @@ void noctune_ios_begin_bg_task(void) {
 
 void noctune_ios_end_bg_task(void) {
     dispatch_block_t work = ^{
+        noctune_init_bg_task_state();
         if (g_bg_task_active && g_bg_task != UIBackgroundTaskInvalid) {
             UIBackgroundTaskIdentifier prev = g_bg_task;
             g_bg_task_active = NO;

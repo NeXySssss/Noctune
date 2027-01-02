@@ -539,8 +539,13 @@ impl Cover {
     pub fn best_uri(&self) -> Option<&str> {
         self.uri
             .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.items_uri.first().map(|s| s.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.items_uri
+                    .iter()
+                    .map(String::as_str)
+                    .find(|s| !s.trim().is_empty())
+            })
     }
 }
 
@@ -600,7 +605,7 @@ impl Artist {
         self.cover
             .as_ref()
             .and_then(|c| c.best_uri())
-            .or(self.og_image.as_deref())
+            .or_else(|| self.og_image.as_deref().filter(|s| !s.trim().is_empty()))
             .map(|u| format_cover_url(u, size))
     }
 }
@@ -798,7 +803,8 @@ impl Track {
         cover_url: Option<String>,
         explicit: bool,
     ) -> Self {
-        let clean_id = video_id.strip_prefix(YT_ID_PREFIX).unwrap_or(video_id).trim();
+        let trimmed = video_id.trim();
+        let clean_id = trimmed.strip_prefix(YT_ID_PREFIX).unwrap_or(trimmed).trim();
         Self {
             id: format!("{YT_ID_PREFIX}{clean_id}"),
             real_id: Some(clean_id.to_string()),
@@ -821,10 +827,12 @@ impl Track {
     }
 
     pub fn with_loudness_db(mut self, loudness_db: Option<f32>) -> Self {
-        self.r128 = loudness_db.map(|db| R128Info {
-            i: (-14.0 + db).clamp(-40.0, 0.0),
-            tp: 0.0,
-        });
+        self.r128 = loudness_db
+            .filter(|db| db.is_finite())
+            .map(|db| R128Info {
+                i: (-14.0 + db).clamp(-40.0, 0.0),
+                tp: 0.0,
+            });
         self
     }
 
@@ -897,7 +905,7 @@ impl Track {
                     .and_then(|a| a.cover_uri.as_deref())
                     .filter(|s| !s.is_empty())
             })
-            .or(self.og_image.as_deref())
+            .or_else(|| self.og_image.as_deref().filter(|s| !s.trim().is_empty()))
     }
 
     pub fn cover_url(&self, size: u32) -> Option<String> {
@@ -1028,7 +1036,7 @@ impl Playlist {
         self.cover
             .as_ref()
             .and_then(|c| c.best_uri())
-            .or(self.og_image.as_deref())
+            .or_else(|| self.og_image.as_deref().filter(|s| !s.trim().is_empty()))
             .map(|u| format_cover_url(u, size))
     }
 }
@@ -2219,5 +2227,59 @@ mod tests {
             ..Default::default()
         };
         assert!(pl.is_hybrid_or_youtube());
+    }
+
+    #[test]
+    fn cover_urls_filter_empty_values_and_track_helpers_normalize_inputs() {
+        let empty_cover = super::Cover {
+            uri: Some(String::new()),
+            items_uri: vec![String::new(), "   ".into()],
+        };
+        assert_eq!(empty_cover.best_uri(), None);
+
+        let fallback_cover = super::Cover {
+            uri: Some(String::new()),
+            items_uri: vec![String::new(), "avatars.yandex.net/ok/%%".into()],
+        };
+        assert_eq!(fallback_cover.best_uri(), Some("avatars.yandex.net/ok/%%"));
+
+        let artist = super::Artist {
+            cover: Some(empty_cover.clone()),
+            og_image: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(artist.cover_url(300), None);
+
+        let playlist = super::Playlist {
+            cover: Some(empty_cover),
+            og_image: Some("   ".into()),
+            ..Default::default()
+        };
+        assert_eq!(playlist.cover_url(300), None);
+
+        let track = Track {
+            cover_uri: Some(String::new()),
+            og_image: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(track.cover_uri_raw(), None);
+        assert_eq!(track.cover_url(300), None);
+
+        let yt_padded = Track::from_youtube(
+            "  yt:abc123  ",
+            "T".into(),
+            vec![],
+            None,
+            1000,
+            None,
+            false,
+        );
+        assert_eq!(yt_padded.id, "yt:abc123");
+        assert_eq!(yt_padded.real_id.as_deref(), Some("abc123"));
+
+        let nan_track = yt_padded.clone().with_loudness_db(Some(f32::NAN));
+        assert!(nan_track.r128.is_none());
+        let inf_track = yt_padded.with_loudness_db(Some(f32::INFINITY));
+        assert!(inf_track.r128.is_none());
     }
 }

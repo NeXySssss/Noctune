@@ -5,7 +5,7 @@ script_mod! {
     use mod.widgets.*
 
     // ===== CRISP MINIMALIST VECTOR ICONS =====
-    mod.widgets.ClassicIconPlayWhite = Vector{
+    mod.widgets.ClassicIconPlayWhite = mod.widgets.TintVector{
         width: 19 height: 19 viewbox: vec4(0 0 24 24)
         Path{d: "M7.5 4.8L19.5 12L7.5 19.2Z" fill: #xffffff stroke: false}
     }
@@ -824,6 +824,7 @@ script_mod! {
 
     mod.widgets.ClassicChoicePreference = mod.widgets.ClassicPreference{}
     mod.widgets.ClassicActionPreference = mod.widgets.ClassicPreference{
+        row.value.visible: false
         row.disclosure.visible: false
     }
     mod.widgets.ClassicTogglePreference = mod.widgets.ClassicPreference{
@@ -875,22 +876,22 @@ script_mod! {
             width: Fill height: 48 flow: Right align: Align{y: 0.5}
             less := View{
                 flow: Overlay align: Center width: 48 height: 48
-                RoundedView{
+                btn_bg := RoundedView{
                     width: 36 height: 36 align: Center
                     draw_bg.color: #x302a39 draw_bg.border_radius: 9.0
                     draw_bg.border_size: 1.0 draw_bg.border_color: #x463e52
-                    Label{padding: 0 text: "−" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
+                    lbl := Label{padding: 0 text: "−" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
                 }
                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 9.0 a11y_name: "Уменьшить на 0,5 дБ" }
             }
             slider := mod.widgets.EqFader{}
             more := View{
                 flow: Overlay align: Center width: 48 height: 48
-                RoundedView{
+                btn_bg := RoundedView{
                     width: 36 height: 36 align: Center
                     draw_bg.color: #x302a39 draw_bg.border_radius: 9.0
                     draw_bg.border_size: 1.0 draw_bg.border_color: #x463e52
-                    Label{padding: 0 text: "+" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
+                    lbl := Label{padding: 0 text: "+" draw_text.color: #xfff8ff draw_text.text_style: theme.font_bold{font_size: 12.0}}
                 }
                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 9.0 a11y_name: "Увеличить на 0,5 дБ" }
             }
@@ -1137,7 +1138,7 @@ script_mod! {
                     pixel: fn() {
                         let p = (self.pos - vec2(0.5, 0.5)) * self.rect_size / max(min(self.rect_size.x, self.rect_size.y), 1.0)
                         let r = length(p)
-                        let angle = atan2(p.y, p.x)
+                        let angle = if r > 0.00001 { atan2(p.y, p.x) } else { 0.0 }
                         let edge = 0.445 + 0.026 * cos(12.0 * angle)
                         let ink = mix(vec3(0.73, 0.59, 0.99), vec3(1.0, 0.61, 0.49), self.pos.y)
                         let col = mix(ink, vec3(0.115, 0.082, 0.145), 1.0 - smoothstep(0.39, 0.395, r))

@@ -220,7 +220,9 @@ fn clip_to_mask(unit_vertex: vec2<f32>, bounds: Bounds, mask: Bounds) -> Clipped
 
     var result: ClippedVertex;
     result.position = origin + unit_vertex * size;
-    result.unit_vertex = (result.position - bounds.origin) / bounds.size;
+    let valid_size = bounds.size > vec2<f32>(0.0);
+    let safe_size = select(vec2<f32>(1.0), bounds.size, valid_size);
+    result.unit_vertex = select(vec2<f32>(0.0), (result.position - bounds.origin) / safe_size, valid_size);
     return result;
 }
 
@@ -495,18 +497,26 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
             let stripe_angle = M_PI_F / 4.0;
             let stripe_direction = vec2<f32>(cos(stripe_angle), sin(stripe_angle));
             let pattern_period = pattern_height * sin(stripe_angle);
-            let threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
-            let pattern = dot(position - bounds.origin, stripe_direction) % pattern_period;
-            let distance = min(pattern, pattern_period - pattern) - threshold;
-            color.a *= saturate(0.5 - distance);
+            if (pattern_height <= 1e-5 || pattern_period <= 1e-5) {
+                color.a = 0.0;
+            } else {
+                let threshold = pattern_period * (pattern_width / pattern_height) / 2.0;
+                let pattern = dot(position - bounds.origin, stripe_direction) % pattern_period;
+                let distance = min(pattern, pattern_period - pattern) - threshold;
+                color.a *= saturate(0.5 - distance);
+            }
         }
         case 3u: {
             // checkerboard
             let cell_size = background.gradient_angle_or_pattern_height;
-            let relative_position = position - bounds.origin;
-            let x_index = floor(relative_position.x / cell_size);
-            let y_index = floor(relative_position.y / cell_size);
-            color.a *= saturate((x_index + y_index) % 2.0);
+            if (cell_size <= 1e-5) {
+                color.a = 0.0;
+            } else {
+                let relative_position = position - bounds.origin;
+                let x_index = floor(relative_position.x / cell_size);
+                let y_index = floor(relative_position.y / cell_size);
+                color.a *= saturate((x_index + y_index) % 2.0);
+            }
         }
         default: {}
     }
@@ -1346,6 +1356,9 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     }
 
     let underline = load_underline(input.underline_id);
+    if (underline.bounds.size.y <= 1e-5) {
+        return blend_color(input.color, 0.0);
+    }
     let half_thickness = underline.thickness * 0.5;
 
     let st = (input.position.xy - underline.bounds.origin) / underline.bounds.size.y - vec2<f32>(0.0, 0.5);

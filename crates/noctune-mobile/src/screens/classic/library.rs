@@ -423,8 +423,10 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         ui.label(cx, ids!(lib_header_label))
             .set_text(cx, &artist.artist.name);
     } else {
-        ui.view(cx, ids!(btn_lib_back))
-            .set_visible(cx, browsing && (in_folder || choosing));
+        ui.view(cx, ids!(btn_lib_back)).set_visible(
+            cx,
+            (browsing && in_folder) || choosing || state.return_route.is_some(),
+        );
         let sub_lbl = match active_sub {
             LibrarySubTab::Playlists if choosing => "Новая папка".to_owned(),
             LibrarySubTab::Playlists => in_folder_name.unwrap_or_else(|| "Медиатека".to_owned()),
@@ -490,6 +492,19 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_input,
         palette.border_subtle,
     );
+    let mut input = ui.widget(cx, ids!(folder_input.input));
+    script_apply_eval!(cx, input, {
+        draw_text +: {
+            color: #(palette.text_primary),
+            color_hover: #(palette.text_primary),
+            color_focus: #(palette.text_primary),
+            color_down: #(palette.text_primary),
+            color_empty: #(palette.text_muted),
+            color_empty_hover: #(palette.text_muted),
+            color_empty_focus: #(palette.text_muted),
+        }
+        draw_cursor +: { color: #(palette.accent_primary) }
+    });
     tint_with_border(
         cx,
         ui.widget(cx, ids!(btn_folder_save)),

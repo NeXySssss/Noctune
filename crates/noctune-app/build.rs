@@ -6,7 +6,10 @@ fn main() -> io::Result<()> {
     }
 
     // Windows accepts PNG frames in an ICO. Reuse the Noctune icon artwork.
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+    let out = PathBuf::from(
+        env::var_os("OUT_DIR")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Cargo did not provide OUT_DIR"))?,
+    );
     let sizes = [48u32, 64, 128, 256];
     let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut frames = Vec::new();
@@ -28,8 +31,14 @@ fn main() -> io::Result<()> {
     let rc = out.join("player.rc");
     // GPUI loads the application icon from Windows resource ID 1.
     // Embedding VERSIONINFO ensures Windows SMTC / ModernFlyouts / Volume Mixer display "Noctune".
-    let path = icon.to_string_lossy().replace('\\', "/");
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.8.8".to_string());
+    let path = icon.to_string_lossy().replace('\\', "/").replace('"', "\"\"");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("missing CARGO_PKG_VERSION: {e}"),
+        )
+    })?;
+    let pkg_ver_rc = pkg_ver.replace('\\', "\\\\").replace('"', "\"\"");
     let ver_nums: Vec<u16> = pkg_ver
         .split(['.', '-'])
         .take(3)
@@ -37,8 +46,8 @@ fn main() -> io::Result<()> {
         .collect();
     let (v_maj, v_min, v_pat) = (
         ver_nums.first().copied().unwrap_or(0),
-        ver_nums.get(1).copied().unwrap_or(8),
-        ver_nums.get(2).copied().unwrap_or(7),
+        ver_nums.get(1).copied().unwrap_or(0),
+        ver_nums.get(2).copied().unwrap_or(0),
     );
     let rc_body = format!(
         "1 ICON \"{path}\"\n\
@@ -54,11 +63,11 @@ BEGIN\n\
         BEGIN\n\
             VALUE \"CompanyName\", \"Noctune\\0\"\n\
             VALUE \"FileDescription\", \"Noctune\\0\"\n\
-            VALUE \"FileVersion\", \"{pkg_ver}\\0\"\n\
+            VALUE \"FileVersion\", \"{pkg_ver_rc}\\0\"\n\
             VALUE \"InternalName\", \"noctune\\0\"\n\
             VALUE \"OriginalFilename\", \"noctune.exe\\0\"\n\
             VALUE \"ProductName\", \"Noctune\\0\"\n\
-            VALUE \"ProductVersion\", \"{pkg_ver}\\0\"\n\
+            VALUE \"ProductVersion\", \"{pkg_ver_rc}\\0\"\n\
         END\n\
     END\n\
     BLOCK \"VarFileInfo\"\n\
@@ -70,6 +79,6 @@ END\n"
     fs::write(&rc, rc_body)?;
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_required()
-        .expect("failed to embed Windows application icon");
+        .map_err(|e| io::Error::other(format!("failed to embed Windows application icon: {e}")))?;
     Ok(())
 }

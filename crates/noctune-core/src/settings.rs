@@ -8,6 +8,52 @@ use noctune_audio::{
 use noctune_cache::{AppSettings, RepeatMode};
 use noctune_connect_proto::{QueueDelta, QueueDeltaOp, RemotePlaybackCmd};
 
+fn clamp_finite(val: f32, default: f32, min: f32, max: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync_yt_lan_gateway(
+    yt: &Arc<crate::ytmusic::YtService>,
+    connect: &crate::connect::ConnectEngine,
+    provider_mode_gen: &Arc<std::sync::atomic::AtomicU64>,
+    yt_enabled_atomic: &Arc<std::sync::atomic::AtomicBool>,
+    notify_tx: &tokio::sync::mpsc::UnboundedSender<CoreNotification>,
+    mode_gen: u64,
+    enabled: bool,
+    port: u16,
+    egress_proxy: Option<String>,
+    group_key: Option<[u8; 32]>,
+) {
+    match yt
+        .start_or_update_lan_gateway(enabled, port, egress_proxy, group_key)
+        .await
+    {
+        Ok(_) => {
+            if provider_mode_gen.load(std::sync::atomic::Ordering::Acquire) != mode_gen
+                && !yt_enabled_atomic.load(std::sync::atomic::Ordering::Acquire)
+            {
+                yt.stop_lan_gateway().await;
+            }
+            let desired = yt.gateway_info(connect.device_kind());
+            connect.set_local_yt_gateway(desired);
+        }
+        Err(err) => {
+            if provider_mode_gen.load(std::sync::atomic::Ordering::Acquire) != mode_gen {
+                return;
+            }
+            tracing::warn!("Failed starting/updating YT LAN gateway: {err:#}");
+            let _ = notify_tx.send(CoreNotification::Toast(format!(
+                "Не удалось запустить LAN-шлюз YT: {err}"
+            )));
+        }
+    }
+}
+
 impl PlayerCore {
     pub fn set_repeat(self: &Arc<Self>, mode: RepeatMode) {
         self.record_user_action();
@@ -97,17 +143,24 @@ impl PlayerCore {
 
     pub fn set_normalization(&self, enabled: bool) {
         self.audio.send(AudioCommand::SetNormalization(enabled));
-        let mut st = self.state.write();
-        st.settings.normalization = enabled;
-        let _ = st.settings.save();
+        {
+            let mut st = self.state.write();
+            st.settings.normalization = enabled;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.mark_sync_dirty();
     }
 
     pub fn set_crossfade(&self, secs: f32) {
-        let s = secs.clamp(0.0, 10.0);
+        let s = clamp_finite(secs, 0.0, 0.0, 10.0);
         self.audio.send(AudioCommand::SetCrossfadeSecs(s));
-        let mut st = self.state.write();
-        st.settings.crossfade_secs = s;
-        let _ = st.settings.save();
+        {
+            let mut st = self.state.write();
+            st.settings.crossfade_secs = s;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.mark_sync_dirty();
     }
 
     /// Apply a drag preview without writing settings on every pointer event.
@@ -118,22 +171,25 @@ impl PlayerCore {
 
     pub fn set_eq(&self, eq: EqSettings) {
         self.audio.send(AudioCommand::SetEq(eq.clone()));
-        let mut st = self.state.write();
-        st.settings.eq = eq;
-        let _ = st.settings.save();
+        {
+            let mut st = self.state.write();
+            st.settings.eq = eq;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.mark_sync_dirty();
     }
 
     pub fn set_minimize_to_tray(&self, v: bool) {
         let mut st = self.state.write();
         st.settings.minimize_to_tray = v;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_macos_menubar_widget(&self, v: bool) {
         {
             let mut st = self.state.write();
             st.settings.macos_menubar_widget = v;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         self.os_media.set_menubar_widget_enabled(v);
     }
@@ -141,14 +197,14 @@ impl PlayerCore {
     pub fn set_ynison_enabled(&self, v: bool) {
         let mut st = self.state.write();
         st.settings.ynison_enabled = v;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_discord_rpc_enabled(&self, v: bool) {
         {
             let mut st = self.state.write();
             st.settings.discord_rpc_enabled = v;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
         }
         self.discord.set_enabled(v);
     }
@@ -223,40 +279,43 @@ impl PlayerCore {
     pub fn set_desktop_fps(&self, fps: u16) {
         let mut st = self.state.write();
         st.settings.desktop_fps = fps;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_scrollbar(&self, enabled: bool) {
         let mut st = self.state.write();
         st.settings.show_scrollbar = enabled;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_beta_updates_enabled(&self, enabled: bool) {
         let mut st = self.state.write();
         st.settings.beta_updates_enabled = enabled;
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn acknowledge_release(&self, version: &str) {
         let mut st = self.state.write();
         st.settings.last_seen_release = version.to_owned();
-        let _ = st.settings.save();
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_ui_layout(&self, ui_scale: f32, sidebar_width: f32, right_panel_width: f32) {
         let mut st = self.state.write();
-        st.settings.ui_scale = ui_scale.clamp(0.75, 1.50);
-        st.settings.sidebar_width = sidebar_width.clamp(190.0, 440.0);
-        st.settings.right_panel_width = right_panel_width.clamp(240.0, 540.0);
-        let _ = st.settings.save();
+        st.settings.ui_scale = clamp_finite(ui_scale, 1.0, 0.75, 1.50);
+        st.settings.sidebar_width = clamp_finite(sidebar_width, 274.0, 190.0, 440.0);
+        st.settings.right_panel_width = clamp_finite(right_panel_width, 302.0, 240.0, 540.0);
+        self.save_settings_if_persistent(&st.settings);
     }
 
     pub fn set_theme(&self, accent: String, bg: String) {
-        let mut st = self.state.write();
-        st.settings.theme_accent = accent;
-        st.settings.theme_bg = bg;
-        let _ = st.settings.save();
+        {
+            let mut st = self.state.write();
+            st.settings.theme_accent = accent;
+            st.settings.theme_bg = bg;
+            self.save_settings_if_persistent(&st.settings);
+        }
+        self.mark_sync_dirty();
     }
 
     pub fn set_wave_options(
@@ -266,7 +325,7 @@ impl PlayerCore {
         allow_explicit: bool,
         child_safe: bool,
     ) {
-        let need_refresh = {
+        let (need_refresh, delta_opt, queue_changed) = {
             let mut st = self.state.write();
             let tightened = (!allow_explicit && st.settings.wave_allow_explicit)
                 || (child_safe && !st.settings.wave_child_safe)
@@ -279,27 +338,60 @@ impl PlayerCore {
             st.wave_incognito = incognito;
             st.wave_allow_explicit = allow_explicit;
             st.wave_child_safe = child_safe;
-            let _ = st.settings.save();
+            self.save_settings_if_persistent(&st.settings);
             if st.wave_active && tightened {
-                let start = (st.queue_index + 1).min(st.queue.len());
+                st.ensure_queue_item_ids_sync();
+                let start = st.queue_index.saturating_add(1).min(st.queue.len());
                 let before = st.queue.len();
+                let filter_explicit = !allow_explicit || child_safe;
+                let removed_ids: Vec<u64> = if start < st.queue.len() && filter_explicit {
+                    st.queue[start..]
+                        .iter()
+                        .zip(st.queue_item_ids[start..].iter())
+                        .filter_map(|(t, &qid)| t.is_explicit().then_some(qid))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 if start < st.queue.len() {
                     st.drain_filter_queue_tail(start, |t| {
-                        if !allow_explicit || child_safe {
+                        if filter_explicit {
                             !t.is_explicit()
                         } else {
                             true
                         }
                     });
                 }
-                if st.queue.len() != before {
+                let changed = st.queue.len() != before;
+                let delta = if changed {
+                    let base_rev = st.queue_revision;
                     st.queue_revision = st.queue_revision.wrapping_add(1);
-                }
-                true
+                    let new_rev = st.queue_revision;
+                    let active_item_id = st.active_queue_item_id();
+                    (!removed_ids.is_empty() && new_rev > base_rev).then_some(QueueDelta {
+                        base_rev,
+                        new_rev,
+                        active_item_id,
+                        op: QueueDeltaOp::Remove {
+                            item_ids: removed_ids,
+                        },
+                    })
+                } else {
+                    None
+                };
+                (true, delta, changed)
             } else {
-                false
+                (false, None, false)
             }
         };
+        self.mark_sync_dirty();
+        if queue_changed {
+            if let Some(delta) = delta_opt {
+                self.publish_connect_queue_delta(delta);
+            }
+            self.publish_connect_state();
+            self.emit(CoreNotification::LibraryUpdated);
+        }
         if need_refresh {
             self.clear_preload_sync();
             let me = self.clone();
@@ -344,10 +436,7 @@ impl PlayerCore {
         self.emit(CoreNotification::YtStatusUpdated { status, text });
     }
 
-    pub async fn sync_yt_lan_gateway(&self) {
-        let mode_gen = self
-            .provider_mode_gen
-            .load(std::sync::atomic::Ordering::Acquire);
+    fn yt_lan_gateway_params(&self) -> (bool, u16, Option<String>, Option<[u8; 32]>) {
         let yt_enabled = self.is_youtube_enabled();
         let (enabled, port, egress_proxy) = {
             let st = self.state.read();
@@ -360,46 +449,34 @@ impl PlayerCore {
             let port = self
                 .yt_lan_gateway_port_override
                 .unwrap_or(st.settings.yt_music.lan_gateway_port);
-            let proxy = self
-                .yt_proxy_override
-                .clone()
-                .or_else(|| {
-                    let p = st.settings.yt_music.proxy_url.trim();
-                    (!p.is_empty()).then(|| p.to_string())
-                });
+            let proxy = self.yt_proxy_override.clone().or_else(|| {
+                let p = st.settings.yt_music.proxy_url.trim();
+                (!p.is_empty()).then(|| p.to_string())
+            });
             (enabled, port, proxy)
         };
         let group_key = self.yt.group_key();
-        match self
-            .yt
-            .start_or_update_lan_gateway(enabled, port, egress_proxy, group_key)
-            .await
-        {
-            Ok(_) => {
-                if self
-                    .provider_mode_gen
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != mode_gen
-                    && !self.is_youtube_enabled()
-                {
-                    self.yt.stop_lan_gateway().await;
-                }
-                self.sync_local_yt_gateway_presence();
-            }
-            Err(err) => {
-                if self
-                    .provider_mode_gen
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    != mode_gen
-                {
-                    return;
-                }
-                tracing::warn!("Failed starting/updating YT LAN gateway: {err:#}");
-                self.emit(CoreNotification::Toast(format!(
-                    "Не удалось запустить LAN-шлюз YT: {err}"
-                )));
-            }
-        }
+        (enabled, port, egress_proxy, group_key)
+    }
+
+    pub async fn sync_yt_lan_gateway(&self) {
+        let mode_gen = self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (enabled, port, egress_proxy, group_key) = self.yt_lan_gateway_params();
+        run_sync_yt_lan_gateway(
+            &self.yt,
+            &self.connect,
+            &self.provider_mode_gen,
+            &self.yt_enabled_atomic,
+            &self.notify_tx,
+            mode_gen,
+            enabled,
+            port,
+            egress_proxy,
+            group_key,
+        )
+        .await;
     }
 
     pub async fn check_yt_connectivity(&self) -> noctune_ytmusic::YtTransportStatus {
@@ -499,20 +576,56 @@ impl PlayerCore {
         mode: noctune_cache::MusicProviderMode,
         mode_gen: u64,
     ) {
+        if self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            != mode_gen
+        {
+            return;
+        }
         self.sync_yt_service_from_settings();
         self.clear_preload_sync();
         self.mark_sync_dirty();
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::ProviderModeChanged(mode));
 
+        if self
+            .provider_mode_gen
+            .load(std::sync::atomic::Ordering::Acquire)
+            != mode_gen
+        {
+            return;
+        }
+
         if mode.uses_youtube() {
             let me = self.clone();
             self.rt_handle.spawn(async move {
+                if me
+                    .provider_mode_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != mode_gen
+                {
+                    return;
+                }
                 me.sync_yt_lan_gateway().await;
+                if me
+                    .provider_mode_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != mode_gen
+                {
+                    return;
+                }
                 me.check_yt_connectivity().await;
             });
         } else {
             self.yt.stop_lan_gateway().await;
+            if self
+                .provider_mode_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                != mode_gen
+            {
+                return;
+            }
             self.sync_local_yt_gateway_presence();
         }
 
@@ -761,6 +874,10 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.settings.yt_music.cookie_header = clean_cookie;
             st.settings.yt_music.oauth_token = clean_oauth;
+            st.settings.yt_music.account_name.clear();
+            st.settings.yt_music.account_handle.clear();
+            st.settings.yt_music.account_avatar_url.clear();
+            st.settings.yt_music.account_is_premium = false;
             st.settings.yt_music.auth_updated_at = chrono::Utc::now().timestamp();
             self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
@@ -769,6 +886,7 @@ impl PlayerCore {
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
         self.yt.clear_stream_cache();
+        self.maybe_spawn_yt_auth_sync();
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(
             "Данные аккаунта YouTube Music сохранены".into(),
@@ -811,6 +929,19 @@ impl PlayerCore {
             self.sync_provider_atomics_from(&st.settings);
             self.save_settings_if_persistent(&st.settings);
         }
+        let switched_mode_gen = if switched_to_hybrid {
+            let mode_gen = self
+                .provider_mode_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            *self.yt_wave_state.write() = crate::YtWaveSessionState::default();
+            self.yt_search_continuations.write().clear();
+            self.filter_state_for_provider_mode(noctune_cache::MusicProviderMode::Hybrid);
+            self.clear_preload_sync();
+            Some(mode_gen)
+        } else {
+            None
+        };
         self.mark_sync_dirty();
         self.sync_yt_service_from_settings();
         self.yt.bump_network_generation();
@@ -819,10 +950,35 @@ impl PlayerCore {
         self.rt_handle.spawn(async move {
             yt_warm.warm_native_tv_player().await;
         });
-        if switched_to_hybrid {
+        if let Some(mode_gen) = switched_mode_gen {
+            self.sync_mobile_browse_tree();
             self.emit(CoreNotification::ProviderModeChanged(
                 noctune_cache::MusicProviderMode::Hybrid,
             ));
+            let (enabled, port, egress_proxy, group_key) = self.yt_lan_gateway_params();
+            let yt = self.yt.clone();
+            let connect = self.connect.clone();
+            let provider_mode_gen = self.provider_mode_gen.clone();
+            let yt_enabled_atomic = self.yt_enabled_atomic.clone();
+            let notify_tx = self.notify_tx.clone();
+            self.rt_handle.spawn(async move {
+                if provider_mode_gen.load(std::sync::atomic::Ordering::Acquire) != mode_gen {
+                    return;
+                }
+                run_sync_yt_lan_gateway(
+                    &yt,
+                    &connect,
+                    &provider_mode_gen,
+                    &yt_enabled_atomic,
+                    &notify_tx,
+                    mode_gen,
+                    enabled,
+                    port,
+                    egress_proxy,
+                    group_key,
+                )
+                .await;
+            });
         }
         self.emit(CoreNotification::LibraryUpdated);
     }
@@ -891,19 +1047,21 @@ impl PlayerCore {
             .collect();
 
         // Check fast native Gecko SQLite profiles first (~5 ms); only probe Chromium via yt-dlp
-        // if no valid fresh Gecko session was found.
+        // if no valid fresh Gecko session was found — except when `expected_handle` is set and
+        // Gecko did not match it, in which case we keep searching Chromium for the exact account.
+        let mut fallback_valid: Option<(
+            noctune_ytmusic::BrowserCookieCandidate,
+            noctune_ytmusic::YtAccountInfo,
+        )> = None;
+        let mut exact_match: Option<(
+            noctune_ytmusic::BrowserCookieCandidate,
+            noctune_ytmusic::YtAccountInfo,
+        )> = None;
+
         for phase in [gecko, chromium] {
             if phase.is_empty() {
                 continue;
             }
-            let mut fallback_valid: Option<(
-                noctune_ytmusic::BrowserCookieCandidate,
-                noctune_ytmusic::YtAccountInfo,
-            )> = None;
-            let mut exact_match: Option<(
-                noctune_ytmusic::BrowserCookieCandidate,
-                noctune_ytmusic::YtAccountInfo,
-            )> = None;
 
             for browser_kind in phase {
                 let candidates = noctune_ytmusic::extract_browser_candidates(
@@ -937,26 +1095,33 @@ impl PlayerCore {
                 }
             }
 
-            if let Some((cand, info)) = exact_match.or(fallback_valid) {
-                let label = cand.browser.label();
-                let same_account = !expected_handle.is_empty()
-                    && info
-                        .handle
-                        .as_deref()
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&expected_handle));
-                if same_account {
-                    // Rotating SIDTS/SIDCC refresh for the same account: update in-place without
-                    // wiping pre-warmed stream URLs or resetting the native InnerTube cooldown!
-                    self.apply_rotated_yt_cookie(cand.cookie_header);
-                } else {
-                    self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
-                    self.emit(CoreNotification::Toast(format!(
-                        "Сессия YouTube Music обновлена автоматически ({label})"
-                    )));
-                }
-                *last_attempt = Some(std::time::Instant::now());
-                return true;
+            if exact_match.is_some() {
+                break;
             }
+            if expected_handle.is_empty() && fallback_valid.is_some() {
+                break;
+            }
+        }
+
+        if let Some((cand, info)) = exact_match.or(fallback_valid) {
+            let label = cand.browser.label();
+            let same_account = !expected_handle.is_empty()
+                && info
+                    .handle
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&expected_handle));
+            if same_account {
+                // Rotating SIDTS/SIDCC refresh for the same account: update in-place without
+                // wiping pre-warmed stream URLs or resetting the native InnerTube cooldown!
+                self.apply_rotated_yt_cookie(cand.cookie_header);
+            } else {
+                self.yt_apply_authenticated_session(cand.cookie_header, None, &info);
+                self.emit(CoreNotification::Toast(format!(
+                    "Сессия YouTube Music обновлена автоматически ({label})"
+                )));
+            }
+            *last_attempt = Some(std::time::Instant::now());
+            return true;
         }
 
         *last_attempt = Some(std::time::Instant::now());
@@ -1009,7 +1174,7 @@ impl PlayerCore {
                     self.maybe_spawn_yt_auth_sync();
                     if self.is_youtube_only() {
                         let me = Arc::clone(self);
-                        tokio::spawn(async move {
+                        self.rt_handle.spawn(async move {
                             me.load_landing().await;
                             me.sync_library().await;
                         });
@@ -1072,7 +1237,7 @@ impl PlayerCore {
                 self.maybe_spawn_yt_auth_sync();
                 if self.is_youtube_only() {
                     let me = Arc::clone(self);
-                    tokio::spawn(async move {
+                    self.rt_handle.spawn(async move {
                         me.load_landing().await;
                         me.sync_library().await;
                     });
@@ -1137,7 +1302,7 @@ impl PlayerCore {
         let cfg = self.cloud_sync_config();
         if cfg.is_configured() && cfg.auto_sync && cfg.sync_yt_auth {
             let core = Arc::clone(self);
-            tokio::spawn(async move {
+            self.rt_handle.spawn(async move {
                 core.run_cloud_sync(true).await;
             });
         }

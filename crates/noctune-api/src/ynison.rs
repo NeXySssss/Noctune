@@ -1,9 +1,57 @@
 use anyhow::Result;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::time::Duration;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 use uuid::Uuid;
+
+const YNISON_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const YNISON_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const YNISON_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn recv_text_frame<S>(ws: &mut S, timeout_dur: Duration, label: &str) -> Result<String>
+where
+    S: Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Sink<Message>
+        + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("{label}: timed out waiting for text frame");
+        }
+        let next = tokio::time::timeout(remaining, ws.next())
+            .await
+            .map_err(|_| anyhow::anyhow!("{label}: timed out waiting for text frame"))?;
+        match next {
+            Some(Ok(Message::Text(txt))) => return Ok(txt.to_string()),
+            Some(Ok(Message::Ping(payload))) => {
+                let pong_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !pong_remaining.is_zero() {
+                    let _ =
+                        tokio::time::timeout(pong_remaining, ws.send(Message::Pong(payload))).await;
+                }
+            }
+            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => continue,
+            Some(Ok(Message::Binary(bin))) => {
+                let txt = std::str::from_utf8(&bin)
+                    .map_err(|e| anyhow::anyhow!("{label}: invalid UTF-8 binary frame: {e}"))?;
+                return Ok(txt.to_string());
+            }
+            Some(Ok(Message::Close(frame))) => {
+                anyhow::bail!("{label}: closed early ({frame:?})");
+            }
+            Some(Err(e)) => {
+                anyhow::bail!("{label}: websocket error: {e}");
+            }
+            None => {
+                anyhow::bail!("{label}: closed early");
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct YnisonSnapshot {
@@ -59,12 +107,16 @@ impl YnisonClient {
         req.headers_mut()
             .insert("Origin", HeaderValue::from_static("https://music.yandex.ru"));
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
-        let msg = ws
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Ynison redirector closed early"))??;
-        let redirect_json: serde_json::Value = serde_json::from_str(msg.to_text()?)?;
+        let (mut ws, _) = tokio::time::timeout(
+            YNISON_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Ynison redirector connect timed out"))??;
+        let redirect_text = recv_text_frame(&mut ws, YNISON_IO_TIMEOUT, "Ynison redirector").await;
+        let _ = tokio::time::timeout(YNISON_CLOSE_TIMEOUT, ws.close(None)).await;
+        let redirect_json: serde_json::Value = serde_json::from_str(&redirect_text?)
+            .map_err(|e| anyhow::anyhow!("Invalid Ynison redirector JSON: {e}"))?;
         let host = redirect_json
             .get("host")
             .and_then(|v| v.as_str())
@@ -73,7 +125,6 @@ impl YnisonClient {
             .get("redirect_ticket")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing Ynison redirect_ticket"))?;
-        let _ = ws.close(None).await;
 
         let hub_url = format!("wss://{host}/ynison_state.YnisonStateService/PutYnisonState");
         let mut hub_req = hub_url.into_client_request()?;
@@ -85,7 +136,12 @@ impl YnisonClient {
             .headers_mut()
             .insert("Origin", HeaderValue::from_static("https://music.yandex.ru"));
 
-        let (mut hub_ws, _) = tokio_tungstenite::connect_async(hub_req).await?;
+        let (mut hub_ws, _) = tokio::time::timeout(
+            YNISON_CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async(hub_req),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Ynison hub connect timed out"))??;
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let hello = json!({
@@ -129,20 +185,19 @@ impl YnisonClient {
             "player_action_timestamp_ms": now_ms,
             "activity_interception_type": "DO_NOT_INTERCEPT_BY_DEFAULT"
         });
-        hub_ws.send(Message::Text(hello.to_string().into())).await?;
+        tokio::time::timeout(
+            YNISON_IO_TIMEOUT,
+            hub_ws.send(Message::Text(hello.to_string().into())),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Ynison hub send timed out"))??;
 
-        let mut snap = YnisonSnapshot::default();
-        if let Some(Ok(reply)) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), hub_ws.next())
-                .await
-                .ok()
-                .flatten()
-            && let Ok(txt) = reply.to_text()
-                && let Ok(v) = serde_json::from_str::<serde_json::Value>(txt) {
-                    snap = parse_ynison_state(&v);
-                }
-        let _ = hub_ws.close(None).await;
-        Ok(snap)
+        let reply_result = recv_text_frame(&mut hub_ws, YNISON_IO_TIMEOUT, "Ynison hub").await;
+        let _ = tokio::time::timeout(YNISON_CLOSE_TIMEOUT, hub_ws.close(None)).await;
+        let reply_text = reply_result?;
+        let v: serde_json::Value = serde_json::from_str(&reply_text)
+            .map_err(|e| anyhow::anyhow!("Invalid Ynison hub JSON: {e}"))?;
+        Ok(parse_ynison_state(&v))
     }
 }
 

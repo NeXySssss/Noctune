@@ -148,9 +148,10 @@ async fn spawn_isolated_core(
     .expect("start_with_connect")
 }
 
-async fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+async fn wait_until_diag<F, D>(timeout: Duration, desc: &str, mut cond: F, diag: D)
 where
     F: FnMut() -> bool,
+    D: FnOnce() -> String,
 {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -159,7 +160,21 @@ where
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("timed out after {timeout:?} waiting for: {desc}");
+    if cond() {
+        return;
+    }
+    let extra = diag();
+    if extra.is_empty() {
+        panic!("timed out after {timeout:?} waiting for: {desc}");
+    }
+    panic!("timed out after {timeout:?} waiting for: {desc}; {extra}");
+}
+
+async fn wait_until<F>(timeout: Duration, desc: &str, cond: F)
+where
+    F: FnMut() -> bool,
+{
+    wait_until_diag(timeout, desc, cond, String::new).await;
 }
 
 async fn pair_and_connect_three_cores(
@@ -443,45 +458,40 @@ async fn e2e_spake2_qr_pairing_remote_facade_and_2pc_transfer_with_local_setting
 
     // Trigger 2PC transfer Core A -> Core B
     core_b.connect_listen_here();
-    let deadline1 = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline1 {
-        let done = {
-            let st_a = core_a.state.read();
+    wait_until_diag(
+        Duration::from_secs(6),
+        "2PC transfer Core A -> Core B",
+        || {
             let st_b = core_b.state.read();
-            if core_a.playback_target()
-                    == (PlaybackTarget::Remote {
-                        device_id: id_b.clone(),
-                        device_name: "CoreB".to_string(),
-                    })
+            core_a.playback_target()
+                == (PlaybackTarget::Remote {
+                    device_id: id_b.clone(),
+                    device_name: "CoreB".to_string(),
+                })
                 && core_b.playback_target().is_local()
                 && st_b.is_playing
                 && st_b.current_track.as_ref().map(|t| t.id.as_str()) == Some("tr_uncensor")
                 && st_b.quality_badge == "OFFLINE WAV"
-            {
-                true
-            } else {
-                assert!(
-                    Instant::now() + Duration::from_millis(25) < deadline1,
-                    "2PC transfer timeout: A(playing={}, target={:?}, badge={:?}) B(playing={}, target={:?}, track={:?}, badge={:?}, err={:?}, wave={}, pos={})",
-                    st_a.is_playing,
-                    core_a.playback_target(),
-                    st_a.quality_badge,
-                    st_b.is_playing,
-                    core_b.playback_target(),
-                    st_b.current_track.as_ref().map(|t| &t.id),
-                    st_b.quality_badge,
-                    st_b.last_error,
-                    st_b.wave_active,
-                    st_b.position_secs,
-                );
-                false
-            }
-        };
-        if done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        },
+        || {
+            let st_a = core_a.state.read();
+            let st_b = core_b.state.read();
+            format!(
+                "A(playing={}, target={:?}, badge={:?}) B(playing={}, target={:?}, track={:?}, badge={:?}, err={:?}, wave={}, pos={})",
+                st_a.is_playing,
+                core_a.playback_target(),
+                st_a.quality_badge,
+                st_b.is_playing,
+                core_b.playback_target(),
+                st_b.current_track.as_ref().map(|t| &t.id),
+                st_b.quality_badge,
+                st_b.last_error,
+                st_b.wave_active,
+                st_b.position_secs,
+            )
+        },
+    )
+    .await;
 
     {
         let sb = core_b.state.read();
@@ -583,39 +593,33 @@ async fn e2e_2000_track_manifest_chunked_delta_replication_and_clock_slew_snap()
     // Verify QueueDelta replication (InsertAfter via enqueue_next, MoveAfter via move_queue_item)
     let extra = make_track("trk_extra", "Inserted Delta Track", 120_000);
     core_a.enqueue_next(extra).await;
-    let deadline_delta = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline_delta {
-        let done = {
+    wait_until_diag(
+        Duration::from_secs(4),
+        "InsertAfter delta",
+        || {
             let sb = core_b.state.read();
-            if sb.queue.len() == 2001
+            sb.queue.len() == 2001
                 && sb.queue.get(151).map(|t| t.id.as_str()) == Some("trk_extra")
-            {
-                true
-            } else {
-                if Instant::now() + Duration::from_millis(25) >= deadline_delta {
-                    let sa = core_a.state.read();
-                    panic!(
-                        "InsertAfter delta timeout: A(len={}, rev={}, idx={}, target={:?}, snap={:?}) B(len={}, rev={}, idx={}, target={:?}, snap={:?})",
-                        sa.queue.len(),
-                        sa.queue_revision,
-                        sa.queue_index,
-                        core_a.playback_target(),
-                        core_a.connect_snapshot(),
-                        sb.queue.len(),
-                        sb.queue_revision,
-                        sb.queue_index,
-                        core_b.playback_target(),
-                        core_b.connect_snapshot()
-                    );
-                }
-                false
-            }
-        };
-        if done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        },
+        || {
+            let sa = core_a.state.read();
+            let sb = core_b.state.read();
+            format!(
+                "A(len={}, rev={}, idx={}, target={:?}, snap={:?}) B(len={}, rev={}, idx={}, target={:?}, snap={:?})",
+                sa.queue.len(),
+                sa.queue_revision,
+                sa.queue_index,
+                core_a.playback_target(),
+                core_a.connect_snapshot(),
+                sb.queue.len(),
+                sb.queue_revision,
+                sb.queue_index,
+                core_b.playback_target(),
+                core_b.connect_snapshot()
+            )
+        },
+    )
+    .await;
 
     assert!(core_a.move_queue_item(152, 151));
     wait_until(Duration::from_secs(4), "CoreB replicated MoveAfter delta", || {
@@ -679,34 +683,29 @@ async fn e2e_2000_track_manifest_chunked_delta_replication_and_clock_slew_snap()
         .enqueue_next(make_track("trk_mismatch_recover", "Recovered After Mismatch", 90_000))
         .await;
     let expected_rev = core_a.state.read().queue_revision;
-    let deadline_mismatch = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline_mismatch {
-        let done = {
+    wait_until_diag(
+        Duration::from_secs(6),
+        "QueueDelta mismatch recovery",
+        || {
             let sb = core_b.state.read();
-            if sb.queue.len() == 2004
+            sb.queue.len() == 2004
                 && sb.queue_revision == expected_rev
                 && sb.queue.iter().any(|t| t.id == "trk_mismatch_recover")
-            {
-                true
-            } else {
-                assert!(
-                    Instant::now() + Duration::from_millis(25) < deadline_mismatch,
-                    "QueueDelta mismatch recovery timeout: expected_rev={expected_rev}, A(len={}, rev={}, target={:?}) B(len={}, rev={}, target={:?})",
-                    core_a.state.read().queue.len(),
-                    core_a.state.read().queue_revision,
-                    core_a.playback_target(),
-                    sb.queue.len(),
-                    sb.queue_revision,
-                    core_b.playback_target(),
-                );
-                false
-            }
-        };
-        if done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        },
+        || {
+            let sb = core_b.state.read();
+            format!(
+                "expected_rev={expected_rev}, A(len={}, rev={}, target={:?}) B(len={}, rev={}, target={:?})",
+                core_a.state.read().queue.len(),
+                core_a.state.read().queue_revision,
+                core_a.playback_target(),
+                sb.queue.len(),
+                sb.queue_revision,
+                core_b.playback_target(),
+            )
+        },
+    )
+    .await;
 
     relay.shutdown().await;
 }
@@ -795,6 +794,8 @@ async fn e2e_byzantine_pause_and_yield_from_evil_relay_is_rejected_without_pausi
         .parse::<PubKey32>()
         .unwrap();
 
+    let epoch_before_attacks = core_a.connect_engine().playback_epoch();
+
     // Attack 1: Evil relay fabricates PauseAndYield with a forged TransferProof signature
     let outsider = DeviceIdentity::generate().unwrap();
     let forged_cert = other_room.sign_device_cert(outsider.device_pk, 100).unwrap();
@@ -818,16 +819,60 @@ async fn e2e_byzantine_pause_and_yield_from_evil_relay_is_rejected_without_pausi
         .await
         .unwrap();
 
-    // Attack 2: Evil relay sends PauseAndYield with a valid room member cert but stale epoch (0) & mutated target
+    // Attack 2: Valid room member cert and valid signature, but stale epoch (0)
     let attacker_b = DeviceIdentity::generate().unwrap();
     let cert_b = room.sign_device_cert(attacker_b.device_pk, 100).unwrap();
+    let stale_epoch_proof = attacker_b
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_b.clone(),
+            attacker_b.device_pk,
+            [0xBBu8; 16],
+            0,
+            false,
+        )
+        .unwrap();
+    injected_tx
+        .send(WireMessage::PauseAndYield {
+            from_device_pk: victim_pk,
+            new_active_device_pk: attacker_b.device_pk,
+            new_playback_epoch: 0,
+            proof: stale_epoch_proof,
+        })
+        .await
+        .unwrap();
+
+    // Attack 3: Valid room member cert and valid signature for attacker_b,
+    // but mutated target device on the wire (target mismatch)
+    let mutated_target = DeviceIdentity::generate().unwrap();
+    let target_mismatch_proof = attacker_b
+        .sign_transfer_proof(
+            room.room_id(),
+            cert_b.clone(),
+            attacker_b.device_pk,
+            [0xCCu8; 16],
+            epoch_before_attacks.saturating_add(1),
+            false,
+        )
+        .unwrap();
+    injected_tx
+        .send(WireMessage::PauseAndYield {
+            from_device_pk: victim_pk,
+            new_active_device_pk: mutated_target.device_pk,
+            new_playback_epoch: epoch_before_attacks.saturating_add(1),
+            proof: target_mismatch_proof,
+        })
+        .await
+        .unwrap();
+
+    // Attack 4: Valid room member cert, matching epoch & target, but tampered proof signature
     let mut tampered_proof = attacker_b
         .sign_transfer_proof(
             room.room_id(),
             cert_b,
             attacker_b.device_pk,
-            [0xBBu8; 16],
-            2,
+            [0xDDu8; 16],
+            epoch_before_attacks.saturating_add(1),
             false,
         )
         .unwrap();
@@ -836,7 +881,7 @@ async fn e2e_byzantine_pause_and_yield_from_evil_relay_is_rejected_without_pausi
         .send(WireMessage::PauseAndYield {
             from_device_pk: victim_pk,
             new_active_device_pk: attacker_b.device_pk,
-            new_playback_epoch: 2,
+            new_playback_epoch: epoch_before_attacks.saturating_add(1),
             proof: tampered_proof,
         })
         .await
@@ -848,6 +893,7 @@ async fn e2e_byzantine_pause_and_yield_from_evil_relay_is_rejected_without_pausi
         "Byzantine PauseAndYield must NEVER pause local playback"
     );
     assert!(core_a.playback_target().is_local());
+    assert_eq!(core_a.connect_engine().playback_epoch(), epoch_before_attacks);
 
     drop(injected_tx);
     server_task.abort();
@@ -1085,37 +1131,33 @@ async fn e2e_ap_soft_lease_self_fence_and_device_sleep_lifecycle() {
     // Heal partition -> Core A reconnects and MUST self-fence (pause local & switch to Remote B)
     allow_accept.store(true, Ordering::Release);
     let id_b = core_b.connect_engine().self_device_id().to_string();
-    let deadline2 = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline2 {
-        let done = {
+    wait_until_diag(
+        Duration::from_secs(8),
+        "AP_A self-fence",
+        || {
             let sa = core_a.connect_snapshot();
             let st_a = core_a.state.read();
-            if sa.connected
+            sa.connected
                 && !st_a.is_playing
                 && core_a.playback_target()
                     == (PlaybackTarget::Remote {
                         device_id: id_b.clone(),
                         device_name: "AP_B".to_string(),
                     })
-            {
-                true
-            } else {
-                assert!(
-                    Instant::now() + Duration::from_millis(25) < deadline2,
-                    "AP_A self-fence timeout: A(playing={}, target={:?}, snap={:?}) B(snap={:?})",
-                    st_a.is_playing,
-                    core_a.playback_target(),
-                    sa,
-                    core_b.connect_snapshot()
-                );
-                false
-            }
-        };
-        if done {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+        },
+        || {
+            let sa = core_a.connect_snapshot();
+            let st_a = core_a.state.read();
+            format!(
+                "A(playing={}, target={:?}, snap={:?}) B(snap={:?})",
+                st_a.is_playing,
+                core_a.playback_target(),
+                sa,
+                core_b.connect_snapshot()
+            )
+        },
+    )
+    .await;
 
     // Resume B briefly, then test DeviceSleep background / foreground lifecycle on Core A
     core_b.play();

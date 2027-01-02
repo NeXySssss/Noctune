@@ -127,10 +127,17 @@ pub fn qr_layout(rect: Rect, side: usize, quiet_modules: usize) -> Option<QrDraw
     })
 }
 
+fn has_valid_matrix(side: usize, modules: &[bool]) -> bool {
+    side > 0
+        && side
+            .checked_mul(side)
+            .is_some_and(|total| modules.len() >= total)
+}
+
 /// Merge contiguous dark modules on each row into `(y, start_x, len)` runs to minimize draw calls
 /// and prevent hairline seams between adjacent cells.
 pub fn merge_row_runs(side: usize, modules: &[bool]) -> Vec<(usize, usize, usize)> {
-    if side == 0 || modules.len() < side * side {
+    if !has_valid_matrix(side, modules) {
         return Vec::new();
     }
     let mut runs = Vec::new();
@@ -166,7 +173,7 @@ impl QrCodeView {
     pub fn set_matrix(&mut self, cx: &mut Cx, side: usize, modules: Vec<bool>) {
         self.payload.clear();
         self.cached_payload.clear();
-        if side > 0 && modules.len() >= side * side {
+        if has_valid_matrix(side, &modules) {
             self.cached_matrix = Some((side, modules));
         } else {
             self.cached_matrix = None;
@@ -361,6 +368,23 @@ mod tests {
                 (3, 2, 1),
             ]
         );
+    }
+
+    #[test]
+    fn merge_row_runs_rejects_overflowing_and_undersized_matrices() {
+        let wrap_to_zero = 1usize << (usize::BITS / 2);
+        assert!(!has_valid_matrix(0, &[]));
+        assert!(!has_valid_matrix(2, &[true, false, true]));
+        assert!(!has_valid_matrix(wrap_to_zero, &[]));
+        assert!(!has_valid_matrix(wrap_to_zero, &[true]));
+        assert!(!has_valid_matrix(usize::MAX, &[]));
+        assert!(!has_valid_matrix(usize::MAX, &[true]));
+        assert!(merge_row_runs(0, &[]).is_empty());
+        assert!(merge_row_runs(2, &[true, false, true]).is_empty());
+        assert!(merge_row_runs(wrap_to_zero, &[]).is_empty());
+        assert!(merge_row_runs(wrap_to_zero, &[true]).is_empty());
+        assert!(merge_row_runs(usize::MAX, &[]).is_empty());
+        assert!(merge_row_runs(usize::MAX, &[true]).is_empty());
     }
 
     #[test]

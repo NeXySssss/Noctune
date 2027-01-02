@@ -11,9 +11,88 @@ use gpui::{
 use noctune_api::Track;
 use noctune_core::{AiPlaylistRequest, BpmBand, EnergyArc};
 
+const YT_CURATED_TAGS: &[(&str, &str, &str)] = &[
+    ("genre:rock", "Рок", "Жанр"),
+    ("genre:indie", "Инди", "Жанр"),
+    ("genre:postpunk", "Постпанк", "Жанр"),
+    ("genre:shoegaze", "Шугейз", "Жанр"),
+    ("genre:alternative", "Альтернатива", "Жанр"),
+    ("genre:metal", "Метал", "Жанр"),
+    ("genre:hip-hop", "Хип-хоп", "Жанр"),
+    ("genre:rnb", "R&B", "Жанр"),
+    ("genre:phonk", "Фонк", "Жанр"),
+    ("genre:electronics", "Электроника", "Жанр"),
+    ("genre:synthwave", "Синтвейв", "Жанр"),
+    ("genre:lofi", "Лоу-фай", "Жанр"),
+    ("genre:ambient", "Эмбиент", "Жанр"),
+    ("genre:dnb", "Драм-н-бэйс", "Жанр"),
+    ("genre:jazz", "Джаз", "Жанр"),
+    ("genre:pop", "Поп", "Жанр"),
+    ("genre:soundtrack", "Саундтреки", "Жанр"),
+    ("mood:calm", "Чилл", "Настроение"),
+    ("mood:energy", "Драйв", "Настроение"),
+    ("mood:cool", "Ночной вайб", "Настроение"),
+    ("mood:party", "Вечеринка", "Настроение"),
+    ("activity:work", "Фокус", "Занятие"),
+    ("activity:driving", "В дорогу", "Занятие"),
+    ("activity:workout", "Тренировка", "Занятие"),
+    ("epoch:nineties", "1990-е", "Эпоха"),
+    ("epoch:eighties", "1980-е", "Эпоха"),
+];
+
+fn ai_input_text_slot(
+    value: &str,
+    focused: bool,
+    select_all: bool,
+    placeholder: &str,
+    text_color: gpui::Hsla,
+    accent: gpui::Hsla,
+    highlight_radius: gpui::Pixels,
+) -> gpui::Div {
+    let is_empty = value.is_empty();
+    let selected_all = focused && select_all && !is_empty;
+    let display: SharedString = if is_empty {
+        if focused {
+            format!("| {placeholder}").into()
+        } else {
+            placeholder.to_string().into()
+        }
+    } else if focused {
+        format!("{value}|").into()
+    } else {
+        value.to_string().into()
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .when(focused && !is_empty, |d| d.justify_end())
+        .child(
+            div()
+                .when(!focused, |d| d.w_full().truncate())
+                .when(focused, |d| d.flex_shrink_0().mr_auto())
+                .whitespace_nowrap()
+                .when(selected_all, |d| {
+                    d.px_1()
+                        .rounded(highlight_radius)
+                        .bg(theme::with_alpha(accent, 0.28))
+                })
+                .text_color(text_color)
+                .child(display),
+        )
+}
+
 impl NoctuneApp {
     pub(super) fn trigger_ai_playlist_generate(&mut self, cx: &mut Context<Self>) {
         if self.ai_pl_generating {
+            return;
+        }
+        if self.ai_pl_saving {
+            self.show_toast("Дождись завершения сохранения плейлиста");
+            cx.notify();
             return;
         }
         self.ai_pl_generating = true;
@@ -27,12 +106,13 @@ impl NoctuneApp {
             .collect();
         if self.ai_pl_anchor_current
             && let Some(ref cur) = self.ui.current_track
-                && !cur.id.starts_with("generative:") {
-                    let s = format!("track:{}", cur.id);
-                    if !extra_seeds.contains(&s) {
-                        extra_seeds.push(s);
-                    }
-                }
+            && !cur.id.starts_with("generative:")
+        {
+            let s = format!("track:{}", cur.id);
+            if !extra_seeds.contains(&s) {
+                extra_seeds.push(s);
+            }
+        }
 
         let req = AiPlaylistRequest {
             prompt: self.ai_pl_prompt.clone(),
@@ -44,7 +124,11 @@ impl NoctuneApp {
             ai_content_reduced: self.ai_pl_ai_reduced,
             allow_explicit: self.ai_pl_allow_explicit,
         };
-        let stations = self.rotor_stations.clone();
+        let stations = if self.is_youtube_only() {
+            Vec::new()
+        } else {
+            self.rotor_stations.clone()
+        };
         let c = self.core.clone();
         self.rt.spawn(async move {
             c.generate_ai_playlist(req, stations).await;
@@ -60,13 +144,14 @@ impl NoctuneApp {
         let surface_2 = theme::bg_chip();
         let recessed = theme::bg_recessed();
 
+        let is_yt_only = self.is_youtube_only();
         let prompt_focused = self.active_field == ActiveField::AiPlaylistPrompt;
         let genre_search_focused = self.active_field == ActiveField::AiPlaylistGenreSearch;
         let title_focused = self.active_field == ActiveField::AiPlaylistTitle;
 
         // Live autocomplete suggestions extracted from words typed in the prompt!
         let mut prompt_suggestions: Vec<(String, String, &'static str)> = Vec::new();
-        if !self.ai_pl_prompt.trim().is_empty() && !self.rotor_stations.is_empty() {
+        if !self.ai_pl_prompt.trim().is_empty() && (is_yt_only || !self.rotor_stations.is_empty()) {
             let words: Vec<String> = self
                 .ai_pl_prompt
                 .to_lowercase()
@@ -79,67 +164,115 @@ impl NoctuneApp {
                 .iter()
                 .map(|(s, _)| s.clone())
                 .collect();
-            // First pass: exact name/tag matches across all prompt words (e.g. "рок", "гиперпоп")
-            for w in &words {
-                for st in &self.rotor_stations {
-                    let seed = st.seed();
-                    if seen_s.contains(&seed) {
-                        continue;
-                    }
-                    let nlow = st.station.name.to_lowercase();
-                    let tlow = st.station.id.tag.to_lowercase();
-                    if nlow == *w || tlow == *w || tlow == format!("{w}genre") {
-                        seen_s.insert(seed.clone());
-                        let kind_lbl = match st.station.id.item_type.as_str() {
-                            "genre" => "Жанр",
-                            "micro-genre" => "Микрожанр",
-                            "epoch" => "Эпоха",
-                            "mood" => "Настроение",
-                            "activity" => "Занятие",
-                            _ => "Тег",
-                        };
-                        prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
-                    }
-                }
-            }
-            // Second pass: prefix/contains matches for remaining room (up to 8 suggestions)
-            for w in &words {
-                if prompt_suggestions.len() >= 8 {
-                    break;
-                }
-                for st in &self.rotor_stations {
+            if is_yt_only {
+                // First pass: exact label/tag matches across YouTube Music curated tags
+                for w in &words {
                     if prompt_suggestions.len() >= 8 {
                         break;
                     }
-                    let seed = st.seed();
-                    if seen_s.contains(&seed) {
-                        continue;
+                    for &(seed, label, kind_lbl) in YT_CURATED_TAGS {
+                        if prompt_suggestions.len() >= 8 {
+                            break;
+                        }
+                        if seen_s.contains(seed) {
+                            continue;
+                        }
+                        let llow = label.to_lowercase();
+                        let tlow = seed
+                            .split_once(':')
+                            .map(|(_, v)| v.to_lowercase())
+                            .unwrap_or_default();
+                        if llow == *w || tlow == *w {
+                            seen_s.insert(seed.to_string());
+                            prompt_suggestions.push((seed.to_string(), label.to_string(), kind_lbl));
+                        }
                     }
-                    if !matches!(
-                        st.station.id.item_type.as_str(),
-                        "genre" | "micro-genre" | "mood" | "epoch" | "activity"
-                    ) {
-                        continue;
+                }
+                // Second pass: substring matches for remaining room (up to 8 suggestions)
+                for w in &words {
+                    if prompt_suggestions.len() >= 8 {
+                        break;
                     }
-                    let nlow = st.station.name.to_lowercase();
-                    let tlow = st.station.id.tag.to_lowercase();
-                    if nlow.contains(w.as_str()) || tlow.contains(w.as_str()) {
-                        seen_s.insert(seed.clone());
-                        let kind_lbl = match st.station.id.item_type.as_str() {
-                            "genre" => "Жанр",
-                            "micro-genre" => "Микрожанр",
-                            "epoch" => "Эпоха",
-                            "mood" => "Настроение",
-                            "activity" => "Занятие",
-                            _ => "Тег",
-                        };
-                        prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
+                    for &(seed, label, kind_lbl) in YT_CURATED_TAGS {
+                        if prompt_suggestions.len() >= 8 {
+                            break;
+                        }
+                        if seen_s.contains(seed) {
+                            continue;
+                        }
+                        let llow = label.to_lowercase();
+                        let tlow = seed
+                            .split_once(':')
+                            .map(|(_, v)| v.to_lowercase())
+                            .unwrap_or_default();
+                        if llow.contains(w.as_str()) || tlow.contains(w.as_str()) {
+                            seen_s.insert(seed.to_string());
+                            prompt_suggestions.push((seed.to_string(), label.to_string(), kind_lbl));
+                        }
+                    }
+                }
+            } else {
+                // First pass: exact name/tag matches across all prompt words (e.g. "рок", "гиперпоп")
+                for w in &words {
+                    for st in &self.rotor_stations {
+                        let seed = st.seed();
+                        if seen_s.contains(&seed) {
+                            continue;
+                        }
+                        let nlow = st.station.name.to_lowercase();
+                        let tlow = st.station.id.tag.to_lowercase();
+                        if nlow == *w || tlow == *w || tlow == format!("{w}genre") {
+                            seen_s.insert(seed.clone());
+                            let kind_lbl = match st.station.id.item_type.as_str() {
+                                "genre" => "Жанр",
+                                "micro-genre" => "Микрожанр",
+                                "epoch" => "Эпоха",
+                                "mood" => "Настроение",
+                                "activity" => "Занятие",
+                                _ => "Тег",
+                            };
+                            prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
+                        }
+                    }
+                }
+                // Second pass: prefix/contains matches for remaining room (up to 8 suggestions)
+                for w in &words {
+                    if prompt_suggestions.len() >= 8 {
+                        break;
+                    }
+                    for st in &self.rotor_stations {
+                        if prompt_suggestions.len() >= 8 {
+                            break;
+                        }
+                        let seed = st.seed();
+                        if seen_s.contains(&seed) {
+                            continue;
+                        }
+                        if !matches!(
+                            st.station.id.item_type.as_str(),
+                            "genre" | "micro-genre" | "mood" | "epoch" | "activity"
+                        ) {
+                            continue;
+                        }
+                        let nlow = st.station.name.to_lowercase();
+                        let tlow = st.station.id.tag.to_lowercase();
+                        if nlow.contains(w.as_str()) || tlow.contains(w.as_str()) {
+                            seen_s.insert(seed.clone());
+                            let kind_lbl = match st.station.id.item_type.as_str() {
+                                "genre" => "Жанр",
+                                "micro-genre" => "Микрожанр",
+                                "epoch" => "Эпоха",
+                                "mood" => "Настроение",
+                                "activity" => "Занятие",
+                                _ => "Тег",
+                            };
+                            prompt_suggestions.push((seed, st.station.name.clone(), kind_lbl));
+                        }
                     }
                 }
             }
         }
 
-        let is_yt_only = self.is_youtube_only();
         let is_lg = self.is_liquid_glass();
         let card_r = self.lg_card_radius(12.0);
         let row_r = if is_lg {
@@ -193,6 +326,18 @@ impl NoctuneApp {
             );
 
         // ── 02. Prompt & Parameters Studio Card ──
+        let gen_busy = self.ai_pl_generating || self.ai_pl_saving;
+        let prompt_placeholder = if prompt_focused {
+            if is_yt_only {
+                "Например: ночной драйв, чилл лоу-фай, инди-рок..."
+            } else {
+                "Например: ночной драйв, шугейз 90-х 120-140 bpm..."
+            }
+        } else if is_yt_only {
+            "Опиши настроение, жанр или артиста (похоже на ...)"
+        } else {
+            "Опиши настроение, жанр, эпоху, BPM или артиста (похоже на ...)"
+        };
         let prompt_row = div()
             .flex()
             .flex_wrap()
@@ -202,10 +347,10 @@ impl NoctuneApp {
                 div()
                     .id("ai_pl_prompt_input")
                     .flex_1()
-                    .min_w(px(220.))
-                    .h(px(44.))
+                    .min_w(self.spx(220.))
+                    .h(self.spx(44.))
                     .px_3p5()
-                    .rounded(px(9.))
+                    .rounded(self.spx(9.))
                     .bg(recessed)
                     .when(prompt_focused, |d| {
                         d.border_1().border_color(theme::with_alpha(accent, 0.55))
@@ -224,42 +369,29 @@ impl NoctuneApp {
                             cx.notify();
                         }),
                     )
-                    .child(icon(Icon::Search, 14.5, theme::text_muted()))
+                    .child(icon(Icon::Search, self.s(14.5), theme::text_muted()))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(if self.ai_pl_prompt.is_empty() {
+                        ai_input_text_slot(
+                            &self.ai_pl_prompt,
+                            prompt_focused,
+                            self.input_select_all,
+                            prompt_placeholder,
+                            if self.ai_pl_prompt.is_empty() {
                                 theme::text_muted()
                             } else {
                                 theme::white()
-                            })
-                            .child(if self.ai_pl_prompt.is_empty() {
-                                if prompt_focused {
-                                    if self.is_youtube_only() {
-                                        "Например: ночной драйв, чилл лоу-фай, инди-рок...|".to_string()
-                                    } else {
-                                        "Например: ночной драйв, шугейз 90-х 120-140 bpm...|".to_string()
-                                    }
-                                } else if self.is_youtube_only() {
-                                    "Опиши настроение, жанр или артиста (похоже на ...)".to_string()
-                                } else {
-                                    "Опиши настроение, жанр, эпоху, BPM или артиста (похоже на ...)".to_string()
-                                }
-                            } else if prompt_focused {
-                                format!("{}|", self.ai_pl_prompt)
-                            } else {
-                                self.ai_pl_prompt.clone()
-                            }),
+                            },
+                            accent,
+                            self.spx(3.),
+                        )
+                        .text_sm(),
                     )
                     .when(!self.ai_pl_prompt.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("ai_pl_prompt_clear")
                                 .p_1()
-                                .rounded(px(5.))
+                                .rounded(self.spx(5.))
                                 .hover(|s| s.bg(rgba(0xffffff1a)))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -273,29 +405,26 @@ impl NoctuneApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Close, 11.5, theme::text_muted())),
+                                .child(icon(Icon::Close, self.s(11.5), theme::text_muted())),
                         )
                     }),
             )
             .child(
                 div()
                     .id("ai_pl_go_btn")
-                    .h(px(44.))
+                    .h(self.spx(44.))
                     .px_5()
-                    .rounded(px(9.))
-                    .bg(if self.ai_pl_generating {
-                        surface_2
-                    } else {
-                        accent
-                    })
+                    .rounded(self.spx(9.))
+                    .bg(if gen_busy { surface_2 } else { accent })
+                    .when(gen_busy, |d| d.opacity(if self.ai_pl_saving { 0.6 } else { 1.0 }))
                     .hover(move |s| {
-                        s.bg(if self.ai_pl_generating {
+                        s.bg(if gen_busy {
                             surface_2
                         } else {
                             accent_hover
                         })
                     })
-                    .when(!self.ai_pl_generating, |d| d.cursor_pointer())
+                    .when(!gen_busy, |d| d.cursor_pointer())
                     .flex()
                     .items_center()
                     .gap_2()
@@ -307,7 +436,7 @@ impl NoctuneApp {
                             .whitespace_nowrap()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if self.ai_pl_generating {
+                            .text_color(if gen_busy {
                                 theme::text_secondary()
                             } else {
                                 ink
@@ -321,7 +450,7 @@ impl NoctuneApp {
             );
 
         // Quick starter prompts
-        let starters: &[(&str, &str)] = if self.is_youtube_only() {
+        let starters: &[(&str, &str)] = if is_yt_only {
             &[
                 ("Ночной драйв 90-х", "ночной драйв в тачке, шугейз и постпанк 90-е"),
                 ("Фокус без слов", "работа и кодинг без слов, спокойная электроника"),
@@ -347,10 +476,10 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_pl_st_{si}")))
                     .px_2p5()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .bg(surface_2)
-                    .when(busy, |d| d.opacity(0.5))
-                    .when(!busy, |d| {
+                    .when(gen_busy, |d| d.opacity(0.5))
+                    .when(!gen_busy, |d| {
                         d.hover(|s| s.bg(theme::bg_chip_hover())).cursor_pointer()
                     })
                     .whitespace_nowrap()
@@ -358,6 +487,11 @@ impl NoctuneApp {
                     .text_color(theme::text_secondary())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.ai_pl_generating {
+                            return;
+                        }
+                        if this.ai_pl_saving {
+                            this.show_toast("Дождись завершения сохранения плейлиста");
+                            cx.notify();
                             return;
                         }
                         this.ai_pl_prompt = p_str.clone();
@@ -392,8 +526,8 @@ impl NoctuneApp {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .p(px(3.))
-            .rounded(px(8.))
+            .p(self.spx(3.))
+            .rounded(self.spx(8.))
             .bg(recessed);
         for (ci, n) in [15usize, 25, 40, 60].into_iter().enumerate() {
             let active = self.ai_pl_count == n;
@@ -402,7 +536,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_cnt_{ci}")))
                     .px_3()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .cursor_pointer()
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
@@ -433,8 +567,8 @@ impl NoctuneApp {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .p(px(3.))
-            .rounded(px(8.))
+            .p(self.spx(3.))
+            .rounded(self.spx(8.))
             .bg(recessed);
         for (fi, (pct, lbl)) in [(0u8, "Только новое"), (35, "35% моё"), (70, "70% моё"), (100, "Только моё")]
             .into_iter()
@@ -446,7 +580,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_fam_{fi}")))
                     .px_3()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .cursor_pointer()
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
@@ -477,8 +611,8 @@ impl NoctuneApp {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .p(px(3.))
-            .rounded(px(8.))
+            .p(self.spx(3.))
+            .rounded(self.spx(8.))
             .bg(recessed);
         for (ai, arc) in [
             EnergyArc::Wave,
@@ -495,7 +629,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_arc_{ai}")))
                     .px_3()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .cursor_pointer()
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
@@ -526,8 +660,8 @@ impl NoctuneApp {
             .flex_wrap()
             .items_center()
             .gap_0p5()
-            .p(px(3.))
-            .rounded(px(8.))
+            .p(self.spx(3.))
+            .rounded(self.spx(8.))
             .bg(recessed);
         for (bi, band) in [BpmBand::Any, BpmBand::Slow, BpmBand::Medium, BpmBand::Fast]
             .into_iter()
@@ -539,7 +673,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_bpm_{bi}")))
                     .px_3()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .cursor_pointer()
                     .bg(if active { theme::white() } else { rgba(0x00000000).into() })
                     .hover(move |s| s.bg(if active { theme::white() } else { rgba(0xffffff0c).into() }))
@@ -571,7 +705,7 @@ impl NoctuneApp {
             .items_center()
             .gap_5()
             .pt_1()
-            .when(!self.is_youtube_only(), |d| {
+            .when(!is_yt_only, |d| {
                 d.child(
                     div()
                         .id("ai_sw_noai_row")
@@ -654,7 +788,7 @@ impl NoctuneApp {
                     .child(compact_toggle("ai_pl_sw_cur", self.ai_pl_anchor_current))
                     .child(
                         div()
-                            .max_w(px(240.))
+                            .max_w(self.spx(240.))
                             .truncate()
                             .text_xs()
                             .text_color(if self.ai_pl_anchor_current {
@@ -668,7 +802,7 @@ impl NoctuneApp {
         }
 
         let wide = self.center_w() >= self.s(980.0);
-        let hide_ym_audio_params = self.is_youtube_only();
+        let hide_ym_audio_params = is_yt_only;
         let params_grid = if wide {
             div()
                 .flex()
@@ -739,7 +873,7 @@ impl NoctuneApp {
                         .id(SharedString::from(format!("ai_sug_{si}")))
                         .px_2p5()
                         .py_1()
-                        .rounded(px(6.))
+                        .rounded(self.spx(6.))
                         .bg(surface_2)
                         .hover(|s| s.bg(theme::bg_chip_hover()))
                         .cursor_pointer()
@@ -757,7 +891,7 @@ impl NoctuneApp {
                             }
                             cx.notify();
                         }))
-                        .child(icon(Icon::Plus, 10.0, accent))
+                        .child(icon(Icon::Plus, self.s(10.0), accent))
                         .child(
                             div()
                                 .whitespace_nowrap()
@@ -769,7 +903,7 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(10.0))
+                                .text_size(self.spx(10.0))
                                 .text_color(theme::text_muted())
                                 .child(kind_lbl),
                         ),
@@ -803,7 +937,27 @@ impl NoctuneApp {
             ("epoch:eighties", "1980-е"),
         ];
 
-        let picker_items: Vec<(String, String)> = if !genre_q.is_empty() {
+        let picker_items: Vec<(String, String)> = if is_yt_only {
+            if !genre_q.is_empty() {
+                YT_CURATED_TAGS
+                    .iter()
+                    .filter(|&&(seed, label, _)| {
+                        let tlow = seed
+                            .split_once(':')
+                            .map(|(_, v)| v.to_lowercase())
+                            .unwrap_or_default();
+                        label.to_lowercase().contains(&genre_q) || tlow.contains(&genre_q)
+                    })
+                    .take(24)
+                    .map(|&(seed, label, _)| (seed.to_string(), label.to_string()))
+                    .collect()
+            } else {
+                YT_CURATED_TAGS
+                    .iter()
+                    .map(|&(seed, label, _)| (seed.to_string(), label.to_string()))
+                    .collect()
+            }
+        } else if !genre_q.is_empty() {
             self.rotor_stations
                 .iter()
                 .filter(|st| {
@@ -835,7 +989,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_pin_{pi}")))
                     .px_2p5()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .bg(accent)
                     .hover(move |s| s.bg(accent_hover))
                     .cursor_pointer()
@@ -858,11 +1012,19 @@ impl NoctuneApp {
                             .text_color(ink)
                             .child(label.clone()),
                     )
-                    .child(icon(Icon::Close, 9.0, ink)),
+                    .child(icon(Icon::Close, self.s(9.0), ink)),
             );
         }
 
         let mut genre_chips = div().flex().flex_wrap().items_center().gap_1p5();
+        if picker_items.is_empty() && !genre_q.is_empty() {
+            genre_chips = genre_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("Ничего не найдено"),
+            );
+        }
         for (gi, (seed, label)) in picker_items.into_iter().enumerate() {
             let pinned = self.ai_pl_pinned_seeds.iter().any(|(s, _)| s == &seed);
             let s_tog = seed.clone();
@@ -872,7 +1034,7 @@ impl NoctuneApp {
                     .id(SharedString::from(format!("ai_gn_{gi}")))
                     .px_2p5()
                     .py_1()
-                    .rounded(px(6.))
+                    .rounded(self.spx(6.))
                     .bg(if pinned { accent } else { recessed })
                     .hover(move |s| {
                         s.bg(if pinned {
@@ -904,7 +1066,7 @@ impl NoctuneApp {
                     }))
                     .child(icon(
                         if pinned { Icon::Check } else { Icon::Plus },
-                        9.5,
+                        self.s(9.5),
                         if pinned { ink } else { theme::text_muted() },
                     ))
                     .child(
@@ -974,14 +1136,25 @@ impl NoctuneApp {
                                 )
                             }),
                     )
-                    .child(
+                    .child({
+                        let genre_placeholder = if genre_search_focused {
+                            if is_yt_only {
+                                "рок, чилл, хип-хоп, фокус..."
+                            } else {
+                                "гиперпоп, металкор, шугейз..."
+                            }
+                        } else if is_yt_only {
+                            "Найти жанр или настроение..."
+                        } else {
+                            "Найти любой из 700 жанров..."
+                        };
                         div()
                             .id("ai_pl_genre_search")
-                            .w(px(260.))
+                            .w(self.spx(260.))
                             .max_w_full()
                             .px_3()
                             .py_1()
-                            .rounded(px(7.))
+                            .rounded(self.spx(7.))
                             .bg(recessed)
                             .when(genre_search_focused, |d| {
                                 d.border_1().border_color(theme::with_alpha(accent, 0.55))
@@ -1000,42 +1173,29 @@ impl NoctuneApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(icon(Icon::Search, 12.0, theme::text_muted()))
+                            .child(icon(Icon::Search, self.s(12.0), theme::text_muted()))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(if self.ai_pl_genre_query.is_empty() {
+                                ai_input_text_slot(
+                                    &self.ai_pl_genre_query,
+                                    genre_search_focused,
+                                    self.input_select_all,
+                                    genre_placeholder,
+                                    if self.ai_pl_genre_query.is_empty() {
                                         theme::text_muted()
                                     } else {
                                         theme::white()
-                                    })
-                                    .child(if self.ai_pl_genre_query.is_empty() {
-                                        if genre_search_focused {
-                                            if self.is_youtube_only() {
-                                                "рок, чилл, хип-хоп, фокус...|".to_string()
-                                            } else {
-                                                "гиперпоп, металкор, шугейз...|".to_string()
-                                            }
-                                        } else if self.is_youtube_only() {
-                                            "Найти жанр или настроение...".to_string()
-                                        } else {
-                                            "Найти любой из 700 жанров...".to_string()
-                                        }
-                                    } else if genre_search_focused {
-                                        format!("{}|", self.ai_pl_genre_query)
-                                    } else {
-                                        self.ai_pl_genre_query.clone()
-                                    }),
+                                    },
+                                    accent,
+                                    self.spx(3.),
+                                )
+                                .text_xs(),
                             )
                             .when(!self.ai_pl_genre_query.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .id("ai_pl_genre_search_clear")
                                         .p_0p5()
-                                        .rounded(px(4.))
+                                        .rounded(self.spx(4.))
                                         .hover(|s| s.bg(rgba(0xffffff1a)))
                                         .cursor_pointer()
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -1047,17 +1207,17 @@ impl NoctuneApp {
                                             this.input_select_all = false;
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Close, 10.5, theme::text_muted())),
+                                        .child(icon(Icon::Close, self.s(10.5), theme::text_muted())),
                                 )
-                            }),
-                    ),
+                            })
+                    }),
             )
             .when(!self.ai_pl_pinned_seeds.is_empty(), |d| d.child(pinned_tray))
             .child(genre_chips);
 
         let studio_card = div()
             .p_5()
-            .rounded(px(card_r))
+            .rounded(self.spx(card_r))
             .bg(surface)
             .flex()
             .flex_col()
@@ -1083,7 +1243,7 @@ impl NoctuneApp {
             body = body.child(
                 div()
                     .p_4()
-                    .rounded(px(self.lg_card_cover_radius(10.0)))
+                    .rounded(self.spx(self.lg_card_cover_radius(10.0)))
                     .bg(rgba(0xf15e6c1a))
                     .text_xs()
                     .text_color(theme::danger_red())
@@ -1095,12 +1255,12 @@ impl NoctuneApp {
             body = body.child(
                 div()
                     .p_6()
-                    .rounded(px(card_r))
+                    .rounded(self.spx(card_r))
                     .bg(surface)
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(icon(Icon::Wave, 18.0, accent))
+                    .child(icon(Icon::Wave, self.s(18.0), accent))
                     .child(
                         div()
                             .flex()
@@ -1117,7 +1277,11 @@ impl NoctuneApp {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_secondary())
-                                    .child("Подбираю треки по твоему описанию, лайкам, станциям и BPM"),
+                                    .child(if is_yt_only {
+                                        "Подбираю треки по твоему описанию, лайкам и настроению в YouTube Music"
+                                    } else {
+                                        "Подбираю треки по твоему описанию, лайкам, станциям и BPM"
+                                    }),
                             ),
                     ),
             );
@@ -1169,17 +1333,34 @@ impl NoctuneApp {
                 )
             };
 
-            let energies: Vec<f32> = gen_pl
-                .tracks
-                .iter()
-                .map(|t| {
-                    t.energy
-                        .or_else(|| t.bpm.map(|b| ((b - 70.0) / 100.0).clamp(0.15, 0.95)))
-                        .unwrap_or(0.5)
-                        .clamp(0.08, 1.0)
-                })
-                .collect();
+            let has_energy_data = !is_yt_only
+                && gen_pl
+                    .tracks
+                    .iter()
+                    .any(|t| t.energy.is_some() || t.bpm.is_some());
+            let energies: Vec<f32> = if has_energy_data {
+                gen_pl
+                    .tracks
+                    .iter()
+                    .map(|t| {
+                        let raw = t
+                            .energy
+                            .or_else(|| t.bpm.map(|b| ((b - 70.0) / 100.0).clamp(0.15, 0.95)))
+                            .unwrap_or(0.5);
+                        if raw.is_finite() {
+                            raw.clamp(0.08, 1.0)
+                        } else {
+                            0.5
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
+            let curve_gap = self.s(2.0);
+            let curve_min_bh = self.s(3.0);
+            let curve_corner = self.s(2.0);
             let energy_curve = canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
@@ -1188,25 +1369,55 @@ impl NoctuneApp {
                     }
                     let w = f32::from(bounds.size.width);
                     let h = f32::from(bounds.size.height);
+                    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                        return;
+                    }
                     let ox = f32::from(bounds.origin.x);
                     let oy = f32::from(bounds.origin.y);
                     let n = energies.len() as f32;
-                    let gap = 2.0f32;
-                    let bar_w = ((w - gap * (n - 1.0)) / n).max(2.0);
+                    let gap = if n <= 1.0 {
+                        0.0
+                    } else if w >= n * (curve_gap + curve_gap) {
+                        curve_gap
+                    } else if w >= n * 2.0 {
+                        1.0_f32.min(curve_gap)
+                    } else {
+                        0.0
+                    };
+                    let bar_w = ((w - gap * (n - 1.0)) / n).max(0.0);
+                    if !bar_w.is_finite() || bar_w <= 0.0 {
+                        return;
+                    }
+                    let corner = curve_corner.min(bar_w * 0.5).max(0.0);
+                    let min_bh = curve_min_bh.min(h).max(0.0);
+                    let max_x = ox + w;
                     for (i, &en) in energies.iter().enumerate() {
-                        let bh = (h * en).max(3.0);
                         let x = ox + i as f32 * (bar_w + gap);
+                        if x >= max_x {
+                            break;
+                        }
+                        let draw_w = bar_w.min(max_x - x);
+                        if draw_w <= 0.0 {
+                            break;
+                        }
+                        let safe_en = if en.is_finite() {
+                            en.clamp(0.08, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let bh = (h * safe_en).clamp(min_bh, h);
                         let y = oy + (h - bh);
-                        let alpha = 0.35 + 0.60 * en;
-                        let b = Bounds::new(point(px(x), px(y)), size(px(bar_w), px(bh)));
+                        let alpha = 0.35 + 0.60 * safe_en;
+                        let b = Bounds::new(point(px(x), px(y)), size(px(draw_w), px(bh)));
                         window.paint_quad(
-                            fill(b, theme::with_alpha(accent, alpha)).corner_radii(px(2.)),
+                            fill(b, theme::with_alpha(accent, alpha)).corner_radii(px(corner)),
                         );
                     }
                 },
             )
             .w_full()
-            .h(px(36.));
+            .h(self.spx(36.))
+            .overflow_hidden();
 
             let mut list = div().flex().flex_col().gap_0p5();
             for (idx, item) in gen_pl.tracks.iter().enumerate() {
@@ -1234,7 +1445,7 @@ impl NoctuneApp {
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    .text_size(px(11.0))
+                    .text_size(self.spx(11.0))
                     .text_color(theme::text_secondary());
                 if tr.artists.is_empty() {
                     row_artists = row_artists.child(tr.artist_names());
@@ -1270,7 +1481,7 @@ impl NoctuneApp {
                         .id(SharedString::from(format!("ai_tr_{idx}")))
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(row_r))
+                        .rounded(self.spx(row_r))
                         .when(is_blocked_ym, |d| {
                             d.bg(theme::with_alpha(red, 0.11))
                                 .border_1()
@@ -1325,7 +1536,7 @@ impl NoctuneApp {
                                     theme::text_muted()
                                 })
                                 .child(if is_blocked_ym {
-                                    icon(Icon::Dislike, 13.0, red).into_any_element()
+                                    icon(Icon::Dislike, self.s(13.0), red).into_any_element()
                                 } else {
                                     format!("{}", idx + 1).into_any_element()
                                 }),
@@ -1372,7 +1583,7 @@ impl NoctuneApp {
                                 .id(SharedString::from(format!("ai_tr_pin_{idx}")))
                                 .flex_shrink_0()
                                 .p_1()
-                                .rounded(px(5.))
+                                .rounded(self.spx(5.))
                                 .bg(if pinned_track {
                                     theme::with_alpha(accent, 0.16)
                                 } else {
@@ -1395,6 +1606,9 @@ impl NoctuneApp {
                                         this.show_toast(
                                             "Трек закреплён — останется сверху при пересборке",
                                         );
+                                    }
+                                    if this.ai_pl_result.is_some() {
+                                        this.ai_pl_params_dirty = true;
                                     }
                                     cx.notify();
                                 }))
@@ -1444,7 +1658,7 @@ impl NoctuneApp {
                                 div()
                                     .w(self.spx(58.))
                                     .flex_shrink_0()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .when(is_lg, |d| d.font_features(lg_tabular_nums()))
                                     .text_color(theme::text_muted())
                                     .child(bpm_txt),
@@ -1463,12 +1677,17 @@ impl NoctuneApp {
                             div()
                                 .id(SharedString::from(format!("ai_tr_rm_{idx}")))
                                 .p_1()
-                                .rounded(px(5.))
+                                .rounded(self.spx(5.))
                                 .hover(|s| s.bg(rgba(0xffffff1a)))
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
+                                    if this.ai_pl_saving {
+                                        this.show_toast("Дождись завершения сохранения плейлиста");
+                                        cx.notify();
+                                        return;
+                                    }
                                     let removed = this.ai_pl_result.as_mut().and_then(|res| {
                                         (idx < res.tracks.len()).then(|| res.tracks.remove(idx))
                                     });
@@ -1485,18 +1704,18 @@ impl NoctuneApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Close, 11.0, theme::text_muted())),
+                                .child(icon(Icon::Close, self.s(11.0), theme::text_muted())),
                         ),
                 );
             }
 
             let saved_pl = self.ai_pl_saved_playlist;
             let can_save_btn = saved_pl.is_some() || can_save;
-            let regen_dirty = self.ai_pl_params_dirty && !busy;
+            let regen_dirty = self.ai_pl_params_dirty && !gen_busy;
 
             let mut preview_card = div()
                 .p_5()
-                .rounded(px(card_r))
+                .rounded(self.spx(card_r))
                 .bg(surface)
                 .flex()
                 .flex_col()
@@ -1511,16 +1730,27 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(240.))
+                                .min_w(self.spx(240.))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(
+                                .child({
+                                    let title_placeholder = if gen_pl.title.trim().is_empty() {
+                                        "Название плейлиста"
+                                    } else {
+                                        gen_pl.title.as_str()
+                                    };
+                                    let title_color =
+                                        if title_focused && self.ai_pl_title_input.is_empty() {
+                                            theme::text_muted()
+                                        } else {
+                                            theme::white()
+                                        };
                                     div()
                                         .id("ai_pl_title_edit")
                                         .px_2p5()
                                         .py_1()
-                                        .rounded(px(7.))
+                                        .rounded(self.spx(7.))
                                         .bg(if title_focused {
                                             recessed
                                         } else {
@@ -1546,27 +1776,24 @@ impl NoctuneApp {
                                             }),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_lg()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(theme::white())
-                                                .child(if title_focused {
-                                                    format!("{}|", self.ai_pl_title_input)
-                                                } else if self.ai_pl_title_input.is_empty() {
-                                                    gen_pl.title.clone()
-                                                } else {
-                                                    self.ai_pl_title_input.clone()
-                                                }),
+                                            ai_input_text_slot(
+                                                &self.ai_pl_title_input,
+                                                title_focused,
+                                                self.input_select_all,
+                                                title_placeholder,
+                                                title_color,
+                                                accent,
+                                                self.spx(3.),
+                                            )
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD),
                                         )
                                         .when(!self.ai_pl_title_input.is_empty(), |d| {
                                             d.child(
                                                 div()
                                                     .id("ai_pl_title_clear")
                                                     .p_1()
-                                                    .rounded(px(5.))
+                                                    .rounded(self.spx(5.))
                                                     .hover(|s| s.bg(rgba(0xffffff1a)))
                                                     .cursor_pointer()
                                                     .flex_shrink_0()
@@ -1575,6 +1802,13 @@ impl NoctuneApp {
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
+                                                        if this.ai_pl_saving {
+                                                            this.show_toast(
+                                                                "Дождись завершения сохранения плейлиста",
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
                                                         this.ai_pl_title_input.clear();
                                                         this.ai_pl_title_dirty = false;
                                                         this.ai_pl_saved_playlist = None;
@@ -1583,12 +1817,12 @@ impl NoctuneApp {
                                                     }))
                                                     .child(icon(
                                                         Icon::Close,
-                                                        11.0,
+                                                        self.s(11.0),
                                                         theme::text_muted(),
                                                     )),
                                             )
-                                        }),
-                                )
+                                        })
+                                })
                                 .child(
                                     div()
                                         .px_2p5()
@@ -1606,9 +1840,9 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id("ai_pl_play_all")
-                                        .h(px(36.))
+                                        .h(self.spx(36.))
                                         .px_4()
-                                        .rounded(px(8.))
+                                        .rounded(self.spx(8.))
                                         .bg(if has_tracks { accent } else { surface_2 })
                                         .when(!has_tracks, |d| d.opacity(0.45))
                                         .when(has_tracks, |d| {
@@ -1637,7 +1871,7 @@ impl NoctuneApp {
                                         }))
                                         .child(icon(
                                             Icon::Play,
-                                            11.5,
+                                            self.s(11.5),
                                             if has_tracks {
                                                 ink
                                             } else {
@@ -1660,9 +1894,9 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id("ai_pl_save_ym")
-                                        .h(px(36.))
+                                        .h(self.spx(36.))
                                         .px_3p5()
-                                        .rounded(px(8.))
+                                        .rounded(self.spx(8.))
                                         .bg(if saved_pl.is_some() {
                                             theme::with_alpha(theme::badge_green(), 0.16)
                                         } else {
@@ -1742,7 +1976,7 @@ impl NoctuneApp {
                                             } else {
                                                 Icon::Plus
                                             },
-                                            12.0,
+                                            self.s(12.0),
                                             if saved_pl.is_some() {
                                                 theme::badge_green()
                                             } else if has_tracks {
@@ -1779,16 +2013,16 @@ impl NoctuneApp {
                                 .child(
                                     div()
                                         .id("ai_pl_regen")
-                                        .h(px(36.))
+                                        .h(self.spx(36.))
                                         .px_3p5()
-                                        .rounded(px(8.))
+                                        .rounded(self.spx(8.))
                                         .bg(if regen_dirty {
                                             accent
                                         } else {
                                             rgba(0xffffff0a).into()
                                         })
-                                        .when(busy, |d| d.opacity(0.5))
-                                        .when(!busy, |d| {
+                                        .when(gen_busy, |d| d.opacity(0.5))
+                                        .when(!gen_busy, |d| {
                                             d.hover(move |s| {
                                                 s.bg(if regen_dirty {
                                                     accent_hover
@@ -1809,7 +2043,7 @@ impl NoctuneApp {
                                         }))
                                         .child(icon(
                                             Icon::Repeat,
-                                            12.0,
+                                            self.s(12.0),
                                             if regen_dirty {
                                                 ink
                                             } else {
@@ -1843,12 +2077,13 @@ impl NoctuneApp {
                 );
 
             if has_tracks {
-                preview_card = preview_card
-                    .child(
+                if has_energy_data {
+                    preview_card = preview_card.child(
                         div()
                             .p_3()
-                            .rounded(px(9.))
+                            .rounded(self.spx(9.))
                             .bg(recessed)
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap_1p5()
@@ -1861,7 +2096,7 @@ impl NoctuneApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .text_color(theme::text_muted())
                                             .child(format!(
                                                 "Кривая энергии · {}",
@@ -1870,20 +2105,29 @@ impl NoctuneApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .text_color(theme::text_muted())
                                             .child("Клик по названию сверху чтобы переименовать перед сохранением"),
                                     ),
                             )
                             .child(energy_curve),
-                    )
-                    .child(list);
+                    );
+                } else {
+                    preview_card = preview_card.child(
+                        div()
+                            .px_2p5()
+                            .text_size(self.spx(11.0))
+                            .text_color(theme::text_muted())
+                            .child("Клик по названию сверху чтобы переименовать перед сохранением"),
+                    );
+                }
+                preview_card = preview_card.child(list);
             } else {
                 preview_card = preview_card.child(
                     div()
                         .py_6()
                         .px_4()
-                        .rounded(px(9.))
+                        .rounded(self.spx(9.))
                         .bg(recessed)
                         .flex()
                         .flex_col()

@@ -146,9 +146,19 @@ impl Pass {
 pub fn plan(viewport: [u32; 2], lenses: impl Iterator<Item = Lens>) -> impl Iterator<Item = Pass> {
     let mut inputs = [Footprint::default(); WINDOW];
     let mut len = 0;
+    let mut overflow = false;
     for lens in lenses {
+        if len == WINDOW {
+            overflow = true;
+            break;
+        }
         inputs[len] = lens.footprint(viewport);
         len += 1;
+    }
+    if overflow {
+        log::warn!(
+            "glass_region::plan received more than {WINDOW} lenses; truncating to first {WINDOW}"
+        );
     }
     let mut blocked = [0_u32; WINDOW];
     for (i, next) in inputs[..len].iter().enumerate() {
@@ -161,7 +171,11 @@ pub fn plan(viewport: [u32; 2], lenses: impl Iterator<Item = Lens>) -> impl Iter
             }
         }
     }
-    let mut pending = ((1_u64 << len) - 1) as u32;
+    let mut pending = if len == WINDOW {
+        u32::MAX
+    } else {
+        (1_u32 << len) - 1
+    };
     std::iter::from_fn(move || {
         if pending == 0 {
             return None;
@@ -352,8 +366,9 @@ mod tests {
     #[test]
     fn frame_study_keeps_neighbors_in_order_and_shares_across_rows() {
         for viewport in [[1920, 1080], [3840, 2160]] {
-            let grid = (0..24).map(|i| {
-                circle(
+            let grid = (0..24).map(|i| Lens {
+                frost: 8.,
+                ..circle(
                     viewport[0] as f32 / 2. - 440. + (i % 8) as f32 * 112.,
                     viewport[1] as f32 / 2. - 216. + (i / 8) as f32 * 168.,
                 )
@@ -416,6 +431,20 @@ mod tests {
                 cost += area(copy);
             }
             assert!(area(pass.copy) <= cost);
+        }
+        assert_eq!(drawn, u32::MAX);
+    }
+
+    #[test]
+    fn plan_truncates_safely_past_window() {
+        let viewport = [1920, 1080];
+        let inputs: Vec<Lens> = (0..WINDOW + 4)
+            .map(|i| circle((i % 8) as f32 * 220., (i / 8) as f32 * 220.))
+            .collect();
+        let mut drawn = 0;
+        for pass in plan(viewport, inputs.into_iter()) {
+            assert_eq!(pass.mask & drawn, 0);
+            drawn |= pass.mask;
         }
         assert_eq!(drawn, u32::MAX);
     }

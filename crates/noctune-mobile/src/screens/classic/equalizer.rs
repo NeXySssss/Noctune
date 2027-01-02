@@ -18,7 +18,7 @@ script_mod! {
             View{
                 width: Fill height: 48 flow: Right align: Align{y: 0.5} spacing: 12
                 btn_eq_back := ClassicGlassPill{ height: 48 content.label.text: "Назад" }
-                Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 14.0}}
+                eq_title := Label{padding: 0 text: "Эквалайзер" draw_text.color: #xffffff draw_text.text_style: theme.font_bold{font_size: 14.0}}
             }
 
             eq_group := ClassicSettingsGroup{
@@ -28,7 +28,7 @@ script_mod! {
             }
 
             eq_plot := HourChart{ equalizer: true height: 64 }
-            ClassicNote{text: "Диапазон частот"}
+            eq_range_note := ClassicNote{text: "Диапазон частот"}
 
             View{
                 width: Fill height: Fit flow: Right spacing: 4
@@ -93,6 +93,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(btn_eq_back.label))
         .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(eq_title))
+        .set_text_color(cx, palette.text_primary);
 
     tint_with_border(
         cx,
@@ -102,6 +104,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     tint(cx, ui.widget(cx, ids!(eq_div)), palette.border_subtle);
     crate::screens::apply_switch_palette(ui, cx, ids!(pref_eq), palette);
+    ui.label(cx, ids!(pref_eq.row.name))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(pref_preset.row.name))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(pref_preset.row.value))
+        .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(eq_range_note))
+        .set_text_color(cx, palette.text_secondary);
 
     for id in RANGES {
         let seg = ui.widget(cx, id);
@@ -125,8 +135,21 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     for id in BANDS {
         let row = ui.widget(cx, id);
+        row.label(cx, ids!(freq))
+            .set_text_color(cx, palette.text_primary);
         row.label(cx, ids!(db))
             .set_text_color(cx, palette.accent_primary);
+        for btn_id in [ids!(less), ids!(more)] {
+            let btn = row.widget(cx, btn_id);
+            tint_with_border(
+                cx,
+                btn.widget(cx, ids!(btn_bg)),
+                palette.bg_elevated,
+                palette.border_subtle,
+            );
+            btn.label(cx, ids!(btn_bg.lbl))
+                .set_text_color(cx, palette.text_primary);
+        }
         row.widget(cx, ids!(slider)).redraw(cx);
     }
 

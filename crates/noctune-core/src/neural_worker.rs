@@ -10,6 +10,9 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use noctune_audio::{NeuralWorkerJob, PreRenderedTransition, read_transition_file};
 
+const MAX_STDERR_LINE_BYTES: usize = 16 * 1024;
+const STDERR_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 type Pair = (String, String);
 
 struct Request {
@@ -100,28 +103,85 @@ impl NeuralWorker {
         // Child::wait closes stdin by default. Keep the watchdog pipe open
         // until the child exits, including while its stderr is being drained.
         let _watchdog = child.stdin.take();
-        let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+        let mut stderr = BufReader::new(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing piped stderr"))?,
+        );
         let drain = async {
             let mut line = Vec::new();
-            while let Ok(1..) = stderr.read_until(b'\n', &mut line).await {
-                if let Some(msg) = line.strip_prefix(b"STATUS:") {
-                    status(String::from_utf8_lossy(msg).trim_end());
+            let mut discarding = false;
+            loop {
+                let chunk = match stderr.fill_buf().await {
+                    Ok(buf) if !buf.is_empty() => buf,
+                    _ => break,
+                };
+                let (consumed, saw_newline) = match chunk.iter().position(|&b| b == b'\n') {
+                    Some(idx) => (idx + 1, true),
+                    None => (chunk.len(), false),
+                };
+                if !discarding {
+                    let slice = &chunk[..consumed];
+                    let remaining = MAX_STDERR_LINE_BYTES.saturating_sub(line.len());
+                    if slice.len() <= remaining {
+                        line.extend_from_slice(slice);
+                    } else {
+                        line.extend_from_slice(&slice[..remaining]);
+                        discarding = true;
+                    }
                 }
-                line.clear();
+                stderr.consume(consumed);
+                if saw_newline {
+                    if let Some(msg) = line.strip_prefix(b"STATUS:") {
+                        status(String::from_utf8_lossy(msg).trim_end());
+                    }
+                    line.clear();
+                    discarding = false;
+                }
+            }
+            if !line.is_empty()
+                && let Some(msg) = line.strip_prefix(b"STATUS:")
+            {
+                status(String::from_utf8_lossy(msg).trim_end());
             }
         };
-        // Do not block on a silent stderr pipe when a track changes.
-        tokio::select! {
-            biased;
-            _ = &mut cancel => {
-                child.kill().await?;
-                anyhow::bail!("DJ render cancelled");
+        // Do not block on a silent stderr pipe when a track changes, and do not
+        // hang waiting for EOF if a grandchild inherits stderr after exit.
+        let mut child_exit = None;
+        let mut drain_done = false;
+        tokio::pin!(drain);
+        let cancelled = loop {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => {
+                    break true;
+                }
+                () = &mut drain, if !drain_done => {
+                    drain_done = true;
+                    if child_exit.is_some() {
+                        break false;
+                    }
+                }
+                res = child.wait(), if child_exit.is_none() => {
+                    child_exit = Some(res);
+                    if drain_done {
+                        break false;
+                    }
+                    let _ = tokio::time::timeout(STDERR_DRAIN_GRACE, &mut drain).await;
+                    break false;
+                }
             }
-            (_, exit) = async { tokio::join!(drain, child.wait()) } => {
-                let exit = exit?;
-                anyhow::ensure!(exit.success(), "AI worker exited with {exit}");
-            }
+        };
+        if cancelled {
+            child.kill().await?;
+            anyhow::bail!("DJ render cancelled");
         }
+        let exit = match child_exit {
+            Some(res) => res?,
+            None => child.wait().await?,
+        };
+        anyhow::ensure!(exit.success(), "AI worker exited with {exit}");
         Ok(())
     }
 }

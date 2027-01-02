@@ -423,7 +423,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(stats_note))
         .set_text_color(cx, palette.text_muted);
 
-    let text_idle = srgb(0xb8b8c4);
     for seg_id in [ids!(range_0), ids!(range_1), ids!(range_2)] {
         let seg = ui.view(cx, seg_id);
         tint_with_border(
@@ -432,7 +431,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
             palette.bg_card,
             palette.border_subtle,
         );
-        seg.label(cx, ids!(idle.lbl)).set_text_color(cx, text_idle);
+        seg.label(cx, ids!(idle.lbl))
+            .set_text_color(cx, palette.text_secondary);
         tint_with_border(
             cx,
             seg.widget(cx, ids!(active)),

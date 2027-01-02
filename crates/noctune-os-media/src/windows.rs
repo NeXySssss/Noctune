@@ -253,7 +253,19 @@ fn smtc_thread_main(
     ready_tx: std_mpsc::SyncSender<Result<isize, String>>,
 ) {
     let ro_inited = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok();
+    // Run all WinRT/COM objects in a nested function so every wrapper (including `smtc`,
+    // `interop`, and any error info) is guaranteed to drop BEFORE `RoUninitialize()`.
+    run_smtc_session(tx, pending, ready_tx);
+    if ro_inited {
+        unsafe { RoUninitialize() };
+    }
+}
 
+fn run_smtc_session(
+    tx: MediaEventSender,
+    pending: Arc<Mutex<PendingCommands>>,
+    ready_tx: std_mpsc::SyncSender<Result<isize, String>>,
+) {
     let init_res = (|| -> windows::core::Result<(HWND, SystemMediaTransportControls, [i64; 4])> {
         let hwnd = create_hidden_top_level_window()?;
         let interop: ISystemMediaTransportControlsInterop =
@@ -364,9 +376,6 @@ fn smtc_thread_main(
         }
         Err(err) => {
             let _ = ready_tx.send(Err(err.to_string()));
-            if ro_inited {
-                unsafe { RoUninitialize() };
-            }
             return;
         }
     };
@@ -415,10 +424,8 @@ fn smtc_thread_main(
     let _ = smtc.RemoveAutoRepeatModeChangeRequested(tokens[3]);
     let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed);
     let _ = smtc.SetIsEnabled(false);
+    drop(smtc);
     let _ = unsafe { DestroyWindow(hwnd) };
-    if ro_inited {
-        unsafe { RoUninitialize() };
-    }
 }
 
 fn apply_smtc_snapshot(

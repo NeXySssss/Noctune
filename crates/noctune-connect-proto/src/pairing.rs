@@ -6,7 +6,7 @@ use k256::elliptic_curve::rand_core::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::crypto::{DeviceCert, GroupKey, RoomManifest};
+use crate::crypto::{DeviceCert, GroupKey, RoomIdentity, RoomManifest};
 use crate::url::normalize_relay_http_url;
 use crate::{ProtoError, Result};
 
@@ -107,7 +107,13 @@ pub fn parse_connect_pairing_uri(raw: &str) -> Option<ConnectPairingUri> {
     let secret_arr: [u8; 32] = secret_raw.try_into().ok()?;
 
     let relay_url = relay_val?;
-    if normalize_relay_http_url(&relay_url).is_err() {
+    if relay_url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || relay_url.contains(['#', '@'])
+    {
+        return None;
+    }
+    let relay_base = relay_url.split_once('?').map_or(relay_url.as_str(), |(b, _)| b);
+    if normalize_relay_http_url(relay_base).is_err() {
         return None;
     }
 
@@ -234,11 +240,33 @@ impl PairingBundle {
                 actual: gk_len,
             })?;
 
+        normalize_relay_http_url(&wire.relay_url)?;
         wire.cert.verify()?;
         wire.manifest.verify()?;
 
+        if wire.cert.room_id != wire.manifest.room_id {
+            return Err(ProtoError::Validation(
+                "PairingBundle cert room_id does not match manifest room_id".to_string(),
+            ));
+        }
+
+        let room_secret = Zeroizing::new(rs_arr);
+        let derived_room_id = RoomIdentity::from_secret(*room_secret)?.room_id();
+        if derived_room_id != wire.manifest.room_id {
+            return Err(ProtoError::Validation(
+                "PairingBundle room_secret does not match manifest room_id".to_string(),
+            ));
+        }
+
+        if wire.key_epoch < wire.manifest.min_key_epoch {
+            return Err(ProtoError::Validation(format!(
+                "PairingBundle key_epoch {} is below manifest min_key_epoch {}",
+                wire.key_epoch, wire.manifest.min_key_epoch
+            )));
+        }
+
         Ok(Self {
-            room_secret: Zeroizing::new(rs_arr),
+            room_secret,
             group_key: GroupKey::from_bytes(wire.key_epoch, gk_arr),
             relay_url: std::mem::take(&mut wire.relay_url),
             cert: wire.cert.clone(),
@@ -250,7 +278,7 @@ impl PairingBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{DeviceIdentity, RoomIdentity, TrustedDeviceEntry};
+    use crate::crypto::{DeviceIdentity, TrustedDeviceEntry};
     use crate::wire::DeviceKind;
 
     #[test]
@@ -321,5 +349,80 @@ mod tests {
         // Wrong transcript fails AEAD
         let bad_tt = [0xABu8; 32];
         assert!(PairingBundle::open(&ke, &bad_tt, &nonce, &ct).is_err());
+    }
+
+    #[test]
+    fn pairing_bundle_open_rejects_mismatched_room_epoch_and_relay_url() {
+        let room = RoomIdentity::generate().unwrap();
+        let other_room = RoomIdentity::generate().unwrap();
+        let joiner = DeviceIdentity::generate().unwrap();
+        let cert = room.sign_device_cert(joiner.device_pk, 1000).unwrap();
+        let other_cert = other_room.sign_device_cert(joiner.device_pk, 1000).unwrap();
+        let make_manifest = |r: &RoomIdentity, c: &DeviceCert, min_epoch: u32| {
+            let mut m = RoomManifest::new_signed(
+                r,
+                vec![TrustedDeviceEntry {
+                    device_pk: joiner.device_pk,
+                    device_name: "Joiner".to_string(),
+                    device_kind: DeviceKind::Desktop,
+                    cert: c.clone(),
+                    added_at_ms: 1000,
+                }],
+                1000,
+            )
+            .unwrap();
+            m.min_key_epoch = min_epoch;
+            r.sign_manifest(&mut m).unwrap();
+            m
+        };
+        let manifest = make_manifest(&room, &cert, 1);
+        let manifest_epoch2 = make_manifest(&room, &cert, 2);
+
+        let ke = [0x55u8; 32];
+        let tt = [0xAAu8; 32];
+
+        // 1. cert.room_id != manifest.room_id
+        let bad_cert_bundle = PairingBundle {
+            room_secret: Zeroizing::new(*room.room_secret()),
+            group_key: room.initial_group_key().unwrap(),
+            relay_url: "wss://relay.example.com/v1/ws".to_string(),
+            cert: other_cert,
+            manifest: manifest.clone(),
+        };
+        let (n, ct) = bad_cert_bundle.seal(&ke, &tt).unwrap();
+        assert!(PairingBundle::open(&ke, &tt, &n, &ct).is_err());
+
+        // 2. room_secret does not derive manifest.room_id
+        let bad_secret_bundle = PairingBundle {
+            room_secret: Zeroizing::new(*other_room.room_secret()),
+            group_key: room.initial_group_key().unwrap(),
+            relay_url: "wss://relay.example.com/v1/ws".to_string(),
+            cert: cert.clone(),
+            manifest: manifest.clone(),
+        };
+        let (n, ct) = bad_secret_bundle.seal(&ke, &tt).unwrap();
+        assert!(PairingBundle::open(&ke, &tt, &n, &ct).is_err());
+
+        // 3. key_epoch < manifest.min_key_epoch
+        let stale_epoch_bundle = PairingBundle {
+            room_secret: Zeroizing::new(*room.room_secret()),
+            group_key: room.initial_group_key().unwrap(),
+            relay_url: "wss://relay.example.com/v1/ws".to_string(),
+            cert: cert.clone(),
+            manifest: manifest_epoch2,
+        };
+        let (n, ct) = stale_epoch_bundle.seal(&ke, &tt).unwrap();
+        assert!(PairingBundle::open(&ke, &tt, &n, &ct).is_err());
+
+        // 4. invalid relay_url
+        let bad_url_bundle = PairingBundle {
+            room_secret: Zeroizing::new(*room.room_secret()),
+            group_key: room.initial_group_key().unwrap(),
+            relay_url: "https://relay.example.com?token=1".to_string(),
+            cert,
+            manifest,
+        };
+        let (n, ct) = bad_url_bundle.seal(&ke, &tt).unwrap();
+        assert!(PairingBundle::open(&ke, &tt, &n, &ct).is_err());
     }
 }

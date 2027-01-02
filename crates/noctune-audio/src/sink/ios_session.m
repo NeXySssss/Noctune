@@ -128,7 +128,9 @@ uint32_t noctune_ios_audio_session_activate(void) {
     configure_playback_category();
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    [session setActive:YES error:&err];
+    if (![session setActive:YES error:&err]) {
+        return 0;
+    }
     return current_hw_sample_rate();
 }
 

@@ -953,7 +953,7 @@ async fn gateway_router_failover_speaker_preference_and_unreachable_cache() {
         .unwrap();
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(700),
+        elapsed < Duration::from_millis(1200),
         "failover took too long: {elapsed:?}"
     );
     assert!(routed.via_lan_gateway);

@@ -27,7 +27,28 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(crate) struct SheetDriver {
     pub frame: Option<NextFrame>,
+    pub last_time: Option<f64>,
     pub connect_frame: Option<NextFrame>,
+    pub connect_last_time: Option<f64>,
+}
+
+fn frame_dt(last_time: &mut Option<f64>, now: f64) -> f64 {
+    if !now.is_finite() {
+        *last_time = None;
+        return 0.016;
+    }
+    match last_time.replace(now) {
+        Some(last) if last.is_finite() && now >= last => (now - last).clamp(0.0, 0.05),
+        _ => 0.016,
+    }
+}
+
+fn finite_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 const CONNECT_DEV_IDS: [&[LiveId]; 16] = [
@@ -99,6 +120,68 @@ impl ConnectVolumeBar {
 }
 
 impl Widget for ConnectVolumeBar {
+    fn semantics(&self, _cx: &Cx, node: &mut makepad_widgets::makepad_platform::a11y_tree::Node) {
+        use makepad_widgets::makepad_platform::a11y::set_string;
+        use makepad_widgets::makepad_platform::a11y_tree::{Actions, RangeValue, Role, States};
+        let vol = {
+            let snap = render_snapshot().read();
+            let raw = if snap.connect_volume_dragging {
+                snap.connect_volume_preview
+            } else {
+                snap.connect_volume
+            };
+            finite_unit(raw)
+        };
+        node.role = Role::Slider;
+        set_string(&mut node.name, "Громкость активного устройства");
+        set_string(&mut node.value, &format!("{}%", (vol * 100.0).round() as u32));
+        node.states = States::FOCUSABLE | States::HORIZONTAL;
+        node.actions = Actions::INCREMENT | Actions::DECREMENT | Actions::SET_VALUE;
+        node.range = Some(RangeValue {
+            min: 0.0,
+            max: 1.0,
+            now: f64::from(vol),
+            step: 0.05,
+        });
+    }
+
+    fn handle_action(
+        &mut self,
+        cx: &mut Cx,
+        action: &makepad_widgets::makepad_platform::a11y_tree::ActionRequest,
+        _scope: &mut Scope,
+    ) -> makepad_widgets::makepad_platform::a11y_tree::ActionResult {
+        use makepad_widgets::makepad_platform::a11y_tree::{ActionArg, ActionResult, Actions};
+        let current = finite_unit(render_snapshot().read().connect_volume);
+        let next = if action.action == Actions::INCREMENT {
+            Some((current + 0.05).clamp(0.0, 1.0))
+        } else if action.action == Actions::DECREMENT {
+            Some((current - 0.05).clamp(0.0, 1.0))
+        } else if action.action == Actions::SET_VALUE {
+            match action.arg {
+                ActionArg::Number(v) if v.is_finite() => Some(v.clamp(0.0, 1.0) as f32),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(frac) = next else {
+            return ActionResult::Unhandled;
+        };
+        {
+            let mut snap = render_snapshot().write();
+            snap.connect_volume_dragging = false;
+            snap.connect_volume = frac;
+            snap.connect_volume_preview = frac;
+        }
+        self.last_emitted = frac;
+        self.draw_bg.progress = frac;
+        self.draw_bg.dragging = 0.0;
+        self.area.redraw(cx);
+        cx.widget_action(self.uid, ConnectVolumeAction::Changed(frac));
+        ActionResult::Handled
+    }
+
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, _scope: &mut Scope) {
         if let Event::FingerCancel(ce) = event {
             if (self.active_digit == Some(ce.digit_id) || self.dragging)
@@ -180,7 +263,7 @@ impl Widget for ConnectVolumeBar {
             };
             (
                 snap.palette,
-                p.clamp(0.0, 1.0),
+                finite_unit(p),
                 snap.connect_volume_dragging,
                 snap.connect_muted,
             )
@@ -1459,7 +1542,9 @@ script_mod! {
 }
 
 pub fn toast_bottom_margin(mini_player_visible: bool, now_playing_open: bool) -> f64 {
-    if mini_player_visible && !now_playing_open {
+    if now_playing_open {
+        0.0
+    } else if mini_player_visible {
         148.0
     } else {
         82.0
@@ -1467,14 +1552,7 @@ pub fn toast_bottom_margin(mini_player_visible: bool, now_playing_open: bool) ->
 }
 
 fn update_toast_placement(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
-    let mini_vis = ui.view(cx, ids!(mini_player)).visible();
-    let bottom = toast_bottom_margin(mini_vis, state.now_playing_open);
-    let toast = ui.widget(cx, ids!(toast_bar));
-    let mut walk = toast.walk(cx);
-    if (walk.margin.bottom - bottom).abs() > 0.5 {
-        walk.margin.bottom = bottom;
-        crate::screens::set_panel_walk(ui, cx, ids!(toast_bar), walk);
-    }
+    crate::screens::apply_toast_placement(ui, cx, state.now_playing_open);
 }
 
 fn refresh_liquid_glass_sheet_capture(ui: &WidgetRef, cx: &mut Cx, pane_id: &[LiveId]) {
@@ -1611,7 +1689,7 @@ pub(crate) fn sync_auth_overlay(ui: &WidgetRef, cx: &mut Cx, state: &MobileState
     ui.view(cx, ids!(auth_login_step)).set_visible(cx, !pick);
     ui.view(cx, ids!(btn_auth_style)).set_visible(cx, !pick);
     ui.view(cx, ids!(btn_auth_close))
-        .set_visible(cx, state.auth_dismissible || state.local_access);
+        .set_visible(cx, state.auth_dismissible || (state.local_access && !pick));
 
     let is_mono = state.interface == MobileInterface::Monolith;
     let is_lg = state.interface == MobileInterface::LiquidGlass;
@@ -1835,6 +1913,10 @@ pub(crate) struct TrackActionsViewData {
     current_cover: Option<std::path::PathBuf>,
 }
 
+fn track_is_saved(st: &noctune_core::PlayerUiState, track_id: &str) -> bool {
+    st.offline_ids.contains(track_id) || st.offline_tracks.iter().any(|(t, _)| t.id == track_id)
+}
+
 impl TrackActionsViewData {
     pub(crate) fn from_state(
         st: &noctune_core::PlayerUiState,
@@ -1851,7 +1933,7 @@ impl TrackActionsViewData {
             .iter()
             .find(|(t, _)| t.id == track.id)
             .map(|(_, b)| *b);
-        let saved = offline_bytes.is_some() || st.offline_ids.contains(&track.id);
+        let saved = track_is_saved(st, &track.id);
         let liked = st.liked_ids.contains(&track.id);
         let is_current = st
             .current_track
@@ -2065,6 +2147,8 @@ pub(crate) fn open_track_actions(
     let Some(core) = runtime::get_core() else {
         return;
     };
+    cx.set_key_focus(Area::Empty);
+    cx.hide_text_ime();
     let prev_track_id = state
         .pending_track
         .as_ref()
@@ -2092,15 +2176,21 @@ pub(crate) fn open_track_actions(
             })
     });
     let cover_path = cover_path.or_else(|| track.cover_url(300).and_then(|u| visible_cover(&u)));
-    ui.view(cx, ids!(action_cover_wrap.placeholder))
-        .set_visible(cx, cover_path.is_none());
-    ui.widget(cx, ids!(action_cover_wrap.action_cover))
-        .set_visible(cx, cover_path.is_some());
-    if let Some(ref p) = cover_path {
-        let _ = ui
-            .image(cx, ids!(action_cover_wrap.action_cover))
-            .load_image_file_in_background(cx, p);
+    let cover_img = ui.image(cx, ids!(action_cover_wrap.action_cover));
+    if prev_track_id.as_deref() != Some(track.id.as_str()) {
+        cover_img.set_texture(cx, None);
     }
+    let started = cover_path
+        .as_deref()
+        .is_some_and(|p| cover_img.load_image_file_in_background(cx, p).is_ok());
+    if !started {
+        cover_img.set_texture(cx, None);
+    }
+    let has_tex = started && cover_img.has_texture();
+    ui.view(cx, ids!(action_cover_wrap.placeholder))
+        .set_visible(cx, !has_tex);
+    ui.widget(cx, ids!(action_cover_wrap.action_cover))
+        .set_visible(cx, started);
 
     apply_track_actions_view_data(ui, cx, state, &data);
 
@@ -2360,8 +2450,10 @@ pub(crate) fn open_choices(
     if motion.is_finished() {
         state.sheet_motion = None;
         driver.frame = None;
+        driver.last_time = None;
     } else {
         state.sheet_motion = Some(motion);
+        driver.last_time = None;
         driver.frame = Some(cx.new_next_frame());
     }
     crate::screens::sync_route_stage_config(ui, cx, state);
@@ -2413,6 +2505,13 @@ pub(crate) fn open_yt_input_sheet(
             false,
         ),
     };
+    let already_open =
+        state.choice_open && !state.sheet_motion.as_ref().is_some_and(|m| m.closing);
+    let was_input_modal = state.yt_input_modal.is_some();
+    if !already_open || !was_input_modal {
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
+    }
     state.yt_input_modal = Some(kind);
     state.choice_open = true;
     render_snapshot().write().choice_entries = Arc::new(Vec::new());
@@ -2435,20 +2534,29 @@ pub(crate) fn open_yt_input_sheet(
 
     let height = choice_sheet_height(ui, cx, state, 0, hint);
     state.choice_height = height;
-    apply_open_choice_geometry(ui, cx, state, height);
     refresh_liquid_glass_sheet_capture(ui, cx, ids!(choice_panel));
     ui.view(cx, ids!(choice_sheet)).set_visible(cx, true);
 
-    let reduce_motion = render_snapshot().read().reduce_motion;
-    let motion = SheetMotion::open(height, reduce_motion);
-    let lift = choice_ime_lift(ui, cx, state, height);
-    place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
-    if motion.is_finished() {
-        state.sheet_motion = None;
-        driver.frame = None;
+    if !already_open {
+        let reduce_motion = render_snapshot().read().reduce_motion;
+        let motion = SheetMotion::open(height, reduce_motion);
+        let lift = choice_ime_lift(ui, cx, state, height);
+        place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
+        if motion.is_finished() {
+            state.sheet_motion = None;
+            driver.frame = None;
+            driver.last_time = None;
+        } else {
+            state.sheet_motion = Some(motion);
+            driver.last_time = None;
+            driver.frame = Some(cx.new_next_frame());
+        }
     } else {
-        state.sheet_motion = Some(motion);
-        driver.frame = Some(cx.new_next_frame());
+        if let Some(motion) = state.sheet_motion.as_mut() {
+            motion.height = height.max(0.0);
+            motion.current_offset = motion.current_offset.clamp(0.0, motion.height);
+        }
+        apply_open_choice_geometry(ui, cx, state, height);
     }
     crate::screens::sync_route_stage_config(ui, cx, state);
 }
@@ -2536,6 +2644,7 @@ pub(crate) fn close_choices(
 ) {
     state.sheet_motion = None;
     driver.frame = None;
+    driver.last_time = None;
     state.choice_open = false;
     state.yt_input_modal = None;
     ui.view(cx, ids!(yt_input_box)).set_visible(cx, false);
@@ -2565,6 +2674,7 @@ pub(crate) fn dismiss_sheet(
         let lift = choice_ime_lift(ui, cx, state, state.choice_height);
         place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
         state.sheet_motion = Some(motion);
+        driver.last_time = None;
         driver.frame = Some(cx.new_next_frame());
     }
 }
@@ -2579,7 +2689,8 @@ pub(crate) fn on_next_frame(
     if driver.frame.is_some_and(|f| ne.set.contains(&f)) {
         driver.frame = None;
         if let Some(motion) = state.sheet_motion.as_mut() {
-            let still_running = motion.advance(0.016);
+            let dt = frame_dt(&mut driver.last_time, ne.time);
+            let still_running = motion.advance(dt);
             let offset = motion.offset();
             let scrim = motion.scrim_alpha();
             let closing = motion.closing;
@@ -2591,14 +2702,18 @@ pub(crate) fn on_next_frame(
                 close_choices(ui, cx, state, driver);
             } else {
                 state.sheet_motion = None;
+                driver.last_time = None;
                 place_sheet(ui, cx, 0.0, scrim, lift);
             }
+        } else {
+            driver.last_time = None;
         }
     }
     if driver.connect_frame.is_some_and(|f| ne.set.contains(&f)) {
         driver.connect_frame = None;
         if let Some(motion) = state.connect.sheet_motion.as_mut() {
-            let still_running = motion.advance(0.016);
+            let dt = frame_dt(&mut driver.connect_last_time, ne.time);
+            let still_running = motion.advance(dt);
             let offset = motion.offset();
             let scrim = motion.scrim_alpha();
             let closing = motion.closing;
@@ -2610,8 +2725,11 @@ pub(crate) fn on_next_frame(
                 close_connect_sheet(ui, cx, state, driver);
             } else {
                 state.connect.sheet_motion = None;
+                driver.connect_last_time = None;
                 place_connect_sheet(ui, cx, 0.0, scrim, lift);
             }
+        } else {
+            driver.connect_last_time = None;
         }
     }
 }
@@ -2688,6 +2806,19 @@ pub(crate) fn connect_input_text(ui: &WidgetRef, cx: &Cx) -> String {
         .to_owned()
 }
 
+fn apply_connect_input_placeholder(ui: &WidgetRef, cx: &mut Cx, mode: ConnectSheetMode) {
+    let placeholder = match mode {
+        ConnectSheetMode::JoinInput => "Код XXXX-XXXX или ссылка noctune-connect://...",
+        ConnectSheetMode::EditDeviceName => "Название устройства",
+        ConnectSheetMode::EditPrivateUrl => "https://relay.example.com",
+        _ => return,
+    };
+    let mut ti_w = ui.widget(cx, ids!(connect_input_field.input));
+    script_apply_eval!(cx, ti_w, {
+        empty_text: #(placeholder)
+    });
+}
+
 pub(crate) fn open_connect_sheet(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -2702,16 +2833,19 @@ pub(crate) fn open_connect_sheet(
         ConnectSheetMode::JoinInput => {
             state.connect.active_input.clear();
             set_connect_input_text(ui, cx, "");
+            apply_connect_input_placeholder(ui, cx, mode);
         }
         ConnectSheetMode::EditDeviceName => {
             let cur = state.connect.config.device_name.clone();
             state.connect.active_input = cur.clone();
             set_connect_input_text(ui, cx, &cur);
+            apply_connect_input_placeholder(ui, cx, mode);
         }
         ConnectSheetMode::EditPrivateUrl => {
             let cur = state.connect.config.private_relay_url.clone();
             state.connect.active_input = cur.clone();
             set_connect_input_text(ui, cx, &cur);
+            apply_connect_input_placeholder(ui, cx, mode);
         }
         ConnectSheetMode::Devices
         | ConnectSheetMode::ShowQr
@@ -2736,8 +2870,10 @@ pub(crate) fn open_connect_sheet(
         if motion.is_finished() {
             state.connect.sheet_motion = None;
             driver.connect_frame = None;
+            driver.connect_last_time = None;
         } else {
             state.connect.sheet_motion = Some(motion);
+            driver.connect_last_time = None;
             driver.connect_frame = Some(cx.new_next_frame());
         }
     } else {
@@ -2769,6 +2905,7 @@ pub(crate) fn close_connect_sheet(
 ) {
     state.connect.sheet_motion = None;
     driver.connect_frame = None;
+    driver.connect_last_time = None;
     state.connect.sheet_open = false;
     cx.set_key_focus(Area::Empty);
     cx.hide_text_ime();
@@ -2801,6 +2938,7 @@ pub(crate) fn dismiss_connect_sheet(
         let lift = connect_ime_lift(ui, cx, state, state.connect.sheet_height);
         place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
         state.connect.sheet_motion = Some(motion);
+        driver.connect_last_time = None;
         driver.connect_frame = Some(cx.new_next_frame());
     }
 }
@@ -3030,19 +3168,13 @@ fn sync_connect_sheet(
     }
 
     if show_input {
-        let (placeholder, submit_txt) = match c.sheet_mode {
-            ConnectSheetMode::JoinInput => (
-                "Код XXXX-XXXX или ссылка noctune-connect://...",
-                if c.busy { "Подключаем…" } else { "Подключить" },
-            ),
-            ConnectSheetMode::EditDeviceName => ("Название устройства", "Сохранить"),
-            ConnectSheetMode::EditPrivateUrl => ("https://relay.example.com", "Сохранить"),
-            _ => ("", "Готово"),
+        let submit_txt = match c.sheet_mode {
+            ConnectSheetMode::JoinInput => {
+                if c.busy { "Подключаем…" } else { "Подключить" }
+            }
+            ConnectSheetMode::EditDeviceName | ConnectSheetMode::EditPrivateUrl => "Сохранить",
+            _ => "Готово",
         };
-        let mut ti_w = ui.widget(cx, ids!(connect_input_field.input));
-        script_apply_eval!(cx, ti_w, {
-            empty_text: #(placeholder)
-        });
         ui.label(cx, ids!(btn_connect_submit.label))
             .set_text(cx, submit_txt);
     }
@@ -3073,6 +3205,7 @@ pub(crate) fn handle_connect_actions(
         }
         Contact::Pull(dy) => {
             driver.connect_frame = None;
+            driver.connect_last_time = None;
             let mut motion = state
                 .connect
                 .sheet_motion
@@ -3098,6 +3231,7 @@ pub(crate) fn handle_connect_actions(
                 place_connect_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
                 if !motion.is_finished() {
                     state.connect.sheet_motion = Some(motion);
+                    driver.connect_last_time = None;
                     driver.connect_frame = Some(cx.new_next_frame());
                 }
             }
@@ -3218,6 +3352,7 @@ pub(crate) fn handle_choice_actions(
         }
         Contact::Pull(dy) => {
             driver.frame = None;
+            driver.last_time = None;
             let mut motion = state
                 .sheet_motion
                 .take()
@@ -3241,6 +3376,7 @@ pub(crate) fn handle_choice_actions(
                 place_sheet(ui, cx, motion.offset(), motion.scrim_alpha(), lift);
                 if !motion.is_finished() {
                     state.sheet_motion = Some(motion);
+                    driver.last_time = None;
                     driver.frame = Some(cx.new_next_frame());
                 }
             }
@@ -3288,7 +3424,10 @@ pub(crate) fn handle_choice_actions(
             .get(index)
             .map(|row| (row.value.clone(), row.current));
         if let Some((value, current)) = selected {
-            let allow_reselect = matches!(value, ChoiceValue::UncensorToggleManifest(_));
+            let allow_reselect = matches!(
+                value,
+                ChoiceValue::UncensorToggleManifest(_) | ChoiceValue::YtVersionUnpin(_)
+            );
             if current && !allow_reselect {
                 dismiss_sheet(ui, cx, state, driver);
                 return Vec::new();
@@ -3417,6 +3556,8 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     ui.label(cx, ids!(choice_title))
         .set_text_color(cx, palette.ivory);
+    ui.label(cx, ids!(choice_hint))
+        .set_text_color(cx, palette.text_secondary);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(choice_cancel)),
@@ -3439,7 +3580,6 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(action_artist))
         .set_text_color(cx, palette.text_secondary);
     tint(cx, ui.widget(cx, ids!(actions_header_div)), palette.hairline_hi);
-    let _ = ui.widget(cx, ids!(btn_actions_back));
 
     for id in [
         ids!(btn_send_jam),
@@ -3709,7 +3849,6 @@ pub(crate) fn apply_auth_overlay_palette(
         .set_text_color(cx, palette.mint);
     ui.label(cx, ids!(auth_footer))
         .set_text_color(cx, palette.text_muted);
-    let _ = ui.widget(cx, ids!(btn_auth_close));
 }
 
 pub(crate) fn handle_actions(
@@ -3721,7 +3860,7 @@ pub(crate) fn handle_actions(
     let mut out = Vec::new();
 
     if state.auth_visible {
-        if (state.auth_dismissible || state.local_access)
+        if (state.auth_dismissible || (state.local_access && !state.auth_pick_style))
             && tapped(ui.widget(cx, ids!(btn_auth_close)), actions, cx)
         {
             out.push(UiAction::CancelAuth(String::new()));
@@ -3842,8 +3981,7 @@ pub(crate) fn handle_actions(
         let save = tapped(ui.widget(cx, ids!(btn_save_track)), actions, cx);
         let saved = save
             && state.pending_track.as_ref().is_some_and(|(t, _)| {
-                runtime::get_core()
-                    .is_some_and(|core| core.state.read().offline_ids.contains(&t.id))
+                runtime::get_core().is_some_and(|core| track_is_saved(&core.state.read(), &t.id))
             });
         if saved && !state.confirm_download_removal {
             state.confirm_download_removal = true;
@@ -3929,6 +4067,8 @@ pub(crate) fn handle_actions(
                     out.push(UiAction::RemoveOffline(track.id));
                 } else if save && !was_confirming {
                     out.push(UiAction::DownloadOffline(track));
+                } else if save {
+                    out.push(UiAction::ShowToast("Трек уже удалён из загрузок".into()));
                 } else if next {
                     let core = core.clone();
                     runtime::spawn(async move {
@@ -3954,7 +4094,8 @@ mod tests {
     fn toast_clears_bottom_nav_and_mini_player_without_overlapping_home_cards() {
         assert_eq!(toast_bottom_margin(false, false), 82.0);
         assert_eq!(toast_bottom_margin(true, false), 148.0);
-        assert_eq!(toast_bottom_margin(true, true), 82.0);
+        assert_eq!(toast_bottom_margin(false, true), 0.0);
+        assert_eq!(toast_bottom_margin(true, true), 0.0);
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

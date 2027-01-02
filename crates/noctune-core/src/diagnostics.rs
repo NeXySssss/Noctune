@@ -2,6 +2,7 @@ use crate::PlayerCore;
 use anyhow::Result;
 use chrono::Utc;
 use parking_lot::Mutex;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -90,7 +91,7 @@ impl<S: Subscriber> Layer<S> for RingLogLayer {
             meta.target(),
             visitor.into_summary()
         );
-        push_bounded(log_ring(), MAX_LOG_LINES, sanitize_debug_text(&raw));
+        push_bounded(log_ring(), MAX_LOG_LINES, sanitize_debug_text_owned(raw));
     }
 }
 
@@ -116,7 +117,7 @@ pub fn init_logging(emit_stderr: bool) {
 pub fn record_diag_event(kind: &str, detail: impl AsRef<str>) {
     let ts = Utc::now().format("%H:%M:%S%.3f");
     let raw = format!("{ts} [{kind}] {}", detail.as_ref());
-    push_bounded(diag_events(), MAX_DIAG_EVENTS, sanitize_debug_text(&raw));
+    push_bounded(diag_events(), MAX_DIAG_EVENTS, sanitize_debug_text_owned(raw));
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +144,23 @@ fn is_word_boundary_before(bytes: &[u8], idx: usize) -> bool {
 }
 
 fn eq_ignore_ascii_at(hay: &[u8], pos: usize, needle: &[u8]) -> bool {
-    hay.len() >= pos + needle.len() && hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+    hay.len().saturating_sub(pos) >= needle.len()
+        && hay[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+fn contains_ignore_ascii_case(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 fn redact_prefix_token(input: &str, prefix: &[u8], min_tail: usize, case_insensitive: bool) -> String {
@@ -262,8 +279,12 @@ fn redact_url_basic_auth(input: &str) -> String {
                 }
                 end += 1;
             }
-            if let (Some(_), Some(at)) = (colon_pos, at_pos) {
-                out.push_str("://***:***@");
+            if let Some(at) = at_pos {
+                if colon_pos.is_some() {
+                    out.push_str("://***:***@");
+                } else {
+                    out.push_str("://***@");
+                }
                 i = at + 1;
                 continue;
             }
@@ -275,30 +296,43 @@ fn redact_url_basic_auth(input: &str) -> String {
     out
 }
 
+const KV_SECRET_KEYS: [&[u8]; 16] = [
+    b"access_token",
+    b"refresh_token",
+    b"webdav_password",
+    b"private_key",
+    b"cookie_header",
+    b"oauth_token",
+    b"room_secret",
+    b"sapisid",
+    b"password",
+    b"key_hex",
+    b"secret",
+    b"token",
+    b"pass",
+    b"sign",
+    b"auth",
+    b"cookie",
+];
+
+fn has_kv_secret_marker(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'='
+            && (KV_SECRET_KEYS
+                .iter()
+                .any(|key| i >= key.len() && bytes[i - key.len()..i].eq_ignore_ascii_case(key))
+                || (i >= 4 && bytes[i - 4..i].eq_ignore_ascii_case(b"code")))
+    })
+}
+
 fn redact_kv_secrets(input: &str) -> String {
-    const KEYS: [&[u8]; 14] = [
-        b"access_token",
-        b"webdav_password",
-        b"private_key",
-        b"cookie_header",
-        b"oauth_token",
-        b"sapisid",
-        b"password",
-        b"key_hex",
-        b"secret",
-        b"token",
-        b"pass",
-        b"sign",
-        b"auth",
-        b"cookie",
-    ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         let mut matched_len = None;
         if is_word_boundary_before(bytes, i) {
-            for key in KEYS {
+            for key in KV_SECRET_KEYS {
                 if eq_ignore_ascii_at(bytes, i, key) {
                     let after = i + key.len();
                     if after < bytes.len() && bytes[after] == b'=' {
@@ -335,27 +369,38 @@ fn redact_kv_secrets(input: &str) -> String {
     out
 }
 
+const JSON_SECRET_KEYS: [&[u8]; 14] = [
+    b"\"access_token\"",
+    b"\"refresh_token\"",
+    b"\"webdav_password\"",
+    b"\"private_key\"",
+    b"\"cookie_header\"",
+    b"\"oauth_token\"",
+    b"\"room_secret\"",
+    b"\"sapisid\"",
+    b"\"password\"",
+    b"\"key_hex\"",
+    b"\"secret\"",
+    b"\"token\"",
+    b"\"nsec\"",
+    b"\"nostr_sync_key\"",
+];
+
+fn has_json_secret_marker(bytes: &[u8]) -> bool {
+    bytes.contains(&b'"')
+        && bytes.contains(&b':')
+        && JSON_SECRET_KEYS
+            .iter()
+            .any(|key| contains_ignore_ascii_case(bytes, key))
+}
+
 fn redact_json_secrets(input: &str) -> String {
-    const JSON_KEYS: [&[u8]; 12] = [
-        b"\"access_token\"",
-        b"\"webdav_password\"",
-        b"\"private_key\"",
-        b"\"cookie_header\"",
-        b"\"oauth_token\"",
-        b"\"sapisid\"",
-        b"\"password\"",
-        b"\"key_hex\"",
-        b"\"secret\"",
-        b"\"token\"",
-        b"\"nsec\"",
-        b"\"nostr_sync_key\"",
-    ];
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         let mut hit = None;
-        for key in JSON_KEYS {
+        for key in JSON_SECRET_KEYS {
             if eq_ignore_ascii_at(bytes, i, key) {
                 let mut p = i + key.len();
                 while p < bytes.len() && bytes[p].is_ascii_whitespace() {
@@ -443,21 +488,66 @@ fn redact_emails(input: &str) -> String {
     out
 }
 
+fn sanitize_debug_text_cow(input: &str) -> Cow<'_, str> {
+    let mut s = Cow::Borrowed(input);
+
+    if contains_bytes(s.as_bytes(), b"://") {
+        if contains_ignore_ascii_case(s.as_bytes(), b"noctune-sync://") {
+            s = Cow::Owned(redact_scheme_uri(&s, b"noctune-sync://"));
+        }
+        if contains_ignore_ascii_case(s.as_bytes(), b"noctune://sync?") {
+            s = Cow::Owned(redact_scheme_uri(&s, b"noctune://sync?"));
+        }
+        if contains_ignore_ascii_case(s.as_bytes(), b"noctune-ytauth://") {
+            s = Cow::Owned(redact_scheme_uri(&s, b"noctune-ytauth://"));
+        }
+        if s.as_bytes().contains(&b'@') && contains_bytes(s.as_bytes(), b"://") {
+            s = Cow::Owned(redact_url_basic_auth(&s));
+        }
+    }
+    if contains_ignore_ascii_case(s.as_bytes(), b"oauth ")
+        || contains_ignore_ascii_case(s.as_bytes(), b"bearer ")
+        || contains_ignore_ascii_case(s.as_bytes(), b"sapisidhash ")
+    {
+        s = Cow::Owned(redact_auth_headers(&s));
+    }
+    if contains_bytes(s.as_bytes(), b"y0_") {
+        s = Cow::Owned(redact_prefix_token(&s, b"y0_", 8, false));
+    }
+    if contains_bytes(s.as_bytes(), b"y1_") {
+        s = Cow::Owned(redact_prefix_token(&s, b"y1_", 8, false));
+    }
+    if contains_ignore_ascii_case(s.as_bytes(), b"nsec1") {
+        s = Cow::Owned(redact_prefix_token(&s, b"nsec1", 8, true));
+    }
+    if contains_bytes(s.as_bytes(), b"NSYNC1-") {
+        s = Cow::Owned(redact_prefix_token(&s, b"NSYNC1-", 8, false));
+    }
+    if contains_bytes(s.as_bytes(), b"NYTK1-") {
+        s = Cow::Owned(redact_prefix_token(&s, b"NYTK1-", 8, false));
+    }
+    if has_json_secret_marker(s.as_bytes()) {
+        s = Cow::Owned(redact_json_secrets(&s));
+    }
+    if has_kv_secret_marker(s.as_bytes()) {
+        s = Cow::Owned(redact_kv_secrets(&s));
+    }
+    if s.as_bytes().contains(&b'@') && s.as_bytes().contains(&b'.') {
+        s = Cow::Owned(redact_emails(&s));
+    }
+    s
+}
+
+fn sanitize_debug_text_owned(input: String) -> String {
+    match sanitize_debug_text_cow(&input) {
+        Cow::Borrowed(_) => input,
+        Cow::Owned(sanitized) => sanitized,
+    }
+}
+
 /// Remove credentials, tokens, private keys, pairing URIs, and emails from diagnostic text.
 pub fn sanitize_debug_text(input: &str) -> String {
-    let s = redact_scheme_uri(input, b"noctune-sync://");
-    let s = redact_scheme_uri(&s, b"noctune://sync?");
-    let s = redact_scheme_uri(&s, b"noctune-ytauth://");
-    let s = redact_url_basic_auth(&s);
-    let s = redact_auth_headers(&s);
-    let s = redact_prefix_token(&s, b"y0_", 8, false);
-    let s = redact_prefix_token(&s, b"y1_", 8, false);
-    let s = redact_prefix_token(&s, b"nsec1", 8, true);
-    let s = redact_prefix_token(&s, b"NSYNC1-", 8, false);
-    let s = redact_prefix_token(&s, b"NYTK1-", 8, false);
-    let s = redact_json_secrets(&s);
-    let s = redact_kv_secrets(&s);
-    redact_emails(&s)
+    sanitize_debug_text_cow(input).into_owned()
 }
 
 fn mask_uid(uid: u64) -> String {
@@ -771,7 +861,7 @@ impl PlayerCore {
             }
         }
 
-        sanitize_debug_text(&out)
+        sanitize_debug_text_owned(out)
     }
 
     /// Save a privacy-safe debug report under `<config_dir>/diagnostics/` and prune old files (keep 5 newest).
@@ -810,7 +900,8 @@ mod tests {
             "noctune://sync?v=1&m=webdav&w=secretpass&yk=NYTK1-LeakInUri999 ",
             "noctune-ytauth://v1?c=SAPISID_SECRET_PAYLOAD ",
             "https://alice:hunter2@dav.example.com/noctune?token=tok123&code=9999 ",
-            "{\"access_token\":\"tok_json\",\"webdav_password\":\"pw_json\",\"track_id\":\"12345678\"} ",
+            "https://tok_only@dav.example.com/noctune refresh_token=rf_kv123 room_secret=rs_kv456 ",
+            "{\"access_token\":\"tok_json\",\"refresh_token\":\"rf_json\",\"room_secret\":\"rs_json\",\"webdav_password\":\"pw_json\",\"track_id\":\"12345678\"} ",
             "user=test.user@yandex.ru id=159185055 err=timeout"
         );
         let clean = sanitize_debug_text(sample);
@@ -824,9 +915,14 @@ mod tests {
         assert!(!clean.contains("LeakInUri999"));
         assert!(!clean.contains("SAPISID_SECRET_PAYLOAD"));
         assert!(!clean.contains("hunter2"));
+        assert!(!clean.contains("tok_only"));
         assert!(!clean.contains("tok123"));
         assert!(!clean.contains("9999"));
+        assert!(!clean.contains("rf_kv123"));
+        assert!(!clean.contains("rs_kv456"));
         assert!(!clean.contains("tok_json"));
+        assert!(!clean.contains("rf_json"));
+        assert!(!clean.contains("rs_json"));
         assert!(!clean.contains("pw_json"));
         assert!(!clean.contains("test.user@yandex.ru"));
         assert!(clean.contains("***@yandex.ru"));

@@ -225,6 +225,22 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_input,
         palette.border_subtle,
     );
+    let mut input = ui.widget(cx, ids!(jam_code_input.input));
+    let text_fg = palette.text_primary;
+    let empty_fg = palette.text_muted;
+    let cursor_fg = palette.accent_primary;
+    script_apply_eval!(cx, input, {
+        draw_text +: {
+            color: #(text_fg)
+            color_hover: #(text_fg)
+            color_focus: #(text_fg)
+            color_down: #(text_fg)
+            color_empty: #(empty_fg)
+            color_empty_hover: #(empty_fg)
+            color_empty_focus: #(empty_fg)
+        }
+        draw_cursor +: { color: #(cursor_fg) }
+    });
 
     tint_with_border(
         cx,

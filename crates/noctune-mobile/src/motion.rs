@@ -227,20 +227,22 @@ impl CarouselMotion {
     }
 
     pub fn begin_settle(&mut self, commit: bool, reduce_motion: bool) -> CarouselStep {
-        let to = if commit && self.target_index.is_some() {
-            self.dir
-        } else {
-            0.0
-        };
-        if reduce_motion || self.target_index.is_none() {
+        if reduce_motion {
             if commit && self.target_index.is_some() {
                 return CarouselStep::CommitSkip {
                     to_next: self.dir < 0.0,
                 };
             }
-            if self.offset == 0.0 || self.target_index.is_some() {
-                return CarouselStep::Clear;
-            }
+            self.offset = 0.0;
+            return CarouselStep::Clear;
+        }
+        let to = if commit && self.target_index.is_some() {
+            self.dir
+        } else {
+            0.0
+        };
+        if self.target_index.is_none() && self.offset == 0.0 {
+            return CarouselStep::Clear;
         }
         self.phase = CarouselPhase::Settling {
             from: self.offset,
@@ -1115,5 +1117,37 @@ mod tests {
         assert!(rm.is_finished());
         assert!(!rm.advance(0.016, w));
         assert_eq!(rm.top_offset_x(w), 0.0);
+    }
+
+    #[test]
+    fn carousel_reduce_motion_clears_boundary_drag_immediately() {
+        let mut boundary = CarouselMotion::new(true, true, 360.0, 328.0, 1, 0, "only".into(), None);
+        boundary.drag(-140.0);
+        assert!(boundary.offset != 0.0);
+        assert_eq!(boundary.begin_settle(false, true), CarouselStep::Clear);
+        assert_eq!(boundary.offset, 0.0);
+        assert_eq!(boundary.phase, CarouselPhase::Dragging);
+
+        boundary.drag(-140.0);
+        assert_eq!(boundary.begin_settle(true, true), CarouselStep::Clear);
+        assert_eq!(boundary.offset, 0.0);
+
+        let mut neighbor =
+            CarouselMotion::new(true, true, 360.0, 328.0, 1, 0, "a".into(), Some(1));
+        neighbor.drag(-140.0);
+        assert_eq!(
+            neighbor.begin_settle(true, true),
+            CarouselStep::CommitSkip { to_next: true }
+        );
+        assert_eq!(neighbor.begin_settle(false, true), CarouselStep::Clear);
+        assert_eq!(neighbor.offset, 0.0);
+
+        let mut animated = CarouselMotion::new(true, true, 360.0, 328.0, 1, 0, "only".into(), None);
+        animated.drag(-140.0);
+        assert_eq!(animated.begin_settle(false, false), CarouselStep::Active);
+        assert!(matches!(
+            animated.phase,
+            CarouselPhase::Settling { to: 0.0, .. }
+        ));
     }
 }

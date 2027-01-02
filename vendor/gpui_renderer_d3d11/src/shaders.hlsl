@@ -146,12 +146,12 @@ ClippedVertex clip_to_mask(float2 unit_vertex, Bounds bounds, Bounds mask) {
 
 // Convert linear RGB to sRGB
 float3 linear_to_srgb(float3 color) {
-    return pow(color, float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+    return pow(max(color, float3(0.0, 0.0, 0.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
 }
 
 // Convert sRGB to linear RGB
 float3 srgb_to_linear(float3 color) {
-    return pow(color, float3(2.2, 2.2, 2.2));
+    return pow(max(color, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
 }
 
 /// Hsla to sRGB conversion.
@@ -213,9 +213,9 @@ float4 srgb_to_oklab(float4 color) {
     float m = 0.2119034982 * color.r + 0.6806995451 * color.g + 0.1073969566 * color.b;
     float s = 0.0883024619 * color.r + 0.2817188376 * color.g + 0.6299787005 * color.b;
 
-    float l_ = pow(l, 1.0/3.0);
-    float m_ = pow(m, 1.0/3.0);
-    float s_ = pow(s, 1.0/3.0);
+    float l_ = pow(max(l, 0.0), 1.0/3.0);
+    float m_ = pow(max(m, 0.0), 1.0/3.0);
+    float s_ = pow(max(s, 0.0), 1.0/3.0);
 
     return float4(
         0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
@@ -449,6 +449,9 @@ float dash_alpha(
     float t, float period, float length, float dash_velocity,
     float antialias_threshold
 ) {
+    if (dash_velocity <= 0.0 || period <= 0.0) {
+        return 0.0;
+    }
     float half_period = period / 2.0;
     float half_length = length / 2.0;
     // Value in [-half_period, half_period]
@@ -697,11 +700,13 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
                     max(quad.border_widths.right, quad.border_widths.left)
                 );
                 float border_width = is_horizontal ? dashed_border.x : dashed_border.y;
-                dash_velocity = dv_numerator / border_width;
-                t = is_horizontal ? the_point.x : the_point.y;
-                t *= dash_velocity;
-                max_t = is_horizontal ? size.x : size.y;
-                max_t *= dash_velocity;
+                if (border_width > 0.0) {
+                    dash_velocity = dv_numerator / border_width;
+                    t = is_horizontal ? the_point.x : the_point.y;
+                    t *= dash_velocity;
+                    max_t = is_horizontal ? size.x : size.y;
+                    max_t *= dash_velocity;
+                }
             } else {
                 // When corners are rounded, the dashes are laid out clockwise
                 // around the whole perimeter.
@@ -809,19 +814,21 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
             // Straight borders should start and end with a dash, so max_t is
             // reduced to cause this.
             max_t -= unrounded ? dash_length : 0.0;
-            if (max_t >= 1.0) {
-                // Adjust dash gap to evenly divide max_t
-                float dash_count = floor(max_t);
-                float dash_period = max_t / dash_count;
-                border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity, antialias_threshold);
-            } else if (unrounded) {
-                // When there isn't enough space for the full gap between the
-                // two start / end dashes of a straight border, reduce gap to
-                // make them fit.
-                float dash_gap = max_t - dash_length;
-                if (dash_gap > 0.0) {
-                    float dash_period = dash_length + dash_gap;
+            if (dash_velocity > 0.0) {
+                if (max_t >= 1.0) {
+                    // Adjust dash gap to evenly divide max_t
+                    float dash_count = floor(max_t);
+                    float dash_period = max_t / dash_count;
                     border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity, antialias_threshold);
+                } else if (unrounded) {
+                    // When there isn't enough space for the full gap between the
+                    // two start / end dashes of a straight border, reduce gap to
+                    // make them fit.
+                    float dash_gap = max_t - dash_length;
+                    if (dash_gap > 0.0) {
+                        float dash_period = dash_length + dash_gap;
+                        border_color.a *= dash_alpha(t, dash_period, dash_length, dash_velocity, antialias_threshold);
+                    }
                 }
             }
         }
@@ -915,7 +922,7 @@ float erf7(float x) {
 PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners corner_radii, float sigma) {
     float s = max(sigma * sqrt(2.), 1e-6);
     float s_inv = 1. / s;
-    float min_edge = min(size.x, size.y);
+    float min_edge = max(min(size.x, size.y), 0.);
     float r_max = 0.5 * min_edge;
     float4 radii = float4(corner_radii.top_left, corner_radii.top_right,
                           corner_radii.bottom_right, corner_radii.bottom_left);
@@ -930,8 +937,12 @@ PreparedBlurredRoundedRect prepare_blurred_rounded_rect(float2 size, Corners cor
     PreparedBlurredRoundedRect output;
     output.shape = float4(0.5 * adjusted_size, s_inv, min_edge);
     output.r1 = r1;
-    output.exponent = 2. * r1 / r0;
-    output.scale = 0.5 * float4(erf7(peak.x), erf7(peak.y), erf7(peak.z), erf7(peak.w));
+    output.exponent = min_edge > 0.
+        ? max(2. * r1 / max(r0, float4(1e-6, 1e-6, 1e-6, 1e-6)), float4(1e-6, 1e-6, 1e-6, 1e-6))
+        : float4(2., 2., 2., 2.);
+    output.scale = min_edge > 0.
+        ? 0.5 * float4(erf7(peak.x), erf7(peak.y), erf7(peak.z), erf7(peak.w))
+        : float4(0., 0., 0., 0.);
     return output;
 }
 

@@ -9,13 +9,14 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use tokio::runtime::Runtime;
 use noctune_core::{CoreNotification, PlayerCore};
 
 static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
 static SHARED_CORE: OnceLock<RwLock<Option<Arc<PlayerCore>>>> = OnceLock::new();
 static BOOT_STARTED: OnceLock<Mutex<bool>> = OnceLock::new();
+static HOOKS_INIT: Once = Once::new();
 static PENDING_NOTIFS: OnceLock<Mutex<VecDeque<CoreNotification>>> = OnceLock::new();
 static MEM_TRIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -81,7 +82,7 @@ pub fn tokio_rt() -> &'static Runtime {
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             builder
-                .max_blocking_threads(2)
+                .max_blocking_threads(6)
                 .thread_stack_size(1024 * 1024);
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -121,19 +122,20 @@ pub fn take_ui_mem_trim() -> bool {
 /// Trim background caches (SQLite page cache/WAL, `cover_map`, notifications, and UI `ImageCache` flag).
 pub fn trim_memory(level: i32) {
     if let Some(core) = get_core() {
-        core.trim_on_background();
+        let _ = tokio_rt().spawn_blocking(move || core.trim_on_background());
     }
     request_ui_mem_trim();
     if level >= 60 {
         let mut q = notif_queue().lock();
         if q.len() > 16 {
-            let drop_n = q.len() - 16;
+            q.retain(|n| !matches!(n, CoreNotification::CoverReady { .. }));
+        }
+        if q.len() > 64 {
+            let drop_n = q.len() - 64;
             q.drain(0..drop_n);
         }
     }
-    if level < 20 {
-        notify_ui();
-    }
+    notify_ui();
 }
 
 pub fn get_core() -> Option<Arc<PlayerCore>> {
@@ -186,25 +188,27 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
     *started = true;
     drop(started);
 
-    noctune_core::diagnostics::init_logging(false);
+    HOOKS_INIT.call_once(|| {
+        noctune_core::diagnostics::init_logging(false);
 
-    #[cfg(target_os = "android")]
-    {
-        crate::android_auto::init_connect_vault_hook();
-        noctune_os_media::mobile_bridge::set_service_start_hook(|| {
-            let _ = crate::android_auto::notify_or_start_playback_service();
-        });
-        noctune_os_media::mobile_bridge::set_service_notify_hook(|| {
-            crate::android_auto::notify_service_if_alive();
-        });
-    }
+        #[cfg(target_os = "android")]
+        {
+            crate::android_auto::init_connect_vault_hook();
+            noctune_os_media::mobile_bridge::set_service_start_hook(|| {
+                let _ = crate::android_auto::notify_or_start_playback_service();
+            });
+            noctune_os_media::mobile_bridge::set_service_notify_hook(|| {
+                crate::android_auto::notify_service_if_alive();
+            });
+        }
 
-    #[cfg(target_os = "ios")]
-    {
-        crate::ios_bridge::init_connect_vault_hook();
-        crate::ios_bridge::init_memory_warning_hook();
-        crate::ios_bridge::init_live_activity_bridge();
-    }
+        #[cfg(target_os = "ios")]
+        {
+            crate::ios_bridge::init_connect_vault_hook();
+            crate::ios_bridge::init_memory_warning_hook();
+            crate::ios_bridge::init_live_activity_bridge();
+        }
+    });
 
     let rt = tokio_rt();
     rt.spawn(async move {
@@ -256,6 +260,17 @@ pub fn ensure_core_started(storage_root: Option<PathBuf>) {
             }
             Err(err) => {
                 tracing::error!("Failed to start PlayerCore on mobile: {err:#}");
+                *BOOT_STARTED.get_or_init(|| Mutex::new(false)).lock() = false;
+                {
+                    let mut q = notif_queue().lock();
+                    if q.len() > 256 {
+                        q.pop_front();
+                    }
+                    q.push_back(CoreNotification::Toast(format!(
+                        "Не удалось запустить ядро плеера: {err}"
+                    )));
+                }
+                notify_ui();
             }
         }
     });

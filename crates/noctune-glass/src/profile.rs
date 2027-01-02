@@ -6,9 +6,16 @@ use noctune_cache::GlassMaterialMode;
 pub enum GlassMaterialProfile {
     /// Exception tier for compact controls over large artwork/cover photos where
     /// local darkening preserves icon/control contrast (`>= 3:1`).
+    /// Live GPU mode uses a lighter translucent body tint and relies on the
+    /// `glass.wgsl` backdrop pass for legibility; `scrim_color` covers
+    /// fallback and `increased_contrast` modes.
     Clear,
     /// Primary Liquid Glass tier for navigation and floating panels with text
-    /// labels (`>= 4.5:1` WCAG 2.2 AA even over worst-case white/black backdrops).
+    /// labels (`>= 4.5:1` WCAG 2.2 AA for `scrim_color` and `fallback_color` even
+    /// over worst-case white/black backdrops). In standard live GPU mode,
+    /// `gpu_body_color` is intentionally translucent (22% dark / 28% light) and
+    /// relies on the `glass.wgsl` frosted backdrop pass for contrast, stepping
+    /// up to full `scrim_color` when `increased_contrast` is active.
     #[default]
     Regular,
     /// Opaque theme fallback tier used when Reduce Transparency is active,
@@ -77,6 +84,10 @@ pub struct GlassParams {
     pub scrim_rgb_dark: u32,
     /// Base scrim tint RGB (light mode).
     pub scrim_rgb_light: u32,
+    /// Selects the lighter translucent optical body and sheen calibration used by
+    /// [`GlassMaterialProfile::Clear`] in live GPU mode, decoupled from
+    /// [`Self::scrim_alpha_dark`] overrides.
+    pub clear_tint: bool,
 }
 
 impl Default for GlassParams {
@@ -133,6 +144,7 @@ impl GlassMaterialProfile {
                 rim_alpha_light: 0.10,
                 scrim_rgb_dark: 0x10_1116,
                 scrim_rgb_light: 0xF4_F5F8,
+                clear_tint: true,
             },
             Self::Regular => GlassParams {
                 radius: px(20.0),
@@ -160,6 +172,7 @@ impl GlassMaterialProfile {
                 rim_alpha_light: 0.08,
                 scrim_rgb_dark: 0x23_242B,
                 scrim_rgb_light: 0xF4_F5F8,
+                clear_tint: false,
             },
             Self::Solid => GlassParams {
                 radius: px(20.0),
@@ -184,6 +197,7 @@ impl GlassMaterialProfile {
                 rim_alpha_light: 0.08,
                 scrim_rgb_dark: 0x23_242B,
                 scrim_rgb_light: 0xF4_F5F8,
+                clear_tint: false,
             },
         }
     }
@@ -273,15 +287,16 @@ impl GlassParams {
 
     /// Computes the translucent optical body tint layered on top of the live GPU `glass.wgsl`
     /// refraction/frost pass. Unlike the worst-case fallback `scrim_color` (which is 78–86%
-    /// opaque), this keeps 62–76% of the real-time optical refraction & vibrancy visible in
-    /// standard mode and steps up to full `scrim_color` when `increased_contrast` is active.
+    /// opaque and verified for `>= 4.5:1` WCAG 2.2 AA against pure white/black backdrops),
+    /// this keeps 72–88% of the real-time optical refraction & vibrancy visible in
+    /// standard mode (relying on the `glass.wgsl` backdrop pass for contrast) and steps up
+    /// to full `scrim_color` when `increased_contrast` is active.
     #[must_use]
     pub fn gpu_body_color(&self, dark_mode: bool, increased_contrast: bool) -> Hsla {
         if self.members == 0 || increased_contrast {
             return self.scrim_color(dark_mode, increased_contrast);
         }
-        let is_clear = self.scrim_alpha_dark <= 0.80;
-        let (hex, alpha) = match (dark_mode, is_clear) {
+        let (hex, alpha) = match (dark_mode, self.clear_tint) {
             (true, true) => (0x0C_0E15, 0.12),
             (true, false) => (0x12_141C, 0.22),
             (false, true) => (0xFA_FBFE, 0.16),
@@ -296,7 +311,7 @@ impl GlassParams {
     /// GPU glass curved physical lens thickness without masking the shader's directional rim.
     #[must_use]
     pub fn gpu_sheen_colors(&self, dark_mode: bool) -> (Hsla, Hsla) {
-        let is_clear = self.scrim_alpha_dark <= 0.80;
+        let is_clear = self.clear_tint;
         if dark_mode {
             let top = hsla(0.0, 0.0, 1.0, if is_clear { 0.05 } else { 0.04 });
             let bottom = hsla(0.0, 0.0, 0.0, if is_clear { 0.04 } else { 0.05 });
@@ -478,6 +493,9 @@ mod tests {
 
     #[test]
     fn wcag_2_2_contrast_passes_against_worst_case_backdrops() {
+        // Covers fallback and `increased_contrast` modes (`scrim_color` / `fallback_color`).
+        // Standard live GPU mode uses translucent `gpu_body_color` and relies on the
+        // `glass.wgsl` backdrop pass for contrast.
         let white_bg = Hsla::from(rgb(0xFF_FFFF));
         let black_bg = Hsla::from(rgb(0x00_0000));
         let gray_bg = Hsla::from(rgb(0x80_8080));
@@ -562,5 +580,32 @@ mod tests {
         // Increased contrast cleanly restores high-opacity accessibility scrim.
         let regular_hc = regular.gpu_body_color(true, true);
         assert!(regular_hc.a >= 0.85);
+    }
+
+    #[test]
+    fn custom_scrim_alpha_does_not_reclassify_gpu_tint_tier() {
+        let mut regular_lower_scrim = GlassMaterialProfile::Regular.params();
+        regular_lower_scrim.scrim_alpha_dark = 0.70;
+        assert!(!regular_lower_scrim.clear_tint);
+        assert_eq!(
+            regular_lower_scrim.gpu_body_color(true, false),
+            GlassMaterialProfile::Regular.gpu_body_color(true, false)
+        );
+        assert_eq!(
+            regular_lower_scrim.gpu_sheen_colors(true),
+            GlassMaterialProfile::Regular.params().gpu_sheen_colors(true)
+        );
+
+        let mut clear_higher_scrim = GlassMaterialProfile::Clear.params();
+        clear_higher_scrim.scrim_alpha_dark = 0.90;
+        assert!(clear_higher_scrim.clear_tint);
+        assert_eq!(
+            clear_higher_scrim.gpu_body_color(true, false),
+            GlassMaterialProfile::Clear.gpu_body_color(true, false)
+        );
+        assert_eq!(
+            clear_higher_scrim.gpu_sheen_colors(true),
+            GlassMaterialProfile::Clear.params().gpu_sheen_colors(true)
+        );
     }
 }

@@ -69,35 +69,132 @@ pub enum YtTrackCategory {
     Other,
 }
 
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric()
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(phrase)) {
+        let abs = start + rel;
+        let end = abs + phrase.len();
+        let before_ok = haystack
+            .get(..abs)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !is_word_char(c));
+        let after_ok = haystack
+            .get(end..)
+            .and_then(|s| s.chars().next())
+            .is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack
+            .get(abs..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
+}
+
+fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack.get(start..).and_then(|s| s.find(prefix)) {
+        let abs = start + rel;
+        let before_ok = haystack
+            .get(..abs)
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !is_word_char(c));
+        if before_ok {
+            return true;
+        }
+        let step = haystack
+            .get(abs..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
+}
+
+fn extract_version_tags(lower: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut open_idx: Option<(usize, char)> = None;
+    for (idx, ch) in lower.char_indices() {
+        match (open_idx, ch) {
+            (None, '(') => open_idx = Some((idx + ch.len_utf8(), ')')),
+            (None, '[') => open_idx = Some((idx + ch.len_utf8(), ']')),
+            (Some((start, close)), c) if c == close => {
+                if let Some(seg) = lower.get(start..idx) {
+                    let trimmed = seg.trim();
+                    if !trimmed.is_empty() {
+                        tags.push(trimmed);
+                    }
+                }
+                open_idx = None;
+            }
+            _ => {}
+        }
+    }
+    for sep in [" - ", " – ", " — ", " | ", " / "] {
+        let mut parts = lower.split(sep);
+        let _ = parts.next();
+        for seg in parts {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                tags.push(trimmed);
+            }
+        }
+    }
+    tags
+}
+
 impl YtTrackCategory {
     pub fn classify(title: &str, is_video_section: bool) -> Self {
         let lower = title.to_lowercase();
-        if lower.contains("slowed")
-            || lower.contains("reverb")
-            || lower.contains("nightcore")
-            || lower.contains("sped up")
+        let tags = extract_version_tags(&lower);
+        if contains_word_phrase(&lower, "slowed")
+            || contains_word_phrase(&lower, "reverb")
+            || contains_word_phrase(&lower, "nightcore")
+            || contains_word_phrase(&lower, "sped up")
         {
             Self::Slowed
-        } else if lower.contains("remix")
-            || lower.contains("flip")
-            || lower.contains("bootleg")
-            || lower.contains("club mix")
+        } else if contains_word_phrase(&lower, "remix")
+            || contains_word_phrase(&lower, "bootleg")
+            || contains_word_phrase(&lower, "club mix")
+            || tags.iter().any(|t| contains_word_phrase(t, "flip"))
         {
             Self::Remix
-        } else if lower.contains("acoustic")
-            || lower.contains("unplugged")
-            || lower.contains("акустик")
+        } else if contains_word_phrase(&lower, "acoustic")
+            || contains_word_phrase(&lower, "unplugged")
+            || contains_word_prefix(&lower, "акустик")
         {
             Self::Acoustic
-        } else if lower.contains("live")
-            || lower.contains("концерт")
-            || lower.contains("session")
+        } else if contains_word_prefix(&lower, "концерт")
+            || contains_word_phrase(&lower, "live at")
+            || contains_word_phrase(&lower, "live from")
+            || contains_word_phrase(&lower, "live in")
+            || contains_word_phrase(&lower, "live on")
+            || contains_word_phrase(&lower, "live version")
+            || contains_word_phrase(&lower, "live performance")
+            || contains_word_phrase(&lower, "live session")
+            || contains_word_phrase(&lower, "live recording")
+            || tags
+                .iter()
+                .any(|t| contains_word_phrase(t, "live") || contains_word_phrase(t, "session"))
         {
             Self::Live
         } else if is_video_section
-            || lower.contains("official video")
-            || lower.contains("music video")
-            || lower.contains("official mv")
+            || contains_word_phrase(&lower, "official video")
+            || contains_word_phrase(&lower, "music video")
+            || contains_word_phrase(&lower, "official mv")
         {
             Self::Video
         } else {
@@ -304,4 +401,78 @@ pub struct YtResolvedStream {
     pub preferred_m4a: Option<YtAudioFormat>,
     pub loudness_db: Option<f32>,
     pub duration_secs: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_category_avoids_studio_title_false_positives() {
+        for title in [
+            "Stayin' Alive",
+            "Live Forever",
+            "Live Forever - Remastered 2009",
+            "Deliver",
+            "Obsession",
+            "Confession",
+            "Flipside",
+            "Session 32",
+            "Flip-Flop",
+        ] {
+            assert_eq!(
+                YtTrackCategory::classify(title, false),
+                YtTrackCategory::Song,
+                "expected Song for {title:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn track_category_matches_release_tags_and_editions() {
+        assert_eq!(
+            YtTrackCategory::classify("Creep (Live)", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Nutshell [Live]", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Hotel California - Live", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Live at Pompeii", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Song (Tiny Desk Session)", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Трек (Концерт в Москве)", false),
+            YtTrackCategory::Live
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Song (DJ Foo Flip)", false),
+            YtTrackCategory::Remix
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Song - Flip", false),
+            YtTrackCategory::Remix
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Song (Slowed + Reverb)", false),
+            YtTrackCategory::Slowed
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Трек (Акустика)", false),
+            YtTrackCategory::Acoustic
+        );
+        assert_eq!(
+            YtTrackCategory::classify("Song (Official Video)", false),
+            YtTrackCategory::Video
+        );
+    }
 }

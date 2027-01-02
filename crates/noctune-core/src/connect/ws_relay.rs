@@ -35,6 +35,81 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
 const WS_PONG_TIMEOUT: Duration = Duration::from_secs(22);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(8);
 const PAIR_HTTP_TIMEOUT: Duration = Duration::from_secs(18);
+const PAIR_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+const PAIR_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_PAIR_RESPONSE_BYTES: usize = MAX_FRAME_BYTES;
+const MAX_RESOLVE_RESPONSE_BYTES: usize = MAX_FRAME_BYTES;
+
+enum BoundedReadError {
+    TooLarge(anyhow::Error),
+    Io(anyhow::Error),
+}
+
+enum PairPostError {
+    Transient(anyhow::Error),
+    Terminal(anyhow::Error),
+}
+
+impl PairPostError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Transient(err) | Self::Terminal(err) => err,
+        }
+    }
+}
+
+fn is_transient_pair_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+fn next_pair_retry_delay(backoff: &mut Duration) -> Duration {
+    let delay = (*backoff).clamp(PAIR_RETRY_INITIAL_BACKOFF, PAIR_RETRY_MAX_BACKOFF);
+    *backoff = delay.saturating_mul(2).min(PAIR_RETRY_MAX_BACKOFF);
+    delay
+}
+
+async fn read_response_bytes_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> std::result::Result<Vec<u8>, BoundedReadError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(BoundedReadError::TooLarge(anyhow!(
+            "Ответ {label} превышает лимит размера ({len} > {max_bytes} байт)"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| BoundedReadError::Io(anyhow!("Ошибка чтения ответа {label}: {err}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedReadError::TooLarge(anyhow!(
+                "Ответ {label} превышает лимит размера ({max_bytes} байт)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn shared_http_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(PAIR_HTTP_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
 
 /// Active host-side 2-round SPAKE2 pairing session created via `POST /v1/pair`.
 pub struct Spake2HostSession {
@@ -124,11 +199,7 @@ pub struct WsRelayTransport {
 impl WsRelayTransport {
     pub fn new(config: ConnectConfig) -> Self {
         crate::init_tls_crypto_provider();
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(PAIR_HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = shared_http_client();
         Self {
             config: Arc::new(RwLock::new(config)),
             http,
@@ -176,6 +247,29 @@ impl WsRelayTransport {
             .map_err(|e| TransportConnectError::Transient(format!("Некорректный URL relay: {e}")))
     }
 
+    fn verify_pinned_relay_pk(
+        &self,
+        relay_pk: PubKey32,
+    ) -> std::result::Result<(), TransportConnectError> {
+        let cfg = self.config.read();
+        if !cfg.relay_mode.is_private() {
+            return Ok(());
+        }
+        if let Some(ref pinned_hex) = cfg.pinned_relay_pk {
+            let pinned_pk = PubKey32::from_hex(pinned_hex).map_err(|e| {
+                TransportConnectError::KeyMismatch(format!("Некорректный pinned_relay_pk: {e}"))
+            })?;
+            if pinned_pk != relay_pk {
+                return Err(TransportConnectError::KeyMismatch(format!(
+                    "Relay key mismatch: ожидался {}, получен {}",
+                    pinned_pk.to_hex(),
+                    relay_pk.to_hex()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn record_tofu_pin_if_needed(&self, relay_pk: PubKey32) -> std::result::Result<Option<PubKey32>, TransportConnectError> {
         let mut cfg = self.config.write();
         if !cfg.relay_mode.is_private() {
@@ -206,13 +300,14 @@ impl WsRelayTransport {
         Ok(Some(relay_pk))
     }
 
-    async fn post_pair<T: DeserializeOwned>(
+    async fn post_pair_classified<T: DeserializeOwned>(
         &self,
         base_url: &str,
         req: &PairRequest,
-    ) -> Result<T> {
-        let url = relay_pair_url(base_url)
-            .ok_or_else(|| anyhow!("Некорректный URL relay для /v1/pair: {base_url}"))?;
+    ) -> std::result::Result<T, PairPostError> {
+        let url = relay_pair_url(base_url).ok_or_else(|| {
+            PairPostError::Terminal(anyhow!("Некорректный URL relay для /v1/pair: {base_url}"))
+        })?;
         let resp = self
             .http
             .post(&url)
@@ -221,35 +316,56 @@ impl WsRelayTransport {
             .send()
             .await
             .map_err(|err| {
-                if !self.config.read().relay_mode.is_private() {
+                let msg = if !self.config.read().relay_mode.is_private() {
                     anyhow!("{OFFICIAL_UNAVAILABLE_ERROR_RU} ({err})")
                 } else {
                     anyhow!("Ошибка соединения с /v1/pair: {err}")
-                }
+                };
+                PairPostError::Transient(msg)
             })?;
 
         let status = resp.status();
-        let body_bytes = resp
-            .bytes()
+        let body_bytes = read_response_bytes_bounded(resp, MAX_PAIR_RESPONSE_BYTES, "/v1/pair")
             .await
-            .context("Ошибка чтения ответа /v1/pair")?;
+            .map_err(|err| match err {
+                BoundedReadError::TooLarge(e) => PairPostError::Terminal(e),
+                BoundedReadError::Io(e) => PairPostError::Transient(e),
+            })?;
 
         if !status.is_success() {
-            if let Ok(err_body) = serde_json::from_slice::<PairErrorBody>(&body_bytes) {
+            let err = if let Ok(err_body) = serde_json::from_slice::<PairErrorBody>(&body_bytes) {
                 let code = err_body.error.trim();
                 let msg = err_body.message.trim();
                 if !msg.is_empty() {
-                    anyhow::bail!("{code}: {msg}");
+                    anyhow!("{code}: {msg}")
+                } else if !code.is_empty() {
+                    anyhow!("{code}")
+                } else {
+                    anyhow!("Relay /v1/pair вернул HTTP {}", status.as_u16())
                 }
-                if !code.is_empty() {
-                    anyhow::bail!("{code}");
-                }
-            }
-            anyhow::bail!("Relay /v1/pair вернул HTTP {}", status.as_u16());
+            } else {
+                anyhow!("Relay /v1/pair вернул HTTP {}", status.as_u16())
+            };
+            return if is_transient_pair_status(status) {
+                Err(PairPostError::Transient(err))
+            } else {
+                Err(PairPostError::Terminal(err))
+            };
         }
 
         serde_json::from_slice::<T>(&body_bytes)
             .context("Некорректный JSON-ответ от /v1/pair")
+            .map_err(PairPostError::Terminal)
+    }
+
+    async fn post_pair<T: DeserializeOwned>(
+        &self,
+        base_url: &str,
+        req: &PairRequest,
+    ) -> Result<T> {
+        self.post_pair_classified(base_url, req)
+            .await
+            .map_err(PairPostError::into_anyhow)
     }
 
     /// Host Step 1–2: create pairing slot and upload SPAKE2 `pA`.
@@ -294,16 +410,41 @@ impl WsRelayTransport {
         })
     }
 
-    /// Host Step 3: single long-poll call waiting for joiner's `pB` + `confirm_b`.
+    /// Host Step 3: single long-poll call waiting for joiner's `pB` + `confirm_b`,
+    /// retrying transient network/timeout/5xx errors with backoff until `session.expires_at_ms`.
     pub async fn pair_poll_once(&self, session: &Spake2HostSession) -> Result<PairPollResponse> {
-        self.post_pair(
-            &session.base_url,
-            &PairRequest::Poll {
-                code: session.code.clone(),
-                host_token: session.host_token.clone(),
-            },
-        )
-        .await
+        let mut backoff = PAIR_RETRY_INITIAL_BACKOFF;
+        loop {
+            match self
+                .post_pair_classified(
+                    &session.base_url,
+                    &PairRequest::Poll {
+                        code: session.code.clone(),
+                        host_token: session.host_token.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(resp) => return Ok(resp),
+                Err(PairPostError::Terminal(err)) => return Err(err),
+                Err(PairPostError::Transient(err)) => {
+                    let remaining_ms = session
+                        .expires_at_ms
+                        .saturating_sub(Utc::now().timestamp_millis());
+                    if remaining_ms <= 0 {
+                        return Err(err);
+                    }
+                    let delay = next_pair_retry_delay(&mut backoff)
+                        .min(Duration::from_millis(remaining_ms as u64));
+                    tracing::debug!(
+                        error = %err,
+                        delay_ms = delay.as_millis() as u64,
+                        "Transient /v1/pair poll error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
     }
 
     /// Host Step 4: verify `confirm_b` in constant time, sign `DeviceCert`, update `RoomManifest`,
@@ -483,21 +624,47 @@ impl WsRelayTransport {
         }
 
         let deadline = Instant::now() + Duration::from_secs(PAIRING_TTL_SECS + 5);
+        let mut backoff = PAIR_RETRY_INITIAL_BACKOFF;
         loop {
             if Instant::now() >= deadline {
                 anyhow::bail!("Истекло время ожидания подтверждения от хоста");
             }
-            let res: PairResultResponse = self
-                .post_pair(
+            let res: PairResultResponse = match self
+                .post_pair_classified(
                     base_url,
                     &PairRequest::Result {
                         code: norm_code.clone(),
                         join_token: join_resp.join_token.clone(),
                     },
                 )
-                .await?;
+                .await
+            {
+                Ok(r) => {
+                    backoff = PAIR_RETRY_INITIAL_BACKOFF;
+                    r
+                }
+                Err(PairPostError::Terminal(err)) => return Err(err),
+                Err(PairPostError::Transient(err)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("Истекло время ожидания подтверждения от хоста: {err}");
+                    }
+                    let delay = next_pair_retry_delay(&mut backoff).min(remaining);
+                    tracing::debug!(
+                        error = %err,
+                        delay_ms = delay.as_millis() as u64,
+                        "Transient /v1/pair result error; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            };
             if !res.ready {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    anyhow::bail!("Истекло время ожидания подтверждения от хоста");
+                }
+                tokio::time::sleep(Duration::from_millis(200).min(remaining)).await;
                 continue;
             }
 
@@ -573,11 +740,23 @@ impl ConnectTransport for WsRelayTransport {
                 )));
             }
 
-            let assignment = resp.json::<RoomAssignment>().await.map_err(|err| {
-                TransportConnectError::Transient(format!(
-                    "Некорректный ответ /v1/resolve: {err}"
-                ))
-            })?;
+            let body_bytes =
+                read_response_bytes_bounded(resp, MAX_RESOLVE_RESPONSE_BYTES, "/v1/resolve")
+                    .await
+                    .map_err(|err| {
+                        let e = match err {
+                            BoundedReadError::TooLarge(e) | BoundedReadError::Io(e) => e,
+                        };
+                        TransportConnectError::Transient(format!(
+                            "Некорректный ответ /v1/resolve: {e}"
+                        ))
+                    })?;
+            let assignment: RoomAssignment =
+                serde_json::from_slice(&body_bytes).map_err(|err| {
+                    TransportConnectError::Transient(format!(
+                        "Некорректный ответ /v1/resolve: {err}"
+                    ))
+                })?;
 
             if assignment.room_id != room_id {
                 return Err(TransportConnectError::KeyMismatch(
@@ -604,7 +783,7 @@ impl ConnectTransport for WsRelayTransport {
                 })?;
 
             if is_private {
-                let _ = self.record_tofu_pin_if_needed(assignment.relay_pk)?;
+                self.verify_pinned_relay_pk(assignment.relay_pk)?;
             }
 
             Ok(assignment)
@@ -697,11 +876,9 @@ impl ConnectTransport for WsRelayTransport {
                 )));
             }
 
-            let tofu_newly_pinned_pk = if params.allow_tofu {
-                self.record_tofu_pin_if_needed(relay_pk)?
-            } else {
-                None
-            };
+            if params.allow_tofu {
+                self.verify_pinned_relay_pk(relay_pk)?;
+            }
 
             // 2. Sign challenge and send AuthResponse
             let sig = params
@@ -772,6 +949,12 @@ impl ConnectTransport for WsRelayTransport {
                         "Неожиданный ответ вместо AuthOk: {other:?}"
                     )));
                 }
+            };
+
+            let tofu_newly_pinned_pk = if params.allow_tofu {
+                self.record_tofu_pin_if_needed(relay_pk)?
+            } else {
+                None
             };
 
             // 4. Spawn bidirectional WebSocket session task
@@ -1452,5 +1635,62 @@ mod tests {
             "inbound delivery took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn pair_retry_classification_and_backoff_bounds() {
+        assert!(is_transient_pair_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR));
+        assert!(is_transient_pair_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(is_transient_pair_status(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert!(is_transient_pair_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_transient_pair_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::BAD_REQUEST));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::CONFLICT));
+        assert!(!is_transient_pair_status(reqwest::StatusCode::GONE));
+
+        let mut backoff = PAIR_RETRY_INITIAL_BACKOFF;
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_millis(200));
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_millis(400));
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_millis(800));
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_millis(1600));
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_secs(2));
+        assert_eq!(next_pair_retry_delay(&mut backoff), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn verify_pinned_relay_pk_does_not_suppress_tofu_pin_return() {
+        let cfg = ConnectConfig {
+            relay_mode: noctune_cache::ConnectRelayMode::Private,
+            pinned_relay_pk: None,
+            ..Default::default()
+        };
+        let transport = WsRelayTransport::new(cfg).with_persist_tofu_to_disk(false);
+        let pk = PubKey32([7u8; 32]);
+        let other = PubKey32([8u8; 32]);
+
+        // Read-only verify before AuthOk does not write `pinned_relay_pk`.
+        assert!(transport.verify_pinned_relay_pk(pk).is_ok());
+        assert!(transport.config().pinned_relay_pk.is_none());
+
+        // First TOFU pin returns `Some(pk)` so ConnectEngine persists it.
+        assert_eq!(transport.record_tofu_pin_if_needed(pk).unwrap(), Some(pk));
+        assert_eq!(
+            transport.config().pinned_relay_pk.as_deref(),
+            Some(pk.to_hex().as_str())
+        );
+        // Subsequent pin checks succeed with `Ok(None)` and reject mismatched keys.
+        assert!(transport.verify_pinned_relay_pk(pk).is_ok());
+        assert!(matches!(
+            transport.verify_pinned_relay_pk(other),
+            Err(TransportConnectError::KeyMismatch(_))
+        ));
+        assert_eq!(transport.record_tofu_pin_if_needed(pk).unwrap(), None);
+        assert!(matches!(
+            transport.record_tofu_pin_if_needed(other),
+            Err(TransportConnectError::KeyMismatch(_))
+        ));
     }
 }

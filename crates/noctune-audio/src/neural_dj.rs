@@ -16,7 +16,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Duration as SymphoniaDuration, Time, TimeBase, Timestamp};
 
 const DEMUCS_SR: u32 = 44_100;
 const DEMUCS_T: usize = 343_980; // ~7.80s at 44,100 Hz
@@ -220,8 +220,35 @@ pub fn is_neural_model_ready() -> bool {
     }
 }
 
+/// Default environment variables that parent processes should pass via `Command::env`
+/// when spawning `--neural-dj-worker` so `stem-splitter-core` stays on the lean CPU EP
+/// without mutating process env at runtime (which is UB in multi-threaded processes).
+pub fn neural_worker_env_defaults() -> [(&'static str, String); 5] {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let polite_threads = (cpus / 2).clamp(2, 4);
+    [
+        // Force standard CPU EP on ALL platforms (including macOS Apple Silicon):
+        // - Avoids CoreML MLProgram GPU/Metal unified-memory bloat (up to 10+ GB on 8 GB Macs!)
+        // - Avoids XNNPACK's catastrophic 8.5 GB BFCArena expansion (and CPU EP is 2.6x faster!)
+        ("STEMMER_FORCE_CPU", "1".to_string()),
+        ("STEMMER_EP_FORCE", "cpu".to_string()),
+        // Keep ONNX Runtime thread count polite so background inference stays lean in RAM and
+        // never stutters audio playback, games, or desktop UI.
+        ("STEMMER_ORT_INTRA_THREADS", polite_threads.to_string()),
+        ("STEMMER_ORT_INTER_THREADS", "1".to_string()),
+        ("STEMMER_ORT_PARALLEL", "0".to_string()),
+    ]
+}
+
 /// Download (once, SHA-256 verified, cached on disk) and preload the HTDemucs v4 ONNX session.
 /// `on_progress` receives human-readable status strings for the UI HUD.
+///
+/// NOTE: Callers running inference must configure `STEMMER_*` environment variables (see
+/// [`neural_worker_env_defaults`]) before spawning the process (e.g. via `Command::env`).
+/// This function intentionally does NOT mutate process environment variables at runtime,
+/// because `setenv` in a multi-threaded process is Undefined Behavior on POSIX.
 #[cfg(all(
     feature = "stems",
     not(any(
@@ -238,40 +265,13 @@ pub fn ensure_neural_model_ready(
         return Ok(());
     }
 
-    // Force standard CPU EP on ALL platforms (including macOS Apple Silicon):
-    // - Avoids CoreML MLProgram GPU/Metal unified-memory bloat (up to 10+ GB on 8 GB Macs!)
-    // - Avoids XNNPACK's catastrophic 8.5 GB BFCArena expansion (and CPU EP is 2.6x faster!)
-    if std::env::var_os("STEMMER_FORCE_CPU").is_none() {
-        unsafe {
-            std::env::set_var("STEMMER_FORCE_CPU", "1");
-        }
-    }
-    if std::env::var_os("STEMMER_EP_FORCE").is_none() {
-        unsafe {
-            std::env::set_var("STEMMER_EP_FORCE", "cpu");
-        }
-    }
-
-    // Keep ONNX Runtime thread count polite so background inference stays lean in RAM and
-    // never stutters audio playback, games, or desktop UI.
-    if std::env::var_os("STEMMER_ORT_INTRA_THREADS").is_none() {
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let polite_threads = (cpus / 2).clamp(2, 4);
-        unsafe {
-            std::env::set_var("STEMMER_ORT_INTRA_THREADS", polite_threads.to_string());
-        }
-    }
-    if std::env::var_os("STEMMER_ORT_INTER_THREADS").is_none() {
-        unsafe {
-            std::env::set_var("STEMMER_ORT_INTER_THREADS", "1");
-        }
-    }
-    if std::env::var_os("STEMMER_ORT_PARALLEL").is_none() {
-        unsafe {
-            std::env::set_var("STEMMER_ORT_PARALLEL", "0");
-        }
+    if std::env::var_os("STEMMER_FORCE_CPU").is_none()
+        && std::env::var_os("STEMMER_EP_FORCE").is_none()
+    {
+        tracing::warn!(
+            "STEMMER_FORCE_CPU/STEMMER_EP_FORCE not set by parent process; \
+             pass neural_worker_env_defaults() via Command::env to avoid CoreML/XNNPACK bloat"
+        );
     }
 
     let cb_dl = on_progress.clone();
@@ -337,7 +337,12 @@ fn decode_stereo_window_44100(
     dur_secs: f64,
     gain: f32,
 ) -> Result<Vec<f32>> {
-    let target_frames = ((dur_secs.max(1.0)) * DEMUCS_SR as f64).round() as usize;
+    let safe_dur = if dur_secs.is_finite() {
+        dur_secs.max(1.0)
+    } else {
+        1.0
+    };
+    let target_frames = (safe_dur * DEMUCS_SR as f64).round() as usize;
     let media_src = open_media_source(media)?;
     let mss = MediaSourceStream::new(media_src, Default::default());
     let mut hint = Hint::new();
@@ -356,41 +361,71 @@ fn decode_stereo_window_44100(
         .default_track(TrackType::Audio)
         .ok_or_else(|| anyhow::anyhow!("No audio track in stream"))?;
     let track_id = track.id;
+    let time_base: Option<TimeBase> = track.time_base;
     let audio_params = track
         .codec_params
         .as_ref()
         .and_then(|cp| cp.audio())
         .ok_or_else(|| anyhow::anyhow!("No audio codec parameters in stream"))?;
-    let src_rate = audio_params.sample_rate.unwrap_or(DEMUCS_SR);
+    let mut cur_src_rate = audio_params.sample_rate.filter(|&r| r > 0).unwrap_or(DEMUCS_SR);
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
-    if start_secs > 0.05 {
-        let time = Time::try_from_secs_f64(start_secs).unwrap_or(Time::ZERO);
-        let _ = format.seek(
-            SeekMode::Accurate,
-            SeekTo::Time {
-                time,
-                track_id: Some(track_id),
-            },
-        );
-        decoder.reset();
-    }
+    let ts_to_secs = |rate: u32, ts: Timestamp| -> f64 {
+        if let Some(tb) = time_base {
+            tb.calc_time_saturating(ts).as_secs_f64()
+        } else {
+            ts.get() as f64 / f64::from(rate.max(1))
+        }
+    };
 
-    let mut resampler = if src_rate != DEMUCS_SR {
-        Some(Fft::<f32>::new(
-            src_rate as usize,
-            DEMUCS_SR as usize,
-            1024,
-            2,
-            FixedSync::Both,
-        )?)
+    let mut preroll_target: Option<(Timestamp, f64, usize)> = if start_secs > 0.05 {
+        let time = Time::try_from_secs_f64(start_secs).unwrap_or(Time::ZERO);
+        let seeked = format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time,
+                    track_id: Some(track_id),
+                },
+            )
+            .with_context(|| format!("Failed seeking media to {start_secs:.2}s"))?;
+        decoder.reset();
+        let required_secs = ts_to_secs(cur_src_rate, seeked.required_ts);
+        let actual_secs = ts_to_secs(cur_src_rate, seeked.actual_ts);
+        if seeked.required_ts > seeked.actual_ts && (required_secs - actual_secs) <= 15.0 {
+            Some((seeked.required_ts, required_secs, 0))
+        } else {
+            None
+        }
     } else {
         None
     };
 
+    let make_resampler = |rate: u32| -> Result<(Option<Fft<f32>>, usize, usize)> {
+        if rate != DEMUCS_SR && rate > 0 {
+            let rs = Fft::<f32>::new(
+                rate as usize,
+                DEMUCS_SR as usize,
+                1024,
+                2,
+                FixedSync::Both,
+            )?;
+            let delay = rs.output_delay();
+            let out_cap = rs.output_frames_max();
+            Ok((Some(rs), delay, out_cap))
+        } else {
+            Ok((None, 0, 0))
+        }
+    };
+
+    let (mut resampler, mut resamp_trim_delay, resamp_out_cap) = make_resampler(cur_src_rate)?;
+
     let mut in_l: Vec<f32> = Vec::with_capacity(4096);
     let mut in_r: Vec<f32> = Vec::with_capacity(4096);
+    let mut in_scratch: [Vec<f32>; 2] = [Vec::with_capacity(1024), Vec::with_capacity(1024)];
+    let mut out_scratch: [Vec<f32>; 2] =
+        [vec![0.0; resamp_out_cap], vec![0.0; resamp_out_cap]];
     let mut interleaved = Vec::<f32>::new();
     let mut out: Vec<f32> = Vec::with_capacity(target_frames * 2 + 4096);
 
@@ -410,37 +445,146 @@ fn decode_stereo_window_44100(
         if packet.track_id != track_id {
             continue;
         }
+        let pkt_ts = packet.pts;
+        let pkt_dur = packet.dur;
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(SymphoniaError::DecodeError(_)) => continue,
             Err(_) => break,
         };
+        let pkt_rate = decoded.spec().rate();
+        let pkt_frames = decoded.frames();
+        if pkt_rate > 0 && pkt_rate != cur_src_rate {
+            cur_src_rate = pkt_rate;
+            in_l.clear();
+            in_r.clear();
+            let (new_rs, new_delay, new_out_cap) = make_resampler(cur_src_rate)?;
+            resampler = new_rs;
+            resamp_trim_delay = new_delay;
+            out_scratch[0].resize(new_out_cap, 0.0);
+            out_scratch[1].resize(new_out_cap, 0.0);
+        }
+
+        // Trim pre-roll packets when `SeekMode::Accurate` landed on an earlier keyframe/packet
+        let skip_frames = if let Some((req_ts, req_secs, seen)) = preroll_target.as_mut() {
+            *seen += 1;
+            let eff_rate = pkt_rate.max(1);
+            let pkt_secs = ts_to_secs(cur_src_rate, pkt_ts);
+            let pkt_end_ts = if !pkt_dur.is_zero() {
+                pkt_ts.saturating_add(pkt_dur)
+            } else {
+                let dur_secs_pkt = pkt_frames as f64 / f64::from(eff_rate);
+                if pkt_secs + dur_secs_pkt > *req_secs {
+                    req_ts.saturating_add(SymphoniaDuration::new(1))
+                } else {
+                    pkt_ts
+                }
+            };
+            if pkt_ts >= *req_ts || *seen >= 600 {
+                preroll_target = None;
+                0
+            } else if pkt_end_ts > *req_ts {
+                let s = (((*req_secs - pkt_secs).max(0.0) * f64::from(eff_rate)).round() as usize)
+                    .min(pkt_frames);
+                preroll_target = None;
+                s
+            } else {
+                continue;
+            }
+        } else {
+            0
+        };
+
         let channels = decoded.spec().channels().count().max(1);
         decoded.copy_to_vec_interleaved(&mut interleaved);
+        let skip_samples = skip_frames.saturating_mul(channels).min(interleaved.len());
+        let trimmed = &interleaved[skip_samples..];
 
         if let Some(ref mut rs) = resampler {
-            for frame in interleaved.chunks_exact(channels) {
+            for frame in trimmed.chunks_exact(channels) {
                 let l = frame[0] * gain;
                 let r = if channels >= 2 { frame[1] * gain } else { l };
                 in_l.push(l);
                 in_r.push(r);
             }
             let needed = rs.input_frames_next();
+            let out_cap = rs.output_frames_max();
             while in_l.len() >= needed && out.len() / 2 < target_frames {
-                let cl: Vec<f32> = in_l.drain(..needed).collect();
-                let cr: Vec<f32> = in_r.drain(..needed).collect();
-                let chunk_vecs = [cl, cr];
-                let in_buf = SequentialSliceOfVecs::new(&chunk_vecs, 2, needed)?;
-                let res = rs.process(&in_buf, None)?;
-                out.extend_from_slice(&res.take_data());
+                in_scratch[0].clear();
+                in_scratch[1].clear();
+                in_scratch[0].extend(in_l.drain(..needed));
+                in_scratch[1].extend(in_r.drain(..needed));
+                let in_buf = SequentialSliceOfVecs::new(&in_scratch, 2, needed)?;
+                let mut out_buf = SequentialSliceOfVecs::new_mut(&mut out_scratch, 2, out_cap)?;
+                let (_, out_n) = rs.process_into_buffer(&in_buf, &mut out_buf, None)?;
+                let skip = resamp_trim_delay.min(out_n);
+                resamp_trim_delay -= skip;
+                let emit = out_n.saturating_sub(skip);
+                out.reserve(emit * 2);
+                for i in skip..out_n {
+                    out.push(out_scratch[0][i]);
+                    out.push(out_scratch[1][i]);
+                }
             }
         } else {
-            for frame in interleaved.chunks_exact(channels) {
+            for frame in trimmed.chunks_exact(channels) {
                 let l = frame[0] * gain;
                 let r = if channels >= 2 { frame[1] * gain } else { l };
                 out.push(l);
                 out.push(r);
             }
+        }
+    }
+
+    // Flush remaining buffered input and Fft's internal overlap-add tail on EOF
+    if out.len() / 2 < target_frames
+        && let Some(ref mut rs) = resampler
+    {
+        let remaining = in_l.len();
+        let delay_out = rs.output_delay();
+        let expected_tail = ((remaining as f64 * f64::from(DEMUCS_SR))
+            / f64::from(cur_src_rate.max(1)))
+        .round() as usize;
+        let mut need_out = (expected_tail + delay_out.saturating_sub(resamp_trim_delay))
+            .min(target_frames.saturating_sub(out.len() / 2));
+        let needed = rs.input_frames_next();
+        let out_cap = rs.output_frames_max();
+        let mut first_block = true;
+        for _ in 0..3 {
+            if need_out == 0 {
+                break;
+            }
+            in_scratch[0].clear();
+            in_scratch[1].clear();
+            if first_block {
+                let take_in = in_l.len().min(needed);
+                in_scratch[0].extend(in_l.drain(..take_in));
+                in_scratch[1].extend(in_r.drain(..take_in));
+                first_block = false;
+            }
+            in_scratch[0].resize(needed, 0.0);
+            in_scratch[1].resize(needed, 0.0);
+            let Ok(in_buf) = SequentialSliceOfVecs::new(&in_scratch, 2, needed) else {
+                break;
+            };
+            let Ok(mut out_buf) =
+                SequentialSliceOfVecs::new_mut(&mut out_scratch, 2, out_cap)
+            else {
+                break;
+            };
+            let Ok((_, out_n)) = rs.process_into_buffer(&in_buf, &mut out_buf, None) else {
+                break;
+            };
+            let skip = resamp_trim_delay.min(out_n);
+            resamp_trim_delay -= skip;
+            let avail = out_n.saturating_sub(skip);
+            let take = avail.min(need_out);
+            out.reserve(take * 2);
+            for i in skip..(skip + take) {
+                out.push(out_scratch[0][i]);
+                out.push(out_scratch[1][i]);
+            }
+            need_out -= take;
         }
     }
 
@@ -634,9 +778,14 @@ where
         let total_lat = in_lat + out_lat;
 
         // Pre-roll stretcher with leading input frames so frame 0 has full phase continuity
+        let r0_safe = if r0.is_finite() {
+            r0.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         let preroll_frames = in_lat.min(in_total_frames);
         if preroll_frames > 0 {
-            stretch.seek(&input[..preroll_frames * 2], r0);
+            stretch.seek(&input[..preroll_frames * 2], r0_safe);
         }
 
         let block_out = 1024usize;
@@ -646,13 +795,26 @@ where
 
         let mut in_cursor_f = preroll_frames as f64;
         let mut produced_frames = 0usize;
+        let mut lat_consumed_in = 0.0f64;
         let target_with_lat = out_frames + out_lat;
 
         while produced_frames < target_with_lat {
-            let this_out = block_out.min(target_with_lat - produced_frames);
-            let prog = (produced_frames as f64 / out_frames.max(1) as f64).clamp(0.0, 1.0);
-            let rate = rate_fn(prog).clamp(0.5, 2.0);
-            let next_in_cursor_f = in_cursor_f + (this_out as f64) * rate;
+            let in_warmup = produced_frames < out_lat;
+            let this_out = if in_warmup {
+                block_out.min(out_lat - produced_frames)
+            } else {
+                block_out.min(target_with_lat - produced_frames)
+            };
+            let eff_out = produced_frames.saturating_sub(out_lat);
+            let prog = (eff_out as f64 / out_frames.max(1) as f64).clamp(0.0, 1.0);
+            let raw_rate = rate_fn(prog);
+            let rate = if raw_rate.is_finite() {
+                raw_rate.clamp(0.5, 2.0)
+            } else {
+                1.0
+            };
+            let delta_in = (this_out as f64) * rate;
+            let next_in_cursor_f = in_cursor_f + delta_in;
             let start_in = in_cursor_f.floor() as usize;
             let end_in = next_in_cursor_f.floor() as usize;
             let this_in = end_in.saturating_sub(start_in).max(1);
@@ -674,6 +836,9 @@ where
             stretch.process(&in_chunk, &mut out_chunk);
             raw_out.extend_from_slice(&out_chunk);
 
+            if in_warmup {
+                lat_consumed_in += delta_in;
+            }
             in_cursor_f = next_in_cursor_f;
             produced_frames += this_out;
         }
@@ -685,8 +850,8 @@ where
         result[..avail].copy_from_slice(&raw_out[start_sample..start_sample + avail]);
 
         // Total input frames corresponding to the `out_frames` output window
-        // (subtract leading `preroll_frames` AND trailing `out_lat` frames so cursor is exact!)
-        let consumed = (in_cursor_f - preroll_frames as f64 - (out_lat as f64) * r1)
+        // (subtract leading `preroll_frames` AND input consumed during `out_lat` warm-up at r0!)
+        let consumed = (in_cursor_f - preroll_frames as f64 - lat_consumed_in)
             .round()
             .clamp(0.0, in_total_frames as f64) as usize;
         (result, consumed)
@@ -995,6 +1160,9 @@ fn resample_44100_to_48000(pcm_44k: &[f32]) -> Result<Vec<f32>> {
         return Ok(pcm_44k.to_vec());
     }
     let frames = pcm_44k.len() / 2;
+    if frames == 0 {
+        return Ok(Vec::new());
+    }
     let mut rs = Fft::<f32>::new(
         DEMUCS_SR as usize,
         OUTPUT_SAMPLE_RATE as usize,
@@ -1002,31 +1170,54 @@ fn resample_44100_to_48000(pcm_44k: &[f32]) -> Result<Vec<f32>> {
         2,
         FixedSync::Both,
     )?;
-    let mut out = Vec::with_capacity(
-        ((frames as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64) as usize + 2048) * 2,
-    );
+    let expected_total_out = ((frames as f64 * f64::from(OUTPUT_SAMPLE_RATE))
+        / f64::from(DEMUCS_SR))
+    .round() as usize;
+    let mut out = Vec::with_capacity(expected_total_out * 2);
 
-    let mut pos = 0usize;
     let chunk = rs.input_frames_next();
+    let out_cap = rs.output_frames_max();
+    let mut trim_delay = rs.output_delay();
     let mut in_chunk = vec![0.0f32; chunk * 2];
+    let mut out_chunk = vec![0.0f32; out_cap * 2];
+    let mut pos = 0usize;
 
-    while pos < frames {
+    while pos < frames && out.len() / 2 < expected_total_out {
         let take = chunk.min(frames - pos);
         let take_samples = take * 2;
         in_chunk[..take_samples].copy_from_slice(&pcm_44k[pos * 2..pos * 2 + take_samples]);
         in_chunk[take_samples..].fill(0.0);
         let in_buf = InterleavedSlice::new(&in_chunk, 2, chunk)?;
-        let res = rs.process(&in_buf, None)?;
-        let res_samples = res.take_data();
-        let res_frames = res_samples.len() / 2;
-        let out_n = if take < chunk {
-            ((take as f64 * OUTPUT_SAMPLE_RATE as f64 / DEMUCS_SR as f64).round() as usize)
-                .min(res_frames)
-        } else {
-            res_frames
-        };
-        out.extend_from_slice(&res_samples[..out_n * 2]);
+        let mut out_buf = InterleavedSlice::new_mut(&mut out_chunk, 2, out_cap)?;
+        let (_, out_n) = rs.process_into_buffer(&in_buf, &mut out_buf, None)?;
+        let skip = trim_delay.min(out_n);
+        trim_delay -= skip;
+        let avail = out_n.saturating_sub(skip);
+        let need = expected_total_out.saturating_sub(out.len() / 2);
+        let emit = avail.min(need);
+        if emit > 0 {
+            out.extend_from_slice(&out_chunk[skip * 2..(skip + emit) * 2]);
+        }
         pos += take;
+    }
+
+    // Flush Fft's internal overlap-add delay tail so the final ~11.7 ms is never clipped.
+    in_chunk.fill(0.0);
+    for _ in 0..3 {
+        let need = expected_total_out.saturating_sub(out.len() / 2);
+        if need == 0 {
+            break;
+        }
+        let in_buf = InterleavedSlice::new(&in_chunk, 2, chunk)?;
+        let mut out_buf = InterleavedSlice::new_mut(&mut out_chunk, 2, out_cap)?;
+        let (_, out_n) = rs.process_into_buffer(&in_buf, &mut out_buf, None)?;
+        let skip = trim_delay.min(out_n);
+        trim_delay -= skip;
+        let avail = out_n.saturating_sub(skip);
+        let emit = avail.min(need);
+        if emit > 0 {
+            out.extend_from_slice(&out_chunk[skip * 2..(skip + emit) * 2]);
+        }
     }
 
     Ok(out)
@@ -1293,23 +1484,32 @@ pub fn render_neural_transition(
     let trigger_at_secs = snap_to_beat_grid(raw_trigger, inp.analysis_a)
         .clamp(3.0, (dur_a - t_secs - 0.5).max(3.0));
 
+    // Track B entry point: skip leading silence only, snapped to first beat!
+    let b_start_secs = inp
+        .analysis_b
+        .map(|b| {
+            let cue = if b.intro_cue_secs.is_finite() {
+                b.intro_cue_secs.clamp(0.0, 5.0)
+            } else {
+                0.0
+            };
+            let snapped = snap_to_beat_grid(cue, Some(b));
+            if snapped.is_finite() {
+                snapped.clamp(0.0, 5.5)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+
     // Align transition duration cleanly to a multiple of 4 beats (bars) of Track A when possible
     let bar_secs_a = (60.0 / bpm_a as f64) * 4.0;
     let bars = ((t_secs / bar_secs_a).round() as usize).clamp(3, 8);
     let out_secs = (bars as f64 * bar_secs_a)
         .clamp(6.0, 14.0)
         .min((dur_a - trigger_at_secs - 0.3).max(5.0))
-        .min((dur_b - 2.0).max(5.0));
+        .min((dur_b - b_start_secs - 1.5).max(5.0));
     let out_frames_44k = (out_secs * DEMUCS_SR as f64).round() as usize;
-
-    // Track B entry point: skip leading silence only, snapped to first beat!
-    let b_start_secs = inp
-        .analysis_b
-        .map(|b| {
-            let cue = b.intro_cue_secs.clamp(0.0, 5.0);
-            snap_to_beat_grid(cue, Some(b)).clamp(0.0, 5.5)
-        })
-        .unwrap_or(0.0);
 
     // Determine best tempo relationship (including half/double time up to ±24%)
     let ratio_a_to_b = compute_beatmatch_ratio(bpm_a, bpm_b); // bpm_a / eff_bpm_b
@@ -1548,11 +1748,37 @@ pub fn read_transition_file(path: &std::path::Path) -> Result<PreRenderedTransit
     let mut hdr_bytes = vec![0u8; hdr_len];
     f.read_exact(&mut hdr_bytes)?;
     let hdr: TransitionWireHeader = serde_json::from_slice(&hdr_bytes)?;
-    let mut raw_pcm = vec![0u8; hdr.sample_count.saturating_mul(4)];
-    f.read_exact(&mut raw_pcm)?;
+    const MAX_TRANSITION_SAMPLES: usize = (OUTPUT_SAMPLE_RATE as usize) * 2 * 60;
+    if !hdr.sample_count.is_multiple_of(2) || hdr.sample_count > MAX_TRANSITION_SAMPLES {
+        bail!("Corrupted transition sample count: {}", hdr.sample_count);
+    }
+    let byte_count = hdr
+        .sample_count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("Transition sample count overflows byte size"))?;
+    let expected_total = (4u64)
+        .saturating_add(hdr_len as u64)
+        .saturating_add(byte_count as u64);
+    if let Ok(meta) = f.get_ref().metadata()
+        && meta.len() < expected_total
+    {
+        bail!(
+            "Truncated transition file: expected {expected_total} bytes, got {}",
+            meta.len()
+        );
+    }
     let mut pcm_48k = Vec::with_capacity(hdr.sample_count);
-    for chunk in raw_pcm.as_chunks::<4>().0 {
-        pcm_48k.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    const CHUNK_SAMPLES: usize = 8192;
+    let mut chunk_buf = vec![0u8; CHUNK_SAMPLES * 4];
+    let mut remaining = hdr.sample_count;
+    while remaining > 0 {
+        let take = remaining.min(CHUNK_SAMPLES);
+        let bytes = &mut chunk_buf[..take * 4];
+        f.read_exact(bytes)?;
+        for chunk in bytes.as_chunks::<4>().0 {
+            pcm_48k.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        remaining -= take;
     }
     Ok(PreRenderedTransition {
         from_track_id: hdr.from_track_id,
@@ -1792,5 +2018,80 @@ mod tests {
             + stems.vocals.iter().map(|x| x * x).sum::<f32>()
             + stems.drums.iter().map(|x| x * x).sum::<f32>();
         assert!(energy > 10.0, "expected non-silent stems, got energy={energy}");
+    }
+
+    #[test]
+    fn neural_worker_env_defaults_sets_cpu_ep_and_threads() {
+        let envs = neural_worker_env_defaults();
+        assert!(envs.iter().any(|(k, v)| *k == "STEMMER_FORCE_CPU" && v == "1"));
+        assert!(envs.iter().any(|(k, v)| *k == "STEMMER_EP_FORCE" && v == "cpu"));
+        assert!(envs.iter().any(|(k, _)| *k == "STEMMER_ORT_INTRA_THREADS"));
+        assert!(envs.iter().any(|(k, v)| *k == "STEMMER_ORT_INTER_THREADS" && v == "1"));
+        assert!(envs.iter().any(|(k, v)| *k == "STEMMER_ORT_PARALLEL" && v == "0"));
+    }
+
+    #[test]
+    fn read_transition_file_rejects_huge_and_odd_sample_counts() {
+        use std::io::Write;
+        for bad_count in [usize::MAX, (OUTPUT_SAMPLE_RATE as usize) * 2 * 120, 3usize] {
+            let hdr = TransitionWireHeader {
+                from_track_id: "a".into(),
+                to_track_id: "b".into(),
+                trigger_at_secs: 0.0,
+                resume_b_at_secs: 0.0,
+                fx_label: "test".into(),
+                immediate: false,
+                sample_count: bad_count,
+            };
+            let hdr_bytes = match serde_json::to_vec(&hdr) {
+                Ok(b) => b,
+                Err(e) => panic!("serialize test header failed: {e}"),
+            };
+            let path = std::env::temp_dir().join(format!(
+                "noctune-bad-tr-{}-{}.bin",
+                std::process::id(),
+                bad_count
+            ));
+            {
+                let mut f = match std::fs::File::create(&path) {
+                    Ok(f) => f,
+                    Err(e) => panic!("create temp file failed: {e}"),
+                };
+                assert!(f.write_all(&(hdr_bytes.len() as u32).to_le_bytes()).is_ok());
+                assert!(f.write_all(&hdr_bytes).is_ok());
+            }
+            let res = read_transition_file(&path);
+            let _ = std::fs::remove_file(&path);
+            assert!(res.is_err(), "expected error for sample_count={bad_count}");
+        }
+    }
+
+    #[test]
+    fn resample_44100_to_48000_trims_delay_and_preserves_length() {
+        if OUTPUT_SAMPLE_RATE == DEMUCS_SR {
+            return;
+        }
+        let in_frames = DEMUCS_SR as usize; // 1.0s
+        let mut pcm = vec![0.0f32; in_frames * 2];
+        for f in 0..in_frames {
+            let s = (2.0 * PI * 440.0 * f as f32 / DEMUCS_SR as f32).sin() * 0.5;
+            pcm[f * 2] = s;
+            pcm[f * 2 + 1] = s;
+        }
+        let out = match resample_44100_to_48000(&pcm) {
+            Ok(v) => v,
+            Err(e) => panic!("resample failed: {e}"),
+        };
+        let out_frames = out.len() / 2;
+        assert_eq!(out_frames, OUTPUT_SAMPLE_RATE as usize);
+        // Leading sample must not be preceded by ~11.7 ms of FFT startup silence.
+        let lead_peak = out[..256].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(lead_peak > 0.1, "unexpected leading silence: lead_peak={lead_peak}");
+        // Tail must not be clipped to silence either.
+        let tail_peak = out[out.len() - 512..]
+            .iter()
+            .map(|s| s.abs())
+            .fold(0.0f32, f32::max);
+        assert!(tail_peak > 0.1, "unexpected clipped tail: tail_peak={tail_peak}");
     }
 }

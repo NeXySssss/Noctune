@@ -31,6 +31,109 @@ struct SettingsSurface {
 }
 
 type SelectedChoiceBounds = Rc<RefCell<Option<(SharedString, Bounds<Pixels>)>>>;
+type CachedQrMatrix = (usize, Arc<Vec<bool>>);
+
+struct QrCacheEntry {
+    uri: String,
+    matrix: Option<CachedQrMatrix>,
+}
+
+struct YtQrCacheEntry {
+    cookie: String,
+    qr: Option<(String, Option<CachedQrMatrix>)>,
+}
+
+thread_local! {
+    static YT_QR_CACHE: RefCell<Option<YtQrCacheEntry>> = const { RefCell::new(None) };
+    static CONNECT_QR_CACHE: RefCell<Option<QrCacheEntry>> = const { RefCell::new(None) };
+    static SYNC_QR_CACHE: RefCell<Option<QrCacheEntry>> = const { RefCell::new(None) };
+}
+
+fn cached_qr_matrix(
+    cache: &'static std::thread::LocalKey<RefCell<Option<QrCacheEntry>>>,
+    uri: &str,
+) -> Option<CachedQrMatrix> {
+    cache.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(entry) = slot.as_ref()
+            && entry.uri == uri
+        {
+            return entry.matrix.clone();
+        }
+        let matrix = noctune_api::auth::encode_qr_matrix(uri)
+            .map(|(side, modules)| (side, Arc::new(modules)));
+        *slot = Some(QrCacheEntry {
+            uri: uri.to_string(),
+            matrix: matrix.clone(),
+        });
+        matrix
+    })
+}
+
+fn clear_qr_cache<T>(cache: &'static std::thread::LocalKey<RefCell<Option<T>>>) {
+    cache.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn cached_yt_qr(
+    cookie: &str,
+    core: &noctune_core::PlayerCore,
+) -> Option<(String, Option<CachedQrMatrix>)> {
+    YT_QR_CACHE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(entry) = slot.as_ref()
+            && entry.cookie == cookie
+        {
+            return entry.qr.clone();
+        }
+        let qr = core.yt_auth_qr_uri().ok().map(|uri| {
+            let matrix = noctune_api::auth::encode_qr_matrix(&uri)
+                .map(|(side, modules)| (side, Arc::new(modules)));
+            (uri, matrix)
+        });
+        *slot = Some(YtQrCacheEntry {
+            cookie: cookie.to_string(),
+            qr: qr.clone(),
+        });
+        qr
+    })
+}
+
+fn is_settings_overlay_field(field: ActiveField) -> bool {
+    matches!(
+        field,
+        ActiveField::YtProxyUrl
+            | ActiveField::YtGatewayPort
+            | ActiveField::YtCookieImport
+            | ActiveField::ConnectDeviceName
+            | ActiveField::ConnectRelayUrl
+            | ActiveField::ConnectSpakeCode
+            | ActiveField::ConnectPairUri
+            | ActiveField::SyncWebDavUrl
+            | ActiveField::SyncWebDavUser
+            | ActiveField::SyncWebDavPass
+            | ActiveField::SyncWebDavDir
+            | ActiveField::SyncNostrKey
+    )
+}
+
+fn reveal_debug_report(path: &std::path::Path, select_file: bool) {
+    #[cfg(windows)]
+    if select_file {
+        let mut arg = std::ffi::OsString::from("/select,");
+        arg.push(path);
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn();
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = select_file;
+    if let Some(dir) = path.parent() {
+        let _ = open::that_detached(dir);
+    }
+}
 
 /// Each choice group owns one non-interactive highlight. The selected button's
 /// bounds are measured during prepaint, so the highlight can slide even across
@@ -612,24 +715,27 @@ impl NoctuneApp {
         cx.notify();
     }
 
+    fn clear_settings_transient_state(&mut self) {
+        self.beta_consent_open = false;
+        self.confirm_clear_offline = false;
+        self.confirm_logout = false;
+        self.confirm_yt_logout = false;
+        if self.active_field == ActiveField::SettingsSearch
+            || is_settings_overlay_field(self.active_field)
+        {
+            self.active_field = ActiveField::None;
+            self.input_select_all = false;
+        }
+    }
+
     fn close_layer2(&mut self, cx: &mut Context<Self>) {
         self.settings_overlay = None;
-        if matches!(
-            self.active_field,
-            ActiveField::YtProxyUrl
-                | ActiveField::YtGatewayPort
-                | ActiveField::YtCookieImport
-                | ActiveField::ConnectDeviceName
-                | ActiveField::ConnectRelayUrl
-                | ActiveField::ConnectSpakeCode
-                | ActiveField::ConnectPairUri
-                | ActiveField::SyncWebDavUrl
-                | ActiveField::SyncWebDavUser
-                | ActiveField::SyncWebDavPass
-                | ActiveField::SyncWebDavDir
-                | ActiveField::SyncNostrKey
-        ) {
+        self.confirm_clear_offline = false;
+        self.confirm_yt_logout = false;
+        self.beta_consent_open = false;
+        if is_settings_overlay_field(self.active_field) {
             self.active_field = ActiveField::None;
+            self.input_select_all = false;
         }
         cx.notify();
     }
@@ -774,6 +880,8 @@ impl NoctuneApp {
         let mut el = div()
             .id(key.clone())
             .relative()
+            .min_w_0()
+            .overflow_hidden()
             .px_2p5()
             .py_1p5()
             .rounded(px(7.5))
@@ -784,7 +892,6 @@ impl NoctuneApp {
             .text_xs()
             // Constant metrics: the segment's width cannot jump when selected.
             .font_weight(FontWeight::SEMIBOLD)
-            .whitespace_nowrap()
             .hover(move |s| {
                 if active {
                     s
@@ -794,7 +901,7 @@ impl NoctuneApp {
             })
             .on_click(move |ev, win, app| on_click(ev, win, app))
             .when(active, |el| el.child(motion.marker(key)))
-            .child(label.into());
+            .child(div().min_w_0().max_w_full().truncate().child(label.into()));
         if flex_fill {
             el = el.flex_1().min_w_0();
         }
@@ -1118,6 +1225,7 @@ impl NoctuneApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_settings_transient_state();
                         this.close_settings(cx);
                     })),
             )
@@ -1162,34 +1270,49 @@ impl NoctuneApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let max_w = self.s(470.0).min((self.viewport_w - 48.0).max(280.0));
+        let max_h = self.s(360.0).min((self.viewport_h - 48.0).max(200.0));
         let body = div()
             .relative()
-            .size_full()
+            .w_full()
+            .min_h_0()
+            .max_h(px(max_h))
             .flex()
             .flex_col()
             .gap_3()
             .p_5()
             .child(
                 div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme::text_primary())
-                    .child("Включить тестирование?"),
+                    .id("beta_consent_scroll")
+                    .flex_auto()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_primary())
+                            .child("Включить тестирование?"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_secondary())
+                            .child("Тестовые версии могут содержать ошибки, зависать или повредить настройки и локальные данные. Устанавливай их на свой риск."),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme::text_secondary())
+                            .child("Нажимая «Включить», ты соглашаешься участвовать в тестировании и сообщать об ошибках через GitHub Issues. Тестовые обновления можно отключить в любой момент."),
+                    ),
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child("Тестовые версии могут содержать ошибки, зависать или повредить настройки и локальные данные. Устанавливай их на свой риск."),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme::text_secondary())
-                    .child("Нажимая «Включить», ты соглашаешься участвовать в тестировании и сообщать об ошибках через GitHub Issues. Тестовые обновления можно отключить в любой момент."),
-            )
-            .child(
-                div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -1239,8 +1362,8 @@ impl NoctuneApp {
             }))
             .child(self.wrap_settings_shell(
                 "beta_consent_sheet",
-                self.s(470.0),
-                (None, Some(self.s(300.0))),
+                max_w,
+                (None, Some(max_h)),
                 true,
                 window,
                 body,
@@ -1323,12 +1446,18 @@ impl NoctuneApp {
                             .child(format!("Noctune v{}", updater::CURRENT_VERSION)),
                     )
                     .when_some(self.available_update.clone(), |d, upd| {
-                        let busy = self.update_progress.is_some();
-                        let label = if busy {
-                            format!(
-                                "Установка {:.0}%…",
-                                self.update_progress.unwrap_or(0.0) * 100.0
-                            )
+                        let label = if self.update_progress.is_some() {
+                            if self.prerelease_installing {
+                                "Идёт beta-установка…".to_string()
+                            } else {
+                                format!(
+                                    "Установка {:.0}%…",
+                                    self.update_progress.filter(|v| v.is_finite()).unwrap_or(0.0)
+                                        * 100.0
+                                )
+                            }
+                        } else if self.update_checking || self.prerelease_checking {
+                            "Идёт проверка…".to_string()
                         } else {
                             format!("Обновить до v{}", upd.version)
                         };
@@ -1351,19 +1480,7 @@ impl NoctuneApp {
                                 .text_color(surf.accent)
                                 .whitespace_nowrap()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.update_progress.is_some() {
-                                        return;
-                                    }
-                                    this.update_progress = Some(0.0);
-                                    this.prerelease_installing = false;
-                                    this.update_status_msg =
-                                        Some(format!("Скачиваю {}...", upd.asset_name));
-                                    let c = this.core.clone();
-                                    let info = upd.clone();
-                                    this.rt.spawn(async move {
-                                        c.install_update(info).await;
-                                    });
-                                    cx.notify();
+                                    this.start_install_update(upd.clone(), false, cx);
                                 }))
                                 .child(icon(Icon::Refresh, 11.0, surf.accent))
                                 .child(label),
@@ -1420,10 +1537,14 @@ impl NoctuneApp {
                                     .overflow_hidden()
                                     .flex()
                                     .items_center()
+                                    .when(search_focused && !search_empty, |d| d.justify_end())
                                     .child(
                                         div()
-                                            .w_full()
-                                            .truncate()
+                                            .when(!search_focused, |d| d.w_full().truncate())
+                                            .when(search_focused, |d| {
+                                                d.flex_shrink_0().mr_auto()
+                                            })
+                                            .whitespace_nowrap()
                                             .text_xs()
                                             .when(search_selected, |d| {
                                                 d.px_1()
@@ -1487,6 +1608,7 @@ impl NoctuneApp {
                             .items_center()
                             .gap_2()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_settings_transient_state();
                                 this.navigate(Page::Profile, cx);
                             }))
                             .child(self.user_avatar_el(22.0))
@@ -1514,6 +1636,7 @@ impl NoctuneApp {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_settings_transient_state();
                                 this.close_settings(cx);
                             }))
                             .child(icon(Icon::Close, 14.0, theme::text_secondary())),
@@ -1666,6 +1789,7 @@ impl NoctuneApp {
             .text_color(theme::text_primary())
             .whitespace_nowrap()
             .on_click(cx.listener(|this, _, _, cx| {
+                this.clear_settings_transient_state();
                 this.navigate(Page::Eq, cx);
             }))
             .child(icon(Icon::Eq, 13.0, surf.accent))
@@ -1822,8 +1946,9 @@ impl NoctuneApp {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .bg(theme::bg_chip())
-                                    .hover(|st| st.bg(theme::bg_chip_hover()))
-                                    .cursor_pointer()
+                                    .when(!dj_active, |st| {
+                                        st.hover(|h| h.bg(theme::bg_chip_hover())).cursor_pointer()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1831,6 +1956,11 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.ui.dj_enabled {
+                                            this.show_toast("Кроссфейд управляется Club AI DJ");
+                                            cx.notify();
+                                            return;
+                                        }
                                         let next =
                                             (this.ui.settings.crossfade_secs - 1.0).clamp(0.0, 10.0);
                                         this.core.set_crossfade(next);
@@ -1847,7 +1977,10 @@ impl NoctuneApp {
                                 theme::bg_chip(),
                                 None,
                                 cx.listener(|this, &ratio: &f32, _, cx| {
-                                    let rounded = (ratio * 10.0).round();
+                                    if this.ui.dj_enabled || !ratio.is_finite() {
+                                        return;
+                                    }
+                                    let rounded = (ratio * 10.0).round().clamp(0.0, 10.0);
                                     let cur = this.ui.settings.crossfade_secs;
                                     if (rounded - cur).abs() < 0.05 {
                                         return;
@@ -1863,8 +1996,9 @@ impl NoctuneApp {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .bg(theme::bg_chip())
-                                    .hover(|st| st.bg(theme::bg_chip_hover()))
-                                    .cursor_pointer()
+                                    .when(!dj_active, |st| {
+                                        st.hover(|h| h.bg(theme::bg_chip_hover())).cursor_pointer()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1872,6 +2006,11 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text_primary())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.ui.dj_enabled {
+                                            this.show_toast("Кроссфейд управляется Club AI DJ");
+                                            cx.notify();
+                                            return;
+                                        }
                                         let next =
                                             (this.ui.settings.crossfade_secs + 1.0).clamp(0.0, 10.0);
                                         this.core.set_crossfade(next);
@@ -2277,7 +2416,15 @@ impl NoctuneApp {
             );
 
         // Neat Row B: BG presets in clean equal-width grid (zero awkward overflow/wrapping!)
-        let bg_cols = if shell_w < self.s(540.0) { 3 } else { 6 };
+        let wide = shell_w >= self.s(820.0);
+        let right_w = ((shell_w - self.s(64.0)) * 0.415).clamp(self.s(300.0), self.s(426.0));
+        let left_w = if wide {
+            shell_w - self.s(64.0) - right_w
+        } else {
+            shell_w - self.s(48.0)
+        };
+        let bg_grid_est_w = left_w - self.s(100.0);
+        let bg_cols = if bg_grid_est_w < self.s(460.0) { 3 } else { 6 };
         let bg_motion = SelectionTrack::new("settings_background_motion");
         let mut bg_grid = div()
             .relative()
@@ -2946,10 +3093,12 @@ impl NoctuneApp {
                                 return;
                             }
                             SearchJump::EqPage => {
+                                this.clear_settings_transient_state();
                                 this.navigate(Page::Eq, cx);
                                 return;
                             }
                             SearchJump::ProfilePage => {
+                                this.clear_settings_transient_state();
                                 this.navigate(Page::Profile, cx);
                                 return;
                             }
@@ -3475,18 +3624,16 @@ impl NoctuneApp {
             "Поиск и стриминг в гостевом режиме".to_string()
         };
 
-        let yt_qr_uri = if auth_configured && has_cookie {
-            self.core.yt_auth_qr_uri().ok()
+        let (yt_qr_uri, yt_qr_matrix) = if auth_configured && has_cookie && self.yt_auth_show_qr {
+            match cached_yt_qr(&yt.cookie_header, &self.core) {
+                Some((uri, matrix)) => (Some(uri), matrix),
+                None => (None, None),
+            }
         } else {
-            None
+            clear_qr_cache(&YT_QR_CACHE);
+            (None, None)
         };
-        let yt_qr_matrix = if self.yt_auth_show_qr {
-            yt_qr_uri
-                .as_deref()
-                .and_then(noctune_api::auth::encode_qr_matrix)
-        } else {
-            None
-        };
+        let yt_qr_unavailable = self.yt_auth_show_qr && yt_qr_matrix.is_none();
         let cookie_masked = if self.yt_cookie_buf.is_empty() {
             String::new()
         } else {
@@ -3640,7 +3787,7 @@ impl NoctuneApp {
                                     this.open_yt_playlist_import(cx);
                                 }),
                             ))
-                            .when(yt_qr_uri.is_some(), |row| {
+                            .when(has_cookie, |row| {
                                 row.child(self.action_chip(
                                     "set_yt_auth_qr_btn",
                                     if self.yt_auth_show_qr {
@@ -3729,10 +3876,7 @@ impl NoctuneApp {
                                         .p(px(10.))
                                         .rounded(px(10.))
                                         .bg(rgb(0xffffff))
-                                        .child(super::auth::render_qr_canvas(
-                                            side,
-                                            Arc::new(modules),
-                                        )),
+                                        .child(super::auth::render_qr_canvas(side, modules)),
                                 )
                                 .child(
                                     div()
@@ -3752,6 +3896,14 @@ impl NoctuneApp {
                                         cx.notify();
                                     }),
                                 )),
+                        )
+                    })
+                    .when(yt_qr_unavailable, |panel| {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Не удалось сформировать QR-код для текущих cookie."),
                         )
                     })
             })
@@ -4387,9 +4539,14 @@ impl NoctuneApp {
             .map(format_spake2_code_pretty)
             .filter(|s| !s.is_empty());
         let pairing_uri = c.pairing_qr_uri.clone();
-        let qr_matrix = pairing_uri
-            .as_deref()
-            .and_then(noctune_api::auth::encode_qr_matrix);
+        let qr_matrix = if c.enabled {
+            pairing_uri
+                .as_deref()
+                .and_then(|uri| cached_qr_matrix(&CONNECT_QR_CACHE, uri))
+        } else {
+            clear_qr_cache(&CONNECT_QR_CACHE);
+            None
+        };
         let cloud_sync_avail =
             is_cloud_sync_available(self.sync_backend, self.ui.cloud_sync.configured);
 
@@ -4488,7 +4645,7 @@ impl NoctuneApp {
                             .rounded(px(16.))
                             .bg(rgb(0xffffff))
                             .shadow(soft_card_shadow())
-                            .child(super::auth::render_qr_canvas(side, Arc::new(modules)))
+                            .child(super::auth::render_qr_canvas(side, modules))
                             .into_any_element()
                     } else {
                         div()
@@ -4912,6 +5069,22 @@ impl NoctuneApp {
                 active,
                 true,
                 Box::new(cx.listener(move |this, _, _, cx| {
+                    if mode == CloudSyncBackend::Disabled {
+                        let prev_backend = this.sync_backend;
+                        this.sync_backend = mode;
+                        let cfg = this.build_cloud_sync_config();
+                        match this.core.save_cloud_sync_config(cfg) {
+                            Ok(()) => this.show_toast("Синхронизация выключена"),
+                            Err(e) => {
+                                this.sync_backend = prev_backend;
+                                this.show_toast(format!(
+                                    "Не удалось выключить синхронизацию: {e}"
+                                ));
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     this.sync_backend = mode;
                     if mode == CloudSyncBackend::WebDav {
                         if this.sync_webdav_url.trim().is_empty() {
@@ -4925,11 +5098,6 @@ impl NoctuneApp {
                     {
                         this.sync_nostr_key = noctune_core::generate_nostr_sync_key();
                     }
-                    if mode == CloudSyncBackend::Disabled {
-                        let cfg = this.build_cloud_sync_config();
-                        let _ = this.core.save_cloud_sync_config(cfg);
-                        this.show_toast("Синхронизация выключена");
-                    }
                     cx.notify();
                 })),
             ));
@@ -4940,11 +5108,12 @@ impl NoctuneApp {
         } else {
             None
         };
-        let sync_qr = if self.sync_show_qr {
+        let sync_qr = if active_backend && self.sync_show_qr {
             sync_pairing_uri
                 .as_deref()
-                .and_then(noctune_api::auth::encode_qr_matrix)
+                .and_then(|uri| cached_qr_matrix(&SYNC_QR_CACHE, uri))
         } else {
+            clear_qr_cache(&SYNC_QR_CACHE);
             None
         };
 
@@ -5227,9 +5396,15 @@ impl NoctuneApp {
                             "При запуске и после прослушиваний",
                             self.sync_auto,
                             Box::new(cx.listener(|this, _, _, cx| {
-                                this.sync_auto = !this.sync_auto;
+                                let prev = this.sync_auto;
+                                this.sync_auto = !prev;
                                 let cfg = this.build_cloud_sync_config();
-                                let _ = this.core.save_cloud_sync_config(cfg);
+                                if let Err(e) = this.core.save_cloud_sync_config(cfg) {
+                                    this.sync_auto = prev;
+                                    this.show_toast(format!(
+                                        "Не удалось сохранить настройки синка: {e}"
+                                    ));
+                                }
                                 cx.notify();
                             })),
                         ))
@@ -5240,9 +5415,15 @@ impl NoctuneApp {
                             "Теги, оценки, папки, пресеты Волны и интерфейс",
                             self.sync_profile,
                             Box::new(cx.listener(|this, _, _, cx| {
-                                this.sync_profile = !this.sync_profile;
+                                let prev = this.sync_profile;
+                                this.sync_profile = !prev;
                                 let cfg = this.build_cloud_sync_config();
-                                let _ = this.core.save_cloud_sync_config(cfg);
+                                if let Err(e) = this.core.save_cloud_sync_config(cfg) {
+                                    this.sync_profile = prev;
+                                    this.show_toast(format!(
+                                        "Не удалось сохранить настройки синка: {e}"
+                                    ));
+                                }
                                 cx.notify();
                             })),
                         ))
@@ -5348,10 +5529,7 @@ impl NoctuneApp {
                                             .p(px(10.))
                                             .rounded(px(10.))
                                             .bg(rgb(0xffffff))
-                                            .child(super::auth::render_qr_canvas(
-                                                side,
-                                                Arc::new(modules),
-                                            )),
+                                            .child(super::auth::render_qr_canvas(side, modules)),
                                     )
                                     .child(
                                         div()
@@ -6025,9 +6203,33 @@ impl NoctuneApp {
 
     // ─────────────────────────── Layer-2: System (Updates, Diagnostics, Account) ───────────────────────────
 
+    fn start_install_update(
+        &mut self,
+        info: updater::UpdateInfo,
+        is_prerelease: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_progress.is_some() || self.update_checking || self.prerelease_checking {
+            return;
+        }
+        self.update_progress = Some(0.0);
+        self.prerelease_installing = is_prerelease;
+        if is_prerelease {
+            self.prerelease_status_msg = Some(format!("Скачиваю v{}…", info.version));
+        } else {
+            self.update_status_msg = Some(format!("Скачиваю {}...", info.asset_name));
+        }
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.install_update(info).await;
+        });
+        cx.notify();
+    }
+
     pub(super) fn check_prereleases(&mut self, cx: &mut Context<Self>) {
         if !self.ui.settings.beta_updates_enabled
             || self.prerelease_checking
+            || self.update_checking
             || self.update_progress.is_some()
         {
             return;
@@ -6040,6 +6242,12 @@ impl NoctuneApp {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.prerelease_checking = false;
+                if !this.ui.settings.beta_updates_enabled {
+                    this.available_prerelease = None;
+                    this.prerelease_status_msg = Some("Тестовые обновления отключены".into());
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(Ok(updater::UpdateCheckOutcome::Available(info))) => {
                         this.prerelease_status_msg = Some(format!("Доступна тестовая версия v{}", info.version));
@@ -6125,7 +6333,23 @@ impl NoctuneApp {
                     .items_center()
                     .gap_2()
                     .when_some(self.available_update.clone(), |d, upd| {
-                        let busy = self.update_progress.is_some();
+                        let label: String = if self.update_progress.is_some() {
+                            if self.prerelease_installing {
+                                "Сначала дождись установки…".into()
+                            } else {
+                                format!(
+                                    "Установка {:.0}%…",
+                                    self.update_progress.filter(|v| v.is_finite()).unwrap_or(0.0)
+                                        * 100.0
+                                )
+                            }
+                        } else if self.prerelease_checking {
+                            "Проверяю тестовые версии…".into()
+                        } else if self.update_checking {
+                            "Проверяю обновления…".into()
+                        } else {
+                            "Установить и перезапустить".into()
+                        };
                         d.child(
                             div()
                                 .id("set_install_upd")
@@ -6139,28 +6363,9 @@ impl NoctuneApp {
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::text_on_accent())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.update_progress.is_some() {
-                                        return;
-                                    }
-                                    this.update_progress = Some(0.0);
-                                    this.prerelease_installing = false;
-                                    this.update_status_msg =
-                                        Some(format!("Скачиваю {}...", upd.asset_name));
-                                    let c = this.core.clone();
-                                    let info = upd.clone();
-                                    this.rt.spawn(async move {
-                                        c.install_update(info).await;
-                                    });
-                                    cx.notify();
+                                    this.start_install_update(upd.clone(), false, cx);
                                 }))
-                                .child(if busy {
-                                    format!(
-                                        "Установка {:.0}%…",
-                                        self.update_progress.unwrap_or(0.0) * 100.0
-                                    )
-                                } else {
-                                    "Установить и перезапустить".into()
-                                }),
+                                .child(label),
                         )
                     })
                     .child(self.action_chip(
@@ -6171,7 +6376,10 @@ impl NoctuneApp {
                             "Проверить обновления"
                         },
                         cx.listener(|this, _, _, cx| {
-                            if this.update_checking || this.update_progress.is_some() {
+                            if this.update_checking
+                                || this.prerelease_checking
+                                || this.update_progress.is_some()
+                            {
                                 return;
                             }
                             this.update_checking = true;
@@ -6288,11 +6496,16 @@ impl NoctuneApp {
                                     if self.prerelease_installing {
                                         format!(
                                             "Установка {:.0}%…",
-                                            self.update_progress.unwrap_or(0.0) * 100.0,
+                                            self.update_progress
+                                                .filter(|v| v.is_finite())
+                                                .unwrap_or(0.0)
+                                                * 100.0,
                                         )
                                     } else {
                                         "Сначала дождись установки…".into()
                                     }
+                                } else if self.prerelease_checking {
+                                    "Проверяю тестовые версии…".into()
                                 } else if self.update_checking {
                                     "Проверяю стабильные обновления…".into()
                                 } else {
@@ -6311,16 +6524,7 @@ impl NoctuneApp {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(theme::text_on_accent())
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.update_progress.is_some() || this.prerelease_checking || this.update_checking {
-                                                return;
-                                            }
-                                            this.update_progress = Some(0.0);
-                                            this.prerelease_installing = true;
-                                            this.prerelease_status_msg = Some(format!("Скачиваю v{}…", upd.version));
-                                            let c = this.core.clone();
-                                            let info = upd.clone();
-                                            this.rt.spawn(async move { c.install_update(info).await; });
-                                            cx.notify();
+                                            this.start_install_update(upd.clone(), true, cx);
                                         }))
                                         .child(label),
                                 )
@@ -6394,32 +6598,40 @@ impl NoctuneApp {
                         "diag_open_folder",
                         "Сохранить и открыть папку",
                         cx.listener(|this, _, _, cx| {
-                            match this.core.save_debug_report() {
-                                Ok(report) => {
-                                    if let Some(dir) = report.path.parent() {
-                                        #[cfg(target_os = "macos")]
-                                        let _ = std::process::Command::new("open").arg(dir).spawn();
-                                        #[cfg(target_os = "windows")]
-                                        let _ =
-                                            std::process::Command::new("explorer").arg(dir).spawn();
-                                        #[cfg(target_os = "linux")]
-                                        let _ =
-                                            std::process::Command::new("xdg-open").arg(dir).spawn();
+                            let core = this.core.clone();
+                            let task = this.rt.spawn_blocking(move || {
+                                let report = core.save_debug_report()?;
+                                reveal_debug_report(&report.path, false);
+                                Ok::<_, anyhow::Error>(report.path)
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let res = task.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(Ok(path)) => {
+                                            let fname = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("report.txt");
+                                            this.show_toast(format!(
+                                                "Дебаг-отчёт сохранён: {fname}"
+                                            ));
+                                        }
+                                        Ok(Err(e)) => {
+                                            this.show_toast(format!(
+                                                "Не удалось сохранить дебаг-отчёт: {e}"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!(
+                                                "Не удалось сохранить дебаг-отчёт: {e}"
+                                            ));
+                                        }
                                     }
-                                    let fname = report
-                                        .path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("report.txt");
-                                    this.show_toast(format!("Дебаг-отчёт сохранён: {fname}"));
-                                }
-                                Err(e) => {
-                                    this.show_toast(format!(
-                                        "Не удалось сохранить дебаг-отчёт: {e}"
-                                    ));
-                                }
-                            }
-                            cx.notify();
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         }),
                     ))
                     .child(self.action_chip(
@@ -6433,26 +6645,36 @@ impl NoctuneApp {
                                 std::env::consts::OS
                             );
                             cx.open_url(&url);
-                            match this.core.save_debug_report() {
-                                Ok(report) => {
-                                    #[cfg(windows)]
-                                    let _ = std::process::Command::new("explorer.exe")
-                                        .arg("/select,")
-                                        .arg(&report.path)
-                                        .spawn();
-                                    #[cfg(not(windows))]
-                                    if let Some(dir) = report.path.parent() {
-                                        let _ = open::that_detached(dir);
+                            let core = this.core.clone();
+                            let task = this.rt.spawn_blocking(move || {
+                                let report = core.save_debug_report()?;
+                                reveal_debug_report(&report.path, true);
+                                Ok::<_, anyhow::Error>(())
+                            });
+                            cx.spawn(async move |this, cx| {
+                                let res = task.await;
+                                let _ = this.update(cx, |this, cx| {
+                                    match res {
+                                        Ok(Ok(())) => {
+                                            this.show_toast(
+                                                "Проверь отчёт и перетащи его из папки в описание ошибки",
+                                            );
+                                        }
+                                        Ok(Err(e)) => {
+                                            this.show_toast(format!(
+                                                "Не удалось сохранить отчёт: {e}"
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            this.show_toast(format!(
+                                                "Не удалось сохранить отчёт: {e}"
+                                            ));
+                                        }
                                     }
-                                    this.show_toast(
-                                        "Проверь отчёт и перетащи его из папки в описание ошибки",
-                                    );
-                                }
-                                Err(e) => {
-                                    this.show_toast(format!("Не удалось сохранить отчёт: {e}"))
-                                }
-                            }
-                            cx.notify();
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         }),
                     )),
             );
@@ -6519,6 +6741,7 @@ impl NoctuneApp {
                             "Профиль и Плюс"
                         },
                         cx.listener(|this, _, _, cx| {
+                            this.clear_settings_transient_state();
                             this.navigate(Page::Profile, cx);
                         }),
                     ))

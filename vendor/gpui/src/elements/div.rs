@@ -3025,29 +3025,32 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             window.on_mouse_event({
                 move |_: &MouseUpEvent, phase, window, cx| {
-                    if let Some(drag) = &cx.active_drag
-                        && phase == DispatchPhase::Bubble
+                    if phase == DispatchPhase::Bubble
                         && hitbox.is_hovered(window)
+                        && let Some(drag) = cx.active_drag.take()
                     {
                         let drag_state_type = drag.value.as_ref().type_id();
-                        for (drop_state_type, listener) in &drop_listeners {
-                            if *drop_state_type == drag_state_type {
-                                let drag = cx
-                                    .active_drag
-                                    .take()
-                                    .expect("checked for type drag state type above");
+                        let has_matching_listener = drop_listeners
+                            .iter()
+                            .any(|(drop_state_type, _)| *drop_state_type == drag_state_type);
+                        let can_drop = if !has_matching_listener {
+                            false
+                        } else if let Some(predicate) = &can_drop_predicate {
+                            predicate(drag.value.as_ref(), window, cx)
+                        } else {
+                            true
+                        };
 
-                                let mut can_drop = true;
-                                if let Some(predicate) = &can_drop_predicate {
-                                    can_drop = predicate(drag.value.as_ref(), window, cx);
-                                }
-
-                                if can_drop {
+                        if can_drop {
+                            for (drop_state_type, listener) in &drop_listeners {
+                                if *drop_state_type == drag_state_type {
                                     listener(drag.value.as_ref(), window, cx);
-                                    window.refresh();
-                                    cx.stop_propagation();
                                 }
                             }
+                            window.refresh();
+                            cx.stop_propagation();
+                        } else {
+                            cx.active_drag = Some(drag);
                         }
                     }
                 }

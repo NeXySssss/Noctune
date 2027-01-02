@@ -2,6 +2,7 @@ use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 use noctune_api::{
     Album, AlbumWithTracks, Artist, ArtistBriefInfo, LyricLine, LyricsInfo, NoctuneApiClient,
@@ -776,6 +777,13 @@ impl ReplacementManifest {
         Some(self.patch_album_with_tracks(stub, fetched_tracks))
     }
 
+    fn has_track_override_title(&self, track_id: &str) -> bool {
+        self.track_overrides
+            .get(track_id)
+            .and_then(|ov| ov.title.as_deref())
+            .is_some_and(|t| !t.trim().is_empty())
+    }
+
     pub fn collect_artist_missing_ym_ids(
         &self,
         artist_id: &str,
@@ -802,7 +810,7 @@ impl ReplacementManifest {
                 let id = &item.release_id;
                 if !is_synthetic_track_id(id)
                     && !existing_track_ids.contains(id)
-                    && self.build_synthetic_track(id, None, false).is_none()
+                    && !self.has_track_override_title(id)
                     && seen_t.insert(id.clone())
                 {
                     missing_tracks.push(id.clone());
@@ -813,7 +821,7 @@ impl ReplacementManifest {
             for id in pop {
                 if !is_synthetic_track_id(id)
                     && !existing_track_ids.contains(id)
-                    && self.build_synthetic_track(id, None, false).is_none()
+                    && !self.has_track_override_title(id)
                     && seen_t.insert(id.clone())
                 {
                     missing_tracks.push(id.clone());
@@ -907,12 +915,14 @@ impl ReplacementManifest {
         let mut track_ids_present: HashSet<String> =
             info.popular_tracks.iter().map(|t| t.id.clone()).collect();
         let resolve_track = |tid: &str| -> Option<Track> {
-            self.build_synthetic_track(tid, None, false).or_else(|| {
-                fetched_tracks.get(tid).cloned().map(|mut t| {
+            fetched_tracks
+                .get(tid)
+                .cloned()
+                .map(|mut t| {
                     self.apply_track_override(&mut t);
                     t
                 })
-            })
+                .or_else(|| self.build_synthetic_track(tid, None, false))
         };
 
         if let Some(pop_ids) = self.artist_popular.get(&artist_id) {
@@ -1101,6 +1111,31 @@ fn push_unique_url(map: &mut HashMap<String, Vec<String>>, id: String, url: Stri
     }
 }
 
+fn is_forbidden_ipv4(ip4: Ipv4Addr) -> bool {
+    let octets = ip4.octets();
+    ip4.is_loopback()
+        || ip4.is_unspecified()
+        || octets[0] == 0
+        || ip4.is_link_local()
+        || ip4.is_private()
+        || ip4.is_documentation()
+        || ip4.is_broadcast()
+        || ip4.is_multicast()
+        || matches!(octets, [100, 64..=127, _, _])
+        || matches!(octets, [198, 18..=19, _, _])
+}
+
+fn is_forbidden_ipv6(ip6: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip6.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped);
+    }
+    ip6.is_loopback()
+        || ip6.is_unspecified()
+        || ip6.is_unicast_link_local()
+        || ip6.is_unique_local()
+        || ip6.is_multicast()
+}
+
 fn is_loopback_host(raw_host: &str) -> bool {
     let host = raw_host
         .trim()
@@ -1115,7 +1150,7 @@ fn is_loopback_host(raw_host: &str) -> bool {
         return ip4.is_loopback();
     }
     if let Ok(ip6) = host.parse::<Ipv6Addr>() {
-        return ip6.is_loopback();
+        return ip6.is_loopback() || ip6.to_ipv4_mapped().is_some_and(|ip4| ip4.is_loopback());
     }
     false
 }
@@ -1135,15 +1170,18 @@ fn is_forbidden_host(raw_host: &str) -> bool {
         return true;
     }
     if let Ok(ip4) = host.parse::<Ipv4Addr>() {
-        return ip4.is_unspecified() || ip4.is_link_local();
+        return is_forbidden_ipv4(ip4);
     }
     if let Ok(ip6) = host.parse::<Ipv6Addr>() {
-        return ip6.is_unspecified() || ip6.is_unicast_link_local();
+        return is_forbidden_ipv6(ip6);
     }
     false
 }
 
 fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.contains('\\') {
+        return None;
+    }
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp);
@@ -1155,6 +1193,9 @@ fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
         if after.is_empty() {
             Some((host, None))
         } else if let Some(port_s) = after.strip_prefix(':') {
+            if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
             let port = port_s.parse::<u16>().ok()?;
             Some((host, Some(port)))
         } else {
@@ -1162,22 +1203,34 @@ fn split_authority_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
         }
     } else {
         match host_port.rsplit_once(':') {
-            Some((h, port_s)) if !h.contains(':') && !port_s.is_empty() && port_s.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((h, port_s)) if !h.contains(':') => {
+                if port_s.is_empty() || !port_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
                 let port = port_s.parse::<u16>().ok()?;
                 Some((h, Some(port)))
             }
-            Some((h, _)) if host_port.contains(':') && h.contains(':') => Some((host_port, None)),
-            Some((h, _)) => Some((h, None)),
+            Some(_) => Some((host_port, None)),
             None => Some((host_port, None)),
         }
     }
+}
+
+fn url_authority_has_backslash(raw: &str) -> bool {
+    let Some((_, after_scheme)) = raw.split_once("://") else {
+        return raw.split(['/', '?', '#']).next().is_some_and(|a| a.contains('\\'));
+    };
+    after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|a| a.contains('\\'))
 }
 
 /// Extract normalized lowercase `"{scheme}://{host}:{port}"` strictly from an explicit
 /// `http://` or `https://` URL (never bare hostnames or local file paths).
 fn extract_http_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let (scheme_raw, after_scheme) = trimmed.split_once("://")?;
+    let (scheme_raw, _) = trimmed.split_once("://")?;
     let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
         "http"
     } else if scheme_raw.eq_ignore_ascii_case("https") {
@@ -1185,16 +1238,23 @@ fn extract_http_origin(raw: &str) -> Option<String> {
     } else {
         return None;
     };
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let (host_raw, port_opt) = split_authority_host_port(authority)?;
-    let host_clean = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if url_authority_has_backslash(trimmed) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let host_raw = parsed.host_str()?;
+    let host_clean = host_raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if host_clean.is_empty() {
         return None;
     }
-    let port = port_opt.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
     if host_clean.contains(':') {
         Some(format!("{scheme}://[{host_clean}]:{port}"))
     } else {
@@ -1237,21 +1297,23 @@ fn normalize_safe_manifest_url_for_origin(
         format!("https://{}", trimmed.trim_start_matches('/'))
     };
 
-    let (_, after_scheme) = normalized.split_once("://")?;
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
-    let (host, _) = split_authority_host_port(authority)?;
+    if url_authority_has_backslash(&normalized) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(&normalized).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
     if is_forbidden_host(host) {
         let same_loopback_origin = is_loopback_host(host)
             && allowed_loopback_origin.is_some()
-            && extract_http_origin(&normalized).as_deref() == allowed_loopback_origin;
+            && extract_http_origin(parsed.as_str()).as_deref() == allowed_loopback_origin;
         if !same_loopback_origin {
             return None;
         }
     }
-    Some(normalized)
+    Some(parsed.to_string())
 }
 
 #[cfg(test)]
@@ -1280,8 +1342,12 @@ fn normalize_cover_uri_for_origin(
             return None;
         }
     }
-    let host_part = trimmed.split('/').next().unwrap_or("");
-    if is_forbidden_host(host_part.split(':').next().unwrap_or("")) {
+    let host_part = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.contains('\\') {
+        return None;
+    }
+    let (host, _) = split_authority_host_port(host_part)?;
+    if is_forbidden_host(host) {
         return None;
     }
     Some(trimmed.to_string())
@@ -1709,6 +1775,38 @@ async fn read_response_text_bounded(
     String::from_utf8(buf).map_err(|e| anyhow::anyhow!("Некорректный UTF-8 ответа: {e}"))
 }
 
+fn build_safe_manifest_http_client(
+    allowed_origin: Option<String>,
+) -> Option<reqwest::Client> {
+    crate::init_tls_crypto_provider();
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let next = attempt.url().as_str();
+        let next_origin = extract_http_origin(next);
+        let matched_origin = next_origin
+            .as_deref()
+            .filter(|o| allowed_origin.as_deref() == Some(*o));
+        if normalize_safe_manifest_url_for_origin(next, matched_origin).is_none()
+            && matched_origin.is_none()
+        {
+            return attempt.error("blocked redirect target");
+        }
+        attempt.follow()
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()
+}
+
+fn remote_safe_manifest_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT.get_or_init(|| build_safe_manifest_http_client(None)).as_ref()
+}
+
 /// Fetch and parse lyrics from a manifest lyrics URL (`.lrc` or plain text) with bounded reads.
 /// Same-origin loopback URLs are allowed ONLY when listed in `allowed_loopback_origins`.
 pub async fn fetch_manifest_lyrics_for_manifest(
@@ -1717,19 +1815,34 @@ pub async fn fetch_manifest_lyrics_for_manifest(
     url: &str,
     allowed_loopback_origins: &HashSet<String>,
 ) -> Option<TrackLyrics> {
+    let _ = http;
     let url_origin = extract_http_origin(url);
     let matched_loopback = url_origin
         .as_deref()
-        .filter(|o| allowed_loopback_origins.contains(*o));
-    let safe_url = normalize_safe_manifest_url_for_origin(url, matched_loopback)?;
-    let resp = http
-        .get(&safe_url)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
+        .filter(|o| allowed_loopback_origins.contains(*o))
+        .map(str::to_string);
+    let safe_url = normalize_safe_manifest_url_for_origin(url, matched_loopback.as_deref())?;
+    let resp = if let Some(origin) = matched_loopback {
+        let client = build_safe_manifest_http_client(Some(origin))?;
+        client
+            .get(&safe_url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+    } else {
+        let client = remote_safe_manifest_http_client()?;
+        client
+            .get(&safe_url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+    };
     let text = read_response_text_bounded(resp, MAX_LYRICS_BYTES)
         .await
         .ok()?;
@@ -1779,7 +1892,11 @@ pub async fn load_manifest(http: &reqwest::Client, url_or_path: &str) -> anyhow:
         return Ok(ReplacementManifest::default());
     }
     let raw = if src.starts_with("http://") || src.starts_with("https://") {
-        let resp = http
+        let _ = http;
+        let same_origin = extract_http_origin(src);
+        let safe_http = build_safe_manifest_http_client(same_origin)
+            .ok_or_else(|| anyhow::anyhow!("Не удалось инициализировать HTTP-клиент манифеста"))?;
+        let resp = safe_http
             .get(src)
             .timeout(Duration::from_secs(15))
             .send()
@@ -2333,7 +2450,19 @@ pub fn normalize_local_path_input(raw: &str) -> PathBuf {
             after_scheme
         };
         decoded_storage = percent_decode_uri_path(without_host);
-        decoded_storage.as_str()
+        let decoded = decoded_storage.as_str();
+        let bytes = decoded.as_bytes();
+        // Strip single leading `/` on Windows drive-letter URIs like `file:///C:/Users/...`.
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            &decoded[1..]
+        } else {
+            decoded
+        }
     } else {
         trimmed
     };
@@ -2503,7 +2632,20 @@ fn strip_trailing_enclosed(s: &str, open: char, close: char) -> Option<&str> {
     if !s.ends_with(close) {
         return None;
     }
-    let open_idx = s.rfind(open)?;
+    let mut depth = 0usize;
+    let mut open_idx = None;
+    for (idx, ch) in s.char_indices().rev() {
+        if ch == close {
+            depth += 1;
+        } else if ch == open {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                open_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let open_idx = open_idx?;
     let inner = &s[open_idx + open.len_utf8()..s.len() - close.len_utf8()];
     if is_suffix_marker(inner) {
         Some(s[..open_idx].trim_end())
@@ -2583,6 +2725,12 @@ mod tests {
         assert_eq!(
             base_title("(Don't Fear) The Reaper (Remastered 2001)"),
             "(don't fear) the reaper"
+        );
+        // Nested parenthetical suffix matches outer group without leaving unmatched '('.
+        assert_eq!(base_title("Title (Live (Clean))"), "title");
+        assert_eq!(
+            base_title("Title (Live (Acoustic))"),
+            "title (live (acoustic))"
         );
     }
 
@@ -2922,6 +3070,14 @@ mod tests {
             normalize_local_path_input("'/tmp/track.mp3'"),
             PathBuf::from("/tmp/track.mp3")
         );
+        assert_eq!(
+            normalize_local_path_input("file:///C:/Users/Test/Music/song.flac"),
+            PathBuf::from("C:/Users/Test/Music/song.flac")
+        );
+        assert_eq!(
+            normalize_local_path_input("file://localhost/c%3A/Users/Test/song.flac"),
+            PathBuf::from("c:/Users/Test/song.flac")
+        );
     }
 
     #[test]
@@ -3063,9 +3219,22 @@ mod tests {
             "http://localhost/list_v2.json",
             "https://sub.localhost/a.mp3",
             "http://127.0.0.1:8080/track.mp3",
+            "http://127.0.0.1\\@evil.com/secret",
+            "http://169.254.169.254\\@evil.com/latest/meta-data",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/internal",
+            "http://100.64.0.1/cgnat",
+            "http://[fc00::1]/ula",
+            "http://[::ffff:127.0.0.1]/mapped",
+            "http://[::ffff:169.254.169.254]/mapped-meta",
+            "http://255.255.255.255/bcast",
+            "http://224.0.0.1/mcast",
             "http://0.0.0.0/track.mp3",
             "http://[::1]:9000/track.mp3",
             "http://169.254.169.254/latest/meta-data",
+            "http://127.0.0.1:abc/track.mp3",
+            "http://example.com:99999/track.mp3",
             "https://example.com/has space.mp3",
         ] {
             assert!(
@@ -3073,6 +3242,12 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+        assert!(normalize_cover_uri_for_origin("[::1]:8080/x", None).is_none());
+        assert!(normalize_cover_uri_for_origin("127.0.0.1\\@evil.com/x", None).is_none());
+        assert!(normalize_cover_uri_for_origin("127.0.0.1:abc/x", None).is_none());
+        assert!(split_authority_host_port("127.0.0.1:abc").is_none());
+        assert!(split_authority_host_port("example.com:").is_none());
+        assert!(normalize_cover_uri_for_origin("avatars.yandex.net/get-music-content/1/abc/%%", None).is_some());
 
         for good in [
             "https://example.com/a.mp3",
@@ -3342,6 +3517,46 @@ mod tests {
         assert!(loopback
             .allowed_loopback_origins
             .contains("http://127.0.0.1:8080"));
+    }
+
+    #[test]
+    fn artist_restoration_fetches_and_prefers_real_ym_metadata_over_storage_stub() {
+        let json = r#"{
+            "sources": [{
+                "tracksStorages": [{
+                    "urlTemplate": "https://cdn.example/tracks/%%.mp3",
+                    "trackIds": [12345]
+                }],
+                "artists": {
+                    "42": {
+                        "__fckCensor": {
+                            "popular": [12345]
+                        }
+                    }
+                }
+            }]
+        }"#;
+        let m = parse_list_v2_manifest(json, "https://example.com/list_v2.json".into()).unwrap();
+        let (_, missing_tracks) = m.collect_artist_missing_ym_ids("42", &HashSet::new(), &HashSet::new());
+        assert_eq!(missing_tracks, vec!["12345".to_string()]);
+
+        let mut fetched = HashMap::new();
+        fetched.insert(
+            "12345".to_string(),
+            make_track("12345", "Real Song Title", "42", "Artist", 210_000, false, None),
+        );
+        let mut brief = ArtistBriefInfo {
+            artist: Artist {
+                id: "42".into(),
+                name: "Artist".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        m.apply_artist_restoration(&mut brief, &HashMap::new(), &fetched);
+        assert_eq!(brief.popular_tracks.len(), 1);
+        assert_eq!(brief.popular_tracks[0].title, "Real Song Title");
+        assert!(brief.popular_tracks[0].available);
     }
 
     #[tokio::test]

@@ -144,11 +144,7 @@ fn classify_nav_transition(
             | NavRoute::DjMix
             | NavRoute::Search
     )
-        || (to == NavRoute::Library
-            && (state.opened_playlist.is_some()
-                || state.opened_artist.is_some()
-                || state.folder.is_some()
-                || state.return_route.is_some()));
+        || (to == NavRoute::Library && state.return_route == Some(from));
     if entering_child {
         return NavTransition::Push;
     }
@@ -238,6 +234,12 @@ pub struct App {
     uncensor_search_rx: Option<mpsc::Receiver<UncensorSearchOutcome>>,
     #[rust]
     local_scan_rx: Option<mpsc::Receiver<LocalScanOutcome>>,
+    #[rust]
+    pending_bg_toasts: Vec<String>,
+    #[rust]
+    pending_bg_detail_scroll: Option<bool>,
+    #[rust]
+    pending_bg_yt_versions: bool,
 }
 
 impl ScriptHook for App {
@@ -444,6 +446,8 @@ impl App {
             return;
         }
         self.cancel_active_gestures(cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
         self.close_sibling_sheets(cx, true, false, false);
         screens::overlays::open_choices(
             &self.ui,
@@ -461,6 +465,8 @@ impl App {
             return;
         }
         self.cancel_active_gestures(cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
         self.close_sibling_sheets(cx, true, false, false);
         screens::overlays::open_yt_input_sheet(
             &self.ui,
@@ -482,6 +488,8 @@ impl App {
             return;
         }
         self.cancel_active_gestures(cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
         self.close_sibling_sheets(cx, false, true, false);
         if !self.state.connect.sheet_open {
             self.state.connect.root_mode = mode;
@@ -509,6 +517,8 @@ impl App {
             return;
         }
         self.cancel_active_gestures(cx);
+        cx.set_key_focus(Area::Empty);
+        cx.hide_text_ime();
         self.close_sibling_sheets(cx, false, false, true);
         screens::overlays::open_track_actions(&self.ui, cx, &mut self.state, track, slot);
     }
@@ -744,11 +754,22 @@ impl App {
     }
 
     fn enforce_image_cache_budget(&mut self, cx: &mut Cx) {
-        let (recent_hits, evicted_from_snap) = {
+        let has_pending_cover_updates = {
+            let snap = render_snapshot().read();
+            !snap.recent_cover_paths.is_empty() || !snap.evicted_cover_paths.is_empty()
+        };
+        let over_budget = cx.has_global::<ImageCache>()
+            && cx.get_global::<ImageCache>().map.len() > image_cache_limit();
+        if !has_pending_cover_updates && !over_budget {
+            return;
+        }
+        let (recent_hits, evicted_from_snap) = if has_pending_cover_updates {
             let mut snap = render_snapshot().write();
             let recent: Vec<PathBuf> = snap.recent_cover_paths.drain(..).collect();
             let evicted: Vec<PathBuf> = std::mem::take(&mut snap.evicted_cover_paths);
             (recent, evicted)
+        } else {
+            (Vec::new(), Vec::new())
         };
         for path in recent_hits {
             self.state.note_recent_cover_path(path);
@@ -1549,10 +1570,17 @@ impl App {
     }
 
     fn update_storage(&mut self, cx: &mut Cx) {
-        let Some(report) = self.storage_rx.as_ref().and_then(|r| r.try_recv().ok()) else {
-            return;
+        let report = match self.storage_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(report)) => {
+                self.storage_rx = None;
+                report
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.storage_rx = None;
+                return;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => return,
         };
-        self.storage_rx = None;
         self.state.storage_sizes = Some(report.sizes);
         if report.cleared {
             self.trim_image_cache_and_covers(cx, true);
@@ -1598,6 +1626,42 @@ impl App {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             None
+        }
+    }
+
+    fn clear_yt_auth_and_sync(&self, core: &Arc<noctune_core::PlayerCore>) {
+        core.clear_yt_cookies();
+        let sync_cfg = core.cloud_sync_config();
+        if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
+            let core_bg = core.clone();
+            runtime::spawn(async move {
+                core_bg.run_cloud_sync(true).await;
+            });
+        }
+    }
+
+    fn open_yt_import_sheet(&mut self, cx: &mut Cx) {
+        let prefill = Self::read_platform_clipboard()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| s.contains("youtube") || s.contains("list="))
+            .unwrap_or_default();
+        self.open_yt_input_modal(cx, YtInputModalKind::ImportPlaylist, &prefill);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn sync_ios_notification_permission(&mut self, cx: &mut Cx) {
+        let cached = crate::ios_bridge::cached_notification_permission();
+        if cached.is_some() && self.state.notif_granted != cached {
+            self.state.notif_granted = cached;
+            if self.state.route == NavRoute::Settings {
+                screens::settings::sync(
+                    &self.ui,
+                    cx,
+                    &self.state,
+                    runtime::get_core().as_deref(),
+                );
+            }
+            self.maybe_prompt_notifications_once();
         }
     }
 
@@ -1689,19 +1753,18 @@ impl App {
             Some(Err(mpsc::TryRecvError::Empty)) | None => None,
         };
         if let Some(Some(outcome)) = search_done {
-            if self.state.auth_visible {
-                return;
-            }
-            screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
-            if let Some(core) = runtime::get_core() {
-                let st = core.state.read();
-                let (title, hint, options) = crate::uncensor_ui::build_track_versions_choices(
-                    &st,
-                    &outcome.track,
-                    outcome.result,
-                );
-                drop(st);
-                self.open_choices_modal(cx, &title, &hint, options);
+            if !self.state.auth_visible {
+                screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
+                if let Some(core) = runtime::get_core() {
+                    let st = core.state.read();
+                    let (title, hint, options) = crate::uncensor_ui::build_track_versions_choices(
+                        &st,
+                        &outcome.track,
+                        outcome.result,
+                    );
+                    drop(st);
+                    self.open_choices_modal(cx, &title, &hint, options);
+                }
             }
         }
         let scan_done = match self.local_scan_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -1717,21 +1780,20 @@ impl App {
         };
         if let Some(Some(outcome)) = scan_done {
             if let Some(track) = outcome.target_track {
-                if self.state.auth_visible {
-                    return;
-                }
-                screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
-                if let Some(core) = runtime::get_core() {
-                    let st = core.state.read();
-                    let (title, hint, options) = crate::uncensor_ui::build_local_files_choices(
-                        &st,
-                        &track,
-                        &outcome.dir,
-                        outcome.files,
-                        outcome.error,
-                    );
-                    drop(st);
-                    self.open_choices_modal(cx, &title, &hint, options);
+                if !self.state.auth_visible {
+                    screens::overlays::clear_toast(&self.ui, cx, &mut self.state);
+                    if let Some(core) = runtime::get_core() {
+                        let st = core.state.read();
+                        let (title, hint, options) = crate::uncensor_ui::build_local_files_choices(
+                            &st,
+                            &track,
+                            &outcome.dir,
+                            outcome.files,
+                            outcome.error,
+                        );
+                        drop(st);
+                        self.open_choices_modal(cx, &title, &hint, options);
+                    }
                 }
             } else {
                 let short = crate::uncensor_ui::format_short_dir_label(&outcome.dir);
@@ -1816,6 +1878,7 @@ impl App {
             self.state.connect.sheet_open = false;
             self.state.connect.sheet_motion = None;
             self.state.yt_versions_sheet = YtVersionsSheetState::default();
+            self.pending_bg_yt_versions = false;
             self.state.studio.reset_drawers();
             self.state.studio.stations.clear();
             self.state.studio.loading = false;
@@ -2029,10 +2092,10 @@ impl App {
         page: u32,
         response: SearchResponse,
     ) {
-        self.state.search_loading_more = false;
         if self.state.search_query.trim() != query {
             return;
         }
+        self.state.search_loading_more = false;
         let filter_idx = match kind {
             "track" => 0,
             "artist" => 1,
@@ -2225,6 +2288,7 @@ impl App {
         if !is_explicit
             && self.state.search_query == q
             && (self.search_rx.is_some()
+                || render_snapshot().read().search_in_progress
                 || self.state.search_resp.is_some()
                 || self.state.unified_search.is_some())
         {
@@ -2313,7 +2377,7 @@ impl App {
             });
             return;
         }
-        let Some(client) = client_opt else {
+        if client_opt.is_none() {
             self.search_rx = None;
             let mut snap = render_snapshot().write();
             snap.search_entries = Arc::default();
@@ -2322,7 +2386,8 @@ impl App {
             snap.search_has_response = false;
             self.ui.redraw(cx);
             return;
-        };
+        }
+        self.search_rx = None;
         {
             let mut snap = render_snapshot().write();
             snap.search_entries = Arc::default();
@@ -2331,11 +2396,9 @@ impl App {
             snap.search_has_response = false;
         }
         self.ui.redraw(cx);
-        let (tx, rx) = mpsc::channel();
-        self.search_rx = Some(rx);
         runtime::spawn(async move {
-            let res = client.search(&q, "all", 0).await.ok();
-            let _ = tx.send((search_req_id, q, res));
+            core.search_page_with_request_id(q, "all".into(), 0, Some(search_req_id))
+                .await;
             runtime::notify_ui();
         });
     }
@@ -2621,11 +2684,22 @@ impl App {
                 self.state.stats_cache = None;
                 self.state.stats_rendered = false;
                 self.state.stats_busy = false;
+                self.pending_bg_toasts.clear();
+                self.pending_bg_detail_scroll = None;
+                self.pending_bg_yt_versions = false;
                 {
                     let mut snap = render_snapshot().write();
                     let palette = snap.palette;
+                    let provider_mode = snap.provider_mode;
+                    let yt_status_text = std::mem::take(&mut snap.yt_status_text);
+                    let reduce_motion = snap.reduce_motion;
+                    let foreground = snap.foreground;
                     *snap = Default::default();
                     snap.palette = palette;
+                    snap.provider_mode = provider_mode;
+                    snap.yt_status_text = yt_status_text;
+                    snap.reduce_motion = reduce_motion;
+                    snap.foreground = foreground;
                 }
                 self.trim_image_cache_and_covers(cx, true);
                 core.logout();
@@ -3117,14 +3191,7 @@ impl App {
                 self.show_toast(cx, "Загружаем медиатеку YouTube Music…");
             }
             ChoiceValue::YtAuthClear => {
-                core.clear_yt_cookies();
-                let sync_cfg = core.cloud_sync_config();
-                if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
-                    let core_bg = core.clone();
-                    runtime::spawn(async move {
-                        core_bg.run_cloud_sync(true).await;
-                    });
-                }
+                self.clear_yt_auth_and_sync(&core);
             }
             ChoiceValue::YtVersionSelect(idx) => {
                 if let (Some(base_track), Some(yt)) = (
@@ -3184,11 +3251,7 @@ impl App {
                 self.show_toast(cx, "Закреплённая версия сброшена");
             }
             ChoiceValue::YtImportPlaylistPaste => {
-                let prefill = Self::read_platform_clipboard()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| s.contains("youtube") || s.contains("list="))
-                    .unwrap_or_default();
-                self.open_yt_input_modal(cx, YtInputModalKind::ImportPlaylist, &prefill);
+                self.open_yt_import_sheet(cx);
                 return;
             }
             ChoiceValue::ProviderMode(mode) => {
@@ -3375,6 +3438,8 @@ impl App {
                             cover_url: None,
                             tracks,
                         });
+                        screens::library::discard_folder_input(&self.ui, cx);
+                        screens::library::reset_detail_scroll(&self.ui, cx, false);
                         self.navigate(cx, NavRoute::Library);
                     }
                 }
@@ -3728,14 +3793,7 @@ impl App {
                     }
                 }
                 UiAction::PasteCloudSyncCode => {
-                    #[cfg(target_os = "android")]
-                    let clip = crate::android_auto::read_clipboard_text();
-                    #[cfg(target_os = "ios")]
-                    let clip = crate::ios_bridge::read_clipboard_text();
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    let clip: Option<String> = None;
-
-                    let Some(raw) = clip else {
+                    let Some(raw) = Self::read_platform_clipboard() else {
                         self.show_toast(
                             cx,
                             "Буфер пуст. Скопируйте «Код переноса» в настройках на ПК или отсканируйте QR.",
@@ -4052,14 +4110,7 @@ impl App {
                 }
                 UiAction::YtClearCookie => {
                     if let Some(core) = runtime::get_core() {
-                        core.clear_yt_cookies();
-                        let sync_cfg = core.cloud_sync_config();
-                        if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
-                            let core_bg = core.clone();
-                            runtime::spawn(async move {
-                                core_bg.run_cloud_sync(true).await;
-                            });
-                        }
+                        self.clear_yt_auth_and_sync(&core);
                         self.sync_ui(cx);
                     }
                 }
@@ -4133,11 +4184,7 @@ impl App {
                     }
                 }
                 UiAction::YtOpenImportSheet => {
-                    let prefill = Self::read_platform_clipboard()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| s.contains("youtube") || s.contains("list="))
-                        .unwrap_or_default();
-                    self.open_yt_input_modal(cx, YtInputModalKind::ImportPlaylist, &prefill);
+                    self.open_yt_import_sheet(cx);
                 }
                 UiAction::YtOpenProxySheet => {
                     let cur = runtime::get_core()
@@ -4250,14 +4297,7 @@ impl App {
                                 &mut self.state,
                                 &mut self.sheet_driver,
                             );
-                            core.clear_yt_cookies();
-                            let sync_cfg = core.cloud_sync_config();
-                            if sync_cfg.is_configured() && sync_cfg.auto_sync && sync_cfg.sync_yt_auth {
-                                let core_bg = core.clone();
-                                runtime::spawn(async move {
-                                    core_bg.run_cloud_sync(true).await;
-                                });
-                            }
+                            self.clear_yt_auth_and_sync(&core);
                             self.sync_ui(cx);
                         }
                         Some(YtInputModalKind::ImportPlaylist) | None => {
@@ -4393,7 +4433,7 @@ impl App {
                 }
                 UiAction::FetchSearchCategory { query, filter_idx } => {
                     if let Some(core) = runtime::get_core() {
-                        let _ = self.state.begin_search_request(&query);
+                        let req_id = self.state.begin_search_request(&query);
                         let kind = match filter_idx {
                             0 => "track",
                             1 => "artist",
@@ -4410,13 +4450,17 @@ impl App {
                                 _ => false,
                             });
                         if !has_any {
-                            let mut snap = render_snapshot().write();
-                            snap.search_in_progress = true;
-                            snap.search_failed = false;
+                            {
+                                let mut snap = render_snapshot().write();
+                                snap.search_in_progress = true;
+                                snap.search_failed = false;
+                            }
+                            self.ui.redraw(cx);
                         }
                         let kind = kind.to_owned();
                         runtime::spawn(async move {
-                            core.search_page(query, kind, 0).await;
+                            core.search_page_with_request_id(query, kind, 0, Some(req_id))
+                                .await;
                             runtime::notify_ui();
                         });
                     }
@@ -4753,70 +4797,84 @@ impl App {
             let result = rx.try_recv();
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
                 self.search_rx = None;
-                if let Ok((req_id, query, response)) = result {
-                    let active = self.state.search_query.trim();
-                    let fresh = req_id == self.state.search_request_id
-                        && !active.is_empty()
-                        && query.trim().eq_ignore_ascii_case(active);
-                    if fresh {
-                        self.state.search_resp = response.clone();
-                        let mut snap = render_snapshot().write();
-                        snap.search_in_progress = false;
-                        snap.search_failed = response.is_none();
-                        snap.search_has_response = response.is_some();
-                        self.bg_sync_dirty = true;
+                match result {
+                    Ok((req_id, query, response)) => {
+                        let active = self.state.search_query.trim();
+                        let fresh = req_id == self.state.search_request_id
+                            && !active.is_empty()
+                            && query.trim().eq_ignore_ascii_case(active);
+                        if fresh {
+                            self.state.search_resp = response.clone();
+                            let mut snap = render_snapshot().write();
+                            snap.search_in_progress = false;
+                            snap.search_failed = response.is_none();
+                            snap.search_has_response = response.is_some();
+                            self.bg_sync_dirty = true;
+                        }
                     }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let mut snap = render_snapshot().write();
+                        if snap.search_in_progress {
+                            snap.search_in_progress = false;
+                            snap.search_failed = snap.search_entries.is_empty();
+                            self.bg_sync_dirty = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
         }
-        if let Some(result) = self.wave_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.wave_rx = None;
-            self.state.wave_preview = result;
-            self.state.playback_stamp = None;
-            self.bg_sync_dirty = true;
-        }
-        if let Some(rx) = &self.uncensor_search_rx
-            && !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
-        {
-            self.uncensor_search_rx = None;
-        }
-        if let Some(rx) = &self.local_scan_rx
-            && !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
-        {
-            self.local_scan_rx = None;
-        }
-        if let Some(report) = self.storage_rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.storage_rx = None;
-            self.state.storage_sizes = Some(report.sizes);
-            if report.cleared {
-                let _ = render_snapshot().write().clear_cover_paths();
-                self.state.recent_cover_paths.clear();
-            } else if report.trimmed {
-                let (keep_urls, _) = self.active_trim_sets();
-                let _ = render_snapshot().write().prune_cover_paths(&keep_urls);
+        match self.wave_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => {
+                self.wave_rx = None;
+                self.state.wave_preview = result;
+                self.state.playback_stamp = None;
+                self.bg_sync_dirty = true;
             }
-            self.bg_sync_dirty = true;
-        }
-        if let Some(result) = self
-            .player_driver
-            .lyrics_rx
-            .as_ref()
-            .and_then(|r| r.try_recv().ok())
-        {
-            self.player_driver.lyrics_rx = None;
-            let failed = result.is_none();
-            let mut snap = render_snapshot().write();
-            snap.lyrics_loading = false;
-            snap.lyrics_failed = failed;
-            let mut filtered =
-                result.filter(|l| Some(&l.track_id) == snap.lyrics_track_id.as_ref());
-            if let Some(lyrics) = filtered.as_mut().filter(|l| l.synced) {
-                lyrics
-                    .lines
-                    .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.wave_rx = None;
             }
-            snap.lyrics = filtered.map(Arc::new);
-            self.bg_sync_dirty = true;
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
+        match self.storage_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(report)) => {
+                self.storage_rx = None;
+                self.state.storage_sizes = Some(report.sizes);
+                if report.cleared {
+                    let _ = render_snapshot().write().clear_cover_paths();
+                    self.state.recent_cover_paths.clear();
+                } else if report.trimmed {
+                    let (keep_urls, _) = self.active_trim_sets();
+                    let _ = render_snapshot().write().prune_cover_paths(&keep_urls);
+                }
+                self.bg_sync_dirty = true;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.storage_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+        }
+        match self.player_driver.lyrics_rx.as_ref().map(|r| r.try_recv()) {
+            Some(Ok(result)) => {
+                self.player_driver.lyrics_rx = None;
+                let failed = result.is_none();
+                let mut snap = render_snapshot().write();
+                snap.lyrics_loading = false;
+                snap.lyrics_failed = failed;
+                let mut filtered =
+                    result.filter(|l| Some(&l.track_id) == snap.lyrics_track_id.as_ref());
+                if let Some(lyrics) = filtered.as_mut().filter(|l| l.synced) {
+                    lyrics
+                        .lines
+                        .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+                }
+                snap.lyrics = filtered.map(Arc::new);
+                self.bg_sync_dirty = true;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.player_driver.lyrics_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         let notifs = runtime::drain_notifications();
@@ -4994,6 +5052,7 @@ impl App {
                         .take_matching_detail_request(&primary, alt.as_ref())
                     {
                         self.apply_artist_loaded(info, true);
+                        self.pending_bg_detail_scroll = Some(true);
                     }
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
@@ -5012,7 +5071,12 @@ impl App {
                     let target = PendingDetailLoad::Album(album.id.clone());
                     self.clear_loading_toast_state_for(&target);
                     if self.state.take_matching_detail_request(&target, None) {
-                        let _ = self.apply_album_loaded(album, true);
+                        if self.apply_album_loaded(album, true) {
+                            self.pending_bg_detail_scroll = Some(false);
+                        } else {
+                            self.pending_bg_toasts
+                                .push("В альбоме нет доступных треков".to_owned());
+                        }
                     }
                 }
                 CoreNotification::PlaylistLoaded(pl) => {
@@ -5022,25 +5086,53 @@ impl App {
                     };
                     self.clear_loading_toast_state_for(&target);
                     if self.state.take_matching_detail_request(&target, None) {
-                        let _ = self.apply_playlist_loaded(pl, true);
+                        if self.apply_playlist_loaded(pl, true) {
+                            self.pending_bg_detail_scroll = Some(false);
+                        } else {
+                            self.pending_bg_toasts
+                                .push("В плейлисте нет доступных треков".to_owned());
+                        }
                     }
                 }
-                CoreNotification::ArtistLoadFailed { artist_id, .. } => {
+                CoreNotification::ArtistLoadFailed { artist_id, error } => {
                     let target = PendingDetailLoad::Artist(artist_id);
                     self.clear_loading_toast_state_for(&target);
-                    let _ = self.state.take_matching_detail_failure(&target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть артиста".to_owned()
+                        } else {
+                            format!("Не удалось открыть артиста: {error}")
+                        };
+                        self.pending_bg_toasts.push(msg);
+                    }
                 }
-                CoreNotification::AlbumLoadFailed { album_id, .. } => {
+                CoreNotification::AlbumLoadFailed { album_id, error } => {
                     let target = PendingDetailLoad::Album(album_id);
                     self.clear_loading_toast_state_for(&target);
-                    let _ = self.state.take_matching_detail_failure(&target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть альбом".to_owned()
+                        } else {
+                            format!("Не удалось открыть альбом: {error}")
+                        };
+                        self.pending_bg_toasts.push(msg);
+                    }
                 }
                 CoreNotification::PlaylistLoadFailed {
-                    owner_uid, kind, ..
+                    owner_uid,
+                    kind,
+                    error,
                 } => {
                     let target = PendingDetailLoad::Playlist { owner_uid, kind };
                     self.clear_loading_toast_state_for(&target);
-                    let _ = self.state.take_matching_detail_failure(&target);
+                    if self.state.take_matching_detail_failure(&target) {
+                        let msg = if error.trim().is_empty() {
+                            "Не удалось открыть плейлист".to_owned()
+                        } else {
+                            format!("Не удалось открыть плейлист: {error}")
+                        };
+                        self.pending_bg_toasts.push(msg);
+                    }
                 }
                 CoreNotification::CoverReady { url, path } => {
                     let mut snap = render_snapshot().write();
@@ -5052,7 +5144,8 @@ impl App {
                 }
                 CoreNotification::YtStatusUpdated { status, text } => {
                     self.state.yt_transport_status = status;
-                    self.state.yt_status_text = text;
+                    self.state.yt_status_text = text.clone();
+                    render_snapshot().write().yt_status_text = text;
                 }
                 CoreNotification::ProviderModeChanged(mode) => {
                     let prev = self.state.provider_mode;
@@ -5061,11 +5154,19 @@ impl App {
                 CoreNotification::UnifiedSearchLoaded(unified) => {
                     if self.state.accept_search_response(&unified.query) {
                         self.apply_unified_search_loaded(unified);
+                        let mut snap = render_snapshot().write();
+                        snap.search_in_progress = false;
+                        snap.search_failed = false;
+                        snap.search_has_response = true;
                     }
                 }
                 CoreNotification::SearchLoaded(resp) => {
                     if self.state.accept_search_response(&resp.text) {
                         self.apply_search_loaded(resp);
+                        let mut snap = render_snapshot().write();
+                        snap.search_in_progress = false;
+                        snap.search_failed = false;
+                        snap.search_has_response = true;
                     }
                 }
                 CoreNotification::LyricsLoaded(mut lyr) => {
@@ -5106,6 +5207,7 @@ impl App {
                     self.state.yt_versions_sheet.loading = false;
                     self.state.yt_versions_sheet.error = None;
                     self.state.yt_versions_sheet.versions = versions;
+                    self.pending_bg_yt_versions = true;
                 }
                 CoreNotification::YtVersionsFailed { track_id, error }
                     if self
@@ -5116,7 +5218,8 @@ impl App {
                         .is_some_and(|t| t.id == track_id) =>
                 {
                     self.state.yt_versions_sheet.loading = false;
-                    self.state.yt_versions_sheet.error = Some(error);
+                    self.state.yt_versions_sheet.error = Some(error.clone());
+                    self.pending_bg_toasts.push(format!("Версии YouTube: {error}"));
                 }
                 _ => {}
             }
@@ -5128,32 +5231,57 @@ impl App {
             let result = rx.try_recv();
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
                 self.search_rx = None;
-                if let Ok((req_id, query, response)) = result {
-                    let active = self.state.search_query.trim();
-                    let fresh = req_id == self.state.search_request_id
-                        && !active.is_empty()
-                        && query.trim().eq_ignore_ascii_case(active);
-                    if fresh {
-                        self.state.search_resp = response.clone();
-                        {
-                            let mut snap = render_snapshot().write();
-                            snap.search_in_progress = false;
-                            snap.search_failed = response.is_none();
-                            snap.search_has_response = response.is_some();
+                match result {
+                    Ok((req_id, query, response)) => {
+                        let active = self.state.search_query.trim();
+                        let fresh = req_id == self.state.search_request_id
+                            && !active.is_empty()
+                            && query.trim().eq_ignore_ascii_case(active);
+                        if fresh {
+                            self.state.search_resp = response.clone();
+                            {
+                                let mut snap = render_snapshot().write();
+                                snap.search_in_progress = false;
+                                snap.search_failed = response.is_none();
+                                snap.search_has_response = response.is_some();
+                            }
+                            if let Some(core) = runtime::get_core() {
+                                let st = core.state.read();
+                                self.state.rebuild_lists(&st);
+                            }
+                            self.ui.redraw(cx);
                         }
-                        if let Some(core) = runtime::get_core() {
-                            let st = core.state.read();
-                            self.state.rebuild_lists(&st);
-                        }
-                        self.ui.redraw(cx);
                     }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let should_fail = {
+                            let mut snap = render_snapshot().write();
+                            if snap.search_in_progress {
+                                snap.search_in_progress = false;
+                                snap.search_failed = snap.search_entries.is_empty();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_fail {
+                            self.show_toast(cx, "Ошибка поиска: задача прервана");
+                            self.ui.redraw(cx);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
         }
-        if let Some(result) = self.wave_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.wave_rx = None;
-            self.state.wave_preview = result;
-            self.state.playback_stamp = None;
+        match self.wave_rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => {
+                self.wave_rx = None;
+                self.state.wave_preview = result;
+                self.state.playback_stamp = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.wave_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
         let notifs = runtime::drain_notifications();
@@ -5169,6 +5297,9 @@ impl App {
                 CoreNotification::CoverReady { .. }
                     | CoreNotification::HolidayTreeArtistsLoaded(_)
                     | CoreNotification::ListeningStatsLoaded(_)
+                    | CoreNotification::ArtistLoaded(_)
+                    | CoreNotification::AlbumLoaded(_)
+                    | CoreNotification::PlaylistLoaded(_)
             ) {
                 sync = true;
             }
@@ -5345,8 +5476,6 @@ impl App {
                         screens::library::discard_folder_input(&self.ui, cx);
                         screens::library::reset_detail_scroll(&self.ui, cx, true);
                         self.navigate(cx, NavRoute::Library);
-                        need_rebuild = false;
-                        sync = false;
                     }
                 }
                 CoreNotification::ArtistAlbumsPageLoaded {
@@ -5371,8 +5500,6 @@ impl App {
                             screens::library::discard_folder_input(&self.ui, cx);
                             screens::library::reset_detail_scroll(&self.ui, cx, false);
                             self.navigate(cx, NavRoute::Library);
-                            need_rebuild = false;
-                            sync = false;
                         } else {
                             self.show_toast(cx, "В альбоме нет доступных треков");
                         }
@@ -5389,8 +5516,6 @@ impl App {
                             screens::library::discard_folder_input(&self.ui, cx);
                             screens::library::reset_detail_scroll(&self.ui, cx, false);
                             self.navigate(cx, NavRoute::Library);
-                            need_rebuild = false;
-                            sync = false;
                         } else {
                             self.show_toast(cx, "В плейлисте нет доступных треков");
                         }
@@ -6106,21 +6231,7 @@ impl MatchEvent for App {
         }
         self.process_platform_events(cx);
         #[cfg(target_os = "ios")]
-        {
-            let cached = crate::ios_bridge::cached_notification_permission();
-            if cached.is_some() && self.state.notif_granted != cached {
-                self.state.notif_granted = cached;
-                if self.state.route == NavRoute::Settings {
-                    screens::settings::sync(
-                        &self.ui,
-                        cx,
-                        &self.state,
-                        runtime::get_core().as_deref(),
-                    );
-                }
-                self.maybe_prompt_notifications_once();
-            }
-        }
+        self.sync_ios_notification_permission(cx);
         self.process_notifications(cx);
         self.poll_login(cx);
         self.update_storage(cx);
@@ -6161,7 +6272,6 @@ impl MatchEvent for App {
                     self.sync_ui(cx);
                     self.ui.redraw(cx);
                 }
-                return;
             }
         }
 
@@ -6198,7 +6308,6 @@ impl MatchEvent for App {
                     self.sync_ui(cx);
                     self.ui.redraw(cx);
                 }
-                return;
             }
         }
 
@@ -6501,6 +6610,30 @@ impl AppMain for App {
             } else {
                 self.ui.redraw(cx);
             }
+            if let Some(reset_artist_carousel) = self.pending_bg_detail_scroll.take() {
+                screens::library::discard_folder_input(&self.ui, cx);
+                screens::library::reset_detail_scroll(&self.ui, cx, reset_artist_carousel);
+            }
+            if std::mem::take(&mut self.pending_bg_yt_versions)
+                && !self.state.auth_visible
+                && self.state.yt_versions_sheet.open
+            {
+                let versions = self.state.yt_versions_sheet.versions.clone();
+                if versions.is_empty() {
+                    self.show_toast(cx, "На YouTube Music версии не найдены");
+                } else if let Some(ref tr) = self.state.yt_versions_sheet.track.clone() {
+                    let (title, hint, options) =
+                        screens::overlays::build_yt_versions_choices(tr, &versions);
+                    self.open_choices_modal(cx, &title, &hint, options);
+                }
+            }
+            self.poll_uncensor_tasks(cx);
+            let pending_toasts = std::mem::take(&mut self.pending_bg_toasts);
+            if !self.state.auth_visible {
+                for msg in pending_toasts {
+                    self.show_toast(cx, &msg);
+                }
+            }
             if self.state.route == NavRoute::Home {
                 self.maybe_refresh_landing(false);
             }
@@ -6551,54 +6684,43 @@ impl AppMain for App {
             if runtime::take_ui_mem_trim() {
                 self.trim_image_cache_and_covers(cx, false);
             }
-            self.poll_login(cx);
-            self.update_storage(cx);
-            self.poll_uncensor_tasks(cx);
-            let core = runtime::get_core();
-            screens::player::poll_lyrics(
-                &self.ui,
-                cx,
-                &mut self.state,
-                &mut self.player_driver,
-                core.as_deref(),
-            );
-            if self.state.metrics.enabled {
-                if let Some(summary) = self.state.metrics.report() {
-                    tracing::info!("{summary}");
-                    self.state.perf_summary = Some(summary);
-                    screens::settings::sync(&self.ui, cx, &self.state, core.as_deref());
+            if self.state.suspended {
+                self.drain_background_signals();
+                self.update_tick_timer(cx);
+            } else {
+                self.poll_login(cx);
+                self.update_storage(cx);
+                self.poll_uncensor_tasks(cx);
+                let core = runtime::get_core();
+                screens::player::poll_lyrics(
+                    &self.ui,
+                    cx,
+                    &mut self.state,
+                    &mut self.player_driver,
+                    core.as_deref(),
+                );
+                if self.state.metrics.enabled {
+                    if let Some(summary) = self.state.metrics.report() {
+                        tracing::info!("{summary}");
+                        self.state.perf_summary = Some(summary);
+                        screens::settings::sync(&self.ui, cx, &self.state, core.as_deref());
+                    }
                 }
-            }
-            screens::overlays::tick_toast(&self.ui, cx, &mut self.state);
-            self.process_platform_events(cx);
-        #[cfg(target_os = "ios")]
-        {
-            let cached = crate::ios_bridge::cached_notification_permission();
-            if cached.is_some() && self.state.notif_granted != cached {
-                self.state.notif_granted = cached;
-                if self.state.route == NavRoute::Settings {
-                    screens::settings::sync(
+                screens::overlays::tick_toast(&self.ui, cx, &mut self.state);
+                self.process_platform_events(cx);
+                #[cfg(target_os = "ios")]
+                self.sync_ios_notification_permission(cx);
+                self.process_notifications(cx);
+                if self.state.connect.sheet_open
+                    && self.state.connect.sheet_mode == ConnectSheetMode::CreateCode
+                {
+                    screens::overlays::sync(
                         &self.ui,
                         cx,
                         &self.state,
                         runtime::get_core().as_deref(),
                     );
                 }
-                self.maybe_prompt_notifications_once();
-            }
-        }
-        self.process_notifications(cx);
-            if self.state.connect.sheet_open
-                && self.state.connect.sheet_mode == ConnectSheetMode::CreateCode
-            {
-                screens::overlays::sync(
-                    &self.ui,
-                    cx,
-                    &self.state,
-                    runtime::get_core().as_deref(),
-                );
-            }
-            if !self.state.suspended {
                 if self
                     .state
                     .local_date
@@ -6607,10 +6729,75 @@ impl AppMain for App {
                     self.state.playback_stamp = None;
                 }
                 self.tick_playback(cx);
+                self.update_tick_timer(cx);
             }
-            self.update_tick_timer(cx);
         }
 
+        // AuthOverlay ALWAYS takes strictly highest modal input priority.
+        let modal = if self.state.auth_visible {
+            Some(ids!(auth_overlay))
+        } else if self.state.choice_open {
+            Some(ids!(choice_sheet))
+        } else if self.state.connect.sheet_open {
+            Some(ids!(connect_sheet))
+        } else if self.state.pending_track.is_some() {
+            Some(ids!(track_actions))
+        } else {
+            None
+        };
+        if let Some(modal) = modal {
+            if matches!(
+                event,
+                Event::TouchUpdate(_)
+                    | Event::MouseDown(_)
+                    | Event::MouseMove(_)
+                    | Event::MouseUp(_)
+                    | Event::MouseLeave(_)
+                    | Event::LongPress(_)
+                    | Event::Scroll(_)
+                    | Event::Pinch(_)
+                    | Event::KeyDown(_)
+                    | Event::KeyUp(_)
+                    | Event::TextInput(_)
+                    | Event::TextRangeReplace(_)
+                    | Event::TextCopy(_)
+                    | Event::TextCut(_)
+                    | Event::ImeAction(_)
+                    | Event::SelectionHandleDrag(_)
+                    | Event::Drag(_)
+                    | Event::Drop(_)
+                    | Event::DragEnd
+                    | Event::BackGesture(_)
+                    | Event::A11yAction(_)
+            ) {
+                let is_connect_modal = self.state.connect.sheet_open
+                    && !self.state.auth_visible
+                    && !self.state.choice_open;
+                let has_active_gesture = self.state.pull_height.is_some()
+                    || self.state.player_slide.is_some()
+                    || self.player_driver.slide_frame.is_some()
+                    || self.state.carousel.is_some()
+                    || self.player_driver.carousel_frame.is_some()
+                    || self.ui.route_stage(cx, ids!(content_area)).is_transitioning()
+                    || self.ui.route_stage(cx, ids!(np_stage_wrap)).is_transitioning()
+                    || {
+                        let snap = render_snapshot().read();
+                        snap.seek_dragging || (!is_connect_modal && snap.connect_volume_dragging)
+                    };
+                if has_active_gesture {
+                    self.cancel_active_gestures(cx);
+                }
+                self.ui
+                    .widget(cx, modal)
+                    .handle_event(cx, event, &mut Scope::empty());
+                return;
+            }
+        }
+
+        self.match_event(cx, event);
+        self.ui.handle_event(cx, event, &mut Scope::empty());
+
+        let is_draw = matches!(event, Event::Draw(_));
         {
             let content_transitioning = self
                 .ui
@@ -6635,60 +6822,24 @@ impl AppMain for App {
                 snap.route_transitioning = route_transitioning;
                 snap.wave_visible = wave_vis;
             }
-            if was_transitioning && !route_transitioning {
-                screens::apply_route_visibility(&self.ui, cx, &self.state);
-                if self.ui.view(cx, ids!(snow_layer)).visible() {
-                    self.ui.view(cx, ids!(snow_layer)).redraw(cx);
-                }
-                if self.ui.view(cx, ids!(light_strip)).visible() {
-                    self.ui.view(cx, ids!(light_strip)).redraw(cx);
-                }
-                if wave_vis {
+            if !is_draw {
+                if was_transitioning && !route_transitioning {
+                    screens::apply_route_visibility(&self.ui, cx, &self.state);
+                    if self.ui.view(cx, ids!(snow_layer)).visible() {
+                        self.ui.view(cx, ids!(snow_layer)).redraw(cx);
+                    }
+                    if self.ui.view(cx, ids!(light_strip)).visible() {
+                        self.ui.view(cx, ids!(light_strip)).redraw(cx);
+                    }
+                    if wave_vis {
+                        self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
+                    }
+                } else if !was_wave && wave_vis {
                     self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
                 }
-            } else if !was_wave && wave_vis {
-                self.ui.widget(cx, ids!(wave_orb)).redraw(cx);
             }
         }
 
-        // AuthOverlay ALWAYS takes strictly highest modal input priority.
-        let modal = if self.state.auth_visible {
-            Some(ids!(auth_overlay))
-        } else if self.state.choice_open {
-            Some(ids!(choice_sheet))
-        } else if self.state.connect.sheet_open {
-            Some(ids!(connect_sheet))
-        } else if self.state.pending_track.is_some() {
-            Some(ids!(track_actions))
-        } else {
-            None
-        };
-        if let Some(modal) = modal {
-            if matches!(
-                event,
-                Event::TouchUpdate(_)
-                    | Event::MouseDown(_)
-                    | Event::MouseMove(_)
-                    | Event::MouseUp(_)
-                    | Event::Scroll(_)
-                    | Event::KeyDown(_)
-                    | Event::KeyUp(_)
-                    | Event::TextInput(_)
-                    | Event::TextRangeReplace(_)
-                    | Event::A11yAction(_)
-            ) {
-                if self.state.pull_height.is_some() || self.state.player_slide.is_some() {
-                    self.cancel_active_gestures(cx);
-                }
-                self.ui
-                    .widget(cx, modal)
-                    .handle_event(cx, event, &mut Scope::empty());
-                return;
-            }
-        }
-
-        self.match_event(cx, event);
-        self.ui.handle_event(cx, event, &mut Scope::empty());
         // Defense-in-depth safety net: if the pointer/touch definitively ended while
         // `pull_height` is still active AND no matching `TouchAction::Release` is queued
         // in `cx.new_actions`, recover immediately so a dropped/OS-cancelled touch can
@@ -6698,14 +6849,45 @@ impl AppMain for App {
                 Event::MouseUp(_) => true,
                 Event::FingerCancel(ce) => cx.fingers.press_taken_away(ce.digit_id),
                 Event::TouchUpdate(te) => {
-                    !te.touches.is_empty()
-                        && te.touches.iter().all(|t| {
-                            matches!(
-                                t.state,
-                                makepad_widgets::makepad_platform::event::TouchState::Stop
-                                    | makepad_widgets::makepad_platform::event::TouchState::Cancel
-                            )
-                        })
+                    let is_ended = |s| {
+                        matches!(
+                            s,
+                            makepad_widgets::makepad_platform::event::TouchState::Stop
+                                | makepad_widgets::makepad_platform::event::TouchState::Cancel
+                        )
+                    };
+                    let all_ended = !te.touches.is_empty() && te.touches.iter().all(|t| is_ended(t.state));
+                    if all_ended {
+                        true
+                    } else if te.touches.iter().any(|t| is_ended(t.state)) {
+                        let primary_area = if self.state.now_playing_open {
+                            self.ui.widget(cx, ids!(np_cover_stage.press_pad)).area()
+                        } else {
+                            self.ui.widget(cx, ids!(mini_open_hit.row_pad)).area()
+                        };
+                        let handle_area = self
+                            .state
+                            .now_playing_open
+                            .then(|| self.ui.widget(cx, ids!(handle_pad)).area());
+                        let pull_digit = cx
+                            .fingers
+                            .find_digit_for_captured_area(primary_area)
+                            .or_else(|| {
+                                handle_area.and_then(|a| cx.fingers.find_digit_for_captured_area(a))
+                            });
+                        match pull_digit {
+                            Some(active_digit) => te.touches.iter().any(|t| {
+                                is_ended(t.state) && {
+                                    let td: makepad_widgets::makepad_platform::event::DigitId =
+                                        live_id_num!(touch, t.uid).into();
+                                    td == active_digit
+                                }
+                            }),
+                            None => true,
+                        }
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             };
@@ -6715,7 +6897,7 @@ impl AppMain for App {
                 self.cancel_active_gestures(cx);
             }
         }
-        if matches!(event, Event::Draw(_)) {
+        if is_draw {
             if self.launch_pending {
                 self.launch_pending = false;
                 self.launch_start = Some(std::time::Instant::now());
@@ -6739,9 +6921,31 @@ pub mod queue_screen {
 mod tests {
     use super::*;
 
+    struct SnapshotResetGuard {
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SnapshotResetGuard {
+        fn new() -> Self {
+            let guard = crate::state::snapshot_test_guard();
+            *render_snapshot().write() = Default::default();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for SnapshotResetGuard {
+        fn drop(&mut self) {
+            *render_snapshot().write() = Default::default();
+        }
+    }
+
+    fn snapshot_test_guard() -> SnapshotResetGuard {
+        SnapshotResetGuard::new()
+    }
+
     #[test]
     fn mobile_script_builds_navigation_and_choice_sheet() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.freeze_font_set();
@@ -7703,7 +7907,7 @@ mod tests {
 
     #[test]
     fn route_stage_interactive_back_commits_inter_page_intra_page_and_lyrics() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.freeze_font_set();
@@ -7789,7 +7993,7 @@ mod tests {
 
     #[test]
     fn liquid_glass_shell_rebake_solid_mode_and_overlay_visibility() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.freeze_font_set();
@@ -7926,7 +8130,7 @@ mod tests {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
         use std::cell::Cell;
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -8102,7 +8306,7 @@ mod tests {
 
     #[test]
     fn all_touchpads_have_bounded_press_feedback_rects_across_routes() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -8340,7 +8544,7 @@ mod tests {
 
     #[test]
     fn uncensor_ui_controls_and_choice_sheets_work_in_both_monolith_and_classic() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -8571,7 +8775,7 @@ mod tests {
         use makepad_widgets::makepad_draw::image_cache::ImageError;
         use std::cell::RefCell;
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().clear_cover_paths();
         render_snapshot().write().reduce_motion = true;
         render_snapshot().write().current_track_id = Some("t-deck".into());
@@ -8902,7 +9106,7 @@ mod tests {
 
     #[test]
     fn connect_ui_widgets_and_sheets_render_in_both_monolith_and_classic() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -9120,7 +9324,7 @@ mod tests {
 
     #[test]
     fn yt_settings_and_overlays_work_across_monolith_and_classic() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -9382,7 +9586,7 @@ mod tests {
 
     #[test]
     fn provider_mode_strict_visibility_and_copy_across_monolith_and_classic() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -9735,7 +9939,7 @@ mod tests {
 
     #[test]
     fn yt_tracks_can_like_chart_shelf_and_playlist_subtitle_projection() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let make_yt_track = |vid: &str, title: &str| Track {
             id: format!("yt:{vid}"),
             title: title.into(),
@@ -9928,7 +10132,7 @@ mod tests {
 
     #[test]
     fn track_actions_sheet_gating_geometry_and_hot_switch_reset_across_themes() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
@@ -10150,7 +10354,7 @@ mod tests {
     fn paused_pop_and_player_dismiss_restore_dock_in_monolith_and_liquid_glass() {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         render_snapshot().write().current_track_id = Some("paused-track-1".into());
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -10363,7 +10567,7 @@ mod tests {
         use crate::widgets::{NoctuneGlassPaneWidgetRefExt, NoctuneOverlayHostWidgetRefExt};
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         render_snapshot().write().current_track_id = Some("lg-hotfix-track".into());
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -10527,7 +10731,7 @@ mod tests {
             TouchPoint, TouchState, TouchUpdateEvent, VirtualKeyboardEvent, WindowGeomChangeEvent,
         };
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         render_snapshot().write().current_track_id = None;
 
@@ -11116,7 +11320,7 @@ mod tests {
     fn wave2_liquid_glass_z_order_overlays_ime_scroll_under_rails_and_player_craft() {
         use makepad_widgets::makepad_draw::cx_draw::CxDraw;
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let mut cx = Cx::new(Box::new(|_, _| {}));
         cx.init_cx_os();
         cx.freeze_font_set();
@@ -11429,7 +11633,7 @@ mod tests {
 
     #[test]
     fn wave3a_1_liquid_glass_sheet_coordinate_hit_tests_and_modal_exclusion() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -11614,7 +11818,7 @@ mod tests {
 
     #[test]
     fn wave3a_2_ime_background_resume_restores_dock_and_sheet_lift_all_themes() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
         render_snapshot().write().current_track_id = Some("t1".into());
 
@@ -11781,7 +11985,7 @@ mod tests {
 
     #[test]
     fn wave3a_3_async_guards_detail_behind_sheets_yt_versions_under_auth_and_stale_search_failed() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         let _ = runtime::drain_notifications();
         render_snapshot().write().reduce_motion = true;
 
@@ -11956,7 +12160,7 @@ mod tests {
 
     #[test]
     fn wave3a_4_monolith_classic_and_lg_sheet_grips_never_overlap_header_controls() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -12032,7 +12236,7 @@ mod tests {
 
     #[test]
     fn wave3a_5_liquid_glass_ghost_rails_and_pull_dock_stay_hidden() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         render_snapshot().write().current_track_id = Some("t1".into());
 
@@ -12202,7 +12406,7 @@ mod tests {
 
     #[test]
     fn wave3a_6_route_back_preview_matches_go_back_across_all_four_flows() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         render_snapshot().write().current_track_id = Some("t1".into());
 
@@ -12305,7 +12509,7 @@ mod tests {
 
     #[test]
     fn wave3a_7_short_screen_track_actions_lg_nav_labels_persistence_and_classic_studio_switch() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -12445,7 +12649,7 @@ mod tests {
             TouchUpdateEvent,
         };
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         let sample_track = Track {
             id: "pull-track-1".into(),
@@ -12836,7 +13040,7 @@ mod tests {
     fn ios_touch_update_and_loser_finger_cancel_keep_pull_up_drag_alive_across_all_themes() {
         use makepad_widgets::event::{DigitId, TouchPoint, TouchState, TouchUpdateEvent};
 
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = false;
         let sample_track = Track {
             id: "ios-touch-pull-1".into(),
@@ -13114,7 +13318,7 @@ mod tests {
 
     #[test]
     fn issue2_clickable_artist_and_album_across_player_lyrics_and_track_actions_all_themes() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));
@@ -13553,7 +13757,7 @@ mod tests {
 
     #[test]
     fn issue2_audit_change2_acceptance_all_six_scenarios() {
-        let _guard = crate::state::snapshot_test_guard();
+        let _guard = snapshot_test_guard();
         render_snapshot().write().reduce_motion = true;
 
         let mut cx = Cx::new(Box::new(|_, _| {}));

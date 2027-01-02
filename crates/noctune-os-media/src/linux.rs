@@ -9,10 +9,11 @@ use noctune_cache::RepeatMode;
 use zbus::object_server::SignalEmitter;
 use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
+const NO_TRACK_PATH: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+
 struct SharedMedia {
     state: RwLock<MediaStateSnapshot>,
     tx: MediaEventSender,
-    fullscreen: RwLock<bool>,
 }
 
 struct MediaPlayer2Root {
@@ -41,18 +42,16 @@ impl MediaPlayer2Root {
 
     #[zbus(property)]
     async fn can_set_fullscreen(&self) -> bool {
-        true
+        false
     }
 
     #[zbus(property)]
     async fn fullscreen(&self) -> bool {
-        *self.shared.fullscreen.read()
+        false
     }
 
     #[zbus(property)]
-    async fn set_fullscreen(&self, val: bool) {
-        *self.shared.fullscreen.write() = val;
-    }
+    async fn set_fullscreen(&self, _val: bool) {}
 
     #[zbus(property)]
     async fn has_track_list(&self) -> bool {
@@ -91,22 +90,41 @@ struct MediaPlayer2Player {
     shared: Arc<SharedMedia>,
 }
 
-fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedVariant> {
-    let mut map: HashMap<String, OwnedVariant> = HashMap::new();
-    let (obj_prefix, raw_id) = if let Some(yt_id) = st.track_id.strip_prefix("yt:") {
+fn track_object_path(track_id: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let (obj_prefix, raw_id) = if let Some(yt_id) = track_id.strip_prefix("yt:") {
         ("/com/noctune/youtube/track", yt_id)
     } else {
-        ("/ru/yandex/music/track", st.track_id.as_str())
+        ("/ru/yandex/music/track", track_id)
     };
-    let tid_clean: String = raw_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    let obj_path = if tid_clean.is_empty() {
-        "/org/mpris/MediaPlayer2/TrackList/NoTrack".to_string()
+    if raw_id.is_empty() {
+        return NO_TRACK_PATH.to_string();
+    }
+    let mut encoded = String::with_capacity(raw_id.len());
+    for b in raw_id.bytes() {
+        if b.is_ascii_alphanumeric() {
+            encoded.push(b as char);
+        } else {
+            // Percent-style `_xx` escaping keeps object paths valid (`[A-Za-z0-9_]`) and injective.
+            encoded.push('_');
+            encoded.push(HEX[(b >> 4) as usize] as char);
+            encoded.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    format!("{obj_prefix}/{encoded}")
+}
+
+fn normalized_rate(speed: f64) -> f64 {
+    if speed.is_finite() && speed >= 0.25 {
+        speed
     } else {
-        format!("{obj_prefix}/{tid_clean}")
-    };
+        1.0
+    }
+}
+
+fn build_metadata_map(st: &MediaStateSnapshot) -> HashMap<String, OwnedVariant> {
+    let mut map: HashMap<String, OwnedVariant> = HashMap::new();
+    let obj_path = track_object_path(&st.track_id);
     if let Ok(p) = ObjectPath::try_from(obj_path) {
         let owned_p: OwnedObjectPath = p.into();
         if let Ok(v) = OwnedVariant::try_from(Variant::from(owned_p)) {
@@ -182,7 +200,17 @@ impl MediaPlayer2Player {
         let _ = self.shared.tx.send(MediaEvent::SeekOffsetUs(offset));
     }
 
-    async fn set_position(&self, _track_id: ObjectPath<'_>, position: i64) {
+    async fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
+        let (expected_path, duration_us) = {
+            let st = self.shared.state.read();
+            (track_object_path(&st.track_id), st.duration_us)
+        };
+        if expected_path == NO_TRACK_PATH || track_id.as_str() != expected_path || position < 0 {
+            return;
+        }
+        if duration_us > 0 && position > duration_us {
+            return;
+        }
         let _ = self.shared.tx.send(MediaEvent::SetPositionUs(position));
     }
 
@@ -211,8 +239,7 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     async fn rate(&self) -> f64 {
-        let s = self.shared.state.read().playback_speed;
-        if s >= 0.25 { s } else { 1.0 }
+        normalized_rate(self.shared.state.read().playback_speed)
     }
 
     #[zbus(property)]
@@ -241,6 +268,9 @@ impl MediaPlayer2Player {
 
     #[zbus(property)]
     async fn set_volume(&self, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
         let clamped = val.clamp(0.0, 1.0);
         self.shared.state.write().volume = clamped;
         let _ = self.shared.tx.send(MediaEvent::SetVolume(clamped));
@@ -403,7 +433,6 @@ impl OsMediaController {
         let shared = Arc::new(SharedMedia {
             state: RwLock::new(MediaStateSnapshot::default()),
             tx,
-            fullscreen: RwLock::new(false),
         });
 
         let suffix = bus_suffix.unwrap_or("noctune");
@@ -534,7 +563,21 @@ impl OsMediaController {
             || prev.duration_us != next.duration_us
             || prev.origin != next.origin;
         let status_changed = prev.status != next.status;
-        let vol_changed = (prev.volume - next.volume).abs() > 0.0005;
+        let prev_vol = if prev.volume.is_finite() {
+            prev.volume
+        } else {
+            0.0
+        };
+        let next_vol = if next.volume.is_finite() {
+            next.volume
+        } else {
+            0.0
+        };
+        let vol_changed = (prev_vol - next_vol).abs() > 0.0005;
+        let rate_changed = (normalized_rate(prev.playback_speed)
+            - normalized_rate(next.playback_speed))
+        .abs()
+            > 0.005;
         let shuffle_changed = prev.shuffle != next.shuffle;
         let repeat_changed = prev.repeat != next.repeat;
         let nav_changed = prev.can_go_next != next.can_go_next || prev.can_go_previous != next.can_go_previous;
@@ -556,6 +599,9 @@ impl OsMediaController {
                 if vol_changed {
                     let _ = iface.volume_changed(emitter).await;
                 }
+                if rate_changed {
+                    let _ = iface.rate_changed(emitter).await;
+                }
                 if shuffle_changed {
                     let _ = iface.shuffle_changed(emitter).await;
                 }
@@ -576,14 +622,15 @@ impl OsMediaController {
     }
 
     pub async fn emit_seeked(&self, position_us: i64) {
-        self.shared.state.write().position_us = position_us;
+        let clamped = position_us.max(0);
+        self.shared.state.write().position_us = clamped;
         if let Some(ref conn) = self.conn
             && let Ok(iface_ref) = conn
                 .object_server()
                 .interface::<_, MediaPlayer2Player>("/org/mpris/MediaPlayer2")
                 .await
             {
-                let _ = MediaPlayer2Player::seeked(iface_ref.signal_emitter(), position_us).await;
+                let _ = MediaPlayer2Player::seeked(iface_ref.signal_emitter(), clamped).await;
             }
     }
 }
@@ -618,5 +665,25 @@ mod tests {
                 .map(|p| p.as_str().to_string()),
             Some("/com/noctune/youtube/track/dQw4w9WgXcQ".to_string())
         );
+    }
+
+    #[test]
+    fn mpris_track_object_path_encodes_without_collisions() {
+        assert_eq!(track_object_path(""), NO_TRACK_PATH);
+        assert_eq!(track_object_path("yt:"), NO_TRACK_PATH);
+        let hyphen = track_object_path("yt:a-b");
+        let plain = track_object_path("yt:ab");
+        let underscore = track_object_path("yt:a_b");
+        let literal_hex = track_object_path("yt:a_2db");
+        assert_eq!(hyphen, "/com/noctune/youtube/track/a_2db");
+        assert_eq!(plain, "/com/noctune/youtube/track/ab");
+        assert_eq!(underscore, "/com/noctune/youtube/track/a_5fb");
+        assert_eq!(literal_hex, "/com/noctune/youtube/track/a_5f2db");
+        assert_ne!(hyphen, plain);
+        assert_ne!(hyphen, underscore);
+        assert_ne!(hyphen, literal_hex);
+        assert!(ObjectPath::try_from(hyphen).is_ok());
+        assert!(ObjectPath::try_from(underscore).is_ok());
+        assert!(ObjectPath::try_from(literal_hex).is_ok());
     }
 }

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
 use url::Url;
 
 use crate::error::{Result, YtMusicError};
@@ -72,7 +73,11 @@ globalThis.__noctune_solve = function(reqJson) {
       throw new Error("missing sig solver function");
     }
     for (const c of req.sig) {
-      sigOut[c] = String(s.sig(c));
+      const out = s.sig(c);
+      if (typeof out !== "string" || out.length === 0) {
+        throw new Error("sig solver returned invalid output");
+      }
+      sigOut[c] = out;
     }
   }
   const nOut = {};
@@ -81,7 +86,11 @@ globalThis.__noctune_solve = function(reqJson) {
       throw new Error("missing n solver function");
     }
     for (const c of req.n) {
-      nOut[c] = String(s.n(c));
+      const out = s.n(c);
+      if (typeof out !== "string" || out.length === 0) {
+        throw new Error("n solver returned invalid output");
+      }
+      nOut[c] = out;
     }
   }
   return JSON.stringify({ sig: sigOut, n: nOut });
@@ -118,19 +127,60 @@ enum SolverCmd {
     },
 }
 
+struct QueuedCmd {
+    cmd: SolverCmd,
+    deadline: Instant,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SolverCmd {
+    fn is_reply_closed(&self) -> bool {
+        match self {
+            Self::Preprocess { reply, .. } => reply.is_closed(),
+            Self::LoadPrepared { reply, .. } => reply.is_closed(),
+            Self::Solve { reply, .. } => reply.is_closed(),
+        }
+    }
+
+    fn send_err(self, msg: String) {
+        let err = YtMusicError::StreamExtractionFailed(msg);
+        match self {
+            Self::Preprocess { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::LoadPrepared { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            Self::Solve { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SolverWorker {
+    tx: std::sync::mpsc::Sender<QueuedCmd>,
+    dead: Arc<AtomicBool>,
+}
+
 /// Embedded in-process QuickJS-NG solver for YouTube's `signatureCipher` (`sig`) and
 /// `n`-parameter challenges. Runs on a single lazily-started dedicated thread with an
 /// 8 MiB+ stack so AST preprocessing never overflows or blocks Tokio workers, and solves
 /// per-track challenges in ~1-2 ms with zero Python, `yt-dlp`, or `deno` dependencies.
 #[derive(Clone)]
 pub struct YtJsSolver {
-    tx: Arc<OnceLock<std::result::Result<std::sync::mpsc::Sender<SolverCmd>, String>>>,
+    worker: Arc<Mutex<Option<SolverWorker>>>,
 }
 
 impl std::fmt::Debug for YtJsSolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let started = match self.worker.try_lock() {
+            Ok(g) => g.as_ref().is_some_and(|w| !w.dead.load(Ordering::Acquire)),
+            Err(_) => true,
+        };
         f.debug_struct("YtJsSolver")
-            .field("started", &self.tx.get().is_some())
+            .field("started", &started)
             .finish()
     }
 }
@@ -175,90 +225,210 @@ fn is_constrained_ram_device() -> bool {
     cfg!(target_pointer_width = "32") || linux_low_ram
 }
 
-fn quickjs_memory_limits() -> (usize, usize, usize) {
+const CONSTRAINED_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
+const CONSTRAINED_HEAP_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+// `meriyah` AST preprocessing of ~2 MiB `tv-player-ias.js` transiently peaks above
+// 32 MiB; temporarily lift the ceiling during `Preprocess` only, then restore
+// `CONSTRAINED_HEAP_LIMIT_BYTES` after `rt.run_gc()` + `malloc_trim(0)`.
+const CONSTRAINED_PREPROCESS_HEAP_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const CONSTRAINED_JS_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+const DESKTOP_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
+const DESKTOP_HEAP_LIMIT_BYTES: usize = 192 * 1024 * 1024;
+const DESKTOP_JS_STACK_LIMIT_BYTES: usize = 12 * 1024 * 1024;
+
+const WORKER_BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+const PREPROCESS_TIMEOUT: Duration = Duration::from_secs(20);
+const LOAD_PREPARED_TIMEOUT: Duration = Duration::from_secs(10);
+const SOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn quickjs_memory_limits() -> (usize, usize, usize, usize) {
     if cfg!(feature = "lite") || is_constrained_ram_device() {
-        // (worker_thread_stack, js_heap_limit, js_stack_limit)
-        (4 * 1024 * 1024, 32 * 1024 * 1024, 2 * 1024 * 1024)
+        // (worker_thread_stack, steady_js_heap_limit, preprocess_js_heap_limit, js_stack_limit)
+        (
+            CONSTRAINED_THREAD_STACK_BYTES,
+            CONSTRAINED_HEAP_LIMIT_BYTES,
+            CONSTRAINED_PREPROCESS_HEAP_LIMIT_BYTES,
+            CONSTRAINED_JS_STACK_LIMIT_BYTES,
+        )
     } else {
-        (16 * 1024 * 1024, 192 * 1024 * 1024, 12 * 1024 * 1024)
+        (
+            DESKTOP_THREAD_STACK_BYTES,
+            DESKTOP_HEAP_LIMIT_BYTES,
+            DESKTOP_HEAP_LIMIT_BYTES,
+            DESKTOP_JS_STACK_LIMIT_BYTES,
+        )
+    }
+}
+
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cancel.store(true, Ordering::Release);
+        }
     }
 }
 
 impl YtJsSolver {
     pub fn new() -> Self {
         Self {
-            tx: Arc::new(OnceLock::new()),
+            worker: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn sender(&self) -> Result<&std::sync::mpsc::Sender<SolverCmd>> {
-        let init = self.tx.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<SolverCmd>();
-            let (boot_tx, boot_rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
-            let (thread_stack, heap_limit, js_stack_limit) = quickjs_memory_limits();
-            let spawn_res = std::thread::Builder::new()
-                .name("noctune-yt-qjs".into())
-                .stack_size(thread_stack)
-                .spawn(move || run_quickjs_worker(rx, boot_tx, heap_limit, js_stack_limit));
-            if let Err(e) = spawn_res {
-                return Err(format!("failed to spawn QuickJS worker thread: {e}"));
+    async fn get_worker(&self) -> Result<SolverWorker> {
+        let mut guard = self.worker.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.dead.load(Ordering::Acquire) {
+                return Ok(existing.clone());
             }
-            match boot_rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(Ok(())) => Ok(tx),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err("QuickJS worker boot timed out".to_string()),
+            *guard = None;
+        }
+
+        let (thread_stack, heap_limit, preprocess_heap_limit, js_stack_limit) =
+            tokio::task::spawn_blocking(quickjs_memory_limits)
+                .await
+                .unwrap_or((
+                    CONSTRAINED_THREAD_STACK_BYTES,
+                    CONSTRAINED_HEAP_LIMIT_BYTES,
+                    CONSTRAINED_PREPROCESS_HEAP_LIMIT_BYTES,
+                    CONSTRAINED_JS_STACK_LIMIT_BYTES,
+                ));
+
+        let (tx, rx) = std::sync::mpsc::channel::<QueuedCmd>();
+        let (boot_tx, boot_rx) = oneshot::channel::<std::result::Result<(), String>>();
+        let dead = Arc::new(AtomicBool::new(false));
+        let abort_boot = Arc::new(AtomicBool::new(false));
+        let dead_worker = Arc::clone(&dead);
+        let abort_boot_worker = Arc::clone(&abort_boot);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("noctune-yt-qjs".into())
+            .stack_size(thread_stack)
+            .spawn(move || {
+                run_quickjs_worker(
+                    rx,
+                    boot_tx,
+                    abort_boot_worker,
+                    dead_worker,
+                    heap_limit,
+                    preprocess_heap_limit,
+                    js_stack_limit,
+                )
+            });
+        if let Err(e) = spawn_res {
+            return Err(YtMusicError::StreamExtractionFailed(format!(
+                "failed to spawn QuickJS worker thread: {e}"
+            )));
+        }
+
+        match tokio::time::timeout(WORKER_BOOT_TIMEOUT, boot_rx).await {
+            Ok(Ok(Ok(()))) => {
+                let worker = SolverWorker { tx, dead };
+                *guard = Some(worker.clone());
+                Ok(worker)
             }
-        });
-        match init {
-            Ok(tx) => Ok(tx),
-            Err(e) => Err(YtMusicError::StreamExtractionFailed(e.clone())),
+            Ok(Ok(Err(e))) => Err(YtMusicError::StreamExtractionFailed(e)),
+            Ok(Err(_)) => Err(YtMusicError::StreamExtractionFailed(
+                "QuickJS worker exited during boot".to_string(),
+            )),
+            Err(_) => {
+                // Signal the slow/stuck boot eval to interrupt and exit; do not cache failure.
+                abort_boot.store(true, Ordering::Release);
+                dead.store(true, Ordering::Release);
+                drop(tx);
+                Err(YtMusicError::StreamExtractionFailed(
+                    "QuickJS worker boot timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn run_cmd<T>(
+        &self,
+        timeout: Duration,
+        timeout_label: &str,
+        make_cmd: impl FnOnce(oneshot::Sender<Result<T>>) -> SolverCmd,
+    ) -> Result<T> {
+        let worker = self.get_worker().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop {
+            cancel: Arc::clone(&cancel),
+            completed: false,
+        };
+        let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+
+        if worker
+            .tx
+            .send(QueuedCmd {
+                cmd: make_cmd(reply_tx),
+                deadline,
+                cancel,
+            })
+            .is_err()
+        {
+            cancel_guard.completed = true;
+            worker.dead.store(true, Ordering::Release);
+            return Err(YtMusicError::StreamExtractionFailed(
+                "QuickJS worker channel closed".into(),
+            ));
+        }
+
+        match tokio::time::timeout(timeout, reply_rx).await {
+            Ok(Ok(res)) => {
+                cancel_guard.completed = true;
+                res
+            }
+            Ok(Err(_)) => {
+                cancel_guard.completed = true;
+                worker.dead.store(true, Ordering::Release);
+                Err(YtMusicError::StreamExtractionFailed(
+                    "QuickJS worker dropped reply".into(),
+                ))
+            }
+            Err(_) => {
+                // `cancel_guard` signals the interrupt handler on drop; marking `dead`
+                // ensures a fresh worker is spawned next even if native code ignores interrupts.
+                worker.dead.store(true, Ordering::Release);
+                Err(YtMusicError::StreamExtractionFailed(
+                    timeout_label.to_string(),
+                ))
+            }
         }
     }
 
     pub async fn preprocess(&self, player_js: String) -> Result<String> {
-        let tx = self.sender()?.clone();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(SolverCmd::Preprocess {
-            player_js,
-            reply: reply_tx,
-        })
-        .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker channel closed".into()))?;
-        tokio::time::timeout(Duration::from_secs(20), reply_rx)
-            .await
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS preprocess timed out".into()))?
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker dropped reply".into()))?
+        self.run_cmd(
+            PREPROCESS_TIMEOUT,
+            "QuickJS preprocess timed out",
+            |reply| SolverCmd::Preprocess { player_js, reply },
+        )
+        .await
     }
 
     pub async fn load_prepared(&self, prepared_js: String) -> Result<()> {
-        let tx = self.sender()?.clone();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(SolverCmd::LoadPrepared {
-            prepared_js,
-            reply: reply_tx,
-        })
-        .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker channel closed".into()))?;
-        tokio::time::timeout(Duration::from_secs(10), reply_rx)
-            .await
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS load_prepared timed out".into()))?
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker dropped reply".into()))?
+        self.run_cmd(
+            LOAD_PREPARED_TIMEOUT,
+            "QuickJS load_prepared timed out",
+            |reply| SolverCmd::LoadPrepared { prepared_js, reply },
+        )
+        .await
     }
 
     pub async fn solve(&self, sig: Vec<String>, n: Vec<String>) -> Result<SolvedChallenges> {
         if sig.is_empty() && n.is_empty() {
             return Ok(SolvedChallenges::default());
         }
-        let tx = self.sender()?.clone();
-        let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(SolverCmd::Solve {
-            sig,
-            n,
-            reply: reply_tx,
+        self.run_cmd(SOLVE_TIMEOUT, "QuickJS solve timed out", |reply| {
+            SolverCmd::Solve { sig, n, reply }
         })
-        .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker channel closed".into()))?;
-        tokio::time::timeout(Duration::from_secs(10), reply_rx)
-            .await
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS solve timed out".into()))?
-            .map_err(|_| YtMusicError::StreamExtractionFailed("QuickJS worker dropped reply".into()))?
+        .await
     }
 }
 
@@ -284,13 +454,49 @@ fn format_qjs_error(ctx: &rquickjs::Ctx<'_>, err: rquickjs::Error) -> String {
     err.to_string()
 }
 
+struct WorkerExitGuard {
+    dead: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.dead.store(true, Ordering::Release);
+    }
+}
+
+struct InterruptGuard<'a> {
+    rt: &'a rquickjs::Runtime,
+}
+
+impl Drop for InterruptGuard<'_> {
+    fn drop(&mut self) {
+        self.rt.set_interrupt_handler(None);
+    }
+}
+
+struct MemoryLimitGuard<'a> {
+    rt: &'a rquickjs::Runtime,
+    restore_limit: usize,
+}
+
+impl Drop for MemoryLimitGuard<'_> {
+    fn drop(&mut self) {
+        self.rt.set_memory_limit(self.restore_limit);
+    }
+}
+
 fn run_quickjs_worker(
-    rx: std::sync::mpsc::Receiver<SolverCmd>,
-    boot_tx: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
+    rx: std::sync::mpsc::Receiver<QueuedCmd>,
+    boot_tx: oneshot::Sender<std::result::Result<(), String>>,
+    abort_boot: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
     heap_limit: usize,
+    preprocess_heap_limit: usize,
     js_stack_limit: usize,
 ) {
     use rquickjs::{Context, Function, Runtime};
+
+    let _exit_guard = WorkerExitGuard { dead };
 
     let rt = match Runtime::new() {
         Ok(r) => r,
@@ -310,21 +516,35 @@ fn run_quickjs_worker(
         }
     };
 
-    let boot_res: std::result::Result<(), String> = ctx.with(|ctx| {
-        ctx.eval::<(), _>(YT_SOLVER_LIB_JS)
-            .map_err(|e| format!("lib.min.js eval failed: {}", format_qjs_error(&ctx, e)))?;
-        ctx.eval::<(), _>(SOLVER_BOOTSTRAP_JS)
-            .map_err(|e| format!("bootstrap eval failed: {}", format_qjs_error(&ctx, e)))?;
-        ctx.eval::<(), _>(YT_SOLVER_CORE_JS)
-            .map_err(|e| format!("core.min.js eval failed: {}", format_qjs_error(&ctx, e)))?;
-        ctx.eval::<(), _>(SOLVER_HELPERS_JS)
-            .map_err(|e| format!("helpers eval failed: {}", format_qjs_error(&ctx, e)))?;
-        Ok(())
-    });
+    let boot_res: std::result::Result<(), String> = {
+        let abort_boot_irq = Arc::clone(&abort_boot);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            abort_boot_irq.load(Ordering::Relaxed)
+        })));
+        let _boot_irq = InterruptGuard { rt: &rt };
+        ctx.with(|ctx| {
+            ctx.eval::<(), _>(YT_SOLVER_LIB_JS)
+                .map_err(|e| format!("lib.min.js eval failed: {}", format_qjs_error(&ctx, e)))?;
+            ctx.eval::<(), _>(SOLVER_BOOTSTRAP_JS)
+                .map_err(|e| format!("bootstrap eval failed: {}", format_qjs_error(&ctx, e)))?;
+            ctx.eval::<(), _>(YT_SOLVER_CORE_JS)
+                .map_err(|e| format!("core.min.js eval failed: {}", format_qjs_error(&ctx, e)))?;
+            ctx.eval::<(), _>(SOLVER_HELPERS_JS)
+                .map_err(|e| format!("helpers eval failed: {}", format_qjs_error(&ctx, e)))?;
+            Ok(())
+        })
+    };
+
+    if abort_boot.load(Ordering::Acquire) {
+        let _ = boot_tx.send(Err("QuickJS worker boot aborted".to_string()));
+        return;
+    }
 
     match boot_res {
         Ok(()) => {
-            let _ = boot_tx.send(Ok(()));
+            if boot_tx.send(Ok(())).is_err() {
+                return;
+            }
         }
         Err(e) => {
             let _ = boot_tx.send(Err(e));
@@ -332,18 +552,57 @@ fn run_quickjs_worker(
         }
     }
 
-    while let Ok(cmd) = rx.recv() {
+    while let Ok(queued) = rx.recv() {
+        let QueuedCmd {
+            cmd,
+            deadline,
+            cancel,
+        } = queued;
+
+        if cancel.load(Ordering::Acquire) || cmd.is_reply_closed() {
+            cmd.send_err("QuickJS command cancelled".into());
+            continue;
+        }
+        if Instant::now() >= deadline {
+            cmd.send_err("QuickJS command timed out before execution".into());
+            continue;
+        }
+
+        let cancel_irq = Arc::clone(&cancel);
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            cancel_irq.load(Ordering::Relaxed) || Instant::now() >= deadline
+        })));
+        let irq_guard = InterruptGuard { rt: &rt };
+
         match cmd {
             SolverCmd::Preprocess { player_js, reply } => {
+                let effective_limit = preprocess_heap_limit.max(heap_limit);
+                let mem_guard = (effective_limit > heap_limit).then(|| {
+                    rt.set_memory_limit(effective_limit);
+                    MemoryLimitGuard {
+                        rt: &rt,
+                        restore_limit: heap_limit,
+                    }
+                });
                 let res: Result<String> = ctx.with(|ctx| {
                     let func: Function<'_> = ctx
                         .globals()
                         .get("__noctune_preprocess")
                         .map_err(|e| YtMusicError::StreamExtractionFailed(format_qjs_error(&ctx, e)))?;
-                    func.call::<_, String>((player_js,))
-                        .map_err(|e| YtMusicError::StreamExtractionFailed(format_qjs_error(&ctx, e)))
+                    func.call::<_, String>((player_js,)).map_err(|e| {
+                        let msg = format_qjs_error(&ctx, e);
+                        if msg.to_ascii_lowercase().contains("out of memory") {
+                            YtMusicError::StreamExtractionFailed(format!(
+                                "{msg} (heap limit {} MiB; try cached prepared player)",
+                                effective_limit / (1024 * 1024)
+                            ))
+                        } else {
+                            YtMusicError::StreamExtractionFailed(msg)
+                        }
+                    })
                 });
                 rt.run_gc();
+                drop(mem_guard);
                 trim_process_heap();
                 let _ = reply.send(res);
             }
@@ -384,9 +643,15 @@ fn run_quickjs_worker(
                     serde_json::from_str::<SolvedChallenges>(&out_json)
                         .map_err(|e| YtMusicError::StreamExtractionFailed(format!("invalid solver JSON: {e}")))
                 });
+                if res.is_err() {
+                    rt.run_gc();
+                    trim_process_heap();
+                }
                 let _ = reply.send(res);
             }
         }
+
+        drop(irq_guard);
     }
 }
 
@@ -445,11 +710,24 @@ pub fn extract_tv_js_url(html: &str) -> Option<String> {
     }
 }
 
+fn is_js_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
 /// Extract numeric `signatureTimestamp` (STS) from `tv-player-ias.js` / `base.js`.
 pub fn extract_sts_from_js(js: &str) -> Option<u32> {
     for needle in ["signatureTimestamp:", "\"signatureTimestamp\":", "STS:"] {
         let mut search = js;
         while let Some(pos) = search.find(needle) {
+            if !needle.starts_with('"')
+                && search.as_bytes()[..pos]
+                    .last()
+                    .copied()
+                    .is_some_and(is_js_ident_char)
+            {
+                search = &search[pos + needle.len()..];
+                continue;
+            }
             let after = search[pos + needle.len()..].trim_start();
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
             if digits.len() >= 4

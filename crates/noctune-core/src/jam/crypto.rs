@@ -16,17 +16,19 @@ pub const JAM_NOSTR_KIND: u16 = 25410;
 /// Unambiguous 32-char alphabet (omits 0, O, 1, I) for human-readable room codes.
 const CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-/// Generates a fresh 40-bit room code formatted as `NOCT-XXXX-XXXX`.
+/// Generates a fresh 80-bit room code formatted as `NOCT-<16 chars>`.
+/// Uses 16 characters from the 32-char unambiguous alphabet (`32^16 = 2^80`) so passive
+/// Nostr relay observers cannot brute-force the room code offline from `#t` tags while
+/// remaining canonical-form compatible with v1 clients.
 pub fn generate_room_code() -> String {
-    let mut rnd = [0u8; 8];
+    let mut rnd = [0u8; 16];
     UnwrapErr(rand::rngs::SysRng).fill_bytes(&mut rnd);
-    let mut chars = [0u8; 8];
+    let mut chars = [0u8; 16];
     for (slot, byte) in chars.iter_mut().zip(rnd) {
         *slot = CODE_ALPHABET[(byte & 0x1f) as usize];
     }
-    let part1 = std::str::from_utf8(&chars[0..4]).unwrap_or("AAAA");
-    let part2 = std::str::from_utf8(&chars[4..8]).unwrap_or("BBBB");
-    format!("NOCT-{part1}-{part2}")
+    let body = std::str::from_utf8(&chars).unwrap_or("AAAAAAAAAAAAAAAA");
+    format!("NOCT-{body}")
 }
 
 /// Returns `true` if `raw` looks like a WebSocket / LAN `host:port` address rather than a room code.
@@ -255,8 +257,10 @@ mod tests {
     fn room_code_generation_and_normalization() {
         let code = generate_room_code();
         assert!(code.starts_with("NOCT-"));
-        assert_eq!(code.len(), 14);
+        assert_eq!(code.len(), 21);
         assert_eq!(normalize_room_code(&code).as_deref(), Some(code.as_str()));
+        let crypto = RoomCrypto::from_room_code(&code).unwrap();
+        assert_eq!(crypto.room_code(), code);
 
         assert_eq!(
             normalize_room_code("  noct 7k4m 9p2x  ").as_deref(),

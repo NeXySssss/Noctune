@@ -85,11 +85,13 @@ impl NoctuneApp {
         self.auth_qr = None;
         self.auth_device = None;
         self.auth_flow_loading = false;
+        self.auth_busy = false;
     }
 
     pub(super) fn set_auth_provider_mode(
         &mut self,
         mode: noctune_core::MusicProviderMode,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.auth_provider_mode == mode {
@@ -101,13 +103,15 @@ impl NoctuneApp {
         self.yt_auth_status_msg = None;
         if mode.is_youtube_only() {
             self.cancel_auth_flows();
-            self.auth_busy = false;
             let show_manual = self.yt_auth_show_manual || self.yt_detected_browsers.is_empty();
             self.active_field = if show_manual && !self.is_yt_authenticated() {
                 ActiveField::YtCookieImport
             } else {
                 ActiveField::None
             };
+            if self.active_field != ActiveField::None {
+                self.focus_handle.focus(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -118,6 +122,9 @@ impl NoctuneApp {
         } else {
             ActiveField::None
         };
+        if self.active_field != ActiveField::None {
+            self.focus_handle.focus(window, cx);
+        }
         if self.auth_qr.is_none() && self.auth_device.is_none() && !self.auth_flow_loading {
             self.start_active_auth_flow(true, cx);
         } else {
@@ -125,7 +132,12 @@ impl NoctuneApp {
         }
     }
 
-    pub(super) fn set_auth_tab(&mut self, tab: AuthTab, cx: &mut Context<Self>) {
+    pub(super) fn set_auth_tab(
+        &mut self,
+        tab: AuthTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.auth_tab == tab {
             return;
         }
@@ -141,6 +153,9 @@ impl NoctuneApp {
         } else {
             ActiveField::None
         };
+        if self.active_field != ActiveField::None {
+            self.focus_handle.focus(window, cx);
+        }
         match tab {
             AuthTab::Qr => self.start_magic_qr_auth(true, cx),
             AuthTab::DeviceCode => self.start_device_auth(true, cx),
@@ -203,10 +218,8 @@ impl NoctuneApp {
             cx.notify();
             return;
         }
-        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.cancel_auth_flows();
         let epoch = self.auth_epoch;
-        self.auth_qr = None;
-        self.auth_device = None;
         self.auth_flow_loading = true;
         if clear_error {
             self.auth_error = None;
@@ -294,7 +307,16 @@ impl NoctuneApp {
                     .await
                 {
                     Ok(pair) => pair,
-                    Err(_) => break,
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.auth_qr = None;
+                                this.auth_error = Some(format!("Ошибка проверки QR: {e}"));
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
                 };
                 session = updated_session;
 
@@ -356,10 +378,8 @@ impl NoctuneApp {
             cx.notify();
             return;
         }
-        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.cancel_auth_flows();
         let epoch = self.auth_epoch;
-        self.auth_qr = None;
-        self.auth_device = None;
         self.auth_flow_loading = true;
         if clear_error {
             self.auth_error = None;
@@ -444,10 +464,22 @@ impl NoctuneApp {
 
                 let c = core.clone();
                 let dc = device_code.clone();
-                let poll = rt
+                let poll = match rt
                     .spawn(async move { c.poll_device_login(&dc).await })
                     .await
-                    .unwrap_or(DeviceLoginPoll::Pending);
+                {
+                    Ok(poll) => poll,
+                    Err(e) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.auth_epoch == epoch {
+                                this.auth_device = None;
+                                this.auth_error = Some(format!("Ошибка проверки кода: {e}"));
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                };
 
                 match poll {
                     DeviceLoginPoll::Pending => {}
@@ -544,7 +576,7 @@ impl NoctuneApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(move |this, _, _, cx| this.set_auth_tab(tab, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.set_auth_tab(tab, window, cx)))
             .child(label)
     }
 
@@ -597,7 +629,9 @@ impl NoctuneApp {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(move |this, _, _, cx| this.set_auth_provider_mode(mode, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_auth_provider_mode(mode, window, cx)
+            }))
             .child(mode.short_label_ru())
     }
 
@@ -967,12 +1001,13 @@ impl NoctuneApp {
                                             .text_color(theme::text_muted())
                                             .hover(|s| s.text_color(theme::white()))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.yt_auth_show_manual =
                                                     !this.yt_auth_show_manual;
                                                 if this.yt_auth_show_manual {
                                                     this.active_field =
                                                         ActiveField::YtCookieImport;
+                                                    this.focus_handle.focus(window, cx);
                                                 } else if this.active_field
                                                     == ActiveField::YtCookieImport
                                                 {
@@ -1022,7 +1057,19 @@ impl NoctuneApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::white())
                                     .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.yt_auth_busy {
+                                            return;
+                                        }
                                         let val = this.yt_cookie_buf.clone();
+                                        if val.trim().is_empty() {
+                                            this.yt_auth_status_msg = None;
+                                            this.yt_auth_error = Some(
+                                                "Вставь cURL, cookies.txt или ссылку noctune-ytauth://..."
+                                                    .into(),
+                                            );
+                                            cx.notify();
+                                            return;
+                                        }
                                         this.save_yt_cookies(val, cx);
                                     }))
                                     .child(if self.yt_auth_busy {
@@ -1197,8 +1244,8 @@ impl NoctuneApp {
                                             .text_color(theme::text_muted())
                                             .hover(|s| s.text_color(theme::text_secondary()))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_auth_tab(AuthTab::DeviceCode, cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_auth_tab(AuthTab::DeviceCode, window, cx);
                                             }))
                                             .child("Нужно мобильное приложение Яндекс · нет под рукой? Перейди на «Код»"),
                                     ),
@@ -1279,8 +1326,8 @@ impl NoctuneApp {
                                             .text_sm()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme::text_on_accent())
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_auth_tab(AuthTab::DeviceCode, cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_auth_tab(AuthTab::DeviceCode, window, cx);
                                             }))
                                             .child("Через код"),
                                     )
@@ -1707,6 +1754,7 @@ impl NoctuneApp {
                             if this.auth_busy {
                                 return;
                             }
+                            this.cancel_auth_flows();
                             this.auth_busy = true;
                             this.auth_error = None;
                             let epoch = this.auth_epoch;
@@ -1716,7 +1764,11 @@ impl NoctuneApp {
                             cx.spawn(async move |this, cx| {
                                 let found = probe.await;
                                 let _ = this.update(cx, |this, cx| {
-                                    if this.auth_epoch != epoch || !this.auth_required {
+                                    if !this.auth_required {
+                                        this.auth_busy = false;
+                                        return;
+                                    }
+                                    if this.auth_epoch != epoch {
                                         return;
                                     }
                                     this.auth_busy = false;

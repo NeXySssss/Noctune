@@ -412,7 +412,9 @@ pub(crate) fn handle_actions(
             snap.search_in_progress = false;
             snap.search_has_response = false;
         }
-        sync(ui, cx, state, None);
+        reset_scroll(ui, cx);
+        let core = runtime::get_core();
+        sync(ui, cx, state, core.as_deref());
         out.push(UiAction::ScheduleSearchDebounce);
         out.push(UiAction::Redraw);
         return out;

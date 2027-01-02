@@ -2,8 +2,8 @@ use crate::media_sync::track_to_compact;
 use crate::{CoreNotification, PlayerCore, TrackSource, UnifiedSearchResponse};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use noctune_api::{
     clear_auth, decode_hex_key, decrypt_encraw_in_place, exchange_x_token_for_music_token,
@@ -83,6 +83,147 @@ pub const ARTIST_ALBUMS_PAGE_SIZE: u32 = 60;
 
 /// Maximum number of new releases resolved from `GET /landing3/new-releases` + `POST /albums`.
 pub const LANDING_NEW_RELEASES_LIMIT: usize = 100;
+
+fn auth_io_lock() -> &'static parking_lot::Mutex<()> {
+    static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
+fn auth_seq() -> &'static std::sync::atomic::AtomicU64 {
+    static SEQ: OnceLock<std::sync::atomic::AtomicU64> = OnceLock::new();
+    SEQ.get_or_init(|| std::sync::atomic::AtomicU64::new(0))
+}
+
+fn likes_db_lock() -> &'static parking_lot::Mutex<()> {
+    static LOCK: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
+fn entity_like_inflight() -> &'static parking_lot::Mutex<HashSet<String>> {
+    static SET: OnceLock<parking_lot::Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+}
+
+fn offline_download_inflight() -> &'static parking_lot::Mutex<HashSet<String>> {
+    static SET: OnceLock<parking_lot::Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| parking_lot::Mutex::new(HashSet::new()))
+}
+
+struct StaticInflightGuard {
+    set: &'static parking_lot::Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl StaticInflightGuard {
+    fn try_acquire(
+        set: &'static parking_lot::Mutex<HashSet<String>>,
+        key: String,
+    ) -> Option<Self> {
+        if set.lock().insert(key.clone()) {
+            Some(Self { set, key })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for StaticInflightGuard {
+    fn drop(&mut self) {
+        self.set.lock().remove(&self.key);
+    }
+}
+
+struct CoverInflightGuard {
+    inflight: Arc<parking_lot::RwLock<HashSet<String>>>,
+    url: String,
+}
+
+impl Drop for CoverInflightGuard {
+    fn drop(&mut self) {
+        self.inflight.write().remove(&self.url);
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    disarmed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    if let Some(num) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    {
+        return num.len() == 1 && num.bytes().all(|b| matches!(b, b'1'..=b'9'));
+    }
+    false
+}
+
+fn safe_offline_stem(track_id: &str) -> String {
+    let is_simple_safe = !track_id.is_empty()
+        && track_id.len() <= 64
+        && track_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if is_simple_safe && !is_windows_reserved_stem(track_id) {
+        track_id.to_string()
+    } else {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(track_id.as_bytes());
+        let hex_full = hex::encode(digest);
+        format!("trk_{}", &hex_full[..32])
+    }
+}
+
+fn offline_track_file_paths(
+    offline_dir: &Path,
+    track_id: &str,
+    ext: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        anyhow::bail!("Некорректное расширение офлайн-файла");
+    }
+    let stem = safe_offline_stem(track_id);
+    let dest_name = format!("{stem}.{ext}");
+    let tmp_name = format!("{stem}.{ext}.{}.tmp", uuid::Uuid::new_v4().simple());
+    for name in [&dest_name, &tmp_name] {
+        let mut comps = Path::new(name).components();
+        if !matches!(comps.next(), Some(Component::Normal(_))) || comps.next().is_some() {
+            anyhow::bail!("Небезопасное имя офлайн-файла");
+        }
+    }
+    let dest = offline_dir.join(&dest_name);
+    let tmp = offline_dir.join(&tmp_name);
+    if dest.parent() != Some(offline_dir) || tmp.parent() != Some(offline_dir) {
+        anyhow::bail!("Путь офлайн-файла выходит за пределы каталога загрузок");
+    }
+    Ok((dest, tmp))
+}
 
 /// Merges `brief-info` with `direct-albums` (sorted newest-first), preserving `popular_album_ids`
 /// and falling back to `last_releases` + `brief.albums` sorted by release date when `direct-albums` fails.
@@ -262,32 +403,15 @@ impl PlayerCore {
         device_id: Option<String>,
         expected_mode_gen: Option<u64>,
     ) -> Result<AccountStatus> {
+        let start_load_gen = self
+            .load_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let tmp = NoctuneApiClient::new(token.clone(), 0)?;
         let status = tmp.account_status_full().await?;
         let uid = status.account.uid;
         if uid == 0 {
             anyhow::bail!("Токен недействителен (uid = 0)");
         }
-        let client = tmp.with_uid(uid);
-        *self.client.write() = Some(client);
-        let auth_method = if x_token.is_some() {
-            "Magic QR (Passport)"
-        } else if refresh_token.is_some() {
-            "OAuth (автообновление)"
-        } else {
-            "OAuth-токен"
-        }
-        .to_string();
-        let _ = save_auth(&StoredAuth {
-            token,
-            uid,
-            login: status.account.login.clone(),
-            refresh_token,
-            x_token,
-            expires_at,
-            device_id,
-            avatar_id: status.avatar_id.clone(),
-        });
         if let Some(expected_gen) = expected_mode_gen
             && (self
                 .provider_mode_gen
@@ -296,6 +420,54 @@ impl PlayerCore {
                 || self.is_youtube_only())
         {
             return Ok(status);
+        }
+        let client = tmp.with_uid(uid);
+        let auth_method = if x_token.is_some() {
+            "Magic QR (Passport)"
+        } else if refresh_token.is_some() {
+            "OAuth (автообновление)"
+        } else {
+            "OAuth-токен"
+        }
+        .to_string();
+        let save_err = {
+            let _auth_guard = auth_io_lock().lock();
+            if self
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != start_load_gen
+            {
+                anyhow::bail!("Сессия была сброшена во время входа");
+            }
+            if let Some(expected_gen) = expected_mode_gen
+                && (self
+                    .provider_mode_gen
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_gen
+                    || self.is_youtube_only())
+            {
+                return Ok(status);
+            }
+            auth_seq().fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let err = save_auth(&StoredAuth {
+                token,
+                uid,
+                login: status.account.login.clone(),
+                refresh_token,
+                x_token,
+                expires_at,
+                device_id,
+                avatar_id: status.avatar_id.clone(),
+            })
+            .err();
+            *self.client.write() = Some(client);
+            err
+        };
+        if let Some(e) = save_err {
+            tracing::warn!("Failed to save auth credentials: {e:#}");
+            self.emit(CoreNotification::Toast(format!(
+                "Не удалось сохранить сессию: {e}"
+            )));
         }
         if !self.is_headless_speaker
             && let Some(av_url) = status.avatar_url()
@@ -355,13 +527,18 @@ impl PlayerCore {
                 return Err(e);
             }
         };
-        if let Some(mut saved) = load_saved_auth()
-            && saved.uid == status.account.uid
-            && (saved.avatar_id != status.avatar_id || saved.login != status.account.login)
         {
-            saved.login = status.account.login.clone();
-            saved.avatar_id = status.avatar_id.clone();
-            let _ = save_auth(&saved);
+            let _auth_guard = auth_io_lock().lock();
+            if let Some(mut saved) = load_saved_auth()
+                && saved.uid == status.account.uid
+                && (saved.avatar_id != status.avatar_id || saved.login != status.account.login)
+            {
+                saved.login = status.account.login.clone();
+                saved.avatar_id = status.avatar_id.clone();
+                if let Err(e) = save_auth(&saved) {
+                    tracing::warn!("Failed to update saved auth profile: {e:#}");
+                }
+            }
         }
         if let Some(av_url) = status.avatar_url() {
             self.request_cover(av_url);
@@ -409,19 +586,27 @@ impl PlayerCore {
         self: &Arc<Self>,
         refresh_token: Option<&str>,
         x_token: Option<&str>,
+        device_id: Option<&str>,
         expected_mode_gen: Option<u64>,
     ) -> Option<AccountStatus> {
         if let Some(rt) = refresh_token
             && let Ok(fresh) = refresh_oauth_token(rt).await
         {
             let expires_at = fresh.expires_at_unix();
+            let next_refresh = fresh
+                .refresh_token
+                .or_else(|| refresh_token.map(str::to_string));
+            let next_x = x_token.map(str::to_string);
+            let next_device_id = device_id
+                .map(str::to_string)
+                .or_else(|| Some(stable_device_id()));
             if let Ok(status) = self
                 .finish_login_inner(
                     fresh.access_token,
-                    fresh.refresh_token,
-                    None,
+                    next_refresh,
+                    next_x,
                     expires_at,
-                    Some(stable_device_id()),
+                    next_device_id,
                     expected_mode_gen,
                 )
                 .await
@@ -433,13 +618,17 @@ impl PlayerCore {
             && let Ok(fresh) = exchange_x_token_for_music_token(xt).await
         {
             let expires_at = fresh.expires_at_unix();
+            let next_refresh = fresh
+                .refresh_token
+                .or_else(|| refresh_token.map(str::to_string));
+            let next_device_id = device_id.map(str::to_string);
             if let Ok(status) = self
                 .finish_login_inner(
                     fresh.access_token,
-                    fresh.refresh_token,
+                    next_refresh,
                     Some(xt.to_string()),
                     expires_at,
-                    None,
+                    next_device_id,
                     expected_mode_gen,
                 )
                 .await
@@ -522,6 +711,7 @@ impl PlayerCore {
                 .renew_saved_session(
                     saved.refresh_token.as_deref(),
                     saved.x_token.as_deref(),
+                    saved.device_id.as_deref(),
                     Some(mode_gen),
                 )
                 .await
@@ -539,6 +729,7 @@ impl PlayerCore {
 
         let saved_refresh = saved.refresh_token.clone();
         let saved_x = saved.x_token.clone();
+        let saved_device_id = saved.device_id.clone();
         match self
             .finish_login_inner(
                 saved.token,
@@ -574,6 +765,7 @@ impl PlayerCore {
                     .renew_saved_session(
                         saved_refresh.as_deref(),
                         saved_x.as_deref(),
+                        saved_device_id.as_deref(),
                         Some(mode_gen),
                     )
                     .await
@@ -639,18 +831,31 @@ impl PlayerCore {
 
     pub fn logout(&self) {
         self.load_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let logout_seq = auth_seq()
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         // Only revoke on Yandex's server if Noctune itself issued this device-bound token
         // (never revoke tokens auto-imported from the official Yandex Music desktop app).
         let cache = self.cache.clone();
         self.rt_handle.spawn(async move {
-            let revoke_tok = load_saved_auth()
-                .filter(|a| a.device_id.is_some())
-                .map(|a| a.token);
-            clear_auth();
-            noctune_cache::PlaybackSession::clear();
-            let _ = cache.clear_account_data();
+            let revoke_tok = tokio::task::spawn_blocking(move || {
+                let _auth_guard = auth_io_lock().lock();
+                if auth_seq().load(std::sync::atomic::Ordering::Acquire) != logout_seq {
+                    return None;
+                }
+                let tok = load_saved_auth()
+                    .filter(|a| a.device_id.is_some())
+                    .map(|a| a.token);
+                clear_auth();
+                noctune_cache::PlaybackSession::clear();
+                let _ = cache.clear_account_data();
+                tok
+            })
+            .await
+            .ok()
+            .flatten();
             if let Some(tok) = revoke_tok
                 && let Err(e) = revoke_oauth_token(&tok).await
             {
@@ -1024,12 +1229,25 @@ impl PlayerCore {
         let mode_gen = self
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire);
+        let load_gen = self
+            .load_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         let mode = self.provider_mode();
         if mode.is_youtube_only() {
-            self.sync_yt_only_library(mode_gen).await;
+            self.sync_yt_only_library(mode_gen, load_gen).await;
             return;
         }
         let Some(cli) = self.client() else { return };
+        let is_stale = || {
+            self.provider_mode_gen
+                .load(std::sync::atomic::Ordering::Acquire)
+                != mode_gen
+                || self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != load_gen
+                || self.client().is_none()
+        };
         let include_yt = mode.uses_youtube();
         let active_manifest = self.active_uncensor_manifest();
         let restored_likes_disk = self.cache.load_restored_liked_tracks();
@@ -1037,11 +1255,7 @@ impl PlayerCore {
 
         // 1. Likes (incremental by revision; YM likes stored purely in `liked_tracks`, YT likes isolated in `yt_liked_tracks`!)
         if let Ok(lib) = cli.get_liked_track_ids().await {
-            if self
-                .provider_mode_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                != mode_gen
-            {
+            if is_stale() {
                 return;
             }
             let yt_likes: Vec<Track> = if include_yt {
@@ -1099,19 +1313,18 @@ impl PlayerCore {
             };
             if lib.revision != old_rev || ym_cached_empty || ym_ids_mismatch {
                 if let Ok(ym_tracks) = cli.get_tracks(&id_list).await {
-                    if self
-                        .provider_mode_gen
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        != mode_gen
-                    {
+                    if is_stale() {
                         return;
                     }
                     let mut pure_ym: Vec<Track> = ym_tracks
                         .into_iter()
                         .filter(|t| !t.is_youtube())
                         .collect();
-                    let _ = self.cache.save_liked_tracks(lib.revision, &pure_ym);
-                    *self.liked_revision.write() = lib.revision;
+                    {
+                        let _db_guard = likes_db_lock().lock();
+                        let _ = self.cache.save_liked_tracks(lib.revision, &pure_ym);
+                        *self.liked_revision.write() = lib.revision;
+                    }
                     if let Some(ref m) = active_manifest {
                         for tr in &mut pure_ym {
                             m.apply_track_override(tr);
@@ -1253,21 +1466,13 @@ impl PlayerCore {
             }
         }
 
-        if self
-            .provider_mode_gen
-            .load(std::sync::atomic::Ordering::Acquire)
-            != mode_gen
-        {
+        if is_stale() {
             return;
         }
 
         // 2. Dislikes
         if let Ok(dis) = cli.get_disliked_track_ids().await {
-            if self
-                .provider_mode_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                != mode_gen
-            {
+            if is_stale() {
                 return;
             }
             self.state.write().disliked_ids = dis.tracks.into_iter().map(|t| t.id).collect();
@@ -1275,34 +1480,76 @@ impl PlayerCore {
 
         // 3. Playlists (own + liked editorial/yearly/other playlists; append local hybrid/YT saved playlists ONLY when mode uses YouTube)
         {
-            let mut merged = Vec::new();
-            let mut seen = HashSet::new();
-            let own_res = cli.get_playlists().await;
-            let own_ok = own_res.is_ok();
-            if let Ok(own) = own_res {
-                for pl in own {
-                    if !pl.is_hybrid_or_youtube() && seen.insert((pl.owner_uid(), pl.kind)) {
-                        merged.push(pl);
-                    }
-                }
-            }
-            let liked_pls_res = cli.get_liked_playlists().await;
-            let liked_ok = liked_pls_res.is_ok();
-            if let Ok(liked_pls) = liked_pls_res {
-                for pl in liked_pls {
-                    if !pl.is_hybrid_or_youtube() && seen.insert((pl.owner_uid(), pl.kind)) {
-                        merged.push(pl);
-                    }
-                }
-            }
-            if self
-                .provider_mode_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                != mode_gen
-            {
+            let cli_uid = cli.uid();
+            let (own_res, liked_pls_res) =
+                tokio::join!(cli.get_playlists(), cli.get_liked_playlists());
+            if is_stale() {
                 return;
             }
+            let own_ok = own_res.is_ok();
+            let liked_ok = liked_pls_res.is_ok();
             if own_ok || liked_ok {
+                let (fallback_own, fallback_liked) = if !own_ok || !liked_ok {
+                    let cached_state: Vec<Playlist> = self
+                        .state
+                        .read()
+                        .playlists
+                        .iter()
+                        .filter(|p| !p.is_hybrid_or_youtube())
+                        .cloned()
+                        .collect();
+                    let mut own_fb = Vec::new();
+                    let mut liked_fb = Vec::new();
+                    for pl in cached_state {
+                        if pl.owner_uid() == cli_uid {
+                            own_fb.push(pl);
+                        } else {
+                            liked_fb.push(pl);
+                        }
+                    }
+                    let need_cache_own = !own_ok && own_fb.is_empty();
+                    let need_cache_liked = !liked_ok && liked_fb.is_empty();
+                    if need_cache_own || need_cache_liked {
+                        for pl in self
+                            .cache
+                            .load_playlists()
+                            .into_iter()
+                            .filter(|p| !p.is_hybrid_or_youtube())
+                        {
+                            if pl.owner_uid() == cli_uid {
+                                if need_cache_own {
+                                    own_fb.push(pl);
+                                }
+                            } else if need_cache_liked {
+                                liked_fb.push(pl);
+                            }
+                        }
+                    }
+                    (own_fb, liked_fb)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+
+                let mut merged = Vec::new();
+                let mut seen = HashSet::new();
+                let own_list = match own_res {
+                    Ok(own) => own,
+                    Err(_) => fallback_own,
+                };
+                for pl in own_list {
+                    if !pl.is_hybrid_or_youtube() && seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
+                let liked_list = match liked_pls_res {
+                    Ok(liked_pls) => liked_pls,
+                    Err(_) => fallback_liked,
+                };
+                for pl in liked_list {
+                    if !pl.is_hybrid_or_youtube() && seen.insert((pl.owner_uid(), pl.kind)) {
+                        merged.push(pl);
+                    }
+                }
                 let _ = self.cache.save_playlists(&merged);
                 if include_yt {
                     for rec in self.cache.load_hybrid_playlists() {
@@ -1328,11 +1575,7 @@ impl PlayerCore {
 
         // 4. Liked albums & artists (merge isolated YT entries ONLY when mode uses YouTube)
         if let Ok(albums) = cli.get_liked_albums().await {
-            if self
-                .provider_mode_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                != mode_gen
-            {
+            if is_stale() {
                 return;
             }
             let mut seen_a = HashSet::new();
@@ -1353,11 +1596,7 @@ impl PlayerCore {
             self.state.write().liked_albums = merged_albums;
         }
         if let Ok(artists) = cli.get_liked_artists().await {
-            if self
-                .provider_mode_gen
-                .load(std::sync::atomic::Ordering::Acquire)
-                != mode_gen
-            {
+            if is_stale() {
                 return;
             }
             let merged_artists = if include_yt {
@@ -1368,18 +1607,14 @@ impl PlayerCore {
             self.state.write().liked_artists = merged_artists;
         }
 
-        if self
-            .provider_mode_gen
-            .load(std::sync::atomic::Ordering::Acquire)
-            != mode_gen
-        {
+        if is_stale() {
             return;
         }
         self.sync_mobile_browse_tree();
         self.emit(CoreNotification::LibraryUpdated);
     }
 
-    async fn sync_yt_only_library(self: &Arc<Self>, mode_gen: u64) {
+    async fn sync_yt_only_library(self: &Arc<Self>, mode_gen: u64, load_gen: u64) {
         // 1. Seed from isolated YT SQLite tables + local hybrid playlists (NEVER touch Yandex `liked_tracks`!).
         let mut likes = self.load_yt_liked_tracks_with_migration();
         let mut playlists: Vec<Playlist> = self
@@ -1402,8 +1637,14 @@ impl PlayerCore {
         let mut albums = self.cache.load_yt_liked_albums();
         let mut artists = self.cache.load_yt_liked_artists();
 
+        let mut lm_updated = false;
+        let mut albs_updated = false;
+        let mut arts_updated = false;
+
         // 2. When authenticated in YouTube Music, sync real YT Liked Songs (`LM`),
         //    personal library playlists, albums, and artists in parallel!
+        //    Treat remote responses as authoritative when a call succeeds so items
+        //    unliked outside Noctune are not resurrected from stale SQLite rows.
         if self.is_yt_authenticated() {
             let (lm_res, pls_res, albs_res, arts_res) = tokio::join!(
                 self.yt.client().get_liked_songs(),
@@ -1415,23 +1656,23 @@ impl PlayerCore {
                 .provider_mode_gen
                 .load(std::sync::atomic::Ordering::Acquire)
                 != mode_gen
+                || self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != load_gen
             {
                 return;
             }
             if let Ok(yt_likes) = lm_res {
                 let mut seen: HashSet<String> = HashSet::new();
-                let mut merged = Vec::with_capacity(yt_likes.len() + likes.len());
+                let mut remote = Vec::with_capacity(yt_likes.len());
                 for tr in yt_likes.iter().map(crate::ytmusic::yt_track_to_model) {
                     if seen.insert(tr.id.clone()) {
-                        merged.push(tr);
+                        remote.push(tr);
                     }
                 }
-                for tr in likes {
-                    if seen.insert(tr.id.clone()) {
-                        merged.push(tr);
-                    }
-                }
-                likes = merged;
+                likes = remote;
+                lm_updated = true;
             }
             if let Ok(yt_pls) = pls_res {
                 let mut discovered = self.yt_discovered_playlists.write();
@@ -1451,33 +1692,25 @@ impl PlayerCore {
             }
             if let Ok(yt_albs) = albs_res {
                 let mut seen: HashSet<String> = HashSet::new();
-                let mut merged = Vec::with_capacity(yt_albs.len() + albums.len());
+                let mut remote = Vec::with_capacity(yt_albs.len());
                 for a in yt_albs.iter().map(crate::ytmusic::yt_album_to_model) {
                     if seen.insert(a.id.clone()) {
-                        merged.push(a);
+                        remote.push(a);
                     }
                 }
-                for a in albums {
-                    if seen.insert(a.id.clone()) {
-                        merged.push(a);
-                    }
-                }
-                albums = merged;
+                albums = remote;
+                albs_updated = true;
             }
             if let Ok(yt_arts) = arts_res {
                 let mut seen: HashSet<String> = HashSet::new();
-                let mut merged = Vec::with_capacity(yt_arts.len() + artists.len());
+                let mut remote = Vec::with_capacity(yt_arts.len());
                 for a in yt_arts.iter().map(crate::ytmusic::yt_artist_to_model) {
                     if seen.insert(a.id.clone()) {
-                        merged.push(a);
+                        remote.push(a);
                     }
                 }
-                for a in artists {
-                    if seen.insert(a.id.clone()) {
-                        merged.push(a);
-                    }
-                }
-                artists = merged;
+                artists = remote;
+                arts_updated = true;
             }
         }
 
@@ -1485,12 +1718,23 @@ impl PlayerCore {
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire)
             != mode_gen
+            || self
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != load_gen
         {
             return;
         }
-        let _ = self.cache.save_yt_liked_tracks(&likes);
-        let _ = self.cache.save_yt_liked_albums(&albums);
-        let _ = self.cache.save_yt_liked_artists(&artists);
+        if lm_updated {
+            let _db_guard = likes_db_lock().lock();
+            let _ = self.cache.save_yt_liked_tracks(&likes);
+        }
+        if albs_updated {
+            let _ = self.cache.save_yt_liked_albums(&albums);
+        }
+        if arts_updated {
+            let _ = self.cache.save_yt_liked_artists(&artists);
+        }
         {
             let mut st = self.state.write();
             st.liked_ids = likes.iter().map(|t| t.id.clone()).collect();
@@ -1510,6 +1754,9 @@ impl PlayerCore {
         let mode_gen = self
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire);
+        let load_gen = self
+            .load_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         if self.is_youtube_only() {
             match self.yt.client().get_home_shelves().await {
                 Ok(shelves) => {
@@ -1517,6 +1764,10 @@ impl PlayerCore {
                         .provider_mode_gen
                         .load(std::sync::atomic::Ordering::Acquire)
                         != mode_gen
+                        || self
+                            .load_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != load_gen
                     {
                         return;
                     }
@@ -1540,6 +1791,10 @@ impl PlayerCore {
                         .provider_mode_gen
                         .load(std::sync::atomic::Ordering::Acquire)
                         != mode_gen
+                        || self
+                            .load_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != load_gen
                     {
                         return;
                     }
@@ -1563,6 +1818,11 @@ impl PlayerCore {
             .provider_mode_gen
             .load(std::sync::atomic::Ordering::Acquire)
             != mode_gen
+            || self
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != load_gen
+            || self.client().is_none()
         {
             return;
         }
@@ -2039,6 +2299,61 @@ impl PlayerCore {
             return;
         }
 
+        if page > 0 && yt_enabled && unified_enabled && let Some(ref cli) = cli_opt {
+            let yt_token = self.take_yt_search_continuation(trimmed, &kind);
+            let ym_fut = cli.search(trimmed, &kind, page);
+            let yt_fut = async {
+                match yt_token {
+                    Some(ref tok) => Some(self.yt.client().search_continuation(tok, yt_filter).await),
+                    None => None,
+                }
+            };
+            let (ym_res, yt_res) = tokio::join!(ym_fut, yt_fut);
+            let ym_ok = ym_res.as_ref().ok().cloned();
+            let yt_ok = yt_res.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+
+            if ym_ok.is_none() && yt_ok.is_none() {
+                let err_msg = ym_res
+                    .err()
+                    .map(|e| e.to_string())
+                    .or_else(|| yt_res.and_then(|r| r.err()).map(|e| e.to_string()))
+                    .unwrap_or_else(|| "Ошибка поиска".to_string());
+                self.emit(CoreNotification::SearchPageFailed(err_msg.clone()));
+                if request_id.is_none() {
+                    self.emit(CoreNotification::Toast(format!("Ошибка поиска: {err_msg}")));
+                }
+                return;
+            }
+
+            if let Some(ref yt) = yt_ok {
+                self.store_yt_search_continuation(trimmed, &kind, yt.continuation.clone());
+            }
+            let raw_unified =
+                build_unified_search_response(trimmed, ym_ok.as_ref(), yt_ok.as_ref());
+            self.register_discovered_yt_playlists(&raw_unified.playlists);
+            let merged_unified =
+                self.merge_unified_search_into_state(trimmed, &kind, raw_unified, true);
+            self.emit(CoreNotification::UnifiedSearchLoaded(merged_unified));
+
+            let response = if let Some(ym) = ym_ok {
+                ym
+            } else if let Some(ref yt) = yt_ok {
+                yt_search_to_ym_response(trimmed, yt)
+            } else {
+                SearchResponse {
+                    text: trimmed.to_string(),
+                    ..Default::default()
+                }
+            };
+            self.emit(CoreNotification::SearchPageLoaded {
+                query: trimmed.to_string(),
+                kind,
+                page,
+                response,
+            });
+            return;
+        }
+
         let Some(cli) = cli_opt else {
             if yt_enabled {
                 if page == 0 {
@@ -2362,12 +2677,14 @@ impl PlayerCore {
                     )
                     .await
                 {
-                    let target_norm = normalize_match_text(&clean_yt_name);
-                    if let Some(ym_art) = sr.artists.and_then(|b| {
-                        b.results
-                            .into_iter()
-                            .find(|a| normalize_match_text(&a.name) == target_norm)
-                    }) {
+                    let target_key = noctune_cache::canonical_artist_key(&clean_yt_name);
+                    if !target_key.is_empty()
+                        && let Some(ym_art) = sr.artists.and_then(|b| {
+                            b.results
+                                .into_iter()
+                                .find(|a| noctune_cache::canonical_artist_key(&a.name) == target_key)
+                        })
+                    {
                         let (ym_brief_res, ym_direct_res) = tokio::join!(
                             cli.get_artist_brief(&ym_art.id),
                             cli.get_artist_direct_albums(
@@ -2380,6 +2697,7 @@ impl PlayerCore {
                         if let Ok(mut ym_brief) = ym_brief_res {
                             merge_artist_releases(&mut ym_brief, ym_direct_res.ok());
                             self.enrich_artist_brief_with_manifest(&mut ym_brief, &cli).await;
+                            let unavailable_ids = self.state.read().unavailable_track_ids.clone();
                             let yt_releases: Vec<_> = yt_detail
                                 .albums
                                 .into_iter()
@@ -2390,16 +2708,17 @@ impl PlayerCore {
                             for yt_tr in yt_detail.top_tracks {
                                 let model = crate::ytmusic::yt_track_to_model(&yt_tr);
                                 if !ym_brief.popular_tracks.iter().any(|ym| {
-                                    is_canonical_track_match(
-                                        &ym.artist_names(),
-                                        &ym.display_title(),
-                                        ym.duration_ms,
-                                        None,
-                                        &model.artist_names(),
-                                        &model.display_title(),
-                                        model.duration_ms,
-                                        None,
-                                    )
+                                    is_ym_track_playable(ym, &unavailable_ids)
+                                        && is_canonical_track_match(
+                                            &ym.artist_names(),
+                                            &ym.display_title(),
+                                            ym.duration_ms,
+                                            None,
+                                            &model.artist_names(),
+                                            &model.display_title(),
+                                            model.duration_ms,
+                                            None,
+                                        )
                                 }) {
                                     ym_brief.popular_tracks.push(model);
                                 }
@@ -2434,22 +2753,24 @@ impl PlayerCore {
         self.enrich_artist_brief_with_manifest(&mut info, &cli).await;
 
         if yt_enabled && !info.artist.name.trim().is_empty() {
-            let target_norm = normalize_match_text(&info.artist.name);
-            if let Ok(Ok(sr)) = tokio::time::timeout(
-                Duration::from_secs(4),
-                self.yt.client().search(&info.artist.name, YtSearchFilter::Artists),
-            )
-            .await
+            let target_key = noctune_cache::canonical_artist_key(&info.artist.name);
+            if !target_key.is_empty()
+                && let Ok(Ok(sr)) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.yt.client().search(&info.artist.name, YtSearchFilter::Artists),
+                )
+                .await
                 && let Some(yt_art) = sr
                     .artists
                     .into_iter()
-                    .find(|a| normalize_match_text(&a.name) == target_norm)
+                    .find(|a| noctune_cache::canonical_artist_key(&a.name) == target_key)
                 && let Ok(Ok(yt_detail)) = tokio::time::timeout(
                     Duration::from_secs(4),
                     self.yt.client().get_artist(&yt_art.browse_id),
                 )
                 .await
             {
+                let unavailable_ids = self.state.read().unavailable_track_ids.clone();
                 let yt_releases: Vec<_> = yt_detail
                     .albums
                     .into_iter()
@@ -2460,16 +2781,17 @@ impl PlayerCore {
                 for yt_tr in yt_detail.top_tracks {
                     let model = crate::ytmusic::yt_track_to_model(&yt_tr);
                     if !info.popular_tracks.iter().any(|ym| {
-                        is_canonical_track_match(
-                            &ym.artist_names(),
-                            &ym.display_title(),
-                            ym.duration_ms,
-                            None,
-                            &model.artist_names(),
-                            &model.display_title(),
-                            model.duration_ms,
-                            None,
-                        )
+                        is_ym_track_playable(ym, &unavailable_ids)
+                            && is_canonical_track_match(
+                                &ym.artist_names(),
+                                &ym.display_title(),
+                                ym.duration_ms,
+                                None,
+                                &model.artist_names(),
+                                &model.display_title(),
+                                model.duration_ms,
+                                None,
+                            )
                     }) {
                         info.popular_tracks.push(model);
                     }
@@ -3444,12 +3766,16 @@ impl PlayerCore {
             match self.cache.save_hybrid_playlist(&rec) {
                 Ok(saved) => {
                     let pl = saved.to_playlist();
-                    {
+                    let settings_to_save = {
                         let mut st = self.state.write();
                         let pl_key = format!("pl:0:{kind}");
-                        if st.settings.custom_names.remove(&pl_key).is_some() {
-                            let _ = st.settings.save();
-                        }
+                        st.settings
+                            .custom_names
+                            .remove(&pl_key)
+                            .map(|_| st.settings.clone())
+                    };
+                    if let Some(settings) = settings_to_save {
+                        self.save_settings_async_if_persistent(settings);
                     }
                     self.upsert_hybrid_playlist_in_state(&pl);
                     self.mark_sync_dirty();
@@ -3472,12 +3798,16 @@ impl PlayerCore {
         match cli.rename_playlist(kind, clean).await {
             Ok(pl) => {
                 // Remove any stale local alias so the new Yandex Music title is reflected everywhere.
-                {
+                let settings_to_save = {
                     let mut st = self.state.write();
                     let pl_key = format!("pl:{uid}:{kind}");
-                    if st.settings.custom_names.remove(&pl_key).is_some() {
-                        let _ = st.settings.save();
-                    }
+                    st.settings
+                        .custom_names
+                        .remove(&pl_key)
+                        .map(|_| st.settings.clone())
+                };
+                if let Some(settings) = settings_to_save {
+                    self.save_settings_async_if_persistent(settings);
                 }
                 self.emit(CoreNotification::Toast(format!("Переименовано в «{}»", pl.title)));
                 self.sync_library().await;
@@ -3492,7 +3822,7 @@ impl PlayerCore {
             match self.cache.delete_hybrid_playlist(&rec.id) {
                 Ok(_) => {
                     let _ = self.cache.delete_yt_saved_playlist_by_kind(kind);
-                    {
+                    let settings_to_save = {
                         let mut st = self.state.write();
                         st.playlists
                             .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
@@ -3500,8 +3830,9 @@ impl PlayerCore {
                         st.settings.custom_names.remove(&pl_key);
                         st.settings.pinned_items.retain(|k| k != &pl_key);
                         st.settings.remove_item_from_folders(&pl_key);
-                        let _ = st.settings.save();
-                    }
+                        st.settings.clone()
+                    };
+                    self.save_settings_async_if_persistent(settings_to_save);
                     self.mark_sync_dirty();
                     self.sync_mobile_browse_tree();
                     self.emit(CoreNotification::PlaylistDeleted { owner_uid: 0, kind });
@@ -3516,14 +3847,15 @@ impl PlayerCore {
         let uid = cli.uid();
         match cli.delete_playlist(kind).await {
             Ok(()) => {
-                {
+                let settings_to_save = {
                     let mut st = self.state.write();
                     let pl_key = format!("pl:{uid}:{kind}");
                     st.settings.custom_names.remove(&pl_key);
                     st.settings.pinned_items.retain(|k| k != &pl_key);
                     st.settings.remove_item_from_folders(&pl_key);
-                    let _ = st.settings.save();
-                }
+                    st.settings.clone()
+                };
+                self.save_settings_async_if_persistent(settings_to_save);
                 self.emit(CoreNotification::PlaylistDeleted {
                     owner_uid: uid,
                     kind,
@@ -4046,13 +4378,15 @@ impl PlayerCore {
     pub async fn toggle_like_track(self: &Arc<Self>, track: Track) {
         self.record_user_action();
         if self.playback_target().is_remote() {
-            let already = self.state.read().liked_ids.contains(&track.id);
             if self.client().is_some() || track.is_youtube() {
-                self.toggle_like_track_local(track.clone()).await;
-                self.send_remote_cmd(RemotePlaybackCmd::LikeTrack {
-                    track: track_to_compact(&track),
-                    liked: Some(!already),
-                });
+                if let Some((target_track, liked)) =
+                    self.toggle_like_track_local_outcome(track).await
+                {
+                    self.send_remote_cmd(RemotePlaybackCmd::LikeTrack {
+                        track: track_to_compact(&target_track),
+                        liked: Some(liked),
+                    });
+                }
             } else {
                 self.send_remote_cmd(RemotePlaybackCmd::LikeTrack {
                     track: track_to_compact(&track),
@@ -4061,10 +4395,17 @@ impl PlayerCore {
             }
             return;
         }
-        self.toggle_like_track_local(track).await;
+        let _ = self.toggle_like_track_local_outcome(track).await;
     }
 
     pub(crate) async fn toggle_like_track_local(self: &Arc<Self>, track: Track) {
+        let _ = self.toggle_like_track_local_outcome(track).await;
+    }
+
+    async fn toggle_like_track_local_outcome(
+        self: &Arc<Self>,
+        track: Track,
+    ) -> Option<(Track, bool)> {
         if crate::uncensor::is_synthetic_track_id(&track.id) {
             let already = {
                 let mut st = self.state.write();
@@ -4081,19 +4422,24 @@ impl PlayerCore {
                 }
                 already
             };
-            let mut restored = self.cache.load_restored_liked_tracks();
-            if already {
-                restored.retain(|t| t.id != track.id);
-            } else if !restored.iter().any(|t| t.id == track.id) {
-                restored.insert(0, track.clone());
+            {
+                let _db_guard = likes_db_lock().lock();
+                let mut restored = self.cache.load_restored_liked_tracks();
+                if already {
+                    restored.retain(|t| t.id != track.id);
+                } else if !restored.iter().any(|t| t.id == track.id) {
+                    restored.insert(0, track.clone());
+                }
+                let _ = self.cache.save_restored_liked_tracks(&restored);
             }
-            let _ = self.cache.save_restored_liked_tracks(&restored);
             self.sync_mobile_browse_tree();
             self.emit(CoreNotification::LibraryUpdated);
             if already {
-                self.emit(CoreNotification::UnlikedTrack { track });
+                self.emit(CoreNotification::UnlikedTrack {
+                    track: track.clone(),
+                });
             }
-            return;
+            return Some((track, !already));
         }
         if track.is_youtube() {
             let already_liked = self.state.read().liked_ids.contains(&track.id);
@@ -4119,7 +4465,7 @@ impl PlayerCore {
                             self.emit(CoreNotification::Toast(
                                 "Добавлено в Яндекс Музыку".into(),
                             ));
-                            return;
+                            return Some((ym_tr, true));
                         }
                         Err(e) => {
                             ym_like_error = Some(e.to_string());
@@ -4129,23 +4475,44 @@ impl PlayerCore {
             }
 
             // Resolve canonical link outside the global state write lock.
-            let pre_link = track
-                .youtube_video_id()
-                .and_then(|vid| {
-                    self.cache
-                        .get_canonical_link_for_yt(vid)
-                        .map(|link| (vid.to_string(), link.ym_track_id))
-                });
+            let pre_link = track.youtube_video_id().and_then(|vid| {
+                self.cache
+                    .get_canonical_link_for_yt(vid)
+                    .map(|link| (vid.to_string(), link.ym_track_id))
+            });
             let mut canonical_links = HashMap::new();
             if let Some((vid, ym_id)) = pre_link {
                 canonical_links.insert(vid, ym_id);
             }
+            let hybrid_ym = self.provider_mode().uses_yandex();
+            let mut unliked_ym_twins: Vec<String> = Vec::new();
             let already = {
                 let mut st = self.state.write();
                 let already = st.liked_ids.contains(&track.id);
                 if already {
                     st.liked_ids.remove(&track.id);
                     st.liked_tracks.retain(|t| t.id != track.id);
+                    if hybrid_ym {
+                        let unavailable_ids = st.unavailable_track_ids.clone();
+                        for t in &st.liked_tracks {
+                            if !t.is_youtube()
+                                && is_canonical_ym_yt_pair_cached(&canonical_links, t, &track)
+                            {
+                                let ym_usable = is_ym_track_playable(t, &unavailable_ids)
+                                    && !Self::is_track_blocked_in_state(&st, t);
+                                if !ym_usable {
+                                    unliked_ym_twins.push(t.id.clone());
+                                }
+                            }
+                        }
+                        if !unliked_ym_twins.is_empty() {
+                            for ym_id in &unliked_ym_twins {
+                                st.liked_ids.remove(ym_id);
+                            }
+                            st.liked_tracks
+                                .retain(|t| !unliked_ym_twins.contains(&t.id));
+                        }
+                    }
                 } else {
                     st.liked_ids.insert(track.id.clone());
                     st.disliked_ids.remove(&track.id);
@@ -4154,8 +4521,10 @@ impl PlayerCore {
                             && is_canonical_ym_yt_pair_cached(&canonical_links, t, &track)
                     });
                     if let Some(idx) = ym_twin_idx {
-                        let ym_usable = is_ym_track_playable(&st.liked_tracks[idx], &st.unavailable_track_ids)
-                            && !Self::is_track_blocked_in_state(&st, &st.liked_tracks[idx]);
+                        let ym_usable = is_ym_track_playable(
+                            &st.liked_tracks[idx],
+                            &st.unavailable_track_ids,
+                        ) && !Self::is_track_blocked_in_state(&st, &st.liked_tracks[idx]);
                         if !ym_usable {
                             // Prefer playable YT twin when YM track is unavailable/blocked.
                             st.liked_tracks[idx] = track.clone();
@@ -4167,13 +4536,36 @@ impl PlayerCore {
                 already
             };
             // Persist strictly in isolated `yt_liked_tracks` table (NEVER touch Yandex `liked_tracks`!)
-            let mut yt_likes = self.load_yt_liked_tracks_with_migration();
-            if already {
-                yt_likes.retain(|t| t.id != track.id);
-            } else if !yt_likes.iter().any(|t| t.id == track.id) {
-                yt_likes.insert(0, track.clone());
+            {
+                let _db_guard = likes_db_lock().lock();
+                let mut yt_likes = self.load_yt_liked_tracks_with_migration();
+                if already {
+                    yt_likes.retain(|t| t.id != track.id);
+                } else if !yt_likes.iter().any(|t| t.id == track.id) {
+                    yt_likes.insert(0, track.clone());
+                }
+                let _ = self.cache.save_yt_liked_tracks(&yt_likes);
             }
-            let _ = self.cache.save_yt_liked_tracks(&yt_likes);
+            if !unliked_ym_twins.is_empty() {
+                self.persist_ym_liked_tracks_cache(None);
+                if let Some(cli) = self.client() {
+                    let me = self.clone();
+                    self.rt_handle.spawn(async move {
+                        for ym_id in unliked_ym_twins {
+                            match cli.unlike_track(&ym_id).await {
+                                Ok(new_rev) => {
+                                    me.persist_ym_liked_tracks_cache(new_rev);
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        "YM twin unlike skipped for {ym_id}: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
             if self.is_yt_authenticated()
                 && let Some(vid) = track.youtube_video_id().map(str::to_string)
             {
@@ -4192,7 +4584,9 @@ impl PlayerCore {
             self.sync_mobile_browse_tree();
             self.emit(CoreNotification::LibraryUpdated);
             if already {
-                self.emit(CoreNotification::UnlikedTrack { track });
+                self.emit(CoreNotification::UnlikedTrack {
+                    track: track.clone(),
+                });
             } else if self.provider_mode().uses_yandex() {
                 let msg = if ym_like_error.is_some() {
                     "Добавлено только в YT · ошибка ЯМ"
@@ -4201,9 +4595,11 @@ impl PlayerCore {
                 };
                 self.emit(CoreNotification::Toast(msg.into()));
             }
-            return;
+            return Some((track, !already));
         }
-        let Some(cli) = self.client() else { return };
+        let cli = self.client()?;
+        let _inflight =
+            StaticInflightGuard::try_acquire(entity_like_inflight(), format!("ym_like:{}", track.id))?;
         let already = self.state.read().liked_ids.contains(&track.id);
         let res = if already {
             cli.unlike_track(&track.id).await
@@ -4258,21 +4654,27 @@ impl PlayerCore {
                 if already && self.provider_mode().uses_youtube() {
                     // Also remove canonically paired YT twin from YT likes so unliking the YM
                     // track does not resurrect a hidden `[YT]` duplicate on the next sync.
-                    let mut yt_likes = self.load_yt_liked_tracks_with_migration();
-                    let mut removed_ids: Vec<String> = Vec::new();
-                    yt_likes.retain(|yt| {
-                        if is_canonical_ym_yt_pair(&self.cache, &track, yt) {
-                            removed_ids.push(yt.id.clone());
-                            if let Some(vid) = yt.youtube_video_id() {
-                                removed_yt_twin_vids.push(vid.to_string());
+                    let removed_ids = {
+                        let _db_guard = likes_db_lock().lock();
+                        let mut yt_likes = self.load_yt_liked_tracks_with_migration();
+                        let mut removed_ids: Vec<String> = Vec::new();
+                        yt_likes.retain(|yt| {
+                            if is_canonical_ym_yt_pair(&self.cache, &track, yt) {
+                                removed_ids.push(yt.id.clone());
+                                if let Some(vid) = yt.youtube_video_id() {
+                                    removed_yt_twin_vids.push(vid.to_string());
+                                }
+                                false
+                            } else {
+                                true
                             }
-                            false
-                        } else {
-                            true
+                        });
+                        if !removed_ids.is_empty() {
+                            let _ = self.cache.save_yt_liked_tracks(&yt_likes);
                         }
-                    });
+                        removed_ids
+                    };
                     if !removed_ids.is_empty() {
-                        let _ = self.cache.save_yt_liked_tracks(&yt_likes);
                         let mut st = self.state.write();
                         for rid in &removed_ids {
                             st.liked_ids.remove(rid);
@@ -4295,18 +4697,25 @@ impl PlayerCore {
                 self.sync_mobile_browse_tree();
                 self.emit(CoreNotification::LibraryUpdated);
                 if already {
-                    self.emit(CoreNotification::UnlikedTrack { track });
+                    self.emit(CoreNotification::UnlikedTrack {
+                        track: track.clone(),
+                    });
                 } else if self.provider_mode().uses_youtube() {
                     self.emit(CoreNotification::Toast(
                         "Добавлено в Яндекс Музыку".into(),
                     ));
                 }
+                Some((track, !already))
             }
-            Err(e) => self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}"))),
+            Err(e) => {
+                self.emit(CoreNotification::Toast(format!("Ошибка лайка: {e}")));
+                None
+            }
         }
     }
 
     fn persist_ym_liked_tracks_cache(&self, new_revision: Option<i64>) {
+        let _db_guard = likes_db_lock().lock();
         let rev = if let Some(r) = new_revision {
             *self.liked_revision.write() = r;
             r
@@ -4346,19 +4755,23 @@ impl PlayerCore {
                 updated_at: chrono::Utc::now().timestamp(),
             });
         }
-        let mut yt_likes = self.load_yt_liked_tracks_with_migration();
-        let mut removed_ids: Vec<String> = Vec::new();
-        yt_likes.retain(|t| {
-            if t.id == yt_track.id || is_canonical_ym_yt_pair(&self.cache, ym_tr, t) {
-                removed_ids.push(t.id.clone());
-                false
-            } else {
-                true
+        let removed_ids = {
+            let _db_guard = likes_db_lock().lock();
+            let mut yt_likes = self.load_yt_liked_tracks_with_migration();
+            let mut removed_ids: Vec<String> = Vec::new();
+            yt_likes.retain(|t| {
+                if t.id == yt_track.id || is_canonical_ym_yt_pair(&self.cache, ym_tr, t) {
+                    removed_ids.push(t.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_ids.is_empty() {
+                let _ = self.cache.save_yt_liked_tracks(&yt_likes);
             }
-        });
-        if !removed_ids.is_empty() {
-            let _ = self.cache.save_yt_liked_tracks(&yt_likes);
-        }
+            removed_ids
+        };
         let canonical_links = {
             let vids: HashSet<String> = self
                 .state
@@ -4491,6 +4904,12 @@ impl PlayerCore {
             return;
         }
         let Some(cli) = self.client() else { return };
+        let Some(_inflight) = StaticInflightGuard::try_acquire(
+            entity_like_inflight(),
+            format!("ym_artist:{}", artist.id),
+        ) else {
+            return;
+        };
         let already = self
             .state
             .read()
@@ -4534,20 +4953,26 @@ impl PlayerCore {
 
     pub async fn toggle_like_album(self: &Arc<Self>, album: noctune_api::Album) {
         if crate::uncensor::is_synthetic_album_id(&album.id) {
-            let already = {
+            let (already, settings_to_save) = {
                 let mut st = self.state.write();
                 let already = st.liked_albums.iter().any(|a| a.id == album.id);
-                if already {
+                let settings_to_save = if already {
                     st.liked_albums.retain(|a| a.id != album.id);
                     let key_pin = format!("alb:{}", album.id);
                     st.settings.pinned_items.retain(|k| k != &key_pin);
                     st.settings.remove_item_from_folders(&key_pin);
-                    self.save_settings_if_persistent(&st.settings);
-                } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
-                    st.liked_albums.insert(0, album.clone());
-                }
-                already
+                    Some(st.settings.clone())
+                } else {
+                    if !st.liked_albums.iter().any(|a| a.id == album.id) {
+                        st.liked_albums.insert(0, album.clone());
+                    }
+                    None
+                };
+                (already, settings_to_save)
             };
+            if let Some(settings) = settings_to_save {
+                self.save_settings_async_if_persistent(settings);
+            }
             let mut restored = self.cache.load_restored_liked_albums();
             if already {
                 restored.retain(|a| a.id != album.id);
@@ -4566,15 +4991,15 @@ impl PlayerCore {
         }
         if album.is_youtube() {
             let key = album_dedupe_key(&album);
-            let already = {
+            let (already, settings_to_save) = {
                 let mut st = self.state.write();
                 let already = st.liked_albums.iter().any(|a| a.id == album.id);
-                if already {
+                let settings_to_save = if already {
                     st.liked_albums.retain(|a| a.id != album.id);
                     let key_pin = format!("alb:{}", album.id);
                     st.settings.pinned_items.retain(|k| k != &key_pin);
                     st.settings.remove_item_from_folders(&key_pin);
-                    self.save_settings_if_persistent(&st.settings);
+                    Some(st.settings.clone())
                 } else {
                     let ym_twin_idx = key.as_ref().and_then(|k| {
                         st.liked_albums
@@ -4588,9 +5013,13 @@ impl PlayerCore {
                     } else if !st.liked_albums.iter().any(|a| a.id == album.id) {
                         st.liked_albums.insert(0, album.clone());
                     }
-                }
-                already
+                    None
+                };
+                (already, settings_to_save)
             };
+            if let Some(settings) = settings_to_save {
+                self.save_settings_async_if_persistent(settings);
+            }
             if already {
                 let _ = self.cache.delete_yt_liked_album(&album.id);
             } else {
@@ -4617,6 +5046,12 @@ impl PlayerCore {
             return;
         }
         let Some(cli) = self.client() else { return };
+        let Some(_inflight) = StaticInflightGuard::try_acquire(
+            entity_like_inflight(),
+            format!("ym_album:{}", album.id),
+        ) else {
+            return;
+        };
         let already = self
             .state
             .read()
@@ -4630,7 +5065,7 @@ impl PlayerCore {
         };
         match res {
             Ok(()) => {
-                {
+                let settings_to_save = {
                     let key = album_dedupe_key(&album);
                     let mut st = self.state.write();
                     if already {
@@ -4638,7 +5073,7 @@ impl PlayerCore {
                         let key_pin = format!("alb:{}", album.id);
                         st.settings.pinned_items.retain(|k| k != &key_pin);
                         st.settings.remove_item_from_folders(&key_pin);
-                        let _ = st.settings.save();
+                        Some(st.settings.clone())
                     } else {
                         let ym_usable = album.available != Some(false);
                         let has_yt_twin = key.as_ref().is_some_and(|k| {
@@ -4658,7 +5093,11 @@ impl PlayerCore {
                         } else if !has_yt_twin && !st.liked_albums.iter().any(|a| a.id == album.id) {
                             st.liked_albums.insert(0, album.clone());
                         }
+                        None
                     }
+                };
+                if let Some(settings) = settings_to_save {
+                    self.save_settings_async_if_persistent(settings);
                 }
                 self.emit(CoreNotification::LibraryUpdated);
                 self.emit(CoreNotification::Toast(if already {
@@ -4717,15 +5156,16 @@ impl PlayerCore {
 
             if already {
                 let _ = self.cache.delete_yt_saved_playlist_by_kind(kind);
-                {
+                let settings_to_save = {
                     let mut st = self.state.write();
                     st.playlists
                         .retain(|p| !(p.owner_uid() == 0 && p.kind == kind));
                     let key = format!("pl:0:{kind}");
                     st.settings.pinned_items.retain(|k| k != &key);
                     st.settings.remove_item_from_folders(&key);
-                    self.save_settings_if_persistent(&st.settings);
-                }
+                    st.settings.clone()
+                };
+                self.save_settings_async_if_persistent(settings_to_save);
                 if self.is_yt_authenticated()
                     && let Some(pid) = yt_pid
                 {
@@ -4786,6 +5226,12 @@ impl PlayerCore {
         if owner_uid == cli.uid() {
             return;
         }
+        let Some(_inflight) = StaticInflightGuard::try_acquire(
+            entity_like_inflight(),
+            format!("ym_pl:{owner_uid}:{kind}"),
+        ) else {
+            return;
+        };
         let already = self
             .state
             .read()
@@ -4799,7 +5245,7 @@ impl PlayerCore {
         };
         match res {
             Ok(()) => {
-                {
+                let settings_to_save = {
                     let mut st = self.state.write();
                     if already {
                         st.playlists
@@ -4807,14 +5253,20 @@ impl PlayerCore {
                         let key = format!("pl:{owner_uid}:{kind}");
                         st.settings.pinned_items.retain(|k| k != &key);
                         st.settings.remove_item_from_folders(&key);
-                        let _ = st.settings.save();
-                    } else if !st
-                        .playlists
-                        .iter()
-                        .any(|p| p.owner_uid() == owner_uid && p.kind == kind)
-                    {
-                        st.playlists.push(playlist.clone());
+                        Some(st.settings.clone())
+                    } else {
+                        if !st
+                            .playlists
+                            .iter()
+                            .any(|p| p.owner_uid() == owner_uid && p.kind == kind)
+                        {
+                            st.playlists.push(playlist.clone());
+                        }
+                        None
                     }
+                };
+                if let Some(settings) = settings_to_save {
+                    self.save_settings_async_if_persistent(settings);
                 }
                 self.emit(CoreNotification::LibraryUpdated);
                 self.emit(CoreNotification::Toast(if already {
@@ -4854,33 +5306,66 @@ impl PlayerCore {
         }
         let mut resolved = Vec::new();
         if !ym_ids.is_empty() {
-            let mut missing_ym = Vec::new();
-            for ymid in ym_ids {
-                if let Some(cached) = self.cache.get_track(&ymid) {
-                    resolved.push(cached);
-                } else {
-                    missing_ym.push(ymid);
+            let cache = self.cache.clone();
+            let (cached_ym, missing_ym) = tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                let mut missing = Vec::new();
+                for ymid in ym_ids {
+                    if let Some(cached) = cache.get_track(&ymid) {
+                        found.push(cached);
+                    } else {
+                        missing.push(ymid);
+                    }
                 }
-            }
+                (found, missing)
+            })
+            .await
+            .unwrap_or_default();
+            resolved.extend(cached_ym);
             if !missing_ym.is_empty()
                 && let Some(cli) = self.client()
                 && let Ok(tracks) = cli.get_tracks(&missing_ym).await
             {
-                let _ = self.cache.upsert_tracks(&tracks);
+                let cache = self.cache.clone();
+                let to_upsert = tracks.clone();
+                let _ = tokio::task::spawn_blocking(move || cache.upsert_tracks(&to_upsert)).await;
                 resolved.extend(tracks);
             }
         }
         let yt_enabled = self.is_youtube_enabled();
-        for ytid in yt_ids {
-            if let Some(cached) = self.cache.get_track(&ytid) {
-                resolved.push(cached);
-            } else if yt_enabled
-                && let Some(vid) = ytid.strip_prefix(noctune_api::YT_ID_PREFIX)
-                && let Ok(Some(meta)) = self.yt.client().get_track_meta(vid).await
-            {
-                let model = crate::ytmusic::yt_track_to_model(&meta);
-                let _ = self.cache.upsert_tracks(std::slice::from_ref(&model));
-                resolved.push(model);
+        if !yt_ids.is_empty() {
+            let cache = self.cache.clone();
+            let (cached_yt, missing_yt) = tokio::task::spawn_blocking(move || {
+                let mut found = Vec::new();
+                let mut missing = Vec::new();
+                for ytid in yt_ids {
+                    if let Some(cached) = cache.get_track(&ytid) {
+                        found.push(cached);
+                    } else {
+                        missing.push(ytid);
+                    }
+                }
+                (found, missing)
+            })
+            .await
+            .unwrap_or_default();
+            resolved.extend(cached_yt);
+            if yt_enabled && !missing_yt.is_empty() {
+                let mut fetched_yt = Vec::new();
+                for ytid in missing_yt {
+                    if let Some(vid) = ytid.strip_prefix(noctune_api::YT_ID_PREFIX)
+                        && let Ok(Some(meta)) = self.yt.client().get_track_meta(vid).await
+                    {
+                        fetched_yt.push(crate::ytmusic::yt_track_to_model(&meta));
+                    }
+                }
+                if !fetched_yt.is_empty() {
+                    let cache = self.cache.clone();
+                    let to_upsert = fetched_yt.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || cache.upsert_tracks(&to_upsert)).await;
+                    resolved.extend(fetched_yt);
+                }
             }
         }
         if !resolved.is_empty() {
@@ -4918,6 +5403,12 @@ impl PlayerCore {
     }
 
     pub async fn dislike_track(self: &Arc<Self>, track: Track) {
+        let Some(_inflight) = StaticInflightGuard::try_acquire(
+            entity_like_inflight(),
+            format!("dislike:{}", track.id),
+        ) else {
+            return;
+        };
         let (already, was_liked) = {
             let st = self.state.read();
             (
@@ -4956,6 +5447,7 @@ impl PlayerCore {
         match res {
             Ok(()) => {
                 let mut next_changed = false;
+                let mut queue_delta: Option<noctune_connect_proto::QueueDelta> = None;
                 {
                     let mut st = self.state.write();
                     if already {
@@ -4965,36 +5457,51 @@ impl PlayerCore {
                         st.liked_ids.remove(&track.id);
                         st.liked_tracks.retain(|t| t.id != track.id);
                         // Drop upcoming copies of this disliked track from the queue so it won't play.
+                        st.ensure_queue_item_ids_sync();
                         let start = (st.queue_index + 1).min(st.queue.len());
                         if start < st.queue.len() {
-                            let old_next = st.queue.get(start).map(|t| t.id.clone());
-                            st.drain_filter_queue_tail(start, |t| t.id != track.id);
-                            let new_next = st.queue.get(start).map(|t| t.id.clone());
-                            next_changed = old_next != new_next;
-                            st.queue_revision = st.queue_revision.wrapping_add(1);
+                            let removed_item_ids: Vec<u64> = st.queue[start..]
+                                .iter()
+                                .zip(st.queue_item_ids[start..].iter())
+                                .filter_map(|(t, qid)| (t.id == track.id).then_some(*qid))
+                                .collect();
+                            if !removed_item_ids.is_empty() {
+                                let old_next = st.queue.get(start).map(|t| t.id.clone());
+                                st.drain_filter_queue_tail(start, |t| t.id != track.id);
+                                let new_next = st.queue.get(start).map(|t| t.id.clone());
+                                next_changed = old_next != new_next;
+                                let base_rev = st.queue_revision;
+                                st.queue_revision = st.queue_revision.wrapping_add(1);
+                                let active_item_id =
+                                    st.queue_item_ids.get(st.queue_index).copied();
+                                queue_delta = Some(noctune_connect_proto::QueueDelta {
+                                    base_rev,
+                                    new_rev: st.queue_revision,
+                                    active_item_id,
+                                    op: noctune_connect_proto::QueueDeltaOp::Remove {
+                                        item_ids: removed_item_ids,
+                                    },
+                                });
+                            }
                         }
                     }
                 }
+                if let Some(delta) = queue_delta {
+                    self.publish_connect_queue_delta(delta);
+                }
                 if !already {
                     if is_synthetic {
+                        let _db_guard = likes_db_lock().lock();
                         let mut restored = self.cache.load_restored_liked_tracks();
                         restored.retain(|t| t.id != track.id);
                         let _ = self.cache.save_restored_liked_tracks(&restored);
                     } else if track.is_youtube() {
+                        let _db_guard = likes_db_lock().lock();
                         let mut yt_likes = self.load_yt_liked_tracks_with_migration();
                         yt_likes.retain(|t| t.id != track.id);
                         let _ = self.cache.save_yt_liked_tracks(&yt_likes);
                     } else {
-                        let rev = *self.liked_revision.read();
-                        let ym_likes: Vec<Track> = self
-                            .state
-                            .read()
-                            .liked_tracks
-                            .iter()
-                            .filter(|t| !t.is_youtube() && !crate::uncensor::is_synthetic_track_id(&t.id))
-                            .cloned()
-                            .collect();
-                        let _ = self.cache.save_liked_tracks(rev, &ym_likes);
+                        self.persist_ym_liked_tracks_cache(None);
                     }
                 }
                 self.emit(CoreNotification::LibraryUpdated);
@@ -5131,12 +5638,14 @@ impl PlayerCore {
         }
         if restore_like {
             if is_synthetic {
+                let _db_guard = likes_db_lock().lock();
                 let mut restored = self.cache.load_restored_liked_tracks();
                 if !restored.iter().any(|t| t.id == track.id) {
                     restored.insert(0, track.clone());
                 }
                 let _ = self.cache.save_restored_liked_tracks(&restored);
             } else if track.is_youtube() {
+                let _db_guard = likes_db_lock().lock();
                 let mut yt_likes = self.load_yt_liked_tracks_with_migration();
                 if !yt_likes.iter().any(|t| t.id == track.id) {
                     yt_likes.insert(0, track.clone());
@@ -5159,7 +5668,16 @@ impl PlayerCore {
 
     /// Download & decrypt a track for offline playback.
     pub async fn download_offline_track(self: &Arc<Self>, track: Track) {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
         let tid = track.id.clone();
+        let Some(_dl_guard) =
+            StaticInflightGuard::try_acquire(offline_download_inflight(), tid.clone())
+        else {
+            tracing::debug!("Offline download already in flight for {tid}");
+            return;
+        };
 
         if let Some(vid) = track.youtube_video_id().map(str::to_string) {
             let yt_enabled = self.is_youtube_enabled();
@@ -5205,34 +5723,54 @@ impl PlayerCore {
                         req = req.header(name.as_str(), val.as_str());
                     }
                 }
-                let bytes = req.send().await?.error_for_status()?.bytes().await?;
-                tokio::fs::create_dir_all(self.cache.offline_dir()).await?;
-                let safe_stem = tid.replace(':', "_");
-                let dest = self.cache.offline_dir().join(format!("{safe_stem}.{ext}"));
-                let tmp = self.cache.offline_dir().join(format!(
-                    "{safe_stem}.{ext}.{}.tmp",
-                    uuid::Uuid::new_v4().simple()
-                ));
-                tokio::fs::write(&tmp, &bytes).await?;
+                let resp = req.send().await?.error_for_status()?;
+                let offline_dir = self.cache.offline_dir();
+                tokio::fs::create_dir_all(offline_dir).await?;
+                let (dest, tmp) = offline_track_file_paths(offline_dir, &tid, ext)?;
+                let mut tmp_guard = TempFileGuard::new(tmp.clone());
+                let mut total_bytes: u64 = 0;
+                {
+                    let mut file = tokio::fs::File::create(&tmp).await?;
+                    let mut stream = resp.bytes_stream();
+                    while let Some(chunk) = stream.next().await {
+                        let data = chunk?;
+                        file.write_all(&data).await?;
+                        total_bytes = total_bytes.saturating_add(data.len() as u64);
+                    }
+                    file.flush().await?;
+                }
                 if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+                    tmp_guard.disarm();
                     let _ = tokio::fs::remove_file(&tmp).await;
                     return Err(e.into());
                 }
-                self.cache
-                    .save_offline_track(&track, dest, &codec, bytes.len() as u64)?;
+                tmp_guard.disarm();
+                let cache = self.cache.clone();
+                let track_for_save = track.clone();
+                let codec_for_save = codec.clone();
+                tokio::task::spawn_blocking(move || {
+                    cache.save_offline_track(&track_for_save, dest, &codec_for_save, total_bytes)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("Ошибка сохранения офлайн-трека: {e}"))??;
                 Ok(())
             }
             .await;
 
             match result {
                 Ok(()) => {
-                    let offline_list = self.cache.list_offline_tracks();
-                    let mut st = self.state.write();
-                    st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
-                    st.offline_tracks = offline_list
-                        .into_iter()
-                        .map(|(t, e)| (t, e.size_bytes))
-                        .collect();
+                    let cache = self.cache.clone();
+                    if let Ok(offline_list) =
+                        tokio::task::spawn_blocking(move || cache.list_offline_tracks()).await
+                    {
+                        let mut st = self.state.write();
+                        st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+                        st.offline_tracks = offline_list
+                            .into_iter()
+                            .map(|(t, e)| (t, e.size_bytes))
+                            .collect();
+                    }
+                    self.emit(CoreNotification::LibraryUpdated);
                     self.emit(CoreNotification::DownloadProgress {
                         track_id: tid,
                         done: true,
@@ -5261,20 +5799,13 @@ impl PlayerCore {
                 .best_url()
                 .ok_or_else(|| anyhow::anyhow!("Нет URL для скачивания"))?
                 .to_string();
-            let mut bytes = cli
-                .http()
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()?
-                .bytes()
-                .await?
-                .to_vec();
-            if info.transport == "encraw"
-                && let Some(ref key_hex) = info.key {
-                    let key = decode_hex_key(key_hex)?;
-                    decrypt_encraw_in_place(&key, 0, &mut bytes);
-                }
+            let encraw_key = if info.transport == "encraw"
+                && let Some(ref key_hex) = info.key
+            {
+                Some(decode_hex_key(key_hex)?)
+            } else {
+                None
+            };
             let ext = if info.codec.contains("mp4") {
                 "m4a"
             } else if info.codec.contains("flac") {
@@ -5284,31 +5815,57 @@ impl PlayerCore {
             } else {
                 "mp3"
             };
-            let dest = self.cache.offline_dir().join(format!("{tid}.{ext}"));
-            let tmp = self.cache.offline_dir().join(format!(
-                "{tid}.{ext}.{}.tmp",
-                uuid::Uuid::new_v4().simple()
-            ));
-            tokio::fs::write(&tmp, &bytes).await?;
+            let resp = cli.http().get(&url).send().await?.error_for_status()?;
+            let offline_dir = self.cache.offline_dir();
+            tokio::fs::create_dir_all(offline_dir).await?;
+            let (dest, tmp) = offline_track_file_paths(offline_dir, &tid, ext)?;
+            let mut tmp_guard = TempFileGuard::new(tmp.clone());
+            let mut total_bytes: u64 = 0;
+            {
+                let mut file = tokio::fs::File::create(&tmp).await?;
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let mut buf = chunk?.to_vec();
+                    if let Some(ref key) = encraw_key {
+                        decrypt_encraw_in_place(key, total_bytes, &mut buf);
+                    }
+                    file.write_all(&buf).await?;
+                    total_bytes = total_bytes.saturating_add(buf.len() as u64);
+                }
+                file.flush().await?;
+            }
             if let Err(e) = tokio::fs::rename(&tmp, &dest).await {
+                tmp_guard.disarm();
                 let _ = tokio::fs::remove_file(&tmp).await;
                 return Err(e.into());
             }
-            self.cache
-                .save_offline_track(&track, dest, &info.codec, bytes.len() as u64)?;
+            tmp_guard.disarm();
+            let cache = self.cache.clone();
+            let track_for_save = track.clone();
+            let codec_for_save = info.codec.clone();
+            tokio::task::spawn_blocking(move || {
+                cache.save_offline_track(&track_for_save, dest, &codec_for_save, total_bytes)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Ошибка сохранения офлайн-трека: {e}"))??;
             Ok(())
         }
         .await;
 
         match result {
             Ok(()) => {
-                let offline_list = self.cache.list_offline_tracks();
-                let mut st = self.state.write();
-                st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
-                st.offline_tracks = offline_list
-                    .into_iter()
-                    .map(|(t, e)| (t, e.size_bytes))
-                    .collect();
+                let cache = self.cache.clone();
+                if let Ok(offline_list) =
+                    tokio::task::spawn_blocking(move || cache.list_offline_tracks()).await
+                {
+                    let mut st = self.state.write();
+                    st.offline_ids = offline_list.iter().map(|(t, _)| t.id.clone()).collect();
+                    st.offline_tracks = offline_list
+                        .into_iter()
+                        .map(|(t, e)| (t, e.size_bytes))
+                        .collect();
+                }
+                self.emit(CoreNotification::LibraryUpdated);
                 self.emit(CoreNotification::DownloadProgress {
                     track_id: tid,
                     done: true,
@@ -5405,6 +5962,7 @@ impl PlayerCore {
             return;
         }
         if let Some(p) = self.cover_map.read().get(&url).cloned() {
+            self.maybe_update_current_cover(&url, &p);
             self.emit(CoreNotification::CoverReady { url, path: p });
             return;
         }
@@ -5425,6 +5983,10 @@ impl PlayerCore {
         }
         let me = self.clone();
         self.rt_handle.spawn(async move {
+            let inflight_guard = CoverInflightGuard {
+                inflight: me.cover_inflight.clone(),
+                url: url.clone(),
+            };
             let res = if noctune_cache::is_youtube_media_host(&url) {
                 if !me.is_youtube_enabled() {
                     Err(anyhow::anyhow!("YouTube Music отключён"))
@@ -5437,7 +5999,7 @@ impl PlayerCore {
             } else {
                 me.cache.ensure_cover_cached(&url).await
             };
-            me.cover_inflight.write().remove(&url);
+            drop(inflight_guard);
             if let Ok(path) = res {
                 me.insert_cover_map(&url, path.clone());
                 me.maybe_update_current_cover(&url, &path);
@@ -5568,17 +6130,20 @@ pub(crate) fn parse_lrc_lines(lrc: &str) -> Vec<noctune_api::LyricLine> {
         }
         let mut rest = trimmed;
         let mut timestamps: Vec<f64> = Vec::new();
-        while rest.starts_with('[') {
-            let Some(close_idx) = rest.find(']') else {
+        while let Some(after_open) = rest.strip_prefix('[') {
+            let Some(close_idx) = after_open.find(']') else {
                 break;
             };
-            let tag = &rest[1..close_idx];
+            let tag = &after_open[..close_idx];
             if let Some(secs) = parse_lrc_timestamp(tag) {
                 timestamps.push(secs);
-                rest = &rest[close_idx + 1..];
+                rest = after_open[close_idx + 1..].trim_start();
+            } else if timestamps.is_empty() {
+                // Metadata tag like [ar:...], [ti:...], [al:...] — skip before any timestamp
+                rest = after_open[close_idx + 1..].trim_start();
             } else {
-                // Metadata tag like [ar:...], [ti:...], [al:...] — skip line if no timestamps
-                rest = &rest[close_idx + 1..];
+                // Preserve bracketed lyric text like [Chorus] once timestamps exist
+                break;
             }
         }
         if timestamps.is_empty() {
@@ -5603,10 +6168,14 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     }
     let mins: f64 = min_s.parse().ok()?;
     let secs: f64 = sec_s.parse().ok()?;
-    if !secs.is_finite() || secs < 0.0 || secs >= 60.0 {
+    if !mins.is_finite() || !secs.is_finite() || secs < 0.0 || secs >= 60.0 {
         return None;
     }
-    Some(mins * 60.0 + secs)
+    let total = mins * 60.0 + secs;
+    if !total.is_finite() {
+        return None;
+    }
+    Some(total)
 }
 
 #[derive(serde::Deserialize)]
@@ -5995,13 +6564,23 @@ fn dedupe_hybrid_liked_tracks(
             let yt_dur = yt.duration_ms;
             let title_keys = track_title_keys(&yt);
             let mut artist_keys = track_artist_keys(&yt);
-            // Also probe artist keys extracted from `"Artist - Title"` YT titles.
+            // Also probe artist keys and stripped titles extracted from `"Artist - Title"` YT titles.
+            let mut yt_title_variants: Vec<String> = vec![yt_title.clone()];
             for sep in [" - ", " — ", " – "] {
                 if let Some((left, right)) = yt.title.split_once(sep) {
                     for part in [left, right] {
                         let ak = noctune_cache::canonical_artist_key(part);
                         if !ak.is_empty() && !artist_keys.contains(&ak) {
                             artist_keys.push(ak);
+                        }
+                    }
+                    let left_ak = noctune_cache::canonical_artist_key(left);
+                    if !left_ak.is_empty() && artist_keys.iter().any(|k| k == &left_ak) {
+                        let stripped = right.trim();
+                        if !stripped.is_empty()
+                            && !yt_title_variants.iter().any(|v| v == stripped)
+                        {
+                            yt_title_variants.push(stripped.to_string());
                         }
                     }
                 }
@@ -6030,16 +6609,18 @@ fn dedupe_hybrid_liked_tracks(
             for &idx in &candidate_indices {
                 let existing = &combined[idx];
                 if !existing.is_youtube()
-                    && noctune_cache::is_canonical_track_match(
-                        &existing.artist_names(),
-                        &existing.display_title(),
-                        existing.duration_ms,
-                        None,
-                        &yt_artist,
-                        &yt_title,
-                        yt_dur,
-                        None,
-                    )
+                    && yt_title_variants.iter().any(|cand_title| {
+                        noctune_cache::is_canonical_track_match(
+                            &existing.artist_names(),
+                            &existing.display_title(),
+                            existing.duration_ms,
+                            None,
+                            &yt_artist,
+                            cand_title,
+                            yt_dur,
+                            None,
+                        )
+                    })
                 {
                     matched_idx = Some(idx);
                     break;
@@ -6051,16 +6632,18 @@ fn dedupe_hybrid_liked_tracks(
                 for &idx in &candidate_indices {
                     let existing = &combined[idx];
                     if existing.is_youtube()
-                        && noctune_cache::is_canonical_track_match(
-                            &existing.artist_names(),
-                            &existing.display_title(),
-                            existing.duration_ms,
-                            None,
-                            &yt_artist,
-                            &yt_title,
-                            yt_dur,
-                            None,
-                        )
+                        && yt_title_variants.iter().any(|cand_title| {
+                            noctune_cache::is_canonical_track_match(
+                                &existing.artist_names(),
+                                &existing.display_title(),
+                                existing.duration_ms,
+                                None,
+                                &yt_artist,
+                                cand_title,
+                                yt_dur,
+                                None,
+                            )
+                        })
                     {
                         matched_idx = Some(idx);
                         break;

@@ -37,7 +37,14 @@ impl PlayerCore {
     /// Mutate and persist `settings.modules` atomically, notifying listeners and
     /// lazily loading/releasing module memory caches when modules are toggled.
     pub fn mutate_modules(&self, f: impl FnOnce(&mut ModulesConfig)) {
-        let (tagify_before, tagify_after, uncensor_before, uncensor_after, uncensor_changed) = {
+        let (
+            tagify_before,
+            tagify_after,
+            uncensor_before,
+            uncensor_after,
+            uncensor_changed,
+            settings_to_save,
+        ) = {
             let mut st = self.state.write();
             let before_tagify = st.settings.modules.tagify;
             let before_uncensor = st.settings.modules.prefer_original_tracks;
@@ -56,7 +63,39 @@ impl PlayerCore {
                 st.track_ratings.clear();
                 st.track_ratings.shrink_to_fit();
             }
-            if before_uncensor && !after_uncensor {
+            let settings_to_save = st.settings.clone();
+            (
+                before_tagify,
+                after_tagify,
+                before_uncensor,
+                after_uncensor,
+                changed_uncensor,
+                settings_to_save,
+            )
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
+        if !tagify_before && tagify_after {
+            let tags = self.cache.load_all_tags();
+            let ratings = self.cache.load_all_ratings();
+            let mut st = self.state.write();
+            st.track_tags = tags;
+            st.track_ratings = ratings;
+        }
+        if uncensor_changed {
+            self.sync_local_uncensor_change_to_connect();
+        }
+        if !self.effective_uncensor_enabled() {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut c = self.uncensor_cache.write();
+                c.clear();
+                c.shrink_to_fit();
+            }
+            *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
+            if uncensor_before && !uncensor_after {
+                let mut st = self.state.write();
                 clear_uncensor_ui_state(&mut st);
                 let has_manual = st.current_track.as_ref().is_some_and(|cur| {
                     st.settings.modules.local_audio_overrides.contains_key(&cur.id)
@@ -71,36 +110,9 @@ impl PlayerCore {
                     st.current_track_uncensor_badge = None;
                 }
             }
-            let _ = st.settings.save();
-            (
-                before_tagify,
-                after_tagify,
-                before_uncensor,
-                after_uncensor,
-                changed_uncensor,
-            )
-        };
-        if !tagify_before && tagify_after {
-            let tags = self.cache.load_all_tags();
-            let ratings = self.cache.load_all_ratings();
-            let mut st = self.state.write();
-            st.track_tags = tags;
-            st.track_ratings = ratings;
-        }
-        if !uncensor_after {
-            self.uncensor_manifest_gen
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let mut c = self.uncensor_cache.write();
-            c.clear();
-            c.shrink_to_fit();
-            *self.uncensor_manifest.write() = None;
-            self.loaded_uncensor_manifest_urls.write().clear();
         }
         if uncensor_before != uncensor_after {
             self.clear_preload_sync();
-        }
-        if uncensor_changed {
-            self.sync_local_uncensor_change_to_connect();
         }
         self.sync_audio_spectrum_needed();
         self.mark_sync_dirty();
@@ -178,7 +190,10 @@ impl PlayerCore {
 
     /// Arm or cancel the countdown sleep timer (in minutes), restoring any fade-out volume.
     pub fn set_sleep_timer_mins(&self, mins: Option<u64>) {
-        let end_ts = mins.map(|m| Utc::now().timestamp() + (m * 60) as i64);
+        let end_ts = mins.map(|m| {
+            let secs = m.saturating_mul(60).min(i64::MAX as u64) as i64;
+            Utc::now().timestamp().saturating_add(secs)
+        });
         {
             let mut st = self.state.write();
             st.sleep_timer_end_ts = end_ts;
@@ -250,7 +265,7 @@ impl PlayerCore {
             return;
         }
         let lower = trimmed.to_lowercase();
-        let (added, cur_blocked) = {
+        let (settings_to_save, cur_blocked) = {
             let mut st = self.state.write();
             let exists = st
                 .settings
@@ -258,20 +273,20 @@ impl PlayerCore {
                 .blocked_artists
                 .iter()
                 .any(|a| a.trim().to_lowercase() == lower);
-            let added = if !exists {
+            let settings_to_save = if !exists {
                 st.settings.modules.blocked_artists.push(trimmed.clone());
-                let _ = st.settings.save();
-                true
+                Some(st.settings.clone())
             } else {
-                false
+                None
             };
             let cur_blocked = st
                 .current_track
                 .as_ref()
                 .is_some_and(|t| Self::is_track_blocked_in_state(&st, t));
-            (added, cur_blocked)
+            (settings_to_save, cur_blocked)
         };
-        if added {
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
             self.clear_preload_sync();
             let me = self.clone();
             self.rt_handle.spawn(async move {
@@ -293,13 +308,17 @@ impl PlayerCore {
         if lower.is_empty() {
             return;
         }
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
+            let before = st.settings.modules.blocked_artists.len();
             st.settings
                 .modules
                 .blocked_artists
                 .retain(|a| a.trim().to_lowercase() != lower);
-            let _ = st.settings.save();
+            (st.settings.modules.blocked_artists.len() != before).then(|| st.settings.clone())
+        };
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
         }
         self.emit(CoreNotification::LibraryUpdated);
     }
@@ -309,7 +328,7 @@ impl PlayerCore {
         if trimmed.is_empty() {
             return;
         }
-        let (added, cur_blocked) = {
+        let (settings_to_save, cur_blocked) = {
             let mut st = self.state.write();
             let resolved_label = label
                 .filter(|s| !s.trim().is_empty())
@@ -322,7 +341,7 @@ impl PlayerCore {
                         .find(|t| t.id == trimmed)
                         .map(|t| format!("{} — {}", t.artist_names(), t.display_title()))
                 });
-            let added = if !st
+            let settings_to_save = if !st
                 .settings
                 .modules
                 .blocked_tracks
@@ -336,18 +355,18 @@ impl PlayerCore {
                         .blocked_track_labels
                         .insert(trimmed, lbl);
                 }
-                let _ = st.settings.save();
-                true
+                Some(st.settings.clone())
             } else {
-                false
+                None
             };
             let cur_blocked = st
                 .current_track
                 .as_ref()
                 .is_some_and(|t| Self::is_track_blocked_in_state(&st, t));
-            (added, cur_blocked)
+            (settings_to_save, cur_blocked)
         };
-        if added {
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
             self.clear_preload_sync();
             let me = self.clone();
             self.rt_handle.spawn(async move {
@@ -369,14 +388,24 @@ impl PlayerCore {
         if trimmed.is_empty() {
             return;
         }
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
+            let before = st.settings.modules.blocked_tracks.len();
             st.settings
                 .modules
                 .blocked_tracks
                 .retain(|id| id != trimmed);
-            st.settings.modules.blocked_track_labels.remove(trimmed);
-            let _ = st.settings.save();
+            let label_removed = st
+                .settings
+                .modules
+                .blocked_track_labels
+                .remove(trimmed)
+                .is_some();
+            (st.settings.modules.blocked_tracks.len() != before || label_removed)
+                .then(|| st.settings.clone())
+        };
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
         }
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(
@@ -408,6 +437,7 @@ impl PlayerCore {
             return;
         }
         let _ = self.cache.remove_track_tag(track_id, trimmed);
+        self.mark_sync_dirty();
         {
             let mut st = self.state.write();
             if let Some(entry) = st.track_tags.get_mut(track_id) {
@@ -439,7 +469,7 @@ impl PlayerCore {
 
     pub fn add_current_bookmark(&self, note: String) {
         let pos = self.live_position_secs();
-        let saved_title = {
+        let (saved_title, settings_to_save) = {
             let mut st = self.state.write();
             let Some(track) = st.current_track.clone() else {
                 drop(st);
@@ -456,9 +486,10 @@ impl PlayerCore {
                 note: note.trim().to_string(),
                 created_at: Utc::now().timestamp(),
             });
-            let _ = st.settings.save();
-            title
+            let settings_to_save = st.settings.clone();
+            (title, settings_to_save)
         };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.emit(CoreNotification::LibraryUpdated);
         self.emit(CoreNotification::Toast(format!(
             "Закладка сохранена: {saved_title}"
@@ -466,10 +497,14 @@ impl PlayerCore {
     }
 
     pub fn remove_bookmark(&self, id: &str) {
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
+            let before = st.settings.modules.bookmarks.len();
             st.settings.modules.bookmarks.retain(|b| b.id != id);
-            let _ = st.settings.save();
+            (st.settings.modules.bookmarks.len() != before).then(|| st.settings.clone())
+        };
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
         }
         self.emit(CoreNotification::LibraryUpdated);
     }
@@ -510,8 +545,39 @@ impl PlayerCore {
         if let Some(idx) = queue_match {
             if self.playback_target().is_remote() {
                 self.jump_to_queue_index(idx).await;
-                if bm.position_secs > 0.0 {
-                    self.seek_secs(bm.position_secs).await;
+                if bm.position_secs.is_finite() && bm.position_secs > 0.0 {
+                    // Remote Seek executes synchronously while JumpToQueueItem loads the track
+                    // asynchronously from 0.0s; wait for the remote snapshot to switch to the
+                    // target track and finish buffering before sending Seek.
+                    let target_id = bm.track.id.clone();
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut saw_target = false;
+                    while tokio::time::Instant::now() < deadline {
+                        if !self.playback_target().is_remote() {
+                            break;
+                        }
+                        let (matches_target, buffering) = {
+                            let st = self.state.read();
+                            (
+                                st.current_track
+                                    .as_ref()
+                                    .is_some_and(|t| t.id == target_id),
+                                st.is_buffering,
+                            )
+                        };
+                        if matches_target {
+                            saw_target = true;
+                            if !buffering {
+                                self.seek_secs(bm.position_secs).await;
+                                break;
+                            }
+                        } else if saw_target {
+                            // User navigated away before the bookmark seek landed.
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
                 }
                 return;
             }
@@ -587,7 +653,7 @@ impl PlayerCore {
 
     pub fn load_listening_stats(self: &Arc<Self>, days: Option<i64>) {
         let since_ts = days
-            .map(|d| Utc::now().timestamp() - d.max(0) * 86_400)
+            .map(|d| Utc::now().timestamp().saturating_sub(d.max(0).saturating_mul(86_400)))
             .unwrap_or(0);
         let me = self.clone();
         self.rt_handle.spawn_blocking(move || {
@@ -700,7 +766,10 @@ impl PlayerCore {
             }
 
             let mut changed = false;
-            while let Some(Ok((idx, resolved_id, resolved_cover))) = join_set.join_next().await {
+            while let Some(res) = join_set.join_next().await {
+                let Ok((idx, resolved_id, resolved_cover)) = res else {
+                    continue;
+                };
                 if let Some(entry) = items.get_mut(idx) {
                     if entry.artist_id.is_empty()
                         && let Some(id) = resolved_id
@@ -971,14 +1040,20 @@ impl PlayerCore {
     pub fn build_connect_uncensor_policy(&self) -> ConnectUncensorPolicy {
         if self.uncensor_mode == crate::UncensorInheritanceMode::Inherit
             && self.playback_target().is_local()
-            && let Some(ref inherited) = *self.inherited_uncensor_policy.read()
         {
-            return ConnectUncensorPolicy {
-                enabled: inherited.enabled,
-                manifest_urls: self.effective_uncensor_manifest_urls(),
-                track_overrides: inherited.track_overrides.clone(),
+            let inherited_snapshot = self
+                .inherited_uncensor_policy
+                .read()
+                .as_ref()
+                .map(|p| (p.enabled, p.track_overrides.clone()));
+            if let Some((enabled, track_overrides)) = inherited_snapshot {
+                return ConnectUncensorPolicy {
+                    enabled,
+                    manifest_urls: self.effective_uncensor_manifest_urls(),
+                    track_overrides,
+                }
+                .sanitized();
             }
-            .sanitized();
         }
 
         let enabled = match self.uncensor_mode {
@@ -1136,31 +1211,64 @@ impl PlayerCore {
     /// reloading configured manifests on enable, and releasing RAM caches + reloading any
     /// auto-replaced currently playing track on disable so stale badges/audio clear immediately.
     pub fn set_uncensor_enabled(self: &Arc<Self>, enabled: bool) {
-        let auto_replaced_cur = if !enabled {
+        let was_effective_enabled = self.effective_uncensor_enabled();
+        let had_inherited = self.inherited_uncensor_policy.read().is_some();
+        let (local_changed, auto_replaced_cur) = {
             let st = self.state.read();
-            st.current_track.as_ref().and_then(|cur| {
-                let has_manual = st.settings.modules.local_audio_overrides.contains_key(&cur.id)
-                    || st
-                        .settings
-                        .modules
-                        .uncensor_track_overrides
-                        .get(&cur.id)
-                        .is_some_and(|rep| rep != &cur.id);
-                (st.current_track_uncensor_badge.is_some() && !has_manual)
-                    .then(|| cur.id.clone())
-            })
-        } else {
-            None
+            let local_changed = st.settings.modules.prefer_original_tracks != enabled;
+            let auto_replaced_cur = if !enabled {
+                st.current_track.as_ref().and_then(|cur| {
+                    let has_manual = st.settings.modules.local_audio_overrides.contains_key(&cur.id)
+                        || st
+                            .settings
+                            .modules
+                            .uncensor_track_overrides
+                            .get(&cur.id)
+                            .is_some_and(|rep| rep != &cur.id);
+                    (st.current_track_uncensor_badge.is_some() && !has_manual)
+                        .then(|| cur.id.clone())
+                })
+            } else {
+                None
+            };
+            (local_changed, auto_replaced_cur)
         };
         self.mutate_modules(|m| m.prefer_original_tracks = enabled);
+        if had_inherited && !local_changed {
+            self.sync_local_uncensor_change_to_connect();
+        }
+        if !enabled && was_effective_enabled && !local_changed && !self.effective_uncensor_enabled()
+        {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut c = self.uncensor_cache.write();
+                c.clear();
+                c.shrink_to_fit();
+            }
+            *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
+            {
+                let mut st = self.state.write();
+                clear_uncensor_ui_state(&mut st);
+                let has_manual = st.current_track.as_ref().is_some_and(|cur| {
+                    st.settings.modules.local_audio_overrides.contains_key(&cur.id)
+                        || st
+                            .settings
+                            .modules
+                            .uncensor_track_overrides
+                            .get(&cur.id)
+                            .is_some_and(|rep| rep != &cur.id)
+                });
+                if !has_manual {
+                    st.current_track_uncensor_badge = None;
+                }
+            }
+            self.clear_preload_sync();
+            self.emit(CoreNotification::LibraryUpdated);
+        }
         if enabled {
-            let has_manifests = !self
-                .state
-                .read()
-                .settings
-                .modules
-                .effective_uncensor_manifest_urls()
-                .is_empty();
+            let has_manifests = !self.effective_uncensor_manifest_urls().is_empty();
             if has_manifests {
                 let me = self.clone();
                 self.rt_handle.spawn(async move {
@@ -1178,7 +1286,7 @@ impl PlayerCore {
         if tid.is_empty() || clean_path.is_empty() {
             return;
         }
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             st.settings.modules.uncensor_track_overrides.remove(&tid);
             st.settings
@@ -1189,8 +1297,9 @@ impl PlayerCore {
                 .modules
                 .local_audio_overrides
                 .insert(tid.clone(), clean_path.clone());
-            let _ = st.settings.save();
-        }
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.uncensor_cache.write().remove(&tid);
         self.clear_preload_sync();
         self.emit(CoreNotification::LibraryUpdated);
@@ -1207,7 +1316,7 @@ impl PlayerCore {
     }
 
     pub fn clear_local_audio_override(&self, track_id: &str) {
-        let removed = {
+        let settings_to_save = {
             let mut st = self.state.write();
             let existed = st
                 .settings
@@ -1215,12 +1324,10 @@ impl PlayerCore {
                 .local_audio_overrides
                 .remove(track_id)
                 .is_some();
-            if existed {
-                let _ = st.settings.save();
-            }
-            existed
+            existed.then(|| st.settings.clone())
         };
-        if removed {
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
             self.uncensor_cache.write().remove(track_id);
             self.clear_preload_sync();
             self.emit(CoreNotification::LibraryUpdated);
@@ -1246,7 +1353,7 @@ impl PlayerCore {
         let clean_label = label
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             st.settings.modules.local_audio_overrides.remove(&tid);
             st.settings
@@ -1264,8 +1371,9 @@ impl PlayerCore {
                     .uncensor_track_override_labels
                     .remove(&tid);
             }
-            let _ = st.settings.save();
-        }
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.uncensor_cache.write().remove(&tid);
         self.clear_preload_sync();
         self.sync_local_uncensor_change_to_connect();
@@ -1289,7 +1397,7 @@ impl PlayerCore {
         if tid.is_empty() {
             return;
         }
-        let unpinned = {
+        let (unpinned, settings_to_save) = {
             let mut st = self.state.write();
             st.settings.modules.local_audio_overrides.remove(&tid);
             let prev_catalog = st.settings.modules.uncensor_track_overrides.remove(&tid);
@@ -1307,9 +1415,9 @@ impl PlayerCore {
                     .uncensor_track_overrides
                     .insert(tid.clone(), tid.clone());
             }
-            let _ = st.settings.save();
-            was_pinned
+            (was_pinned, st.settings.clone())
         };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.uncensor_cache.write().remove(&tid);
         self.clear_preload_sync();
         self.sync_local_uncensor_change_to_connect();
@@ -1328,11 +1436,12 @@ impl PlayerCore {
     /// Configure the custom local audio directory (empty resets to platform default).
     pub fn set_local_audio_dir(&self, dir: String) {
         let clean = dir.trim().to_string();
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             st.settings.modules.local_audio_dir = clean;
-            let _ = st.settings.save();
-        }
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.emit(CoreNotification::LibraryUpdated);
     }
 
@@ -1356,7 +1465,7 @@ impl PlayerCore {
 
     /// Remove all manual local & catalog track overrides and clear the in-memory uncensor cache.
     pub fn clear_all_uncensor_overrides(self: &Arc<Self>) {
-        let cur_affected = {
+        let (cur_affected, settings_to_save) = {
             let mut st = self.state.write();
             let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
             let had_override = cur_id.as_ref().is_some_and(|id| {
@@ -1366,9 +1475,9 @@ impl PlayerCore {
             st.settings.modules.local_audio_overrides.clear();
             st.settings.modules.uncensor_track_overrides.clear();
             st.settings.modules.uncensor_track_override_labels.clear();
-            let _ = st.settings.save();
-            had_override.then_some(cur_id).flatten()
+            (had_override.then_some(cur_id).flatten(), st.settings.clone())
         };
+        self.save_settings_async_if_persistent(settings_to_save);
         {
             let mut c = self.uncensor_cache.write();
             c.clear();
@@ -1387,15 +1496,11 @@ impl PlayerCore {
 
     /// Disconnect all configured external/local replacement manifests and release manifest RAM.
     pub fn clear_all_uncensor_manifests(self: &Arc<Self>) {
-        self.uncensor_manifest_gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let manifest_playing_cur = {
+        let (manifest_playing_cur, settings_to_save) = {
             let mut st = self.state.write();
             st.settings.modules.uncensor_manifest_urls.clear();
             st.settings.modules.uncensor_manifest_url.clear();
-            clear_uncensor_ui_state(&mut st);
-            let _ = st.settings.save();
-            st.current_track.as_ref().and_then(|cur| {
+            let cur = st.current_track.as_ref().and_then(|cur| {
                 let from_manifest = st
                     .current_track_uncensor_badge
                     .as_deref()
@@ -1408,18 +1513,46 @@ impl PlayerCore {
                         .get(&cur.id)
                         .is_some_and(|rep| rep != &cur.id);
                 (from_manifest && !has_manual).then(|| cur.id.clone())
-            })
+            });
+            (cur, st.settings.clone())
         };
-        *self.uncensor_manifest.write() = None;
-        self.loaded_uncensor_manifest_urls.write().clear();
-        self.clear_preload_sync();
+        self.save_settings_async_if_persistent(settings_to_save);
         self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
-        self.emit(CoreNotification::LibraryUpdated);
-        self.emit(CoreNotification::Toast("Все базы подмен отключены".into()));
-        if let Some(tid) = manifest_playing_cur {
-            self.reload_current_track_if_matching(&tid);
+        let still_active =
+            self.effective_uncensor_enabled() && !self.effective_uncensor_manifest_urls().is_empty();
+        if !still_active {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut st = self.state.write();
+                clear_uncensor_ui_state(&mut st);
+            }
+            *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
+            self.clear_preload_sync();
+            self.emit(CoreNotification::LibraryUpdated);
+            self.emit(CoreNotification::Toast("Все базы подмен отключены".into()));
+            if let Some(tid) = manifest_playing_cur {
+                self.reload_current_track_if_matching(&tid);
+            }
+            return;
         }
+        self.clear_preload_sync();
+        self.emit(CoreNotification::LibraryUpdated);
+        let me = self.clone();
+        self.rt_handle.spawn(async move {
+            me.reload_uncensor_manifests(true).await;
+            if let Some(tid) = manifest_playing_cur {
+                let still_replaced = {
+                    let st = me.state.read();
+                    st.uncensor_manifest_ids.contains(&tid)
+                };
+                if !still_replaced {
+                    me.reload_current_track_if_matching(&tid);
+                }
+            }
+        });
     }
 
     /// Search Yandex Music catalog for original / explicit / alternative editions of `track`.
@@ -1438,7 +1571,7 @@ impl PlayerCore {
         if trimmed.is_empty() {
             return;
         }
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             st.settings.modules.prefer_original_tracks = true;
             let mut list = st.settings.modules.effective_uncensor_manifest_urls();
@@ -1447,8 +1580,9 @@ impl PlayerCore {
             }
             st.settings.modules.uncensor_manifest_urls = list;
             st.settings.modules.uncensor_manifest_url.clear();
-            let _ = st.settings.save();
-        }
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.clear_preload_sync();
         self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
@@ -1461,17 +1595,12 @@ impl PlayerCore {
 
     pub fn remove_uncensor_manifest_url(self: &Arc<Self>, url: &str) {
         let target = url.trim().to_string();
-        let (is_empty, enabled, manifest_playing_cur) = {
+        let (manifest_playing_cur, settings_to_save) = {
             let mut st = self.state.write();
             let mut list = st.settings.modules.effective_uncensor_manifest_urls();
             list.retain(|u| u != &target);
-            let empty = list.is_empty();
             st.settings.modules.uncensor_manifest_urls = list;
             st.settings.modules.uncensor_manifest_url.clear();
-            if empty || !st.settings.modules.prefer_original_tracks {
-                clear_uncensor_ui_state(&mut st);
-            }
-            let _ = st.settings.save();
             let cur_from_manifest = st.current_track.as_ref().and_then(|cur| {
                 let from_manifest = st
                     .current_track_uncensor_badge
@@ -1486,17 +1615,20 @@ impl PlayerCore {
                         .is_some_and(|rep| rep != &cur.id);
                 (from_manifest && !has_manual).then(|| cur.id.clone())
             });
-            (
-                empty,
-                st.settings.modules.prefer_original_tracks,
-                cur_from_manifest,
-            )
+            (cur_from_manifest, st.settings.clone())
         };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.sync_local_uncensor_change_to_connect();
         self.mark_sync_dirty();
-        if is_empty || !enabled {
+        let still_active =
+            self.effective_uncensor_enabled() && !self.effective_uncensor_manifest_urls().is_empty();
+        if !still_active {
             self.uncensor_manifest_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut st = self.state.write();
+                clear_uncensor_ui_state(&mut st);
+            }
             *self.uncensor_manifest.write() = None;
             self.loaded_uncensor_manifest_urls.write().clear();
             self.clear_preload_sync();
@@ -1525,9 +1657,12 @@ impl PlayerCore {
     }
 
     pub fn set_uncensor_external_warn_acked(&self, acked: bool) {
-        let mut st = self.state.write();
-        st.settings.modules.uncensor_external_warn_acked = acked;
-        let _ = st.settings.save();
+        let settings_to_save = {
+            let mut st = self.state.write();
+            st.settings.modules.uncensor_external_warn_acked = acked;
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
     }
 
     pub async fn reload_uncensor_manifests(&self, notify_toast: bool) {
@@ -1602,6 +1737,11 @@ impl PlayerCore {
             {
                 for tid in m.audio_urls.keys().chain(m.audio_source_ids.keys()) {
                     st.unavailable_track_ids.remove(tid);
+                }
+                if let Some(ref mut cur) = st.current_track
+                    && !cur.is_youtube()
+                {
+                    m.apply_track_override(cur);
                 }
                 for tr in &mut st.liked_tracks {
                     if !tr.is_youtube() {
@@ -1725,12 +1865,17 @@ impl PlayerCore {
 
     /// Starts the default global free Hybrid room, returning `NOCT-XXXX-XXXX` on success.
     pub fn start_jam_host(self: &Arc<Self>) -> Option<String> {
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             if !st.settings.modules.jam_enabled {
                 st.settings.modules.jam_enabled = true;
-                let _ = st.settings.save();
+                Some(st.settings.clone())
+            } else {
+                None
             }
+        };
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
         }
         let initial = self.build_jam_sync_msg();
         match self
@@ -1754,14 +1899,19 @@ impl PlayerCore {
 
     /// Starts a local-network Jam host on the configured `jam_port`.
     pub fn start_jam_lan_host(self: &Arc<Self>) {
-        let port = {
+        let (port, settings_to_save) = {
             let mut st = self.state.write();
-            if !st.settings.modules.jam_enabled {
+            let settings_to_save = if !st.settings.modules.jam_enabled {
                 st.settings.modules.jam_enabled = true;
-                let _ = st.settings.save();
-            }
-            st.settings.modules.jam_port
+                Some(st.settings.clone())
+            } else {
+                None
+            };
+            (st.settings.modules.jam_port, settings_to_save)
         };
+        if let Some(settings) = settings_to_save {
+            self.save_settings_async_if_persistent(settings);
+        }
         let initial = self.build_jam_sync_msg();
         match self
             .jam
@@ -1791,12 +1941,13 @@ impl PlayerCore {
             ));
             return;
         }
-        {
+        let settings_to_save = {
             let mut st = self.state.write();
             st.settings.modules.jam_enabled = true;
             st.settings.modules.jam_last_url = trimmed.clone();
-            let _ = st.settings.save();
-        }
+            st.settings.clone()
+        };
+        self.save_settings_async_if_persistent(settings_to_save);
         self.jam
             .join_guest(&self.rt_handle, trimmed, self.jam_event_tx.clone());
         let snap = self.jam.snapshot();
@@ -1861,6 +2012,12 @@ impl PlayerCore {
                 queue_index,
                 received_at,
             } => {
+                let position_secs = if position_secs.is_finite() {
+                    position_secs.max(0.0)
+                } else {
+                    0.0
+                };
+                let is_remote = self.playback_target().is_remote();
                 let queue_age = if is_playing {
                     received_at.elapsed().as_secs_f64()
                 } else {
@@ -1890,6 +2047,29 @@ impl PlayerCore {
                         } else {
                             (vec![t], 0)
                         };
+                        if is_remote {
+                            let ctx = self.active_playback_context.read().clone();
+                            self.send_remote_play_track_list(
+                                &new_queue,
+                                new_idx,
+                                false,
+                                false,
+                                false,
+                                ctx,
+                            );
+                            if target_pos > 0.0 {
+                                let clamped_ms =
+                                    (target_pos.min((i64::MAX / 1000) as f64) * 1000.0).round()
+                                        as u64;
+                                self.send_remote_cmd(RemotePlaybackCmd::Seek {
+                                    position_ms: clamped_ms,
+                                });
+                            }
+                            if !is_playing {
+                                self.send_remote_cmd(RemotePlaybackCmd::Pause);
+                            }
+                            return;
+                        }
                         *self.rotor.write() = None;
                         {
                             let mut st = self.state.write();
@@ -1908,8 +2088,31 @@ impl PlayerCore {
                                 self.seek_secs_internal(position_secs + total_elapsed).await;
                             }
                         }
+                    } else if is_remote {
+                        self.send_remote_cmd(RemotePlaybackCmd::Stop);
                     } else {
                         self.stop();
+                    }
+                } else if is_remote {
+                    if is_playing && !cur_playing {
+                        self.send_remote_cmd(RemotePlaybackCmd::Play);
+                    } else if !is_playing && cur_playing {
+                        self.send_remote_cmd(RemotePlaybackCmd::Pause);
+                    }
+                    let expected_pos = if is_playing {
+                        position_secs + received_at.elapsed().as_secs_f64()
+                    } else {
+                        position_secs
+                    };
+                    let cur_pos = self.live_position_secs();
+                    let threshold = if is_playing { 0.55 } else { 0.20 };
+                    if expected_pos.is_finite() && (cur_pos - expected_pos).abs() >= threshold {
+                        let clamped_ms =
+                            (expected_pos.clamp(0.0, (i64::MAX / 1000) as f64) * 1000.0).round()
+                                as u64;
+                        self.send_remote_cmd(RemotePlaybackCmd::Seek {
+                            position_ms: clamped_ms,
+                        });
                     }
                 } else {
                     let mut next_changed = false;
@@ -2084,6 +2287,7 @@ impl PlayerCore {
             match cli.create_playlist(&clean, "private").await {
                 Ok(mut pl) => {
                     let mut inserted = 0usize;
+                    let mut batch_failed = false;
                     for chunk in combined.chunks(50) {
                         let refs: Vec<(&str, Option<&str>)> = chunk
                             .iter()
@@ -2098,6 +2302,7 @@ impl PlayerCore {
                                 inserted += chunk.len();
                             }
                             Err(e) => {
+                                batch_failed = true;
                                 self.emit(CoreNotification::Toast(format!(
                                     "Сохранено {inserted} треков, затем ошибка: {e}"
                                 )));
@@ -2107,9 +2312,11 @@ impl PlayerCore {
                     }
                     self.sync_library().await;
                     self.emit(CoreNotification::PlaylistLoaded(pl));
-                    self.emit(CoreNotification::Toast(format!(
-                        "Плейлист «{clean}» сохранён ({inserted} треков)"
-                    )));
+                    if !batch_failed {
+                        self.emit(CoreNotification::Toast(format!(
+                            "Плейлист «{clean}» сохранён ({inserted} треков)"
+                        )));
+                    }
                     return;
                 }
                 Err(e) => {
@@ -2186,6 +2393,46 @@ impl PlayerCore {
         };
         backup.settings.volume = vol;
 
+        // Preserve active secrets and session credentials when restoring a redacted backup.
+        {
+            let st = self.state.read();
+            let cur = &st.settings;
+            let backup_yt_redacted = backup.settings.yt_music.cookie_header.is_empty()
+                && backup.settings.yt_music.oauth_token.is_empty();
+            if backup.settings.modules.ha_token.is_empty() && !cur.modules.ha_token.is_empty() {
+                backup.settings.modules.ha_token = cur.modules.ha_token.clone();
+            }
+            if backup.settings.yt_music.cookie_header.is_empty()
+                && !cur.yt_music.cookie_header.is_empty()
+            {
+                backup.settings.yt_music.cookie_header = cur.yt_music.cookie_header.clone();
+            }
+            if backup.settings.yt_music.oauth_token.is_empty()
+                && !cur.yt_music.oauth_token.is_empty()
+            {
+                backup.settings.yt_music.oauth_token = cur.yt_music.oauth_token.clone();
+            }
+            if backup.settings.yt_music.account_name.is_empty()
+                && !cur.yt_music.account_name.is_empty()
+            {
+                backup.settings.yt_music.account_name = cur.yt_music.account_name.clone();
+            }
+            if backup.settings.yt_music.account_handle.is_empty()
+                && !cur.yt_music.account_handle.is_empty()
+            {
+                backup.settings.yt_music.account_handle = cur.yt_music.account_handle.clone();
+            }
+            if backup.settings.yt_music.account_avatar_url.is_empty()
+                && !cur.yt_music.account_avatar_url.is_empty()
+            {
+                backup.settings.yt_music.account_avatar_url =
+                    cur.yt_music.account_avatar_url.clone();
+            }
+            if backup_yt_redacted {
+                backup.settings.yt_music.account_is_premium = cur.yt_music.account_is_premium;
+            }
+        }
+
         self.cache
             .import_tags_and_ratings(&backup.track_tags, &backup.track_ratings)?;
         backup.settings.save()?;
@@ -2216,8 +2463,11 @@ impl PlayerCore {
         let discord_enabled = backup.settings.discord_rpc_enabled;
         let macos_widget = backup.settings.macos_menubar_widget;
 
-        {
+        let uncensor_changed = {
             let mut st = self.state.write();
+            let prev_uncensor = st.settings.modules.prefer_original_tracks;
+            let prev_urls = st.settings.modules.effective_uncensor_manifest_urls();
+            let prev_overrides = st.settings.modules.uncensor_track_overrides.clone();
             st.volume = vol;
             st.muted = muted;
             st.shuffle = backup.settings.shuffle;
@@ -2240,7 +2490,28 @@ impl PlayerCore {
                 st.track_ratings.shrink_to_fit();
             }
             st.settings = backup.settings;
-            if !prefer_original {
+            let new_urls = st.settings.modules.effective_uncensor_manifest_urls();
+            prev_uncensor != prefer_original
+                || prev_urls != new_urls
+                || prev_overrides != st.settings.modules.uncensor_track_overrides
+        };
+
+        let had_inherited = self.inherited_uncensor_policy.read().is_some();
+        if uncensor_changed || had_inherited {
+            self.sync_local_uncensor_change_to_connect();
+        }
+        if !self.effective_uncensor_enabled() {
+            self.uncensor_manifest_gen
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            {
+                let mut c = self.uncensor_cache.write();
+                c.clear();
+                c.shrink_to_fit();
+            }
+            *self.uncensor_manifest.write() = None;
+            self.loaded_uncensor_manifest_urls.write().clear();
+            {
+                let mut st = self.state.write();
                 clear_uncensor_ui_state(&mut st);
                 let has_manual = st.current_track.as_ref().is_some_and(|cur| {
                     st.settings.modules.local_audio_overrides.contains_key(&cur.id)
@@ -2255,17 +2526,16 @@ impl PlayerCore {
                     st.current_track_uncensor_badge = None;
                 }
             }
-        }
-
-        if !prefer_original {
-            self.uncensor_manifest_gen
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else if prefer_original || uncensor_changed {
             {
                 let mut c = self.uncensor_cache.write();
                 c.clear();
                 c.shrink_to_fit();
             }
-            *self.uncensor_manifest.write() = None;
+            let me = Arc::clone(self);
+            self.rt_handle.spawn(async move {
+                me.reload_uncensor_manifests(false).await;
+            });
         }
 
         self.audio.send(AudioCommand::SetVolume(vol));

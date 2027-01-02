@@ -32,6 +32,7 @@ pub fn is_compact_layout(width: f64, height: f64) -> bool {
 #[derive(Default)]
 pub(crate) struct PlayerDriver {
     pub slide_frame: Option<NextFrame>,
+    slide_last_time: Option<f64>,
     pub carousel_frame: Option<NextFrame>,
     pub carousel_timeout: Timer,
     carousel_last_time: Option<f64>,
@@ -40,6 +41,183 @@ pub(crate) struct PlayerDriver {
     pub lyrics_rx: Option<mpsc::Receiver<Option<TrackLyrics>>>,
     pub carousel_target: Option<(usize, Track)>,
     pub carousel_artwork: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PlayerGlowKey {
+    bg_outer: [u32; 4],
+    accent: [u32; 4],
+    track_id: Option<String>,
+    derived_avg: Option<String>,
+    derived_mini: Option<String>,
+}
+
+struct PlayerSyncCache {
+    np_uid: WidgetUid,
+    glow_key: Option<PlayerGlowKey>,
+    quality_dot: Option<[u32; 4]>,
+    devices_dot: Option<[u32; 4]>,
+}
+
+std::thread_local! {
+    static PLAYER_SYNC_CACHE: std::cell::RefCell<Option<PlayerSyncCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn vec4_bits(v: Vec4f) -> [u32; 4] {
+    [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), v.w.to_bits()]
+}
+
+fn make_glow_key(palette: &ThemePalette, track: Option<&Track>) -> PlayerGlowKey {
+    let (track_id, derived_avg, derived_mini) = match track {
+        Some(tr) => (
+            Some(tr.id.clone()),
+            tr.derived_colors.as_ref().and_then(|dc| dc.average.clone()),
+            tr.derived_colors
+                .as_ref()
+                .and_then(|dc| dc.mini_player.clone()),
+        ),
+        None => (None, None, None),
+    };
+    PlayerGlowKey {
+        bg_outer: vec4_bits(palette.bg_outer),
+        accent: vec4_bits(palette.accent_primary),
+        track_id,
+        derived_avg,
+        derived_mini,
+    }
+}
+
+fn glow_matches_cache(np_uid: WidgetUid, palette: &ThemePalette, track: Option<&Track>) -> bool {
+    let bg_outer = vec4_bits(palette.bg_outer);
+    let accent = vec4_bits(palette.accent_primary);
+    let (tid, avg, mini) = match track {
+        Some(tr) => (
+            Some(tr.id.as_str()),
+            tr.derived_colors.as_ref().and_then(|dc| dc.average.as_deref()),
+            tr.derived_colors
+                .as_ref()
+                .and_then(|dc| dc.mini_player.as_deref()),
+        ),
+        None => (None, None, None),
+    };
+    PLAYER_SYNC_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        let Some(entry) = cache.as_ref() else {
+            return false;
+        };
+        if entry.np_uid != np_uid {
+            return false;
+        }
+        let Some(key) = entry.glow_key.as_ref() else {
+            return false;
+        };
+        key.bg_outer == bg_outer
+            && key.accent == accent
+            && key.track_id.as_deref() == tid
+            && key.derived_avg.as_deref() == avg
+            && key.derived_mini.as_deref() == mini
+    })
+}
+
+fn record_glow_cache(np_uid: WidgetUid, key: PlayerGlowKey) {
+    PLAYER_SYNC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        match cache.as_mut() {
+            Some(entry) if entry.np_uid == np_uid => {
+                entry.glow_key = Some(key);
+            }
+            _ => {
+                *cache = Some(PlayerSyncCache {
+                    np_uid,
+                    glow_key: Some(key),
+                    quality_dot: None,
+                    devices_dot: None,
+                });
+            }
+        }
+    });
+}
+
+fn update_quality_dot_if_changed(cx: &mut Cx, ui: &WidgetRef, np_uid: WidgetUid, color: Vec4f) {
+    let bits = vec4_bits(color);
+    let changed = PLAYER_SYNC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        match cache.as_mut() {
+            Some(entry) if entry.np_uid == np_uid => {
+                if entry.quality_dot == Some(bits) {
+                    false
+                } else {
+                    entry.quality_dot = Some(bits);
+                    true
+                }
+            }
+            _ => {
+                *cache = Some(PlayerSyncCache {
+                    np_uid,
+                    glow_key: None,
+                    quality_dot: Some(bits),
+                    devices_dot: None,
+                });
+                true
+            }
+        }
+    });
+    if changed {
+        tint(cx, ui.widget(cx, ids!(np_quality_dot)), color);
+    }
+}
+
+fn update_devices_dots_if_changed(cx: &mut Cx, ui: &WidgetRef, np_uid: WidgetUid, color: Vec4f) {
+    let bits = vec4_bits(color);
+    let changed = PLAYER_SYNC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        match cache.as_mut() {
+            Some(entry) if entry.np_uid == np_uid => {
+                if entry.devices_dot == Some(bits) {
+                    false
+                } else {
+                    entry.devices_dot = Some(bits);
+                    true
+                }
+            }
+            _ => {
+                *cache = Some(PlayerSyncCache {
+                    np_uid,
+                    glow_key: None,
+                    quality_dot: None,
+                    devices_dot: Some(bits),
+                });
+                true
+            }
+        }
+    });
+    if changed {
+        tint(cx, ui.widget(cx, ids!(mini_devices_dot)), color);
+        tint(cx, ui.widget(cx, ids!(np_devices_dot)), color);
+    }
+}
+
+fn sync_glow_for_reveal(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    if !crate::screens::is_liquid_glass(ui, cx) {
+        return;
+    }
+    let np_uid = ui.widget(cx, ids!(now_playing_overlay)).widget_uid();
+    let track_opt = if let Some(core) = runtime::get_core() {
+        let st = core.state.read();
+        if glow_matches_cache(np_uid, palette, st.current_track.as_ref()) {
+            None
+        } else {
+            Some(st.current_track.clone())
+        }
+    } else if glow_matches_cache(np_uid, palette, None) {
+        None
+    } else {
+        Some(None)
+    };
+    if let Some(tr) = track_opt {
+        apply_glow(ui, cx, palette, tr.as_ref());
+    }
 }
 
 script_mod! {
@@ -715,6 +893,8 @@ pub struct NowPlayingOverlay {
     base_left_pad: Option<f64>,
     #[rust]
     base_right_pad: Option<f64>,
+    #[rust]
+    base_gutter: Option<f64>,
 }
 
 impl ScriptHook for NowPlayingOverlay {
@@ -731,6 +911,7 @@ impl ScriptHook for NowPlayingOverlay {
             self.portrait_bottom_pad = None;
             self.base_left_pad = None;
             self.base_right_pad = None;
+            self.base_gutter = None;
         }
     }
 }
@@ -742,13 +923,35 @@ impl NowPlayingOverlay {
         let base_bottom = *self
             .portrait_bottom_pad
             .get_or_insert(self.view.layout.padding.bottom);
-        let base_left = *self
-            .base_left_pad
-            .get_or_insert((self.view.layout.padding.left - 24.0).max(0.0));
-        let base_right = *self
-            .base_right_pad
-            .get_or_insert((self.view.layout.padding.right - 24.0).max(0.0));
-        let gutter = if narrow { 16.0 } else { 24.0 };
+        let base_left = *self.base_left_pad.get_or_insert_with(|| {
+            let inset = cx.display_context.safe_area_insets.left;
+            if inset.is_finite() {
+                inset.max(0.0)
+            } else {
+                0.0
+            }
+        });
+        let base_right = *self.base_right_pad.get_or_insert_with(|| {
+            let inset = cx.display_context.safe_area_insets.right;
+            if inset.is_finite() {
+                inset.max(0.0)
+            } else {
+                0.0
+            }
+        });
+        let base_gutter = *self.base_gutter.get_or_insert_with(|| {
+            let derived = self.view.layout.padding.left - base_left;
+            if derived.is_finite() && derived > 0.0 {
+                derived
+            } else {
+                24.0
+            }
+        });
+        let gutter = if narrow {
+            base_gutter.min(16.0)
+        } else {
+            base_gutter
+        };
         self.view.layout.padding.left = base_left + gutter;
         self.view.layout.padding.right = base_right + gutter;
         self.view.layout.spacing = if compact { 2.0 } else { 4.0 };
@@ -828,7 +1031,9 @@ impl NowPlayingOverlay {
                 qpill.layout.padding.left = hpad;
                 qpill.layout.padding.right = hpad;
             }
+            right_pill.redraw(cx);
         }
+        self.view.redraw(cx);
     }
 }
 
@@ -1143,6 +1348,7 @@ fn begin_swipe(
     state: &mut MobileState,
     driver: &mut PlayerDriver,
     next: bool,
+    skip_preview: bool,
 ) {
     clear_carousel(ui, cx, state, driver);
     let full = state.now_playing_open;
@@ -1209,7 +1415,9 @@ fn begin_swipe(
         source_id,
         target_index,
     ));
-    preview_cover(ui, cx, state, driver);
+    if !skip_preview {
+        preview_cover(ui, cx, state, driver);
+    }
 }
 
 pub(crate) fn track_gesture(
@@ -1235,6 +1443,7 @@ pub(crate) fn track_gesture(
     if state.carousel.as_ref().is_some_and(|c| c.is_locked()) {
         return true;
     }
+    let reduce_motion = render_snapshot().read().reduce_motion;
     let next = dx < 0;
     if dx != 0
         && state
@@ -1242,7 +1451,7 @@ pub(crate) fn track_gesture(
             .as_ref()
             .is_none_or(|c| next != (c.dir < 0.0))
     {
-        begin_swipe(ui, cx, state, driver, next);
+        begin_swipe(ui, cx, state, driver, next, release && reduce_motion);
     }
     let Some(carousel) = state.carousel.as_mut() else {
         return true;
@@ -1254,7 +1463,6 @@ pub(crate) fn track_gesture(
         return true;
     }
     let commit = carousel_commit(dx_f, vx, carousel.width);
-    let reduce_motion = render_snapshot().read().reduce_motion;
     let wave_active = runtime::get_core().is_some_and(|c| c.state.read().wave_active);
     let target = carousel.target_index;
     let source_rev = carousel.source_revision;
@@ -1308,6 +1516,7 @@ pub(crate) fn finish_slide(
     state.player_slide = None;
     state.pull_height = None;
     driver.slide_frame = None;
+    driver.slide_last_time = None;
     move_player(ui, cx, 0.0, 0.0);
     ui.view(cx, ids!(player_shade)).set_visible(cx, false);
     ui.view(cx, ids!(shell_view))
@@ -1332,9 +1541,10 @@ pub(crate) fn slide_player(
         let height = slide.height;
         slide.interrupt(opening, height, reduce_motion);
         state.now_playing_open = opening;
-        if slide.reduce_motion || slide.height <= 1.0 || state.suspended {
+        if slide.reduce_motion || slide.height <= 1.0 || state.suspended || slide.is_finished() {
             finish_slide(ui, cx, state, driver);
         } else {
+            driver.slide_last_time = None;
             driver.slide_frame = Some(cx.new_next_frame());
         }
         return;
@@ -1366,10 +1576,16 @@ fn settle_player(
         finish_slide(ui, cx, state, driver);
         return;
     }
+    let motion = PlayerSlideMotion::start(opening, from, height, reduce_motion);
+    if motion.is_finished() {
+        finish_slide(ui, cx, state, driver);
+        return;
+    }
+    driver.slide_last_time = None;
+    sync_glow_for_reveal(ui, cx, &state.palette);
     ui.view(cx, ids!(shell_view)).set_visible(cx, true);
     ui.view(cx, ids!(player_shade)).set_visible(cx, true);
     ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
-    let motion = PlayerSlideMotion::start(opening, from, height, reduce_motion);
     move_player(ui, cx, motion.offset(), motion.scrim_alpha());
     state.player_slide = Some(motion);
     if state.interface == crate::state::MobileInterface::LiquidGlass {
@@ -1435,6 +1651,7 @@ pub(crate) fn pull_player(
                 return true;
             }
             state.pull_height = Some(h);
+            sync_glow_for_reveal(ui, cx, &state.palette);
             ui.view(cx, ids!(shell_view)).set_visible(cx, true);
             ui.view(cx, ids!(player_shade)).set_visible(cx, true);
             ui.view(cx, ids!(now_playing_overlay)).set_visible(cx, true);
@@ -1527,27 +1744,32 @@ pub(crate) fn poll_lyrics(
     driver: &mut PlayerDriver,
     core: Option<&PlayerCore>,
 ) {
-    let Some(result) = driver
-        .lyrics_rx
-        .as_ref()
-        .and_then(|r| r.try_recv().ok())
-    else {
-        return;
+    let result = match driver.lyrics_rx.as_ref().map(|r| r.try_recv()) {
+        None | Some(Err(mpsc::TryRecvError::Empty)) => return,
+        Some(Ok(lyrics)) => lyrics,
+        Some(Err(mpsc::TryRecvError::Disconnected)) => None,
     };
     driver.lyrics_rx = None;
-    let failed = result.is_none();
-    {
+    let failed = {
         let mut snap = render_snapshot().write();
-        snap.lyrics_loading = false;
-        snap.lyrics_failed = failed;
-        let mut filtered = result.filter(|l| Some(&l.track_id) == snap.lyrics_track_id.as_ref());
+        if matches!(
+            result.as_ref(),
+            Some(lyrics) if Some(&lyrics.track_id) != snap.lyrics_track_id.as_ref()
+        ) {
+            return;
+        }
+        let mut filtered = result;
         if let Some(lyrics) = filtered.as_mut().filter(|l| l.synced) {
             lyrics
                 .lines
                 .sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
         }
+        let failed = filtered.is_none();
+        snap.lyrics_loading = false;
+        snap.lyrics_failed = failed;
         snap.lyrics = filtered.map(Arc::new);
-    }
+        failed
+    };
     ui.view(cx, ids!(lyrics_retry)).set_visible(cx, failed);
     ui.widget(cx, ids!(np_lyrics_stage)).redraw(cx);
     if let Some(core) = core {
@@ -1671,7 +1893,14 @@ pub(crate) fn on_next_frame(
         if state.suspended || render_snapshot().read().reduce_motion {
             finish_slide(ui, cx, state, driver);
         } else if let Some(slide) = state.player_slide.as_mut() {
-            let dt = 0.016;
+            let dt = if ne.time.is_finite() {
+                driver
+                    .slide_last_time
+                    .replace(ne.time)
+                    .map_or(0.016, |last| (ne.time - last).clamp(0.0, 0.05))
+            } else {
+                0.016
+            };
             if slide.advance(dt) {
                 move_player(ui, cx, slide.offset(), slide.scrim_alpha());
                 driver.slide_frame = Some(cx.new_next_frame());
@@ -1897,22 +2126,37 @@ pub(crate) fn sync(
     ui.view(cx, ids!(btn_np_repeat))
         .set_visible(cx, !lyrics_open);
 
-    if let Some(mut play_btn) = ui.view(cx, ids!(btn_np_play)).borrow_mut() {
-        let sz = if lyrics_open { 48.0 } else { 56.0 };
-        play_btn.walk.width = Size::Fixed(sz);
-        play_btn.walk.height = Size::Fixed(sz);
-    }
+    let play_size = if lyrics_open { 48.0 } else { 56.0 };
     let play_radius = if lyrics_open { 12.0 } else { 14.0 };
-    let mut play_w = ui.widget(cx, ids!(btn_np_play));
-    script_apply_eval!(cx, play_w, {
-        draw_bg +: { border_radius: #(play_radius) }
-    });
-    if let Some(mut pad) = ui
+    let radius_changed = ui
         .widget(cx, ids!(btn_np_play.press_pad))
         .borrow_mut::<crate::widgets::touch_pad::TouchPad>()
-    {
-        pad.radius = play_radius as f32;
+        .is_some_and(|mut pad| {
+            if (pad.radius - play_radius as f32).abs() > f32::EPSILON {
+                pad.radius = play_radius as f32;
+                true
+            } else {
+                false
+            }
+        });
+    if let Some(mut play_btn) = ui.view(cx, ids!(btn_np_play)).borrow_mut() {
+        if play_btn.walk.width != Size::Fixed(play_size)
+            || play_btn.walk.height != Size::Fixed(play_size)
+        {
+            play_btn.walk.width = Size::Fixed(play_size);
+            play_btn.walk.height = Size::Fixed(play_size);
+        }
     }
+    if radius_changed {
+        let mut play_w = ui.widget(cx, ids!(btn_np_play));
+        script_apply_eval!(cx, play_w, {
+            draw_bg +: { border_radius: #(play_radius) }
+        });
+    }
+
+    let np_uid = ui.widget(cx, ids!(now_playing_overlay)).widget_uid();
+    let np_visible =
+        state.now_playing_open || state.pull_height.is_some() || state.player_slide.is_some();
 
     crate::screens::set_player_rail_active(
         ui,
@@ -1931,16 +2175,7 @@ pub(crate) fn sync(
     ui.view(cx, ids!(np_devices_dot))
         .set_visible(cx, devices_active);
     if devices_active {
-        tint(
-            cx,
-            ui.widget(cx, ids!(mini_devices_dot)),
-            state.palette.accent_primary,
-        );
-        tint(
-            cx,
-            ui.widget(cx, ids!(np_devices_dot)),
-            state.palette.accent_primary,
-        );
+        update_devices_dots_if_changed(cx, ui, np_uid, state.palette.accent_primary);
     }
     ui.view(cx, ids!(np_remote_banner))
         .set_visible(cx, !lyrics_open && state.connect.is_remote);
@@ -1973,7 +2208,7 @@ pub(crate) fn sync(
     let clock = core.playback_clock_snapshot();
     let st = core.state.read();
 
-    let cover_candidates = if let Some(ref tr) = st.current_track {
+    let (cover_candidates, quality_dot_color) = if let Some(ref tr) = st.current_track {
         let clock_matches = clock.track_id.as_deref() == Some(tr.id.as_str());
         let duration = if clock_matches {
             clock.duration_secs
@@ -2085,15 +2320,11 @@ pub(crate) fn sync(
         ui.label(cx, ids!(np_quality_label))
             .set_text(cx, &qual_display);
         let palette = render_snapshot().read().palette;
-        tint(
-            cx,
-            ui.widget(cx, ids!(np_quality_dot)),
-            if is_mint {
-                palette.mint
-            } else {
-                palette.accent_primary
-            },
-        );
+        let dot_color = if is_mint {
+            palette.mint
+        } else {
+            palette.accent_primary
+        };
 
         let src_lbl = ui.label(cx, ids!(np_source_label));
         src_lbl.set_text(cx, &format_np_source(&st, saved));
@@ -2112,25 +2343,72 @@ pub(crate) fn sync(
         ui.label(cx, ids!(np_dur_label))
             .set_text(cx, &fmt_time(duration));
 
-        Some((
-            tr.cover_url(400),
-            tr.cover_url(300),
-            tr.cover_url(200),
-            st.current_cover_path.clone(),
-        ))
+        (
+            Some((
+                tr.cover_url(400),
+                tr.cover_url(300),
+                tr.cover_url(200),
+                st.current_cover_path.clone(),
+            )),
+            dot_color,
+        )
     } else {
-        None
+        let palette = {
+            let mut snap = render_snapshot().write();
+            snap.progress_frac = 0.0;
+            snap.palette
+        };
+        ui.label(cx, ids!(mini_current.mini_title))
+            .set_text(cx, "");
+        ui.label(cx, ids!(mini_current.mini_artist))
+            .set_text(cx, "");
+        ui.label(cx, ids!(caption_current.np_title))
+            .set_text(cx, "");
+        ui.label(cx, ids!(caption_current.np_artist))
+            .set_text(cx, "");
+        ui.label(cx, ids!(lyrics_title)).set_text(cx, "");
+        ui.label(cx, ids!(lyrics_artist)).set_text(cx, "");
+        ui.label(cx, ids!(np_pos_label)).set_text(cx, "0:00");
+        ui.label(cx, ids!(np_dur_label)).set_text(cx, "0:00");
+        ui.label(cx, ids!(np_quality_label)).set_text(cx, "");
+        ui.label(cx, ids!(np_source_label)).set_text(cx, "");
+        ui.view(cx, ids!(btn_np_offline.np_off_idle))
+            .set_visible(cx, true);
+        ui.view(cx, ids!(btn_np_offline.np_off_saved))
+            .set_visible(cx, false);
+        ui.view(cx, ids!(btn_mini_like.liked))
+            .set_visible(cx, false);
+        ui.view(cx, ids!(btn_mini_like.unliked))
+            .set_visible(cx, true);
+        ui.view(cx, ids!(np_heart_off)).set_visible(cx, true);
+        ui.view(cx, ids!(np_heart_on)).set_visible(cx, false);
+        ui.view(cx, ids!(mini_ico_play)).set_visible(cx, true);
+        ui.view(cx, ids!(mini_ico_pause)).set_visible(cx, false);
+        ui.view(cx, ids!(np_ico_play)).set_visible(cx, true);
+        ui.view(cx, ids!(np_ico_pause)).set_visible(cx, false);
+        (None, palette.text_muted)
     };
 
     let eq_enabled = st.settings.eq.enabled;
     let offset_ms = st.settings.mobile_lyrics_offset_ms;
-    let glow_track = st.current_track.clone();
+    let is_lg = crate::screens::is_liquid_glass(ui, cx);
+    let glow_track = if np_visible
+        && is_lg
+        && !glow_matches_cache(np_uid, &state.palette, st.current_track.as_ref())
+    {
+        Some(st.current_track.clone())
+    } else {
+        None
+    };
     drop(st);
 
-    if crate::screens::is_liquid_glass(ui, cx) {
-        apply_glow(ui, cx, &state.palette, glow_track.as_ref());
+    update_quality_dot_if_changed(cx, ui, np_uid, quality_dot_color);
+
+    if let Some(tr) = glow_track {
+        apply_glow(ui, cx, &state.palette, tr.as_ref());
     }
 
+    let has_track = cover_candidates.is_some();
     if let Some((url400, url300, url200, current_cover_path)) = cover_candidates {
         let resolved_cover = {
             let snap = render_snapshot().read();
@@ -2173,10 +2451,28 @@ pub(crate) fn sync(
                 .set_texture(cx, None);
             ui.image(cx, ids!(lyrics_cover)).set_texture(cx, None);
         }
+    } else {
+        ui.view(cx, ids!(mini_current.cover_wrap.placeholder))
+            .set_visible(cx, true);
+        ui.widget(cx, ids!(mini_current.cover_wrap.mini_cover))
+            .set_visible(cx, false);
+        ui.image(cx, ids!(mini_current.cover_wrap.mini_cover))
+            .set_texture(cx, None);
+        ui.view(cx, ids!(art_current.np_placeholder))
+            .set_visible(cx, true);
+        ui.widget(cx, ids!(art_current.np_cover))
+            .set_visible(cx, false);
+        ui.image(cx, ids!(art_current.np_cover))
+            .set_texture(cx, None);
+        ui.view(cx, ids!(lyrics_cover_placeholder))
+            .set_visible(cx, true);
+        ui.widget(cx, ids!(lyrics_cover)).set_visible(cx, false);
+        ui.image(cx, ids!(lyrics_cover)).set_texture(cx, None);
     }
 
-    // Keep btn_np_more visible even for Jam Guest so Guest can open TrackActionsSheet (M15).
-    ui.view(cx, ids!(btn_np_more)).set_visible(cx, true);
+    // Keep btn_np_more visible when a track is active even for Jam Guest so Guest can open
+    // TrackActionsSheet (M15); hide it when current_track is None.
+    ui.view(cx, ids!(btn_np_more)).set_visible(cx, has_track);
     ui.label(cx, ids!(np_eq.label)).set_text(cx, "EQ");
     ui.view(cx, ids!(np_eq_dot)).set_visible(cx, eq_enabled);
 
@@ -2265,6 +2561,7 @@ pub(crate) fn apply_glow(
 ) {
     let (glow_primary, glow_secondary) = compute_player_glow_colors(palette, track);
     let mut np = ui.widget(cx, ids!(now_playing_overlay));
+    let np_uid = np.widget_uid();
     script_apply_eval!(cx, np, {
         draw_bg +: {
             bg_color: #(palette.bg_outer)
@@ -2282,6 +2579,7 @@ pub(crate) fn apply_glow(
             }
         });
     }
+    record_glow_cache(np_uid, make_glow_key(palette, track));
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
@@ -2333,6 +2631,28 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(np_eq.label))
         .set_text_color(cx, palette.ivory);
     tint(cx, ui.widget(cx, ids!(np_eq_dot)), palette.accent_primary);
+    let np_uid = ui.widget(cx, ids!(now_playing_overlay)).widget_uid();
+    PLAYER_SYNC_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        match cache.as_mut() {
+            Some(entry) if entry.np_uid == np_uid => {
+                if !is_lg {
+                    entry.glow_key = None;
+                }
+                entry.quality_dot = Some(vec4_bits(palette.mint));
+                entry.devices_dot = Some(vec4_bits(palette.accent_primary));
+            }
+            _ => {
+                *cache = Some(PlayerSyncCache {
+                    np_uid,
+                    glow_key: None,
+                    quality_dot: Some(vec4_bits(palette.mint)),
+                    devices_dot: Some(vec4_bits(palette.accent_primary)),
+                });
+            }
+        }
+    });
+
     tint(
         cx,
         ui.widget(cx, ids!(mini_devices_dot)),
@@ -2448,6 +2768,7 @@ pub(crate) fn handle_actions(
     actions: &Actions,
     state: &mut MobileState,
 ) -> Vec<UiAction> {
+    const JAM_GUEST_TOAST: &str = "Воспроизведением управляет ведущий Jam";
     let mut out = Vec::new();
     let is_guest =
         runtime::get_core().is_some_and(|core| core.state.read().jam.role == JamRole::Guest);
@@ -2511,12 +2832,13 @@ pub(crate) fn handle_actions(
                     .and_then(|l| l.lines.get(index))
                     .map(|l| l.time_secs);
                 if let (Some(t), Some(core)) = (pos, runtime::get_core()) {
-                    if core.state.read().jam.role != JamRole::Guest {
-                        runtime::spawn(async move {
-                            core.seek_secs(t).await;
-                        });
-                        out.push(UiAction::FollowLyricsNow);
+                    if core.state.read().jam.role == JamRole::Guest {
+                        return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
                     }
+                    runtime::spawn(async move {
+                        core.seek_secs(t).await;
+                    });
+                    out.push(UiAction::FollowLyricsNow);
                 }
                 return out;
             }
@@ -2631,9 +2953,7 @@ pub(crate) fn handle_actions(
         || tapped(ui.widget(cx, ids!(btn_np_play)), actions, cx)
     {
         if is_guest {
-            return vec![UiAction::ShowToast(
-                "Воспроизведением управляет ведущий Jam".into(),
-            )];
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::TogglePlayPause];
     }
@@ -2641,17 +2961,13 @@ pub(crate) fn handle_actions(
         || tapped(ui.widget(cx, ids!(btn_np_next)), actions, cx)
     {
         if is_guest {
-            return vec![UiAction::ShowToast(
-                "Воспроизведением управляет ведущий Jam".into(),
-            )];
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::NextTrack];
     }
     if tapped(ui.widget(cx, ids!(btn_np_prev)), actions, cx) {
         if is_guest {
-            return vec![UiAction::ShowToast(
-                "Воспроизведением управляет ведущий Jam".into(),
-            )];
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::PrevTrack];
     }
@@ -2665,33 +2981,24 @@ pub(crate) fn handle_actions(
     }
     if tapped(ui.widget(cx, ids!(btn_np_shuffle)), actions, cx) {
         if is_guest {
-            return vec![UiAction::ShowToast(
-                "Воспроизведением управляет ведущий Jam".into(),
-            )];
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::CycleShuffle];
     }
     if tapped(ui.widget(cx, ids!(btn_np_repeat)), actions, cx) {
         if is_guest {
-            return vec![UiAction::ShowToast(
-                "Воспроизведением управляет ведущий Jam".into(),
-            )];
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::CycleRepeat];
     }
     if tapped(ui.widget(cx, ids!(btn_np_offline)), actions, cx) {
         if let Some(core) = runtime::get_core() {
-            if let Some(track) = core.state.read().current_track.clone() {
-                if core
-                    .state
-                    .read()
-                    .offline_tracks
-                    .iter()
-                    .any(|(item, _)| item.id == track.id)
-                {
+            let st = core.state.read();
+            if let Some(track) = st.current_track.as_ref() {
+                if st.offline_tracks.iter().any(|(item, _)| item.id == track.id) {
                     return vec![UiAction::ShowToast("Трек уже доступен офлайн".into())];
                 }
-                return vec![UiAction::DownloadOffline(track)];
+                return vec![UiAction::DownloadOffline(track.clone())];
             }
         }
         return Vec::new();
@@ -2701,7 +3008,7 @@ pub(crate) fn handle_actions(
     if let SeekBarAction::Seeked(val) = actions.find_widget_action(seek_uid).cast() {
         if is_guest {
             render_snapshot().write().seek_dragging = false;
-            return Vec::new();
+            return vec![UiAction::ShowToast(JAM_GUEST_TOAST.into())];
         }
         return vec![UiAction::SeekFraction(val)];
     }
@@ -2805,6 +3112,7 @@ mod tests {
         assert_eq!(overlay.width_tier, None);
         assert_eq!(overlay.base_left_pad, None);
         assert_eq!(overlay.base_right_pad, None);
+        assert_eq!(overlay.base_gutter, None);
         assert_eq!(overlay.portrait_bottom_pad, None);
 
         // Next responsive pass must preserve the rebaked 48dp left cutout inset (+ 24dp gutter = 72dp).

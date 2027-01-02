@@ -7,7 +7,7 @@ use crate::gestures::Contact;
 use crate::runtime;
 use crate::state::{
     fmt_time, plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, EntryAction, LibraryMode,
-    LibrarySubTab, MobileState, NavRoute, UiAction,
+    LibrarySubTab, ListEntry, MobileState, NavRoute, UiAction,
 };
 use crate::theme::ThemePalette;
 use crate::widgets::lists::visible_cover;
@@ -15,7 +15,14 @@ use crate::widgets::{contact, set_seg_active, tapped, tint};
 use makepad_widgets::*;
 use noctune_api::AudioQuality;
 use noctune_core::{JamRole, PlayerCore};
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+thread_local! {
+    static LOADED_PL_COVER: RefCell<Option<(WidgetUid, PathBuf)>> = const { RefCell::new(None) };
+}
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -835,20 +842,53 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
 
     // Compact editorial header & controls for Artist view so vertical space stays generous on 360–390dp phones.
     let compact_artist_chrome = opened_art.is_some();
-    if let Some(mut hdr) = ui.view(cx, ids!(lib_editorial_header)).borrow_mut() {
-        hdr.layout.padding.top = if compact_artist_chrome { 2.0 } else { 6.0 };
-        hdr.layout.padding.bottom = if compact_artist_chrome { 8.0 } else { 16.0 };
+    let hdr_top = if compact_artist_chrome { 2.0 } else { 6.0 };
+    let hdr_bottom = if compact_artist_chrome { 8.0 } else { 16.0 };
+    let mut hdr_changed = false;
+    if let Some(mut hdr) = ui.view(cx, ids!(lib_editorial_header)).borrow_mut()
+        && ((hdr.layout.padding.top - hdr_top).abs() > f64::EPSILON
+            || (hdr.layout.padding.bottom - hdr_bottom).abs() > f64::EPSILON)
+    {
+        hdr.layout.padding.top = hdr_top;
+        hdr.layout.padding.bottom = hdr_bottom;
+        hdr_changed = true;
     }
-    if let Some(mut cover_wrap) = ui.view(cx, ids!(lib_cover_wrap)).borrow_mut() {
-        let sz = if compact_artist_chrome { 72.0 } else { 132.0 };
+    if hdr_changed {
+        ui.widget(cx, ids!(lib_editorial_header)).redraw(cx);
+    }
+    let sz = if compact_artist_chrome { 72.0 } else { 132.0 };
+    let mut cover_changed = false;
+    if let Some(mut cover_wrap) = ui.view(cx, ids!(lib_cover_wrap)).borrow_mut()
+        && (cover_wrap.walk.width != Size::Fixed(sz) || cover_wrap.walk.height != Size::Fixed(sz))
+    {
         cover_wrap.walk.width = Size::Fixed(sz);
         cover_wrap.walk.height = Size::Fixed(sz);
+        cover_changed = true;
     }
-    if let Some(mut title_lbl) = ui.label(cx, ids!(lib_pl_title)).borrow_mut() {
-        title_lbl.draw_text.text_style.font_size = if compact_artist_chrome { 15.0 } else { 19.5 };
+    if cover_changed {
+        ui.widget(cx, ids!(lib_cover_wrap)).redraw(cx);
     }
-    if let Some(mut ctrl) = ui.view(cx, ids!(library_controls)).borrow_mut() {
-        ctrl.layout.padding.bottom = if compact_artist_chrome { 6.0 } else { 14.0 };
+    let title_fs: f32 = if compact_artist_chrome { 15.0 } else { 19.5 };
+    let mut title_changed = false;
+    if let Some(mut title_lbl) = ui.label(cx, ids!(lib_pl_title)).borrow_mut()
+        && (title_lbl.draw_text.text_style.font_size - title_fs).abs() > f32::EPSILON
+    {
+        title_lbl.draw_text.text_style.font_size = title_fs;
+        title_changed = true;
+    }
+    if title_changed {
+        ui.widget(cx, ids!(lib_pl_title)).redraw(cx);
+    }
+    let ctrl_bottom = if compact_artist_chrome { 6.0 } else { 14.0 };
+    let mut ctrl_changed = false;
+    if let Some(mut ctrl) = ui.view(cx, ids!(library_controls)).borrow_mut()
+        && (ctrl.layout.padding.bottom - ctrl_bottom).abs() > f64::EPSILON
+    {
+        ctrl.layout.padding.bottom = ctrl_bottom;
+        ctrl_changed = true;
+    }
+    if ctrl_changed {
+        ui.widget(cx, ids!(library_controls)).redraw(cx);
     }
 
     // M8 Editorial header & header chrome
@@ -1032,12 +1072,28 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         let cover = pl_cover_url.as_deref().and_then(visible_cover);
         ui.view(cx, ids!(lib_pl_placeholder))
             .set_visible(cx, cover.is_none());
-        ui.widget(cx, ids!(lib_pl_cover))
-            .set_visible(cx, cover.is_some());
+        let cover_widget = ui.widget(cx, ids!(lib_pl_cover));
+        cover_widget.set_visible(cx, cover.is_some());
+        let uid = cover_widget.widget_uid();
         if let Some(ref path) = cover {
-            let _ = ui
-                .image(cx, ids!(lib_pl_cover))
-                .load_image_file_in_background(cx, path);
+            let already_loaded = LOADED_PL_COVER
+                .with(|slot| slot.borrow().as_ref().is_some_and(|(u, p)| *u == uid && p == path));
+            if !already_loaded
+                && ui
+                    .image(cx, ids!(lib_pl_cover))
+                    .load_image_file_in_background(cx, path)
+                    .is_ok()
+            {
+                LOADED_PL_COVER.with(|slot| {
+                    *slot.borrow_mut() = Some((uid, path.clone()));
+                });
+            }
+        } else {
+            LOADED_PL_COVER.with(|slot| {
+                if slot.borrow().as_ref().is_some_and(|(u, _)| *u == uid) {
+                    *slot.borrow_mut() = None;
+                }
+            });
         }
     }
 }
@@ -1152,10 +1208,20 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     tint(cx, ui.widget(cx, ids!(btn_lib_play)), palette.cta_bg);
     ui.label(cx, ids!(btn_lib_play.lib_play_label))
         .set_text_color(cx, palette.cta_fg);
+    let to_u8 = |v: f32| {
+        if v.is_finite() {
+            (v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0.0, 255.0) as u32
+        } else {
+            0
+        }
+    };
+    let cta_bg_hex =
+        (to_u8(palette.cta_bg.x) << 16) | (to_u8(palette.cta_bg.y) << 8) | to_u8(palette.cta_bg.z);
+    let light_icon = crate::theme::contrast_ink(cta_bg_hex) == 0xffffff;
     ui.view(cx, ids!(btn_lib_play.lib_play_dark))
-        .set_visible(cx, true);
+        .set_visible(cx, !light_icon);
     ui.view(cx, ids!(btn_lib_play.lib_play_light))
-        .set_visible(cx, false);
+        .set_visible(cx, light_icon);
 
     crate::widgets::primitives::tint_card_surface(
         cx,
@@ -1176,6 +1242,9 @@ pub(crate) fn handle_actions(
     actions: &Actions,
     state: &mut MobileState,
 ) -> Vec<UiAction> {
+    if state.route != NavRoute::Library {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let core = runtime::get_core();
 
@@ -1324,12 +1393,14 @@ pub(crate) fn handle_actions(
         }
     }
 
-    let entries = render_snapshot().read().library_entries.clone();
     let list = ui
         .widget(cx, ids!(library_list))
         .portal_list(cx, ids!(list));
+    let mut entries: Option<Arc<Vec<ListEntry>>> = None;
     for (item_id, item) in list.items_with_actions(actions) {
-        let Some(entry) = entries.get(item_id) else {
+        let entries_arc = entries
+            .get_or_insert_with(|| Arc::clone(&render_snapshot().read().library_entries));
+        let Some(entry) = entries_arc.get(item_id) else {
             continue;
         };
         if let Some(switch_action) = &entry.alt_switch_action {
@@ -1408,7 +1479,65 @@ pub(crate) fn handle_actions(
                 }
                 return out;
             }
-        } else if swipe == Contact::Tap {
+            if like_tap && let Some(core) = core.as_ref() {
+                match &entry.action {
+                    EntryAction::Album(album_id) => {
+                        let (is_guest, album) = {
+                            let st = core.state.read();
+                            (
+                                st.jam.role == JamRole::Guest,
+                                st.liked_albums.iter().find(|a| a.id == *album_id).cloned(),
+                            )
+                        };
+                        if is_guest {
+                            out.push(UiAction::ShowToast(
+                                "В Jam ведёт хост. Изменять избранное может ведущий".into(),
+                            ));
+                            return out;
+                        }
+                        if let Some(album) = album {
+                            let c = core.clone();
+                            runtime::spawn(async move {
+                                c.toggle_like_album(album).await;
+                            });
+                            return out;
+                        }
+                    }
+                    EntryAction::Artist(artist_id) => {
+                        let (is_guest, artist) = {
+                            let st = core.state.read();
+                            (
+                                st.jam.role == JamRole::Guest,
+                                st.liked_artists.iter().find(|a| a.id == *artist_id).cloned(),
+                            )
+                        };
+                        if is_guest {
+                            out.push(UiAction::ShowToast(
+                                "В Jam ведёт хост. Изменять избранное может ведущий".into(),
+                            ));
+                            return out;
+                        }
+                        if let Some(artist) = artist {
+                            let c = core.clone();
+                            runtime::spawn(async move {
+                                c.toggle_like_artist(artist).await;
+                            });
+                            return out;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if swipe == Contact::Tap {
+                out.push(UiAction::ExecuteEntry(entry.action.clone()));
+            } else {
+                out.push(UiAction::ShowToast(
+                    "Действие недоступно для этого элемента".into(),
+                ));
+            }
+            return out;
+        }
+        if swipe == Contact::Tap {
             out.push(UiAction::ExecuteEntry(entry.action.clone()));
             return out;
         }

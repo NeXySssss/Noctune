@@ -1,9 +1,15 @@
 use crate::MediaPlaybackOrigin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::io::{Read, Write};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_SET_ACTIVITY_FRAMES: usize = 32;
+const SET_ACTIVITY_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Official Noctune Discord Application ID ("Noctune - Клиент для Я.Музыки").
 pub const DEFAULT_DISCORD_APP_ID: &str = "1583191868290764975";
@@ -37,9 +43,16 @@ enum RpcMsg {
     Shutdown,
 }
 
+struct WorkerControl {
+    tx: mpsc::Sender<RpcMsg>,
+    skip_clear: Arc<AtomicBool>,
+}
+
 struct RpcState {
     enabled: bool,
-    tx: Option<mpsc::Sender<RpcMsg>>,
+    worker: Option<WorkerControl>,
+    retiring_skip_clear: Option<Arc<AtomicBool>>,
+    last_handle: Option<std::thread::JoinHandle<()>>,
     latest: Option<DiscordPresence>,
 }
 
@@ -51,7 +64,9 @@ impl DiscordRpcClient {
     pub fn start(initial_enabled: bool) -> Self {
         let mut state = RpcState {
             enabled: initial_enabled,
-            tx: None,
+            worker: None,
+            retiring_skip_clear: None,
+            last_handle: None,
             latest: None,
         };
         if initial_enabled {
@@ -64,23 +79,49 @@ impl DiscordRpcClient {
 
     /// Spawn the background RPC worker if `enabled` and not already running.
     /// Returns `true` when a new worker was freshly spawned (with `st.latest` already queued once).
+    /// Any retiring worker is joined by the new worker before it touches Discord IPC so a delayed
+    /// `SET_ACTIVITY(null)` from the old thread can never clear the new worker's presence.
     fn ensure_worker_locked(st: &mut RpcState) -> bool {
-        if !st.enabled || st.tx.is_some() {
+        if !st.enabled || st.worker.is_some() {
             return false;
         }
         let (tx, rx) = mpsc::channel::<RpcMsg>();
+        let skip_clear = Arc::new(AtomicBool::new(false));
+        let worker_skip_clear = Arc::clone(&skip_clear);
         if let Some(latest) = st.latest.clone() {
             let _ = tx.send(RpcMsg::Update(latest));
         }
-        if std::thread::Builder::new()
+        let prev_to_join = match st.last_handle.take() {
+            Some(h) if h.is_finished() => {
+                let _ = h.join();
+                None
+            }
+            other => other,
+        };
+        let prev_slot = Arc::new(Mutex::new(prev_to_join));
+        let worker_prev_slot = Arc::clone(&prev_slot);
+        match std::thread::Builder::new()
             .name("noctune-discord-rpc".into())
-            .spawn(move || worker_loop(rx, true))
-            .is_ok()
-        {
-            st.tx = Some(tx);
-            return true;
+            .spawn(move || {
+                let prev = worker_prev_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(h) = prev {
+                    let _ = h.join();
+                }
+                worker_loop(rx, true, worker_skip_clear);
+            }) {
+            Ok(handle) => {
+                st.worker = Some(WorkerControl { tx, skip_clear });
+                st.last_handle = Some(handle);
+                true
+            }
+            Err(_) => {
+                st.last_handle = prev_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                false
+            }
         }
-        false
     }
 
     pub fn update(&self, presence: DiscordPresence) {
@@ -91,9 +132,9 @@ impl DiscordRpcClient {
         }
         let freshly_spawned = Self::ensure_worker_locked(&mut st);
         if !freshly_spawned
-            && let Some(tx) = st.tx.as_ref()
+            && let Some(w) = st.worker.as_ref()
         {
-            let _ = tx.send(RpcMsg::Update(presence));
+            let _ = w.tx.send(RpcMsg::Update(presence));
         }
     }
 
@@ -101,30 +142,49 @@ impl DiscordRpcClient {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.enabled = enabled;
         if enabled {
+            if st.worker.is_none()
+                && let Some(flag) = st.retiring_skip_clear.take()
+            {
+                flag.store(true, Ordering::Release);
+            }
             let freshly_spawned = Self::ensure_worker_locked(&mut st);
             if !freshly_spawned
-                && let Some(tx) = st.tx.as_ref()
+                && let Some(w) = st.worker.as_ref()
             {
-                let _ = tx.send(RpcMsg::SetEnabled(true));
+                let _ = w.tx.send(RpcMsg::SetEnabled(true));
                 if let Some(latest) = st.latest.clone() {
-                    let _ = tx.send(RpcMsg::Update(latest));
+                    let _ = w.tx.send(RpcMsg::Update(latest));
                 }
             }
-        } else if let Some(tx) = st.tx.take() {
-            let _ = tx.send(RpcMsg::Shutdown);
+        } else if let Some(w) = st.worker.take() {
+            let _ = w.tx.send(RpcMsg::Shutdown);
+            st.retiring_skip_clear = Some(w.skip_clear);
         }
     }
 
     #[cfg(test)]
     fn has_active_worker(&self) -> bool {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).tx.is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker
+            .is_some()
     }
 }
 
 impl Drop for DiscordRpcClient {
     fn drop(&mut self) {
-        if let Some(tx) = self.state.lock().unwrap_or_else(|e| e.into_inner()).tx.take() {
-            let _ = tx.send(RpcMsg::Shutdown);
+        let handle = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.enabled = false;
+            st.retiring_skip_clear = None;
+            if let Some(w) = st.worker.take() {
+                let _ = w.tx.send(RpcMsg::Shutdown);
+            }
+            st.last_handle.take()
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
         }
     }
 }
@@ -162,7 +222,29 @@ impl SentState {
     }
 }
 
-fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
+fn compute_timestamps(now_ms: i64, position_secs: f64, duration_secs: f64) -> (i64, i64) {
+    let pos_secs = if position_secs.is_finite() {
+        position_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let dur_secs = if duration_secs.is_finite() {
+        duration_secs.max(0.0)
+    } else {
+        0.0
+    };
+    let pos_ms = (pos_secs * 1000.0).round() as i64;
+    let dur_ms = (dur_secs * 1000.0).round() as i64;
+    let start_ms = now_ms.saturating_sub(pos_ms);
+    let end_ms = if dur_ms > 1000 {
+        start_ms.saturating_add(dur_ms)
+    } else {
+        0
+    };
+    (start_ms, end_ms)
+}
+
+fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool, skip_clear: Arc<AtomicBool>) {
     let mut enabled = initial_enabled;
     let mut conn: Option<DiscordIpcSocket> = None;
     let mut latest: Option<DiscordPresence> = None;
@@ -189,7 +271,9 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
                 for m in queue {
                     match m {
                         RpcMsg::Shutdown => {
-                            if let Some(ref mut c) = conn {
+                            if !skip_clear.load(Ordering::Acquire)
+                                && let Some(ref mut c) = conn
+                            {
                                 let _ = send_clear_activity(c);
                             }
                             return;
@@ -198,7 +282,9 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
                             if enabled != en {
                                 enabled = en;
                                 if !enabled {
-                                    if let Some(ref mut c) = conn {
+                                    if !skip_clear.load(Ordering::Acquire)
+                                        && let Some(ref mut c) = conn
+                                    {
                                         let _ = send_clear_activity(c);
                                     }
                                     conn = None;
@@ -219,7 +305,9 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
                 dirty = reconnect;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(ref mut c) = conn {
+                if !skip_clear.load(Ordering::Acquire)
+                    && let Some(ref mut c) = conn
+                {
                     let _ = send_clear_activity(c);
                 }
                 return;
@@ -246,12 +334,9 @@ fn worker_loop(rx: mpsc::Receiver<RpcMsg>, initial_enabled: bool) {
 
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
+            .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
-        let pos_ms = (p.position_secs.max(0.0) * 1000.0).round() as i64;
-        let dur_ms = (p.duration_secs.max(0.0) * 1000.0).round() as i64;
-        let start_ms = now_ms - pos_ms;
-        let end_ms = if dur_ms > 1000 { start_ms + dur_ms } else { 0 };
+        let (start_ms, end_ms) = compute_timestamps(now_ms, p.position_secs, p.duration_secs);
 
         if last_sent
             .as_ref()
@@ -316,7 +401,11 @@ fn discord_str(s: &str) -> String {
 }
 
 fn clock(seconds: f64) -> String {
-    let s = seconds.max(0.).floor() as u64;
+    let s = if seconds.is_finite() {
+        seconds.max(0.).floor() as u64
+    } else {
+        0
+    };
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
@@ -428,7 +517,11 @@ fn set_activity(sock: &mut DiscordIpcSocket, activity: Value) -> anyhow::Result<
         "nonce": uuid::Uuid::new_v4().to_string(),
     });
     sock.send_frame(1, &payload)?;
-    loop {
+    let deadline = Instant::now() + SET_ACTIVITY_DEADLINE;
+    for _ in 0..MAX_SET_ACTIVITY_FRAMES {
+        if Instant::now() >= deadline {
+            anyhow::bail!("Timed out waiting for Discord SET_ACTIVITY reply");
+        }
         let (op, reply) = sock.recv_frame()?;
         if op == 2 || reply["evt"] == "ERROR" {
             anyhow::bail!(
@@ -440,15 +533,284 @@ fn set_activity(sock: &mut DiscordIpcSocket, activity: Value) -> anyhow::Result<
             return Ok(());
         }
     }
+    anyhow::bail!("Exceeded frame limit waiting for Discord SET_ACTIVITY reply")
 }
 
 // ─────────────────────────── Cross-Platform Local IPC Transport ───────────────────────────
+
+#[cfg(windows)]
+mod win_pipe {
+    use std::ffi::c_void;
+    use std::io;
+    use std::time::{Duration, Instant};
+
+    type Handle = *mut c_void;
+
+    const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const ERROR_MORE_DATA: u32 = 234;
+    const ERROR_IO_PENDING: u32 = 997;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ResetEvent(h_event: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            h_file: Handle,
+            lp_overlapped: *mut Overlapped,
+            lp_number_of_bytes_transferred: *mut u32,
+            b_wait: i32,
+        ) -> i32;
+        fn CancelIoEx(h_file: Handle, lp_overlapped: *mut Overlapped) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub struct WinNamedPipe {
+        handle: Handle,
+        event: Handle,
+    }
+
+    // Safety: `WinNamedPipe` exclusively owns its handles and is only accessed via `&mut self`.
+    unsafe impl Send for WinNamedPipe {}
+
+    impl Drop for WinNamedPipe {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.event);
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    impl WinNamedPipe {
+        pub fn open(path: &str) -> io::Result<Self> {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(err);
+            }
+            Ok(Self { handle, event })
+        }
+
+        pub fn write_all_timeout(&mut self, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
+            let deadline = Instant::now() + timeout;
+            while !buf.is_empty() {
+                let n = self.write_chunk(buf, deadline)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "Discord IPC pipe write returned 0 bytes",
+                    ));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+
+        pub fn read_exact_timeout(
+            &mut self,
+            mut buf: &mut [u8],
+            timeout: Duration,
+        ) -> io::Result<()> {
+            let deadline = Instant::now() + timeout;
+            while !buf.is_empty() {
+                let n = self.read_chunk(buf, deadline)?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Discord IPC pipe closed while reading",
+                    ));
+                }
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        }
+
+        fn remaining_ms(deadline: Instant, op: &str) -> io::Result<u32> {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Discord IPC {op} timed out"),
+                ));
+            }
+            Ok(rem.as_millis().clamp(1, u32::MAX as u128) as u32)
+        }
+
+        fn read_chunk(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            let timeout_ms = Self::remaining_ms(deadline, "read")?;
+            unsafe {
+                let _ = ResetEvent(self.event);
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let mut transferred: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr().cast(),
+                    to_read,
+                    &mut transferred,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err == ERROR_MORE_DATA {
+                return Ok(transferred as usize);
+            }
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            self.finish_overlapped(&mut ov, timeout_ms, true, "read")
+        }
+
+        fn write_chunk(&mut self, buf: &[u8], deadline: Instant) -> io::Result<usize> {
+            let timeout_ms = Self::remaining_ms(deadline, "write")?;
+            unsafe {
+                let _ = ResetEvent(self.event);
+            }
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let to_write = buf.len().min(u32::MAX as usize) as u32;
+            let mut transferred: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    buf.as_ptr().cast(),
+                    to_write,
+                    &mut transferred,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+            self.finish_overlapped(&mut ov, timeout_ms, false, "write")
+        }
+
+        fn finish_overlapped(
+            &self,
+            ov: &mut Overlapped,
+            timeout_ms: u32,
+            allow_more_data: bool,
+            op: &str,
+        ) -> io::Result<usize> {
+            let wait = unsafe { WaitForSingleObject(self.event, timeout_ms) };
+            if wait == WAIT_OBJECT_0 {
+                let mut done: u32 = 0;
+                let got = unsafe { GetOverlappedResult(self.handle, ov, &mut done, 0) };
+                if got != 0 {
+                    return Ok(done as usize);
+                }
+                let gerr = unsafe { GetLastError() };
+                if allow_more_data && gerr == ERROR_MORE_DATA {
+                    return Ok(done as usize);
+                }
+                return Err(io::Error::from_raw_os_error(gerr as i32));
+            }
+            let wait_err = io::Error::last_os_error();
+            // Always cancel and synchronously drain before returning so the kernel
+            // cannot touch the caller's stack buffer or OVERLAPPED struct after return.
+            let _ = unsafe { CancelIoEx(self.handle, ov) };
+            let mut drained: u32 = 0;
+            let _ = unsafe { GetOverlappedResult(self.handle, ov, &mut drained, 1) };
+            if wait == WAIT_TIMEOUT {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("Discord IPC {op} timed out"),
+                ))
+            } else {
+                Err(wait_err)
+            }
+        }
+    }
+}
 
 struct DiscordIpcSocket {
     #[cfg(unix)]
     stream: std::os::unix::net::UnixStream,
     #[cfg(windows)]
-    pipe: std::fs::File,
+    pipe: win_pipe::WinNamedPipe,
 }
 
 impl DiscordIpcSocket {
@@ -471,26 +833,33 @@ impl DiscordIpcSocket {
         use std::os::unix::net::UnixStream;
         use std::path::PathBuf;
 
+        let mut seen = std::collections::HashSet::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if seen.insert(p.clone()) {
+                dirs.push(p);
+            }
+        };
         for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
             if let Ok(val) = std::env::var(key)
-                && !val.is_empty() {
-                    let base = PathBuf::from(&val);
-                    dirs.push(base.clone());
-                    dirs.push(base.join("app/com.discordapp.Discord"));
-                    dirs.push(base.join("app/dev.vencord.Vesktop"));
-                    dirs.push(base.join("snap.discord"));
-                }
+                && !val.is_empty()
+            {
+                let base = PathBuf::from(&val);
+                push_unique(base.clone());
+                push_unique(base.join("app/com.discordapp.Discord"));
+                push_unique(base.join("app/dev.vencord.Vesktop"));
+                push_unique(base.join("snap.discord"));
+            }
         }
-        dirs.push(PathBuf::from("/tmp"));
+        push_unique(PathBuf::from("/tmp"));
 
         for dir in dirs {
             for i in 0..10 {
                 let candidate = dir.join(format!("discord-ipc-{i}"));
                 if candidate.exists()
                     && let Ok(stream) = UnixStream::connect(&candidate) {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
                         return Ok(Self { stream });
                     }
             }
@@ -500,10 +869,9 @@ impl DiscordIpcSocket {
 
     #[cfg(windows)]
     fn connect_raw() -> anyhow::Result<Self> {
-        use std::fs::OpenOptions;
         for i in 0..10 {
             let path = format!(r"\\.\pipe\discord-ipc-{i}");
-            if let Ok(pipe) = OpenOptions::new().read(true).write(true).open(&path) {
+            if let Ok(pipe) = win_pipe::WinNamedPipe::open(&path) {
                 return Ok(Self { pipe });
             }
         }
@@ -546,8 +914,7 @@ impl DiscordIpcSocket {
         }
         #[cfg(windows)]
         {
-            self.pipe.write_all(buf)?;
-            self.pipe.flush()
+            self.pipe.write_all_timeout(buf, IPC_IO_TIMEOUT)
         }
     }
 
@@ -558,7 +925,7 @@ impl DiscordIpcSocket {
         }
         #[cfg(windows)]
         {
-            self.pipe.read_exact(buf)
+            self.pipe.read_exact_timeout(buf, IPC_IO_TIMEOUT)
         }
     }
 }
@@ -626,10 +993,22 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_update_and_disable_never_leaks_worker() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn compute_timestamps_saturates_extreme_values() {
+        let (start, end) = compute_timestamps(1_700_000_000_000, f64::INFINITY, f64::INFINITY);
+        assert_eq!(start, 1_700_000_000_000);
+        assert_eq!(end, 0);
 
+        let (start, end) = compute_timestamps(1_700_000_000_000, f64::NAN, 1e20);
+        assert_eq!(start, 1_700_000_000_000);
+        assert_eq!(end, i64::MAX);
+
+        let (start, end) = compute_timestamps(5_000, 10.0, 200.0);
+        assert_eq!(start, -5_000);
+        assert_eq!(end, 195_000);
+    }
+
+    #[test]
+    fn concurrent_update_and_disable_never_leaks_worker() {
         let client = Arc::new(DiscordRpcClient::start(false));
         let done = Arc::new(AtomicBool::new(false));
         let mut updaters = Vec::new();

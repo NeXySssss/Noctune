@@ -1,14 +1,12 @@
+#[cfg(test)]
 use super::types::Page;
 use super::NoctuneApp;
 use crate::theme;
-use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, FontFeatures, Hsla,
-};
+use gpui::{div, linear_color_stop, linear_gradient, prelude::*, px, rgb, FontFeatures, Hsla};
 use noctune_cache::LayoutMode;
-use noctune_glass::{
-    composite_over, inner_radius, outer_radius, wcag_contrast_ratio, GlassMaterialProfile,
-    GlassTokens,
-};
+#[cfg(test)]
+use noctune_glass::{composite_over, outer_radius, wcag_contrast_ratio};
+use noctune_glass::{inner_radius, GlassMaterialProfile, GlassTokens};
 use std::sync::{Arc, LazyLock};
 
 /// Canonical Liquid Glass content-view geometry and concentric radius tokens.
@@ -22,16 +20,23 @@ impl LgViewTokens {
     /// Extra breathing room below the top capsule before hero text/controls start.
     pub const HERO_BELOW_CAPSULE_GAP: f32 = 16.0;
     /// Floating bottom dock height (`LG_DOCK_H` in `liquid_glass.rs`).
+    #[cfg(test)]
     pub const BOTTOM_DOCK_H: f32 = 74.0;
     /// Floating bottom dock bottom offset (`LG_DOCK_BOTTOM` in `liquid_glass.rs`).
+    #[cfg(test)]
     pub const BOTTOM_DOCK_MARGIN: f32 = 16.0;
     /// Floating visualizer capsule height + gap above dock.
+    #[cfg(test)]
     pub const BOTTOM_VIZ_H: f32 = 56.0;
+    #[cfg(test)]
     pub const BOTTOM_VIZ_GAP: f32 = 10.0;
     /// Remote Connect banner height + gap above dock.
+    #[cfg(test)]
     pub const BOTTOM_REMOTE_H: f32 = 28.0;
+    #[cfg(test)]
     pub const BOTTOM_REMOTE_GAP: f32 = 8.0;
     /// Extra scroll clearance above the floating bottom dock so the last row is always clickable.
+    #[cfg(test)]
     pub const BOTTOM_CLICK_MARGIN: f32 = 24.0;
 
     /// Outer corner radius for content cards (`Home`, `Collection`, `Search`, `Wave`, `Stats`, `Eq`).
@@ -69,8 +74,8 @@ pub(super) fn lg_secondary_ink() -> Hsla {
 ///
 /// Matches `liquid_glass.rs`: hero-bleed pages start at `y = 0` under floating top capsules
 /// with an adaptive contrast scrim; non-hero dense utility views start cleanly below the top capsule.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub(super) fn is_hero_bleed_page(page: &Page) -> bool {
     matches!(
         page,
@@ -90,8 +95,8 @@ pub(super) fn lg_concentric_cover_radius(card_radius: f32, padding: f32) -> f32 
 }
 
 /// Concentric outer card radius wrapping a cover of `cover_radius` with `padding`.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub(super) fn lg_concentric_card_radius(cover_radius: f32, padding: f32) -> f32 {
     outer_radius(cover_radius, padding)
 }
@@ -118,8 +123,8 @@ pub(super) fn compute_hero_top_clearance(top_inset: f32, ui_scale: f32) -> f32 {
 
 /// Bottom scroll clearance required so the very last row/button in any scrollable content view
 /// can scroll completely above the floating Now Playing dock (+ optional visualizer + remote banner).
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub(super) fn compute_bottom_scroll_clearance(
     ui_scale: f32,
     viz_open: bool,
@@ -178,8 +183,8 @@ pub(super) fn adaptive_hero_scrim_stops(
 }
 
 /// Computes WCAG contrast ratio of `foreground` over `scrim` composited on `worst_backdrop`.
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
 pub(super) fn worst_case_scrim_contrast(
     foreground: Hsla,
     scrim: Hsla,
@@ -245,11 +250,19 @@ impl NoctuneApp {
             .relative()
             .w_full()
             .pt(px(self.lg_hero_top_clearance()))
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(top_stop, 0.0),
-                linear_color_stop(mid_scrim, 0.62),
-            ))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(48.0))
+                    .bg(linear_gradient(
+                        180.0,
+                        linear_color_stop(top_stop, 0.0),
+                        linear_color_stop(mid_scrim, 1.0),
+                    )),
+            )
             .child(
                 div()
                     .absolute()
@@ -259,7 +272,7 @@ impl NoctuneApp {
                     .h(px(48.0))
                     .bg(linear_gradient(
                         180.0,
-                        linear_color_stop(rgba(0x00000000), 0.0),
+                        linear_color_stop(mid_scrim, 0.0),
                         linear_color_stop(bottom_scrim, 1.0),
                     )),
             )

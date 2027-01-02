@@ -68,15 +68,19 @@ impl Lens {
 
     pub fn inward_padding(&self) -> Option<f32> {
         let [_, _, w, h] = self.bounds;
-        // In glass_fragment a Regular capsule bends inward by at most one
-        // radius. Its normal has the sign of the local coordinate on each
-        // axis, so no displaced center can cross the opposite edge. Exclude
-        // reflections, joins, custom centers and uncapped activation states.
+        // In glass_metal.metal, snell_squircle_bend clamps displacement to
+        // material.bend rather than the radius or half-size. Exclude cases
+        // where bend exceeds min(w, h) (or dimensions are non-finite) so a
+        // displaced sample cannot overshoot the opposite edge and read outside
+        // the inward-cropped snapshot.
         let inward = self.single
             && self.active
             && self.flags == 0
             && self.strength == 0.5
             && self.bend > 0.
+            && w.is_finite()
+            && h.is_finite()
+            && self.bend <= w.min(h)
             && self.radius >= 0.5 * w.min(h);
         inward.then(|| self.edge() + self.frost.max(4. * self.scale))
     }

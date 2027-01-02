@@ -104,7 +104,18 @@ pub fn rim_light_intensity(
     side: f32,
     glow: f32,
 ) -> f32 {
-    if !d_in.is_finite() || !scale.is_finite() || d_in < -0.5 || scale <= 0.0 {
+    if !d_in.is_finite()
+        || !normal_x.is_finite()
+        || !normal_y.is_finite()
+        || !scale.is_finite()
+        || !rim_width.is_finite()
+        || !shine.is_finite()
+        || !back.is_finite()
+        || !side.is_finite()
+        || !glow.is_finite()
+        || d_in < -0.5
+        || scale <= 0.0
+    {
         return 0.0;
     }
     // Lamp at -22° from top (outward normal facing upper-left).
@@ -112,28 +123,38 @@ pub fn rim_light_intensity(
     const LY: f32 = -0.927_183_87;
     let f = normal_x * LX + normal_y * LY;
     let lit = (if f > 0.0 { 1.0 } else { back.max(0.0) }) * f.abs().powf(1.6);
+    if !lit.is_finite() {
+        return 0.0;
+    }
     let rw = rim_width.max(0.5);
-    let e = d_in.max(0.0) / (scale * rw);
+    let denom = scale * rw;
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let e = d_in.max(0.0) / denom;
+    let side_c = side.clamp(0.0, 1.0);
     let line_gauss = (-((e - 0.72) / 0.62).powi(2)).exp();
-    let line = shine.clamp(0.0, 1.0) * line_gauss * (side.clamp(0.0, 1.0) + (1.0 - side.clamp(0.0, 1.0)) * lit);
+    let line = shine.clamp(0.0, 1.0) * line_gauss * (side_c + (1.0 - side_c) * lit);
     let glow_gauss = (-((e - 0.8).max(0.0) / 2.8).powi(2)).exp();
     let halo = glow.clamp(0.0, 1.0) * glow_gauss * lit;
     let cover = (d_in + 0.5).clamp(0.0, 1.0);
-    (line + halo - line * halo) * cover
+    let out = (line + halo - line * halo) * cover;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// Subtle dark hairline wrapping the glass silhouette (`millkivey/liquid-glass` `shadeAt`).
 #[inline]
 #[must_use]
 pub fn outer_hairline(distance: f32, scale: f32, shade: f32) -> f32 {
-    if !distance.is_finite() || !scale.is_finite() || scale <= 0.0 {
+    if !distance.is_finite() || !scale.is_finite() || !shade.is_finite() || scale <= 0.0 {
         return 0.0;
     }
     let d = distance / scale;
-    if d < -1.5 || d > 2.0 {
+    if !d.is_finite() || !(-1.5..=2.0).contains(&d) {
         return 0.0;
     }
-    shade.clamp(0.0, 1.0) * (-((d + 0.2) / 0.55).powi(2)).exp()
+    let out = shade.clamp(0.0, 1.0) * (-((d + 0.2) / 0.55).powi(2)).exp();
+    if out.is_finite() { out } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -188,5 +209,35 @@ mod tests {
 
         assert!(outer_hairline(-0.2, 1.0, 0.26) > outer_hairline(1.2, 1.0, 0.26));
         assert_eq!(outer_hairline(3.0, 1.0, 0.26), 0.0);
+    }
+
+    #[test]
+    fn rim_light_and_outer_hairline_guard_non_finite_inputs() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(rim_light_intensity(bad, 0.0, -1.0, 1.0, 1.0, 0.4, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, bad, -1.0, 1.0, 1.0, 0.4, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, bad, 1.0, 1.0, 0.4, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, bad, 1.0, 0.4, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, 1.0, bad, 0.4, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, 1.0, 1.0, bad, 0.72, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, 1.0, 1.0, 0.4, bad, 0.14, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, 1.0, 1.0, 0.4, 0.72, bad, 0.16), 0.0);
+            assert_eq!(rim_light_intensity(0.7, 0.0, -1.0, 1.0, 1.0, 0.4, 0.72, 0.14, bad), 0.0);
+
+            assert_eq!(outer_hairline(bad, 1.0, 0.26), 0.0);
+            assert_eq!(outer_hairline(0.0, bad, 0.26), 0.0);
+            assert_eq!(outer_hairline(0.0, 1.0, bad), 0.0);
+        }
+
+        // Extreme finite inputs must not overflow into Inf/NaN.
+        assert_eq!(
+            rim_light_intensity(0.7, f32::MAX, f32::MAX, 1.0, 1.0, 0.0, 0.72, 0.14, 0.0),
+            0.0
+        );
+        assert_eq!(
+            rim_light_intensity(0.7, 0.0, -1.0, f32::MAX, f32::MAX, 0.4, 0.72, 0.14, 0.16),
+            0.0
+        );
+        assert_eq!(outer_hairline(f32::MAX, f32::MIN_POSITIVE, 0.26), 0.0);
     }
 }

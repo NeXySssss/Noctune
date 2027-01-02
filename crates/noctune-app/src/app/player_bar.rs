@@ -50,11 +50,16 @@ impl NoctuneApp {
     ) -> impl IntoElement {
         let cur = self.ui.current_track.as_ref();
         let eid = |name: &str| SharedString::from(format!("{id_prefix}_{name}"));
+        let ui_scale = if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.75, 1.50)
+        } else {
+            1.0
+        };
         let center_w = (self.viewport_w * 0.36)
             .clamp(300.0, 560.0)
             .min((self.viewport_w - 280.0).max(240.0));
         let side_budget = ((self.viewport_w - center_w - self.s(56.0)) * 0.5).max(110.0);
-        let eff_side = side_budget / self.ui_scale;
+        let eff_side = side_budget / ui_scale;
         let compact = eff_side < 245.0;
 
         let jam_active = self.ui.jam.role != noctune_core::jam::JamRole::Off;
@@ -71,49 +76,85 @@ impl NoctuneApp {
             None
         };
 
-        let gap_px = if compact { 3.0 } else { 6.0 };
-        let vol_w = if eff_side < 200.0 {
-            self.s(54.0)
+        let gap_base = if compact { 3.0 } else { 6.0 };
+        let gap_px = self.s(gap_base);
+        let vol_base = if eff_side < 200.0 {
+            54.0
         } else if eff_side < 290.0 {
-            self.s(70.0)
+            70.0
         } else {
-            self.s(86.0)
+            86.0
         };
-        // Core always-visible right controls: Lyrics + Queue + Fullscreen + Devices + Mute + Volume slider
-        let mut used_w = super::connect_ui::classic_base_controls_width(vol_w, gap_px);
+        let vol_w = self.s(vol_base);
+        // Right-cluster budget is computed in unscaled logical units (`eff_side`) and every
+        // rendered right-cluster control scales uniformly via `self.s` / `self.spx` (plus GPUI rem).
+        let mut show_lyr_btn = true;
+        let mut show_q_btn = true;
+        let mut show_fs_btn = true;
+        let mut show_devices_btn = true;
+        let mut show_vol_bar = true;
+        let mut used_w = super::connect_ui::classic_base_controls_width(vol_base, gap_base);
+        if used_w > eff_side {
+            if id_prefix == "fs" {
+                show_q_btn = false;
+            } else {
+                show_fs_btn = false;
+            }
+            used_w -= 28.0 + gap_base;
+        }
+        if used_w > eff_side {
+            if show_q_btn {
+                show_q_btn = false;
+            } else {
+                show_fs_btn = false;
+            }
+            used_w -= 28.0 + gap_base;
+        }
+        if used_w > eff_side {
+            show_lyr_btn = false;
+            used_w -= 28.0 + gap_base;
+        }
+        if used_w > eff_side {
+            show_vol_bar = false;
+            used_w -= vol_base + gap_base;
+        }
+        if used_w > eff_side {
+            show_devices_btn = false;
+            used_w -= 28.0 + gap_base;
+        }
         if jam_active {
-            used_w += self.s(110.0) + gap_px;
+            used_w += 110.0 + gap_base;
         }
         if let Some(ref lbl) = sleep_label {
-            let sleep_w = self.s(if lbl.chars().count() > 6 { 98.0 } else { 62.0 }) + gap_px;
+            let sleep_w = if lbl.chars().count() > 6 { 98.0 } else { 62.0 } + gap_base;
             used_w += sleep_w;
         }
         let dj_active = self.ui.dj_enabled || self.ui.dj_mixing;
         let dj_est_w = if self.ui.dj_mixing {
-            self.s(100.0)
+            100.0
         } else if self.ui.dj_enabled {
-            self.s(118.0)
+            118.0
         } else {
-            self.s(52.0)
+            52.0
         };
-        let show_eq_btn = if eff_side >= 210.0 && used_w + 28.0 + gap_px <= side_budget {
-            used_w += 28.0 + gap_px;
+        let show_eq_btn = if eff_side >= 210.0 && used_w + 28.0 + gap_base <= eff_side {
+            used_w += 28.0 + gap_base;
             true
         } else {
             false
         };
-        // Keep active DJ status prioritized over secondary pills while still fitting inside side_budget
+        // Keep active DJ status prioritized over secondary pills while still fitting inside eff_side
         let mut show_dj = false;
-        if dj_active && eff_side >= 280.0 && used_w + dj_est_w + gap_px <= side_budget {
-            used_w += dj_est_w + gap_px;
+        if dj_active && eff_side >= 280.0 && used_w + dj_est_w + gap_base <= eff_side {
+            used_w += dj_est_w + gap_base;
             show_dj = true;
         }
         let show_viz_btn = if self.ui.settings.modules.visualizer
             && id_prefix == "main"
             && eff_side >= 235.0
-            && used_w + 28.0 + gap_px <= side_budget
+            && used_w + 28.0 + gap_base <= eff_side
         {
-            used_w += 28.0 + gap_px;
+            used_w += 28.0 + gap_base;
             true
         } else {
             false
@@ -121,34 +162,37 @@ impl NoctuneApp {
         let show_sleep_quick = if self.ui.settings.modules.sleep_timer
             && sleep_label.is_none()
             && eff_side >= 245.0
-            && used_w + self.s(54.0) + gap_px <= side_budget
+            && used_w + 54.0 + gap_base <= eff_side
         {
-            used_w += self.s(54.0) + gap_px;
+            used_w += 54.0 + gap_base;
             true
         } else {
             false
         };
         let badge_est_w = if self.ui.quality_badge.chars().count() > 6 {
-            self.s(84.0)
+            84.0
         } else {
-            self.s(52.0)
+            52.0
         };
         let show_badge = if !self.ui.quality_badge.is_empty()
             && eff_side >= 310.0
-            && used_w + badge_est_w + gap_px <= side_budget
+            && used_w + badge_est_w + gap_base <= eff_side
         {
-            used_w += badge_est_w + gap_px;
+            used_w += badge_est_w + gap_base;
             true
         } else {
             false
         };
-        let show_vol_pct = if eff_side >= 310.0 && used_w + self.s(36.0) + gap_px <= side_budget {
-            used_w += self.s(36.0) + gap_px;
+        let show_vol_pct = if show_vol_bar
+            && eff_side >= 310.0
+            && used_w + 36.0 + gap_base <= eff_side
+        {
+            used_w += 36.0 + gap_base;
             true
         } else {
             false
         };
-        if !dj_active && eff_side >= 370.0 && used_w + dj_est_w + gap_px <= side_budget {
+        if !dj_active && eff_side >= 370.0 && used_w + dj_est_w + gap_base <= eff_side {
             show_dj = true;
         }
 
@@ -191,16 +235,16 @@ impl NoctuneApp {
         let icon_btn = |id: SharedString, ic: Icon, ic_col: Hsla| {
             div()
                 .id(id)
-                .size(px(28.))
+                .size(self.spx(28.))
                 .flex_shrink_0()
-                .rounded(px(7.))
+                .rounded(self.spx(7.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .hover(|s| s.bg(theme::bg_row_hover()))
                 .active(|s| s.opacity(0.72))
                 .cursor_pointer()
-                .child(icon(ic, 16.0, ic_col))
+                .child(icon(ic, self.s(16.0), ic_col))
         };
 
         let action_rail = cur.map(|tr| {
@@ -341,7 +385,11 @@ impl NoctuneApp {
 
         let left = if let (Some(tr_a), Some(tr_b)) = (cur, dj_next) {
             // Smooth Zero-Jitter Live AI DJ Morph: [Трек A] ››› [Трек B]
-            let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
+            let p = if self.dj_mix_visual_prog.is_finite() {
+                self.dj_mix_visual_prog.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let pe = theme::ease_in_out_cubic(p);
             let op_a = (1.0 - 0.55 * pe).clamp(0.42, 1.0);
             let op_b = (0.45 + 0.55 * pe).clamp(0.45, 1.0);
@@ -856,8 +904,7 @@ impl NoctuneApp {
             RepeatMode::Track => Icon::RepeatOne,
             _ => Icon::Repeat,
         };
-        let dur = self.ui.duration_secs.max(0.001);
-        let prog = (self.live_pos_secs / dur) as f32;
+        let prog = self.seek_progress();
         let has_track = cur.is_some();
         let ab_enabled = self.ui.settings.modules.ab_loop;
         let (ab_label, ab_active, ab_pending) = match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
@@ -1057,7 +1104,11 @@ impl NoctuneApp {
                     ),
             )
             .child(if self.ui.dj_mixing {
-                let p = self.dj_mix_visual_prog.clamp(0.0, 1.0);
+                let p = if self.dj_mix_visual_prog.is_finite() {
+                    self.dj_mix_visual_prog.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let pct = (p * 100.0).round() as u32;
                 let mix_caption = match (cur, dj_next) {
                     (Some(a), Some(b)) => format!("{}  →  {}", a.display_title(), b.display_title()),
@@ -1161,18 +1212,12 @@ impl NoctuneApp {
                             .child(bar_slider(
                                 eid("seek_bar"),
                                 prog,
-                                16.0,
+                                self.s(16.0),
                                 theme::white(),
                                 rgba(0xffffff28).into(),
                                 None,
                                 cx.listener(move |this, &ratio: &f32, _, cx| {
-                                    let target = ratio as f64 * this.ui.duration_secs;
-                                    this.ui.position_secs = target;
-                                    this.live_pos_secs = target;
-                                    this.lyrics_user_cooldown = 0.0;
-                                    let c = this.core.clone();
-                                    this.rt.spawn(async move { c.seek_secs(target).await });
-                                    cx.notify();
+                                    this.request_seek_ratio(ratio, cx);
                                 }),
                             ))
                             .when(
@@ -1330,10 +1375,10 @@ impl NoctuneApp {
                     div()
                         .id(eid("pb_jam"))
                         .flex_shrink_0()
-                        .h(px(24.))
+                        .h(self.spx(24.))
                         .pl_2()
                         .pr_1()
-                        .rounded(px(6.))
+                        .rounded(self.spx(6.))
                         .bg(theme::with_alpha(jam_col, 0.14))
                         .border_1()
                         .border_color(theme::with_alpha(jam_col, 0.34))
@@ -1344,6 +1389,7 @@ impl NoctuneApp {
                         .gap_1()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if role == noctune_core::jam::JamRole::Guest {
+                                this.fullscreen = false;
                                 this.navigate(Page::Wave, cx);
                             } else if !share_code.is_empty() {
                                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -1352,16 +1398,17 @@ impl NoctuneApp {
                                 this.show_toast("Код комнаты Jam скопирован");
                                 cx.notify();
                             } else {
+                                this.fullscreen = false;
                                 this.modules_tab = ModulesTab::Sync;
                                 this.expanded_module = Some("jam");
                                 this.navigate(Page::Modules, cx);
                             }
                         }))
-                        .child(icon(Icon::Link, 11.0, jam_col))
+                        .child(icon(Icon::Link, self.s(11.0), jam_col))
                         .child(
                             div()
                                 .whitespace_nowrap()
-                                .text_size(px(10.5))
+                                .text_size(self.spx(10.5))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(jam_col)
                                 .child(role_lbl),
@@ -1369,7 +1416,7 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .id(eid("pb_jam_stop"))
-                                .size(px(16.))
+                                .size(self.spx(16.))
                                 .rounded_full()
                                 .hover(|s| s.bg(rgba(0xffffff22)))
                                 .cursor_pointer()
@@ -1385,7 +1432,7 @@ impl NoctuneApp {
                                     this.show_toast("Jam-комната отключена");
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Close, 9.5, jam_col)),
+                                .child(icon(Icon::Close, self.s(9.5), jam_col)),
                         ),
                 )
             })
@@ -1399,17 +1446,18 @@ impl NoctuneApp {
                         .items_center()
                         .justify_center()
                         .gap_1()
-                        .h(px(24.))
+                        .h(self.spx(24.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(self.spx(6.))
                         .bg(theme::with_alpha(theme::accent_gold(), 0.14))
                         .hover(|s| s.bg(theme::with_alpha(theme::accent_gold(), 0.24)))
                         .active(|s| s.opacity(0.75))
                         .cursor_pointer()
-                        .text_size(px(10.5))
+                        .text_size(self.spx(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::accent_gold())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.fullscreen = false;
                             this.modules_tab = ModulesTab::Audio;
                             this.expanded_module = Some("sleep_timer");
                             this.navigate(Page::Modules, cx);
@@ -1425,7 +1473,7 @@ impl NoctuneApp {
                                 cx.notify();
                             }),
                         )
-                        .child(icon(Icon::History, 11.0, theme::accent_gold()))
+                        .child(icon(Icon::History, self.s(11.0), theme::accent_gold()))
                         .child(label),
                 )
             })
@@ -1439,22 +1487,23 @@ impl NoctuneApp {
                         .items_center()
                         .justify_center()
                         .gap_1()
-                        .h(px(24.))
+                        .h(self.spx(24.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(self.spx(6.))
                         .bg(theme::bg_chip())
                         .hover(|s| s.bg(theme::bg_chip_hover()).text_color(theme::white()))
                         .active(|s| s.opacity(0.75))
                         .cursor_pointer()
-                        .text_size(px(10.5))
+                        .text_size(self.spx(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.fullscreen = false;
                             this.modules_tab = ModulesTab::Audio;
                             this.expanded_module = Some("sleep_timer");
                             this.navigate(Page::Modules, cx);
                         }))
-                        .child(icon(Icon::History, 11.0, theme::text_secondary()))
+                        .child(icon(Icon::History, self.s(11.0), theme::text_secondary()))
                         .child("Сон"),
                 )
             })
@@ -1467,7 +1516,12 @@ impl NoctuneApp {
                     } else {
                         self.ui.dj_active_fx.as_str()
                     };
-                    format!("{fx} {}%", (self.ui.dj_mix_progress * 100.0).round() as u32)
+                    let p = if self.dj_mix_visual_prog.is_finite() {
+                        self.dj_mix_visual_prog.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    format!("{fx} {}%", (p * 100.0).round() as u32)
                 } else if dj_on {
                     if let Some(a) = self
                         .ui
@@ -1499,9 +1553,9 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .id(eid("pb_dj_btn"))
-                                .h(px(24.))
+                                .h(self.spx(24.))
                                 .px_2()
-                                .rounded(px(6.))
+                                .rounded(self.spx(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1552,16 +1606,16 @@ impl NoctuneApp {
                                     });
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Sparkles, 11.5, dj_fg))
+                                .child(icon(Icon::Sparkles, self.s(11.5), dj_fg))
                                 .child(dj_label),
                         )
                         .when(dj_on && !dj_mixing, |row| {
                             row.child(
                                 div()
                                     .id(eid("pb_dj_now"))
-                                    .h(px(24.))
+                                    .h(self.spx(24.))
                                     .px_1p5()
-                                    .rounded(px(6.))
+                                    .rounded(self.spx(6.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1590,9 +1644,9 @@ impl NoctuneApp {
                     div()
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .h(px(24.))
+                        .h(self.spx(24.))
                         .px_2()
-                        .rounded(px(6.))
+                        .rounded(self.spx(6.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1623,32 +1677,45 @@ impl NoctuneApp {
                     })),
                 )
             })
-            .child(
-                icon_btn(
-                    eid("pb_lyr"),
-                    Icon::Lyrics,
-                    if (self.fullscreen && self.karaoke_focus)
-                        || (!self.fullscreen && self.right_open && self.right_tab == RightTab::Lyrics)
-                    {
-                        theme::accent_gold()
-                    } else {
-                        theme::text_secondary()
-                    },
+            .when(show_lyr_btn, |d| {
+                d.child(
+                    icon_btn(
+                        eid("pb_lyr"),
+                        Icon::Lyrics,
+                        if (self.fullscreen && self.karaoke_focus)
+                            || (!self.fullscreen
+                                && self.right_open
+                                && self.right_tab == RightTab::Lyrics)
+                        {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Lyrics, this, cx)),
+                    ),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Lyrics, this, cx))),
-            )
-            .child(
-                icon_btn(
-                    eid("pb_q"),
-                    Icon::Queue,
-                    if !self.fullscreen && self.right_open && self.right_tab == RightTab::Queue {
-                        theme::accent_gold()
-                    } else {
-                        theme::text_secondary()
-                    },
+            })
+            .when(show_q_btn, |d| {
+                d.child(
+                    icon_btn(
+                        eid("pb_q"),
+                        Icon::Queue,
+                        if !self.fullscreen
+                            && self.right_open
+                            && self.right_tab == RightTab::Queue
+                        {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Queue, this, cx)),
+                    ),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Queue, this, cx))),
-            )
+            })
             .when(show_eq_btn, |d| {
                 d.child(
                     icon_btn(
@@ -1665,99 +1732,83 @@ impl NoctuneApp {
                     .on_click(cx.listener(move |this, _, _, cx| toggle_rt(RightTab::Eq, this, cx))),
                 )
             })
-            .child(
-                icon_btn(
-                    eid("pb_fs"),
-                    Icon::Fullscreen,
-                    if self.fullscreen {
-                        theme::accent_gold()
-                    } else {
-                        theme::text_secondary()
-                    },
+            .when(show_fs_btn, |d| {
+                d.child(
+                    icon_btn(
+                        eid("pb_fs"),
+                        Icon::Fullscreen,
+                        if self.fullscreen {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fullscreen = !this.fullscreen;
+                        if this.fullscreen {
+                            this.ensure_lyrics_for_current();
+                        }
+                        cx.notify();
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.fullscreen = !this.fullscreen;
-                    if this.fullscreen {
-                        this.ensure_lyrics_for_current();
-                    }
-                    cx.notify();
-                })),
-            )
-            .child(self.render_devices_button(
-                eid("pb_devices"),
-                28.0,
-                16.0,
-                7.0,
-                false,
-                cx,
-            ))
+            })
+            .when(show_devices_btn, |d| {
+                d.child(self.render_devices_button(
+                    eid("pb_devices"),
+                    self.s(28.0),
+                    self.s(16.0),
+                    self.s(7.0),
+                    false,
+                    cx,
+                ))
+            })
             .child(icon_btn(eid("pb_mute"), vol_ic, theme::white()).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.core.toggle_mute();
                     cx.notify();
                 }),
             ))
-            .child(
-                div()
-                    .id(eid("vol_wheel_wrap"))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
-                        let dy = match ev.delta {
-                            gpui::ScrollDelta::Lines(d) => d.y,
-                            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
-                        };
-                        if dy.abs() > 0.01 {
-                            cx.stop_propagation();
-                            let cur_v = if this.ui.connect.target.is_remote() {
-                                this.ui.connect.active_device_volume
-                            } else {
-                                this.ui.volume
-                            };
-                            let step = if cur_v <= 0.12 { 0.01 } else { 0.03 };
-                            let next = (cur_v + dy.signum() * step).clamp(0.0, 1.0);
-                            this.core.set_volume(next);
-                            if this.ui.connect.target.is_remote() {
-                                this.ui.connect.active_device_volume = next;
-                                this.ui.connect.active_device_muted = false;
-                            } else {
-                                this.ui.volume = next;
-                                this.ui.muted = false;
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(bar_slider(
-                        eid("vol_bar"),
-                        vol_visual_eff.clamp(0.0, 1.0),
-                        16.0,
-                        theme::white(),
-                        rgba(0xffffff28).into(),
-                        Some(vol_w),
-                        cx.listener(|this, &ratio: &f32, _, cx| {
-                            this.core.set_volume(ratio);
-                            if this.ui.connect.target.is_remote() {
-                                this.ui.connect.active_device_volume = ratio;
-                                if ratio > 0.0 {
-                                    this.ui.connect.active_device_muted = false;
+            .when(show_vol_bar, |d| {
+                d.child(
+                    div()
+                        .id(eid("vol_wheel_wrap"))
+                        .h(self.spx(28.))
+                        .flex()
+                        .items_center()
+                        .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                            this.adjust_volume_on_scroll(ev, cx);
+                        }))
+                        .child(bar_slider(
+                            eid("vol_bar"),
+                            vol_visual_eff.clamp(0.0, 1.0),
+                            self.s(16.0),
+                            theme::white(),
+                            rgba(0xffffff28).into(),
+                            Some(vol_w),
+                            cx.listener(|this, &ratio: &f32, _, cx| {
+                                this.core.set_volume(ratio);
+                                if this.ui.connect.target.is_remote() {
+                                    this.ui.connect.active_device_volume = ratio;
+                                    if ratio > 0.0 {
+                                        this.ui.connect.active_device_muted = false;
+                                    }
+                                } else {
+                                    this.ui.volume = ratio;
+                                    if ratio > 0.0 {
+                                        this.ui.muted = false;
+                                    }
+                                    this.vol_visual = ratio;
                                 }
-                            } else {
-                                this.ui.volume = ratio;
-                                if ratio > 0.0 {
-                                    this.ui.muted = false;
-                                }
-                                this.vol_visual = ratio;
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            )
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
             .when(show_vol_pct, |d| {
                 d.child(
                     div()
                         .w(self.spx(36.))
-                        .h(px(28.))
+                        .h(self.spx(28.))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .flex()

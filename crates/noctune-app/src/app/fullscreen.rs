@@ -15,22 +15,26 @@ use noctune_glass::glass_surface;
 impl NoctuneApp {
     pub(super) fn render_fullscreen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ease = theme::smoothstep(self.fs_anim);
-        let inset_pad = (1.0 - ease) * 16.0;
+        let root_opacity = if ease.is_finite() {
+            ease.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let inset_pad = (1.0 - root_opacity) * 16.0;
 
         // Living breathing ambient backdrop derived from track artwork + dynamic mesh layer
-        let top_col_base = theme::breathe_color(self.cur_fs_ambient, self.anim_clock * 0.55, 0.14);
-        let top_col = theme::with_alpha(top_col_base, ease);
-        let mid_col = theme::with_alpha(theme::lerp_hsla(top_col_base, theme::bg_outer(), 0.52), ease);
+        let top_col = theme::breathe_color(self.cur_fs_ambient, self.anim_clock * 0.55, 0.14);
+        let mid_col = theme::lerp_hsla(top_col, theme::bg_outer(), 0.52);
         let angle = 175.0 + (self.anim_clock * 0.35).sin() * 14.0;
 
         // Secondary drifting editorial mesh accent layer (soft counter-angled depth, zero garish neon)
         let mesh_mix = 0.28 + 0.12 * (self.anim_clock * 0.27).sin();
         let mesh_base = theme::lerp_hsla(self.cur_fs_ambient, theme::accent_secondary(), mesh_mix);
-        let mesh_alpha = (0.15 + 0.045 * (self.anim_clock * 0.42).cos()) * ease;
+        let mesh_alpha = 0.15 + 0.045 * (self.anim_clock * 0.42).cos();
         let mesh_col = theme::with_alpha(mesh_base, mesh_alpha);
         let mesh_tail = theme::with_alpha(
             theme::lerp_hsla(theme::accent_secondary(), theme::bg_outer(), 0.72),
-            (0.05 + 0.02 * (self.anim_clock * 0.31).sin()) * ease,
+            0.05 + 0.02 * (self.anim_clock * 0.31).sin(),
         );
         let mesh_angle = 312.0 + (self.anim_clock * 0.21).cos() * 26.0;
 
@@ -41,7 +45,7 @@ impl NoctuneApp {
         // Responsive animated cover size clamped in effective pixels against viewport height and width
         let cover_scale = theme::smoothstep(self.cover_play_scale);
         let viz_dock_h = if viz_on && !viz_radial_behind_cover {
-            100.0
+            self.s(100.0)
         } else {
             0.0
         };
@@ -65,7 +69,14 @@ impl NoctuneApp {
 
         let fs_cap_h = self.spx(36.0);
         let fs_btn_h = self.spx(28.0);
-        let fs_cap_r = px(self.s(18.0));
+        let fs_cap_r = self.spx(18.0);
+        let fs_cap_px = self.spx(4.0);
+        let fs_cap_gap = self.spx(2.0);
+        let fs_ic_sm = self.s(12.0);
+        let fs_ic_md = self.s(13.0);
+        let fs_action_sz = self.spx(40.0);
+        let fs_action_ic = self.s(17.0);
+        let fs_heart_ic = self.s(18.0);
 
         let mode_pill = |id: &'static str, label: &'static str, karaoke: bool, cx: &mut Context<Self>| {
             let active = self.karaoke_focus == karaoke;
@@ -130,7 +141,7 @@ impl NoctuneApp {
                 .child(eq_bars(
                     self.ui.is_playing,
                     theme::accent_gold(),
-                    14.0,
+                    self.s(14.0),
                 ))
                 .child(
                     div()
@@ -262,10 +273,10 @@ impl NoctuneApp {
                                     .dark_mode(dark)
                                     .elevated(true)
                                     .h(fs_cap_h)
-                                    .px(px(4.0))
+                                    .px(fs_cap_px)
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.0))
+                                    .gap(fs_cap_gap)
                                     .child(viz_pill("fs_viz_bars", "bars", "Спектр"))
                                     .child(viz_pill("fs_viz_wave", "wave", "Волна"))
                                     .child(viz_pill("fs_viz_radial", "radial", "Кольцо")),
@@ -274,10 +285,10 @@ impl NoctuneApp {
                             d.child(
                                 div()
                                     .h(fs_cap_h)
-                                    .px(px(4.0))
+                                    .px(fs_cap_px)
                                     .flex()
                                     .items_center()
-                                    .gap(px(2.0))
+                                    .gap(fs_cap_gap)
                                     .rounded_full()
                                     .bg(rgba(0x00000055))
                                     .border_1()
@@ -289,373 +300,237 @@ impl NoctuneApp {
                         }
                     });
 
-                if is_lg {
-                    let mut actions_cap = glass_surface()
-                        .id("fs_lg_actions_glass")
-                        .profile(glass_profile)
-                        .corner_radius(fs_cap_r)
-                        .dark_mode(dark)
-                        .elevated(true)
-                        .h(fs_cap_h)
-                        .px(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("fs_queue_btn")
-                                .h(fs_btn_h)
-                                .px_2p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .text_color(lg_secondary_ink())
-                                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(theme::white()))
-                                .active(|s| s.opacity(0.75))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.fullscreen = false;
-                                    this.switch_right_tab(RightTab::Queue, cx);
-                                }))
-                                .child(icon(Icon::Queue, 13.0, lg_secondary_ink()))
-                                .child("Очередь"),
-                        );
-                    if has_lyrics_text {
-                        actions_cap = actions_cap.child(
-                            div()
-                                .id("fs_copy_lyrics_btn")
-                                .h(fs_btn_h)
-                                .px_2p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .text_color(lg_secondary_ink())
-                                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(theme::white()))
-                                .active(|s| s.opacity(0.75))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ref lyr) = this.lyrics {
-                                        let text: String = lyr
-                                            .lines
-                                            .iter()
-                                            .map(|l| l.text.trim())
-                                            .filter(|s| !s.is_empty())
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        if !text.is_empty() {
-                                            cx.write_to_clipboard(
-                                                gpui::ClipboardItem::new_string(text),
-                                            );
-                                            this.show_toast("Текст скопирован");
-                                            cx.notify();
-                                        }
-                                    }
-                                }))
-                                .child(icon(Icon::Copy, 13.0, lg_secondary_ink()))
-                                .child("Копировать"),
-                        );
-                    }
-                    if self.ui.settings.modules.lyrics_plus && !self.is_youtube_only() {
-                        let active = self.lyrics_translate_enabled;
-                        let busy = self.lyrics_translating;
-                        actions_cap = actions_cap.child(
-                            div()
-                                .id("fs_translate_btn")
-                                .h(fs_btn_h)
-                                .px_2p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .bg(if active {
-                                    theme::with_alpha(theme::accent_gold(), 0.20)
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .text_color(if active {
-                                    theme::accent_gold()
-                                } else {
-                                    lg_secondary_ink()
-                                })
-                                .hover(move |s| {
-                                    if active {
-                                        s.bg(theme::with_alpha(theme::accent_gold(), 0.28))
-                                    } else {
-                                        s.bg(rgba(0xffffff1a)).text_color(theme::white())
-                                    }
-                                })
-                                .active(|s| s.opacity(0.75))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.request_lyrics_translation(cx);
-                                }))
-                                .child(if busy { "Текст+…" } else { "Текст+" }),
-                        );
-                    }
-                    if self.ui.settings.modules.pip_lyrics {
-                        let active = self.pip_window.is_some();
-                        actions_cap = actions_cap.child(
-                            div()
-                                .id("fs_pip_btn")
-                                .h(fs_btn_h)
-                                .px_2p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .bg(if active {
-                                    theme::with_alpha(theme::accent_gold(), 0.20)
-                                } else {
-                                    rgba(0x00000000).into()
-                                })
-                                .text_color(if active {
-                                    theme::accent_gold()
-                                } else {
-                                    lg_secondary_ink()
-                                })
-                                .hover(move |s| {
-                                    if active {
-                                        s.bg(theme::with_alpha(theme::accent_gold(), 0.28))
-                                    } else {
-                                        s.bg(rgba(0xffffff1a)).text_color(theme::white())
-                                    }
-                                })
-                                .active(|s| s.opacity(0.75))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_pip_lyrics(cx);
-                                }))
-                                .child("PiP"),
-                        );
-                    }
-                    actions_cap = actions_cap.child(
+                let inactive_ink = if is_lg {
+                    lg_secondary_ink()
+                } else {
+                    theme::text_secondary()
+                };
+                let mut actions_inner = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
                         div()
-                            .id("fs_close")
+                            .id("fs_queue_btn")
                             .h(fs_btn_h)
-                            .px_3()
+                            .px_2p5()
                             .rounded_full()
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_nowrap()
-                            .bg(rgba(0xffffff14))
-                            .text_color(theme::white())
-                            .hover(|s| s.bg(rgba(0xffffff24)))
+                            .text_color(inactive_ink)
+                            .hover(|s| s.bg(rgba(0xffffff1a)).text_color(theme::white()))
                             .active(|s| s.opacity(0.75))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.fullscreen = false;
-                                cx.notify();
+                                this.switch_right_tab(RightTab::Queue, cx);
                             }))
-                            .child(icon(Icon::Close, 12.0, theme::white()))
-                            .child("Закрыть"),
+                            .child(icon(Icon::Queue, fs_ic_md, inactive_ink))
+                            .child("Очередь"),
                     );
-
-                    right_controls = right_controls
-                        .child(
-                            glass_surface()
-                                .id("fs_lg_mode_group")
-                                .profile(glass_profile)
-                                .corner_radius(fs_cap_r)
-                                .dark_mode(dark)
-                                .elevated(true)
-                                .h(fs_cap_h)
-                                .px(px(4.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
-                                .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx)),
-                        )
-                        .child(actions_cap);
-                } else {
-                    right_controls = right_controls
-                        .child(
-                            div()
-                                .h(fs_cap_h)
-                                .px(px(4.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .rounded_full()
-                                .bg(rgba(0x00000055))
-                                .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
-                                .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx)),
-                        )
-                        .when(has_lyrics_text, |d| {
-                            d.child(
-                                div()
-                                    .id("fs_copy_lyrics_btn")
-                                    .h(fs_cap_h)
-                                    .px_3()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .border_1()
-                                    .border_color(rgba(0xffffff16))
-                                    .bg(rgba(0x00000055))
-                                    .text_color(theme::text_secondary())
-                                    .hover(|s| s.bg(rgba(0xffffff1a)).text_color(theme::white()))
-                                    .active(|s| s.opacity(0.75))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(ref lyr) = this.lyrics {
-                                            let text: String = lyr
-                                                .lines
-                                                .iter()
-                                                .map(|l| l.text.trim())
-                                                .filter(|s| !s.is_empty())
-                                                .collect::<Vec<_>>()
-                                                .join("\n");
-                                            if !text.is_empty() {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(text),
-                                                );
-                                                this.show_toast("Текст скопирован");
-                                                cx.notify();
-                                            }
-                                        }
-                                    }))
-                                    .child(icon(Icon::Copy, 13.0, theme::text_secondary()))
-                                    .child("Копировать"),
-                            )
-                        })
-                        .when(
-                            self.ui.settings.modules.lyrics_plus && !self.is_youtube_only(),
-                            |d| {
-                                let active = self.lyrics_translate_enabled;
-                                let busy = self.lyrics_translating;
-                                d.child(
-                                    div()
-                                        .id("fs_translate_btn")
-                                        .h(fs_cap_h)
-                                        .px_3()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .whitespace_nowrap()
-                                        .border_1()
-                                        .border_color(if active {
-                                            theme::with_alpha(theme::accent_gold(), 0.55)
-                                        } else {
-                                            rgba(0xffffff16).into()
-                                        })
-                                        .bg(if active {
-                                            theme::with_alpha(theme::accent_gold(), 0.16)
-                                        } else {
-                                            rgba(0x00000055).into()
-                                        })
-                                        .text_color(if active {
-                                            theme::accent_gold()
-                                        } else {
-                                            theme::text_secondary()
-                                        })
-                                        .hover(|s| {
-                                            if active {
-                                                s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
-                                            } else {
-                                                s.bg(rgba(0xffffff1a)).text_color(theme::white())
-                                            }
-                                        })
-                                        .active(|s| s.opacity(0.75))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.request_lyrics_translation(cx);
-                                        }))
-                                        .child(if busy { "Перевод…" } else { "Перевод" }),
-                                )
-                            },
-                        )
-                        .when(self.ui.settings.modules.pip_lyrics, |d| {
-                            let active = self.pip_window.is_some();
-                            d.child(
-                                div()
-                                    .id("fs_pip_btn")
-                                    .h(fs_cap_h)
-                                    .px_3()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .border_1()
-                                    .border_color(if active {
-                                        theme::with_alpha(theme::accent_gold(), 0.55)
-                                    } else {
-                                        rgba(0xffffff16).into()
-                                    })
-                                    .bg(if active {
-                                        theme::with_alpha(theme::accent_gold(), 0.16)
-                                    } else {
-                                        rgba(0x00000055).into()
-                                    })
-                                    .text_color(if active {
-                                        theme::accent_gold()
-                                    } else {
-                                        theme::text_secondary()
-                                    })
-                                    .hover(|s| {
-                                        if active {
-                                            s.bg(theme::with_alpha(theme::accent_gold(), 0.24))
-                                        } else {
-                                            s.bg(rgba(0xffffff1a)).text_color(theme::white())
-                                        }
-                                    })
-                                    .active(|s| s.opacity(0.75))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_pip_lyrics(cx);
-                                    }))
-                                    .child("PiP"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("fs_close")
-                                .h(fs_cap_h)
-                                .px_3p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .border_1()
-                                .border_color(rgba(0xffffff18))
-                                .bg(rgba(0x00000055))
-                                .text_color(theme::white())
-                                .hover(|s| s.bg(rgba(0xffffff1c)))
-                                .active(|s| s.opacity(0.75))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.fullscreen = false;
-                                    cx.notify();
-                                }))
-                                .child("Свернуть (Esc)"),
-                        );
+                if has_lyrics_text {
+                    actions_inner = actions_inner.child(
+                        div()
+                            .id("fs_copy_lyrics_btn")
+                            .h(fs_btn_h)
+                            .px_2p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .text_color(inactive_ink)
+                            .hover(|s| s.bg(rgba(0xffffff1a)).text_color(theme::white()))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref lyr) = this.lyrics {
+                                    let text: String = lyr
+                                        .lines
+                                        .iter()
+                                        .map(|l| l.text.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if !text.is_empty() {
+                                        cx.write_to_clipboard(
+                                            gpui::ClipboardItem::new_string(text),
+                                        );
+                                        this.show_toast("Текст скопирован");
+                                        cx.notify();
+                                    }
+                                }
+                            }))
+                            .child(icon(Icon::Copy, fs_ic_md, inactive_ink))
+                            .child("Копировать"),
+                    );
                 }
+                if self.ui.settings.modules.lyrics_plus && !self.is_youtube_only() {
+                    let active = self.lyrics_translate_enabled;
+                    let busy = self.lyrics_translating;
+                    actions_inner = actions_inner.child(
+                        div()
+                            .id("fs_translate_btn")
+                            .h(fs_btn_h)
+                            .px_2p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .bg(if active {
+                                theme::with_alpha(theme::accent_gold(), 0.20)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_color(if active {
+                                theme::accent_gold()
+                            } else {
+                                inactive_ink
+                            })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(theme::with_alpha(theme::accent_gold(), 0.28))
+                                } else {
+                                    s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                }
+                            })
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_lyrics_translation(cx);
+                            }))
+                            .child(if busy { "Перевод…" } else { "Перевод" }),
+                    );
+                }
+                if self.ui.settings.modules.pip_lyrics {
+                    let active = self.pip_window.is_some();
+                    actions_inner = actions_inner.child(
+                        div()
+                            .id("fs_pip_btn")
+                            .h(fs_btn_h)
+                            .px_2p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .bg(if active {
+                                theme::with_alpha(theme::accent_gold(), 0.20)
+                            } else {
+                                rgba(0x00000000).into()
+                            })
+                            .text_color(if active {
+                                theme::accent_gold()
+                            } else {
+                                inactive_ink
+                            })
+                            .hover(move |s| {
+                                if active {
+                                    s.bg(theme::with_alpha(theme::accent_gold(), 0.28))
+                                } else {
+                                    s.bg(rgba(0xffffff1a)).text_color(theme::white())
+                                }
+                            })
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_pip_lyrics(cx);
+                            }))
+                            .child("PiP"),
+                    );
+                }
+                actions_inner = actions_inner.child(
+                    div()
+                        .id("fs_close")
+                        .h(fs_btn_h)
+                        .px_3()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .bg(rgba(0xffffff14))
+                        .text_color(theme::white())
+                        .hover(|s| s.bg(rgba(0xffffff24)))
+                        .active(|s| s.opacity(0.75))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.fullscreen = false;
+                            cx.notify();
+                        }))
+                        .child(icon(Icon::Close, fs_ic_sm, theme::white()))
+                        .child("Закрыть"),
+                );
+
+                let (mode_cap, actions_cap): (gpui::AnyElement, gpui::AnyElement) = if is_lg {
+                    (
+                        glass_surface()
+                            .id("fs_lg_mode_group")
+                            .profile(glass_profile)
+                            .corner_radius(fs_cap_r)
+                            .dark_mode(dark)
+                            .elevated(true)
+                            .h(fs_cap_h)
+                            .px(fs_cap_px)
+                            .flex()
+                            .items_center()
+                            .gap(fs_cap_gap)
+                            .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
+                            .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx))
+                            .into_any_element(),
+                        glass_surface()
+                            .id("fs_lg_actions_glass")
+                            .profile(glass_profile)
+                            .corner_radius(fs_cap_r)
+                            .dark_mode(dark)
+                            .elevated(true)
+                            .h(fs_cap_h)
+                            .px(fs_cap_px)
+                            .flex()
+                            .items_center()
+                            .child(actions_inner)
+                            .into_any_element(),
+                    )
+                } else {
+                    (
+                        div()
+                            .h(fs_cap_h)
+                            .px(fs_cap_px)
+                            .flex()
+                            .items_center()
+                            .gap(fs_cap_gap)
+                            .rounded_full()
+                            .bg(rgba(0x00000055))
+                            .border_1()
+                            .border_color(rgba(0xffffff14))
+                            .child(mode_pill("fs_mode_split", "Разделённый", false, cx))
+                            .child(mode_pill("fs_mode_karaoke", "Караоке (K)", true, cx))
+                            .into_any_element(),
+                        div()
+                            .h(fs_cap_h)
+                            .px(fs_cap_px)
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .bg(rgba(0x00000055))
+                            .border_1()
+                            .border_color(rgba(0xffffff14))
+                            .child(actions_inner)
+                            .into_any_element(),
+                    )
+                };
+                right_controls = right_controls.child(mode_cap).child(actions_cap);
                 right_controls
             });
 
@@ -674,7 +549,7 @@ impl NoctuneApp {
                     div()
                         .flex_1()
                         .w_full()
-                        .max_w(px(920.))
+                        .max_w(self.spx(920.0))
                         .overflow_hidden()
                         .flex()
                         .child(self.render_lyrics_scroll(
@@ -793,7 +668,7 @@ impl NoctuneApp {
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(460.))
+                            .max_w(self.spx(460.0))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -849,7 +724,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("fs_like_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(rgba(0xffffff14))
                                     .hover(|s| s.bg(rgba(0xffffff24)))
@@ -869,7 +744,7 @@ impl NoctuneApp {
                                         } else {
                                             Icon::HeartOutline
                                         },
-                                        18.0,
+                                        fs_heart_ic,
                                         if liked {
                                             theme::heart_red()
                                         } else {
@@ -880,7 +755,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("fs_dis_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(if disliked {
                                         theme::with_alpha(theme::danger_red(), 0.22)
@@ -912,7 +787,7 @@ impl NoctuneApp {
                                     }))
                                     .child(icon(
                                         Icon::Dislike,
-                                        17.0,
+                                        fs_action_ic,
                                         if disliked {
                                             theme::danger_red()
                                         } else {
@@ -923,7 +798,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("fs_wave_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(rgba(0xffffff14))
                                     .hover(|s| s.bg(rgba(0xffffff24)))
@@ -941,12 +816,12 @@ impl NoctuneApp {
                                             cx,
                                         );
                                     }))
-                                    .child(icon(Icon::Wave, 17.0, theme::accent_gold())),
+                                    .child(icon(Icon::Wave, fs_action_ic, theme::accent_gold())),
                             )
                             .child(
                                 div()
                                     .id("fs_link_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(rgba(0xffffff14))
                                     .hover(|s| s.bg(rgba(0xffffff24)))
@@ -962,12 +837,12 @@ impl NoctuneApp {
                                         this.show_toast("Ссылка на трек скопирована");
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Link, 17.0, theme::text_secondary())),
+                                    .child(icon(Icon::Link, fs_action_ic, theme::text_secondary())),
                             )
                             .child(
                                 div()
                                     .id("fs_dl_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(if offline {
                                         theme::with_alpha(theme::badge_green(), 0.20)
@@ -1013,7 +888,7 @@ impl NoctuneApp {
                                     }))
                                     .child(icon(
                                         Icon::Offline,
-                                        17.0,
+                                        fs_action_ic,
                                         if offline {
                                             theme::badge_green()
                                         } else {
@@ -1024,7 +899,7 @@ impl NoctuneApp {
                             .child(
                                 div()
                                     .id("fs_more_btn")
-                                    .size(px(40.))
+                                    .size(fs_action_sz)
                                     .rounded_full()
                                     .bg(rgba(0xffffff14))
                                     .hover(|s| s.bg(rgba(0xffffff24)))
@@ -1040,7 +915,7 @@ impl NoctuneApp {
                                             this.open_current_track_menu(ev.position, cx);
                                         }),
                                     )
-                                    .child(icon(Icon::More, 17.0, theme::text_secondary())),
+                                    .child(icon(Icon::More, fs_action_ic, theme::text_secondary())),
                             ),
                     )
             } else {
@@ -1083,8 +958,14 @@ impl NoctuneApp {
         };
 
         div()
+            .id("fullscreen_overlay")
             .absolute()
             .inset_0()
+            .occlude()
+            .opacity(root_opacity)
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .p(px(inset_pad))
             .bg(top_col)
             .child(
@@ -1116,6 +997,11 @@ impl NoctuneApp {
                     .when(
                         viz_on && (!viz_radial_behind_cover || self.karaoke_anim >= 0.5),
                         |d| {
+                            let dock_viz_style = if viz_style == "radial" {
+                                "bars"
+                            } else {
+                                viz_style.as_str()
+                            };
                             d.child(
                                 div()
                                     .w_full()
@@ -1124,10 +1010,10 @@ impl NoctuneApp {
                                     .pb_2()
                                     .child(crate::visualizer::render_visualizer(
                                         &self.visualizer_state,
-                                        &viz_style,
+                                        dock_viz_style,
                                         theme::accent_gold(),
                                         theme::accent_secondary(),
-                                        92.0,
+                                        self.s(92.0),
                                         true,
                                     )),
                             )
@@ -1143,7 +1029,7 @@ impl NoctuneApp {
                                 glass_surface()
                                     .id("fs_lg_transport_glass")
                                     .profile(glass_profile)
-                                    .corner_radius(px(24.))
+                                    .corner_radius(self.spx(24.0))
                                     .dark_mode(dark)
                                     .elevated(true)
                                     .w_full()

@@ -760,8 +760,7 @@ pub fn render_audio_block(
     shared: &OutputShared,
     out: &mut [f32],
 ) {
-    let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
-    render_engine_frames(cons, shared, out, flushed);
+    render_engine_frames_inner(cons, shared, out, false, true);
 }
 
 /// Fill stereo interleaved `f32` buffer from the ringbuf and apply DSP for blocking writer sinks
@@ -772,8 +771,7 @@ pub(super) fn render_audio_block_blocking(
     shared: &OutputShared,
     out: &mut [f32],
 ) {
-    let flushed = shared.flush_requested.swap(false, Ordering::AcqRel);
-    render_engine_frames_blocking(cons, shared, out, flushed);
+    render_engine_frames_blocking_inner(cons, shared, out, false, true);
 }
 
 #[cfg(target_os = "android")]
@@ -783,9 +781,25 @@ pub(super) fn render_engine_frames_blocking(
     out: &mut [f32],
     flushed: bool,
 ) {
+    render_engine_frames_blocking_inner(cons, shared, out, flushed, false);
+}
+
+#[cfg(target_os = "android")]
+fn render_engine_frames_blocking_inner(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+    flushed: bool,
+    consume_flush_flag: bool,
+) {
     let _flush_guard = shared.flush_sync.lock();
     let mut dsp = shared.dsp.lock();
-    render_engine_frames_locked(cons, shared, &mut dsp, out, flushed, true);
+    let did_flush = if consume_flush_flag {
+        flushed || shared.flush_requested.swap(false, Ordering::AcqRel)
+    } else {
+        flushed
+    };
+    render_engine_frames_locked(cons, shared, &mut dsp, out, did_flush, true);
 }
 
 fn render_engine_frames(
@@ -794,7 +808,19 @@ fn render_engine_frames(
     out: &mut [f32],
     flushed: bool,
 ) {
+    render_engine_frames_inner(cons, shared, out, flushed, false);
+}
+
+fn render_engine_frames_inner(
+    cons: &mut HeapCons<f32>,
+    shared: &OutputShared,
+    out: &mut [f32],
+    flushed: bool,
+    consume_flush_flag: bool,
+) {
     // Never block the device thread, even if a flush coincides with contention.
+    // Acquire both locks BEFORE consuming `flush_requested` so `decoder_loop` never observes
+    // `flush_requested == false` while a deferred flush is still pending.
     let Some(_flush_guard) = shared.flush_sync.try_lock() else {
         if flushed {
             shared.flush_requested.store(true, Ordering::Release);
@@ -809,7 +835,12 @@ fn render_engine_frames(
         out.fill(0.0);
         return;
     };
-    render_engine_frames_locked(cons, shared, &mut dsp, out, flushed, false);
+    let did_flush = if consume_flush_flag {
+        flushed || shared.flush_requested.swap(false, Ordering::AcqRel)
+    } else {
+        flushed
+    };
+    render_engine_frames_locked(cons, shared, &mut dsp, out, did_flush, false);
 }
 
 fn render_engine_frames_locked(
@@ -1064,13 +1095,15 @@ pub enum AudioSinkHandle {
     Android {
         stop_tx: std::sync::mpsc::Sender<()>,
         shared: Arc<OutputShared>,
-        _thread: std::thread::JoinHandle<()>,
+        cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
     },
     #[cfg(target_os = "ios")]
     Cpal {
         stop_tx: std::sync::mpsc::Sender<()>,
         shared: Arc<OutputShared>,
-        _thread: std::thread::JoinHandle<()>,
+        cons_slot: Arc<Mutex<Option<HeapCons<f32>>>>,
+        thread: Option<std::thread::JoinHandle<()>>,
     },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Cpal {
@@ -1136,9 +1169,23 @@ impl AudioSinkHandle {
                 cons_slot.lock().take()
             }
             #[cfg(target_os = "android")]
-            Self::Android { .. } => None,
+            Self::Android {
+                cons_slot, thread, ..
+            } => {
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                cons_slot.lock().take()
+            }
             #[cfg(target_os = "ios")]
-            Self::Cpal { .. } => None,
+            Self::Cpal {
+                cons_slot, thread, ..
+            } => {
+                if let Some(handle) = thread.take() {
+                    let _ = handle.join();
+                }
+                cons_slot.lock().take()
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Self::Cpal {
                 cons_slot, thread, ..
@@ -1223,14 +1270,12 @@ pub(crate) fn try_start_audio_sink_with_options(
     {
         let _ = output_device;
         android_output::start_android_sink(cons, shared)
-            .map_err(|e| (e, ringbuf::HeapRb::<f32>::new(4).split().1))
     }
 
     #[cfg(target_os = "ios")]
     {
         let _ = output_device;
         ios_output::start_ios_sink(cons, shared)
-            .map_err(|e| (e, ringbuf::HeapRb::<f32>::new(4).split().1))
     }
 }
 
@@ -1434,15 +1479,11 @@ fn start_pipewire_sink(
             let cons_for_cb = cons_thread.clone();
             let shared_cb = shared.clone();
             let stop_cb = stop_clone.clone();
-            let weak_loop = mainloop.downgrade();
 
             let _listener = match stream
                 .add_local_listener_with_user_data(())
                 .process(move |stream, _| {
-                    if stop_cb.load(Ordering::Relaxed) {
-                        if let Some(ml) = weak_loop.upgrade() {
-                            ml.quit();
-                        }
+                    if stop_cb.load(Ordering::Acquire) {
                         return;
                     }
                     if cons_guard.is_none()
@@ -1468,12 +1509,18 @@ fn start_pipewire_sink(
                         };
                         let n_samples = n_frames * 2;
                         let n_bytes = n_samples * 4;
-                        let f32_slice: &mut [f32] = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                slice.as_mut_ptr() as *mut f32,
-                                n_samples,
-                            )
-                        };
+                        let ptr = slice.as_mut_ptr().cast::<f32>();
+                        if n_samples == 0 || !ptr.is_aligned() {
+                            let chunk = data.chunk_mut();
+                            *chunk.offset_mut() = 0;
+                            *chunk.stride_mut() = 8;
+                            *chunk.size_mut() = 0;
+                            return;
+                        }
+                        // SAFETY: `n_samples > 0`, `ptr` is verified aligned for `f32`,
+                        // and `n_samples * size_of::<f32>() == n_bytes <= slice.len()`.
+                        let f32_slice: &mut [f32] =
+                            unsafe { std::slice::from_raw_parts_mut(ptr, n_samples) };
                         if let Some(c) = cons_guard.as_mut().and_then(ConsReturnGuard::get_mut) {
                             render_audio_block(c, &shared_cb, f32_slice);
                         } else {
@@ -1482,7 +1529,7 @@ fn start_pipewire_sink(
                         let chunk = data.chunk_mut();
                         *chunk.offset_mut() = 0;
                         *chunk.stride_mut() = 8;
-                        *chunk.size_mut() = n_bytes as u32;
+                        *chunk.size_mut() = u32::try_from(n_bytes).unwrap_or(u32::MAX);
                     }
                 })
                 .register()

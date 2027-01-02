@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail};
+use noctune_connect_proto::DeviceIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
+use tokio::sync::Semaphore;
 
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8787";
 pub const DEFAULT_PUBLIC_URL: &str = "ws://127.0.0.1:8787/v1/ws";
@@ -206,13 +208,8 @@ impl RelayConfig {
                 .parse()
                 .context("invalid NOCTUNE_RELAY_RESOLVE_REFILL_PER_SEC float")?;
         }
-        if let Some(val) = non_empty_env("NOCTUNE_RELAY_TRUSTED_PROXIES") {
-            self.trusted_proxies = val
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+        if let Ok(val) = std::env::var("NOCTUNE_RELAY_TRUSTED_PROXIES") {
+            self.trusted_proxies = parse_trusted_proxies_csv(&val);
         }
         if let Some(val) = non_empty_env("NOCTUNE_RELAY_EXPOSE_HEALTHZ_METRICS") {
             self.expose_healthz_metrics = match val.trim().to_ascii_lowercase().as_str() {
@@ -264,6 +261,13 @@ impl RelayConfig {
         if self.global_bulk_mem_bytes == 0 || self.room_bulk_mem_bytes == 0 {
             bail!("bulk memory limits must be >= 1 byte");
         }
+        if self.global_bulk_mem_bytes > Semaphore::MAX_PERMITS {
+            bail!(
+                "global_bulk_mem_bytes ({}) exceeds Semaphore::MAX_PERMITS ({})",
+                self.global_bulk_mem_bytes,
+                Semaphore::MAX_PERMITS
+            );
+        }
         if self.handshake_burst == 0 || !self.handshake_refill_per_sec.is_finite() || self.handshake_refill_per_sec <= 0.0 {
             bail!("handshake rate limit parameters must be positive and finite");
         }
@@ -276,6 +280,8 @@ impl RelayConfig {
             if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("relay_signing_key_hex must be exactly 64 hex characters");
             }
+            DeviceIdentity::from_secret_hex(trimmed)
+                .context("invalid relay_signing_key_hex secp256k1 scalar")?;
         }
         Ok(())
     }
@@ -318,6 +324,14 @@ impl RelayConfig {
     }
 }
 
+fn parse_trusted_proxies_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
@@ -350,5 +364,45 @@ relay_epoch = 7
         let bound: SocketAddr = "127.0.0.1:45123".parse().unwrap();
         assert_eq!(cfg.effective_ws_url(bound), "wss://connect.example.com/v1/ws");
         assert_eq!(cfg.effective_http_url(bound), "https://connect.example.com");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_signing_key_scalar() {
+        let zero_cfg = RelayConfig {
+            relay_signing_key_hex: Some("0".repeat(64)),
+            ..RelayConfig::default()
+        };
+        assert!(zero_cfg.validate().is_err());
+
+        let overflow_cfg = RelayConfig {
+            relay_signing_key_hex: Some("f".repeat(64)),
+            ..RelayConfig::default()
+        };
+        assert!(overflow_cfg.validate().is_err());
+
+        let valid_cfg = RelayConfig {
+            relay_signing_key_hex: Some(format!("{}1", "0".repeat(63))),
+            ..RelayConfig::default()
+        };
+        assert!(valid_cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_global_bulk_mem_above_semaphore_max_permits() {
+        let cfg = RelayConfig {
+            global_bulk_mem_bytes: Semaphore::MAX_PERMITS.saturating_add(1),
+            ..RelayConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn trusted_proxies_csv_clears_on_empty() {
+        assert!(parse_trusted_proxies_csv("").is_empty());
+        assert!(parse_trusted_proxies_csv("  ,  , ").is_empty());
+        assert_eq!(
+            parse_trusted_proxies_csv("127.0.0.1, ::1"),
+            vec!["127.0.0.1".to_string(), "::1".to_string()]
+        );
     }
 }

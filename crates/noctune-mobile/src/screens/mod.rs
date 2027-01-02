@@ -715,6 +715,28 @@ fn set_scroll_body_bottom_pad(ui: &WidgetRef, cx: &mut Cx, id: &[LiveId], bottom
     }
 }
 
+fn apply_queue_deck_insets(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    if state.interface != MobileInterface::LiquidGlass {
+        return;
+    }
+    let queue_has_actions = ui.view(cx, ids!(queue_bottom_actions)).visible();
+    let queue_actions_margin = if state.is_ime_visible() { 0.0 } else { 68.0 };
+    if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut() {
+        if (actions.walk.margin.bottom - queue_actions_margin).abs() > 0.5 {
+            actions.walk.margin.bottom = queue_actions_margin;
+            actions.redraw(cx);
+        }
+    }
+    let queue_spacer = if state.is_ime_visible() {
+        if queue_has_actions { 76.0 } else { 0.0 }
+    } else if queue_has_actions {
+        144.0
+    } else {
+        76.0
+    };
+    crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(queue_list), queue_spacer);
+}
+
 pub(crate) fn apply_page_deck_insets(
     ui: &WidgetRef,
     cx: &mut Cx,
@@ -750,22 +772,7 @@ pub(crate) fn apply_page_deck_insets(
 
         crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(search_list), search_h);
         crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(library_list), lib_h);
-        let queue_has_actions = ui.view(cx, ids!(queue_bottom_actions)).visible();
-        let queue_actions_margin = if state.is_ime_visible() { 0.0 } else { 68.0 };
-        if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut() {
-            if (actions.walk.margin.bottom - queue_actions_margin).abs() > 0.5 {
-                actions.walk.margin.bottom = queue_actions_margin;
-                actions.redraw(cx);
-            }
-        }
-        let queue_spacer = if state.is_ime_visible() {
-            if queue_has_actions { 76.0 } else { 0.0 }
-        } else if queue_has_actions {
-            144.0
-        } else {
-            76.0
-        };
-        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(queue_list), queue_spacer);
+        apply_queue_deck_insets(ui, cx, state);
 
         home::set_body_bottom_pad(ui, cx, home_h.max(28.0));
         set_scroll_body_bottom_pad(ui, cx, ids!(jam_scroll_body), jam_h.max(32.0));
@@ -1094,7 +1101,14 @@ pub(crate) fn route_for_page_id(id: LiveId) -> Option<NavRoute> {
 /// `None` means intra-page pop (slides the current page right cleanly, then reveals restored state).
 pub(crate) fn route_back_preview(state: &MobileState) -> (bool, Option<LiveId>) {
     match state.route {
-        NavRoute::Home | NavRoute::Jam | NavRoute::Settings => (false, None),
+        NavRoute::Home | NavRoute::Jam => (false, None),
+        NavRoute::Settings => {
+            if state.settings_section != 0 || !state.settings_query.is_empty() {
+                (true, None)
+            } else {
+                (false, None)
+            }
+        }
         NavRoute::Search | NavRoute::Studio | NavRoute::Tree => (true, Some(live_id!(page_home))),
         NavRoute::Stats => {
             let back = state.return_route.unwrap_or(NavRoute::Home);
@@ -1167,6 +1181,12 @@ pub(crate) fn sync_route_stage_config(ui: &WidgetRef, cx: &mut Cx, state: &Mobil
     let active_id = page_id_for_route(state.route);
     stage.set_active_page(active_id);
     let (can_back, preview_under) = route_back_preview(state);
+    let (can_back, preview_under) =
+        if state.route == NavRoute::Library && !can_back && library::has_back_button(ui, cx) {
+            (true, None)
+        } else {
+            (can_back, preview_under)
+        };
     stage.set_back_config(can_back, preview_under);
     let blocked = state.choice_open
         || state.connect.sheet_open
@@ -1306,16 +1326,16 @@ pub(crate) fn apply_toast_placement(ui: &WidgetRef, cx: &mut Cx, now_playing_ope
             layer.layout.align.y = target_y;
         }
     }
+    let mini_vis = ui.view(cx, ids!(mini_player)).visible();
+    let target_top = if now_playing_open { 8.0 } else { 0.0 };
+    let target_bottom = overlays::toast_bottom_margin(mini_vis, now_playing_open);
     let toast = ui.widget(cx, ids!(toast_bar));
     let mut walk = toast.walk(cx);
-    if now_playing_open {
-        if (walk.margin.top - 8.0).abs() > 0.5 || walk.margin.bottom.abs() > 0.5 {
-            walk.margin.top = 8.0;
-            walk.margin.bottom = 0.0;
-            set_panel_walk(ui, cx, ids!(toast_bar), walk);
-        }
-    } else if walk.margin.top.abs() > 0.5 {
-        walk.margin.top = 0.0;
+    if (walk.margin.top - target_top).abs() > 0.5
+        || (walk.margin.bottom - target_bottom).abs() > 0.5
+    {
+        walk.margin.top = target_top;
+        walk.margin.bottom = target_bottom;
         set_panel_walk(ui, cx, ids!(toast_bar), walk);
     }
 }
@@ -1336,14 +1356,20 @@ pub(crate) fn sync_all(
             }
         }
         NavRoute::Search => search::sync(ui, cx, state, core),
-        NavRoute::Library => library::sync(ui, cx, state, core),
+        NavRoute::Library => {
+            library::sync(ui, cx, state, core);
+            sync_route_stage_config(ui, cx, state);
+        }
         NavRoute::Studio => studio::sync(ui, cx, state, core),
         NavRoute::Stats => stats::sync(ui, cx, state, core),
         NavRoute::Jam => jam::sync(ui, cx, state, core),
         NavRoute::Settings => settings::sync(ui, cx, state, core),
         NavRoute::Profile => profile::sync(ui, cx, state, core),
         NavRoute::Equalizer => equalizer::sync(ui, cx, state, core),
-        NavRoute::Queue => queue::sync(ui, cx, state, core),
+        NavRoute::Queue => {
+            queue::sync(ui, cx, state, core);
+            apply_queue_deck_insets(ui, cx, state);
+        }
         NavRoute::DjMix => dj::sync(ui, cx, state, core),
     }
     player::sync(ui, cx, state, core);
@@ -1367,7 +1393,6 @@ pub(crate) fn sync_all(
         }
     }
     overlays::sync(ui, cx, state, core);
-    apply_toast_placement(ui, cx, state.now_playing_open);
 }
 
 pub(crate) fn handle_nav_actions(
@@ -1467,5 +1492,21 @@ mod tests {
         assert_eq!(NP_STAGE_EDGE_ZONE_DP, 56.0);
         #[cfg(not(target_os = "ios"))]
         assert_eq!(NP_STAGE_EDGE_ZONE_DP, 28.0);
+    }
+
+    #[test]
+    fn route_back_preview_enables_intra_page_back_for_settings_subsection_and_query() {
+        let mut st = MobileState {
+            route: NavRoute::Settings,
+            ..Default::default()
+        };
+        assert_eq!(route_back_preview(&st), (false, None));
+
+        st.settings_section = 2;
+        assert_eq!(route_back_preview(&st), (true, None));
+
+        st.settings_section = 0;
+        st.settings_query = "audio".into();
+        assert_eq!(route_back_preview(&st), (true, None));
     }
 }

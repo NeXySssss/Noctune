@@ -14,29 +14,68 @@ mod dsl {
         use mod.prelude.widgets.*
         use mod.widgets.*
 
+        mod.widgets.LiquidGlassBottomScrim = View{
+            width: Fill height: 22
+            show_bg: true
+            draw_bg +: {
+                bg_color: instance(#x101420)
+                pixel: fn() {
+                    let a = smoothstep(0.0, 0.85, self.pos.y)
+                    return vec4(self.bg_color.rgb * a, a)
+                }
+            }
+        }
+
+        mod.widgets.LiquidGlassRailWrap = View{
+            width: Fill height: Fill
+            flow: Overlay
+            align: Align{y: 1.0}
+        }
+
+        mod.widgets.LiquidGlassRailSlot = View{
+            width: Fill height: Fit
+            padding: Inset{left: 12 right: 12 bottom: 8}
+        }
+
+        mod.widgets.LiquidGlassNavIdle = View{
+            visible: true
+            width: Fill height: Fill
+            flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+        }
+
+        mod.widgets.LiquidGlassNavSelected = View{
+            visible: false
+            width: Fill height: Fill
+            align: Center
+        }
+
+        mod.widgets.LiquidGlassNavPill = RoundedView{
+            width: Fill height: 42
+            flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+            draw_bg.color: #xffffff22
+            draw_bg.border_radius: 10.5
+            draw_bg.border_size: 0.5
+            draw_bg.border_color: #xffffff26
+        }
+
+        mod.widgets.LiquidGlassNavCaptionIdle = mod.widgets.NavCaption{
+            draw_text.color: #xb8b4ae
+            draw_text.text_style: theme.font_regular{font_size: 8.25}
+        }
+
+        mod.widgets.LiquidGlassNavCaptionSelected = mod.widgets.NavCaption{
+            draw_text.color: #xf5f3ee
+            draw_text.text_style: theme.font_bold{font_size: 8.25}
+        }
+
         mod.widgets.LiquidGlassQueuePage = View{
             visible: false
             width: Fill height: Fill
             flow: Overlay
             mod.widgets.QueuePageContent{}
-            queue_rail_wrap := View{
-                width: Fill height: Fill
-                flow: Overlay
-                align: Align{y: 1.0}
-                queue_rail_scrim := View{
-                    width: Fill height: 22
-                    show_bg: true
-                    draw_bg +: {
-                        bg_color: instance(#x101420)
-                        pixel: fn() {
-                            let a = smoothstep(0.0, 0.85, self.pos.y)
-                            return vec4(self.bg_color.rgb * a, a)
-                        }
-                    }
-                }
-                View{
-                    width: Fill height: Fit
-                    padding: Inset{left: 12 right: 12 bottom: 8}
+            queue_rail_wrap := mod.widgets.LiquidGlassRailWrap{
+                queue_rail_scrim := mod.widgets.LiquidGlassBottomScrim{}
+                mod.widgets.LiquidGlassRailSlot{
                     queue_rail := mod.widgets.LiquidGlassPlayerRail{
                         solid_mode: true
                         overlay_under: true
@@ -51,24 +90,9 @@ mod dsl {
             width: Fill height: Fill
             flow: Overlay
             mod.widgets.DjPageContent{}
-            dj_rail_wrap := View{
-                width: Fill height: Fill
-                flow: Overlay
-                align: Align{y: 1.0}
-                dj_rail_scrim := View{
-                    width: Fill height: 22
-                    show_bg: true
-                    draw_bg +: {
-                        bg_color: instance(#x101420)
-                        pixel: fn() {
-                            let a = smoothstep(0.0, 0.85, self.pos.y)
-                            return vec4(self.bg_color.rgb * a, a)
-                        }
-                    }
-                }
-                View{
-                    width: Fill height: Fit
-                    padding: Inset{left: 12 right: 12 bottom: 8}
+            dj_rail_wrap := mod.widgets.LiquidGlassRailWrap{
+                dj_rail_scrim := mod.widgets.LiquidGlassBottomScrim{}
+                mod.widgets.LiquidGlassRailSlot{
                     dj_rail := mod.widgets.LiquidGlassPlayerRail{
                         solid_mode: true
                         overlay_under: true
@@ -83,24 +107,9 @@ mod dsl {
             width: Fill height: Fill
             flow: Overlay
             mod.widgets.EqualizerPageContent{}
-            eq_rail_wrap := View{
-                width: Fill height: Fill
-                flow: Overlay
-                align: Align{y: 1.0}
-                eq_rail_scrim := View{
-                    width: Fill height: 22
-                    show_bg: true
-                    draw_bg +: {
-                        bg_color: instance(#x101420)
-                        pixel: fn() {
-                            let a = smoothstep(0.0, 0.85, self.pos.y)
-                            return vec4(self.bg_color.rgb * a, a)
-                        }
-                    }
-                }
-                View{
-                    width: Fill height: Fit
-                    padding: Inset{left: 12 right: 12 bottom: 8}
+            eq_rail_wrap := mod.widgets.LiquidGlassRailWrap{
+                eq_rail_scrim := mod.widgets.LiquidGlassBottomScrim{}
+                mod.widgets.LiquidGlassRailSlot{
                     eq_rail := mod.widgets.LiquidGlassPlayerRail{
                         solid_mode: true
                         overlay_under: true
@@ -152,16 +161,9 @@ mod dsl {
 
                 // Non-interactive soft bottom fade scrim BEHIND `liquid_glass_deck` so half-clipped
                 // album captions fade cleanly instead of peeking out in the 8dp floating gap.
-                dock_bottom_scrim := View{
-                    width: Fill height: 28
-                    show_bg: true
-                    draw_bg +: {
-                        bg_color: instance(#x0b0c10)
-                        pixel: fn() {
-                            let a = smoothstep(0.0, 0.85, self.pos.y)
-                            return vec4(self.bg_color.rgb * a, a)
-                        }
-                    }
+                dock_bottom_scrim := mod.widgets.LiquidGlassBottomScrim{
+                    height: 28
+                    draw_bg +: { bg_color: #x0b0c10 }
                 }
 
                 View{
@@ -198,34 +200,16 @@ mod dsl {
 
                             nav_home := mod.widgets.TabItem{
                                 width: Fill height: 48
-                                idle := View{
+                                idle := mod.widgets.LiquidGlassNavIdle{
                                     visible: false
-                                    width: Fill height: Fill
-                                    flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
                                     mod.widgets.ClassicIconHomeOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
-                                    caption := mod.widgets.NavCaption{
-                                        text: "Главная"
-                                        draw_text.color: #xb8b4ae
-                                        draw_text.text_style: theme.font_regular{font_size: 8.25}
-                                    }
+                                    caption := mod.widgets.LiquidGlassNavCaptionIdle{ text: "Главная" }
                                 }
-                                selected := View{
+                                selected := mod.widgets.LiquidGlassNavSelected{
                                     visible: true
-                                    width: Fill height: Fill
-                                    align: Center
-                                    pill := RoundedView{
-                                        width: Fill height: 42
-                                        flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                        draw_bg.color: #xffffff22
-                                        draw_bg.border_radius: 10.5
-                                        draw_bg.border_size: 0.5
-                                        draw_bg.border_color: #xffffff26
+                                    pill := mod.widgets.LiquidGlassNavPill{
                                         mod.widgets.ClassicIconHomeOn{ width: 20 height: 20 }
-                                        caption := mod.widgets.NavCaption{
-                                            text: "Главная"
-                                            draw_text.color: #xf5f3ee
-                                            draw_text.text_style: theme.font_bold{font_size: 8.25}
-                                        }
+                                        caption := mod.widgets.LiquidGlassNavCaptionSelected{ text: "Главная" }
                                     }
                                 }
                                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Главная" }
@@ -233,34 +217,14 @@ mod dsl {
 
                             nav_library := mod.widgets.TabItem{
                                 width: Fill height: 48
-                                idle := View{
-                                    visible: true
-                                    width: Fill height: Fill
-                                    flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+                                idle := mod.widgets.LiquidGlassNavIdle{
                                     mod.widgets.ClassicIconLibraryOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
-                                    caption := mod.widgets.NavCaption{
-                                        text: "Медиа"
-                                        draw_text.color: #xb8b4ae
-                                        draw_text.text_style: theme.font_regular{font_size: 8.25}
-                                    }
+                                    caption := mod.widgets.LiquidGlassNavCaptionIdle{ text: "Медиа" }
                                 }
-                                selected := View{
-                                    visible: false
-                                    width: Fill height: Fill
-                                    align: Center
-                                    pill := RoundedView{
-                                        width: Fill height: 42
-                                        flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                        draw_bg.color: #xffffff22
-                                        draw_bg.border_radius: 10.5
-                                        draw_bg.border_size: 0.5
-                                        draw_bg.border_color: #xffffff26
+                                selected := mod.widgets.LiquidGlassNavSelected{
+                                    pill := mod.widgets.LiquidGlassNavPill{
                                         mod.widgets.ClassicIconLibraryOn{ width: 20 height: 20 }
-                                        caption := mod.widgets.NavCaption{
-                                            text: "Медиа"
-                                            draw_text.color: #xf5f3ee
-                                            draw_text.text_style: theme.font_bold{font_size: 8.25}
-                                        }
+                                        caption := mod.widgets.LiquidGlassNavCaptionSelected{ text: "Медиа" }
                                     }
                                 }
                                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Медиатека" }
@@ -268,34 +232,14 @@ mod dsl {
 
                             nav_jam := mod.widgets.TabItem{
                                 width: Fill height: 48
-                                idle := View{
-                                    visible: true
-                                    width: Fill height: Fill
-                                    flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+                                idle := mod.widgets.LiquidGlassNavIdle{
                                     mod.widgets.ClassicIconJamOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
-                                    caption := mod.widgets.NavCaption{
-                                        text: "Jam"
-                                        draw_text.color: #xb8b4ae
-                                        draw_text.text_style: theme.font_regular{font_size: 8.25}
-                                    }
+                                    caption := mod.widgets.LiquidGlassNavCaptionIdle{ text: "Jam" }
                                 }
-                                selected := View{
-                                    visible: false
-                                    width: Fill height: Fill
-                                    align: Center
-                                    pill := RoundedView{
-                                        width: Fill height: 42
-                                        flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                        draw_bg.color: #xffffff22
-                                        draw_bg.border_radius: 10.5
-                                        draw_bg.border_size: 0.5
-                                        draw_bg.border_color: #xffffff26
+                                selected := mod.widgets.LiquidGlassNavSelected{
+                                    pill := mod.widgets.LiquidGlassNavPill{
                                         mod.widgets.ClassicIconJamOn{ width: 20 height: 20 }
-                                        caption := mod.widgets.NavCaption{
-                                            text: "Jam"
-                                            draw_text.color: #xf5f3ee
-                                            draw_text.text_style: theme.font_bold{font_size: 8.25}
-                                        }
+                                        caption := mod.widgets.LiquidGlassNavCaptionSelected{ text: "Jam" }
                                     }
                                 }
                                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Jam" }
@@ -303,34 +247,14 @@ mod dsl {
 
                             nav_settings := mod.widgets.TabItem{
                                 width: Fill height: 48
-                                idle := View{
-                                    visible: true
-                                    width: Fill height: Fill
-                                    flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
+                                idle := mod.widgets.LiquidGlassNavIdle{
                                     mod.widgets.ClassicIconSlidersOff{ width: 20 height: 20 draw_svg.color: #xc6c2bc }
-                                    caption := mod.widgets.NavCaption{
-                                        text: "Опции"
-                                        draw_text.color: #xb8b4ae
-                                        draw_text.text_style: theme.font_regular{font_size: 8.25}
-                                    }
+                                    caption := mod.widgets.LiquidGlassNavCaptionIdle{ text: "Опции" }
                                 }
-                                selected := View{
-                                    visible: false
-                                    width: Fill height: Fill
-                                    align: Center
-                                    pill := RoundedView{
-                                        width: Fill height: 42
-                                        flow: Down spacing: 2 align: Align{x: 0.5 y: 0.5}
-                                        draw_bg.color: #xffffff22
-                                        draw_bg.border_radius: 10.5
-                                        draw_bg.border_size: 0.5
-                                        draw_bg.border_color: #xffffff26
+                                selected := mod.widgets.LiquidGlassNavSelected{
+                                    pill := mod.widgets.LiquidGlassNavPill{
                                         mod.widgets.ClassicIconSlidersOn{ width: 20 height: 20 }
-                                        caption := mod.widgets.NavCaption{
-                                            text: "Опции"
-                                            draw_text.color: #xf5f3ee
-                                            draw_text.text_style: theme.font_bold{font_size: 8.25}
-                                        }
+                                        caption := mod.widgets.LiquidGlassNavCaptionSelected{ text: "Опции" }
                                     }
                                 }
                                 press_pad := mod.widgets.TouchPad{ width: Fill height: Fill radius: 10.5 a11y_name: "Настройки" }

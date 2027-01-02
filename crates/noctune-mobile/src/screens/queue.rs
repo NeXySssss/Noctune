@@ -264,6 +264,18 @@ script_mod! {
     }
 }
 
+#[derive(Default)]
+struct QueueUiCache {
+    last_ime_visible: bool,
+    last_dj_enabled: bool,
+    last_dj_curve_key: Option<(bool, &'static str, u32, bool)>,
+}
+
+thread_local! {
+    static QUEUE_UI_CACHE: std::cell::RefCell<QueueUiCache> =
+        std::cell::RefCell::new(QueueUiCache::default());
+}
+
 pub(crate) fn close_queue_form(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) {
     if state.queue_form_open {
         state.queue_form_open = false;
@@ -281,6 +293,7 @@ pub(crate) fn show_played_queue(
     state: &mut MobileState,
     show: bool,
 ) {
+    close_queue_form(ui, cx, state);
     state.queue_show_played = show;
     render_snapshot().write().queue_show_played = show;
     let list = ui.portal_list(cx, ids!(queue_list.list));
@@ -377,13 +390,21 @@ fn sync_state_locked(
     );
     ui.view(cx, ids!(queue_bottom_actions))
         .set_visible(cx, !guest);
+    let ime_visible = state.is_ime_visible();
+    QUEUE_UI_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.last_ime_visible = ime_visible;
+        cache.last_dj_enabled = st.dj_enabled;
+    });
     if state.interface == crate::state::MobileInterface::LiquidGlass {
-        crate::widgets::lists::set_list_bottom_spacer(
-            ui,
-            cx,
-            ids!(queue_list),
-            if guest { 76.0 } else { 144.0 },
-        );
+        let spacer = if ime_visible {
+            if guest { 0.0 } else { 76.0 }
+        } else if guest {
+            76.0
+        } else {
+            144.0
+        };
+        crate::widgets::lists::set_list_bottom_spacer(ui, cx, ids!(queue_list), spacer);
     }
 
     if !guest && !state.queue_show_played {
@@ -393,7 +414,8 @@ fn sync_state_locked(
         } else {
             format!("СВЕДЕНИЕ ВЫКЛ · {:.0} С", st.dj_transition_secs)
         };
-        let style_upper = dj_style_name(st.dj_style).to_uppercase();
+        let style_name = dj_style_name(st.dj_style);
+        let style_upper = style_name.to_uppercase();
         let bridge_sub = if st.dj_beatmatch {
             format!("{style_upper} · РОВНЫЙ ТЕМП")
         } else {
@@ -411,7 +433,24 @@ fn sync_state_locked(
                 palette.text_secondary
             },
         );
-        ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
+        let curve_key = (
+            st.dj_enabled,
+            style_name,
+            st.dj_transition_secs.to_bits(),
+            st.dj_beatmatch,
+        );
+        let curve_changed = QUEUE_UI_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            if cache.last_dj_curve_key != Some(curve_key) {
+                cache.last_dj_curve_key = Some(curve_key);
+                true
+            } else {
+                false
+            }
+        });
+        if curve_changed {
+            ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
+        }
     }
 
     let cover_lookup = if let Some(track) = &st.current_track {
@@ -485,8 +524,10 @@ fn sync_state_locked(
 }
 
 fn sync_liquid_glass_bottom_actions_margin(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
+    let ime_visible = state.is_ime_visible();
+    QUEUE_UI_CACHE.with(|c| c.borrow_mut().last_ime_visible = ime_visible);
     let target = if state.interface == crate::state::MobileInterface::LiquidGlass {
-        if state.is_ime_visible() { 0.0 } else { 68.0 }
+        if ime_visible { 0.0 } else { 68.0 }
     } else {
         0.0
     };
@@ -554,6 +595,14 @@ pub(crate) fn sync(
             (up, pl, snap.queue_show_played)
         };
         update_tab_labels(ui, cx, upcoming_count, played_count, show_played);
+        ui.label(cx, ids!(queue_list_title)).set_text(
+            cx,
+            if show_played {
+                "УЖЕ ПРОЗВУЧАЛИ"
+            } else {
+                "СЛЕДУЮЩИЕ"
+            },
+        );
         set_player_rail_active(ui, cx, ids!(queue_rail), PlayerRailTarget::Queue);
         let rail = ui.widget(cx, ids!(queue_rail));
         for (item_id, target) in PLAYER_RAIL_ITEMS {
@@ -595,8 +644,17 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     ui.label(cx, ids!(queue_bridge_title))
         .set_text_color(cx, palette.ivory);
-    ui.label(cx, ids!(queue_bridge_sub))
-        .set_text_color(cx, palette.mint);
+    let dj_enabled = runtime::get_core()
+        .map(|core| core.state.read().dj_enabled)
+        .unwrap_or_else(|| QUEUE_UI_CACHE.with(|c| c.borrow().last_dj_enabled));
+    ui.label(cx, ids!(queue_bridge_sub)).set_text_color(
+        cx,
+        if dj_enabled {
+            palette.mint
+        } else {
+            palette.text_secondary
+        },
+    );
     ui.widget(cx, ids!(btn_queue_bridge.bridge_curve)).redraw(cx);
 
     crate::widgets::primitives::tint_card_surface(
@@ -637,7 +695,9 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     // In LiquidGlass, let `queue_list` span 100% height behind both `queue_bottom_actions` and
     // floating live-glass `queue_rail` so tracks visibly refract & blur behind the rail while the
     // two CTA buttons stay cleanly pinned above the 74dp rail zone.
+    let mut was_liquid_glass = false;
     if let Some(mut stage) = ui.view(cx, ids!(queue_body_stage)).borrow_mut() {
+        was_liquid_glass = matches!(stage.layout.flow, Flow::Overlay);
         if palette.is_liquid_glass {
             stage.layout.flow = Flow::Overlay;
             stage.layout.align = Align { x: 0.0, y: 1.0 };
@@ -647,7 +707,14 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         }
     }
     if let Some(mut actions) = ui.view(cx, ids!(queue_bottom_actions)).borrow_mut() {
-        actions.walk.margin.bottom = if palette.is_liquid_glass { 68.0 } else { 0.0 };
+        if palette.is_liquid_glass {
+            if !was_liquid_glass {
+                let ime_visible = QUEUE_UI_CACHE.with(|c| c.borrow().last_ime_visible);
+                actions.walk.margin.bottom = if ime_visible { 0.0 } else { 68.0 };
+            }
+        } else {
+            actions.walk.margin.bottom = 0.0;
+        }
     }
     ui.view(cx, ids!(queue_actions_divider))
         .set_visible(cx, !palette.is_liquid_glass);
@@ -914,7 +981,8 @@ pub(crate) fn handle_actions(
             });
             return vec![UiAction::ShowToast("Сохраняем очередь…".into())];
         }
-        return Vec::new();
+        close_queue_form(ui, cx, state);
+        return vec![UiAction::ShowToast("Очередью управляет ведущий Jam".into())];
     }
 
     // QueueList row interactions

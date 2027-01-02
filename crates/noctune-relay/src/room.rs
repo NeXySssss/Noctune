@@ -1,5 +1,5 @@
 use crate::config::RelayConfig;
-use crate::limits::{ROOM_BYTES_BURST, ROOM_BYTES_REFILL_PER_SEC, TokenBucket};
+use crate::limits::{MAX_FRAME_BYTES, ROOM_BYTES_BURST, ROOM_BYTES_REFILL_PER_SEC, TokenBucket};
 use crate::socket_queue::{SocketWriterHandle, TrackedBulkFrame};
 use bytes::Bytes;
 use chrono::Utc;
@@ -23,6 +23,12 @@ pub const TRANSFER_FREEZE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const RECOVERY_COLLECTION_WINDOW: Duration = Duration::from_millis(1500);
 pub const RECOVERY_YIELD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const EMPTY_ROOM_STATE_TTL: Duration = Duration::from_secs(60);
+
+const MAX_RECOVERY_EPOCH_JUMP: u64 = 1_000_000;
+const MAX_PENDING_WRAPPED_KEYS: usize = 64;
+const MAX_STORED_STATE_BYTES: usize = 40 * 1024;
+const ROOM_REALTIME_BYTES_BURST: f64 = ROOM_BYTES_BURST / 2.0;
+const ROOM_REALTIME_BYTES_REFILL_PER_SEC: f64 = ROOM_BYTES_REFILL_PER_SEC / 2.0;
 
 #[derive(Debug, Clone)]
 pub struct JoinFailure {
@@ -236,7 +242,9 @@ struct RoomActor {
     revoked_pks: HashSet<PubKey32>,
     recovery_window: Option<RecoveryWindow>,
     bulk_room_bytes: Arc<AtomicUsize>,
-    room_rate_limiter: TokenBucket,
+    critical_rate_limiter: TokenBucket,
+    realtime_rate_limiter: TokenBucket,
+    bulk_rate_limiter: TokenBucket,
     next_transfer_id: u64,
     empty_since: Option<Instant>,
 }
@@ -272,7 +280,12 @@ impl RoomActor {
             revoked_pks: HashSet::new(),
             recovery_window: None,
             bulk_room_bytes: Arc::new(AtomicUsize::new(0)),
-            room_rate_limiter: TokenBucket::new(ROOM_BYTES_BURST, ROOM_BYTES_REFILL_PER_SEC),
+            critical_rate_limiter: TokenBucket::new(ROOM_BYTES_BURST, ROOM_BYTES_REFILL_PER_SEC),
+            realtime_rate_limiter: TokenBucket::new(
+                ROOM_REALTIME_BYTES_BURST,
+                ROOM_REALTIME_BYTES_REFILL_PER_SEC,
+            ),
+            bulk_rate_limiter: TokenBucket::new(ROOM_BYTES_BURST, ROOM_BYTES_REFILL_PER_SEC),
             next_transfer_id: 1,
             empty_since: None,
         }
@@ -483,7 +496,6 @@ impl RoomActor {
             return;
         }
 
-        self.empty_since = None;
         let next_state_rev = self.version.state_revision.saturating_add(1);
         let mut session_version = self.version;
         session_version.state_revision = next_state_rev;
@@ -522,10 +534,10 @@ impl RoomActor {
             wrapped_key,
             server_time_ms: now_ms,
         };
-        let Some(auth_ok_frame) = serialize_wire_arc(&auth_ok_msg) else {
+        let Some(auth_ok_frame) = self.build_auth_ok_frame(auth_ok_msg) else {
             let _ = reply.send(Err(JoinFailure {
                 code: "internal_error".to_string(),
-                message: "failed to serialize AuthOk".to_string(),
+                message: "failed to serialize AuthOk within MAX_FRAME_BYTES".to_string(),
             }));
             return;
         };
@@ -541,6 +553,7 @@ impl RoomActor {
         }
 
         if reply.send(Ok(())).is_ok() {
+            self.empty_since = None;
             if let Some(old) = self.devices.remove(&device_pk) {
                 old.writer.kick();
             }
@@ -555,6 +568,48 @@ impl RoomActor {
             );
             self.broadcast_presence_except(Some(device_pk));
         }
+    }
+
+    fn build_auth_ok_frame(&self, mut msg: WireMessage) -> Option<Arc<Bytes>> {
+        let frame = serialize_wire_arc(&msg)?;
+        if frame.len() <= MAX_FRAME_BYTES {
+            return Some(frame);
+        }
+
+        let dropped_state = if let WireMessage::AuthOk { latest_state, .. } = &mut msg {
+            latest_state.take().is_some()
+        } else {
+            false
+        };
+        if dropped_state {
+            tracing::warn!(
+                room = %self.room_id,
+                bytes = frame.len(),
+                limit = MAX_FRAME_BYTES,
+                "AuthOk exceeded MAX_FRAME_BYTES; omitting latest_state"
+            );
+            let trimmed = serialize_wire_arc(&msg)?;
+            if trimmed.len() <= MAX_FRAME_BYTES {
+                return Some(trimmed);
+            }
+        }
+        let dropped_manifest = if let WireMessage::AuthOk { manifest_blob, .. } = &mut msg {
+            manifest_blob.take().is_some()
+        } else {
+            false
+        };
+        if dropped_manifest {
+            tracing::warn!(
+                room = %self.room_id,
+                limit = MAX_FRAME_BYTES,
+                "AuthOk still exceeded MAX_FRAME_BYTES without latest_state; omitting manifest_blob"
+            );
+            let trimmed = serialize_wire_arc(&msg)?;
+            if trimmed.len() <= MAX_FRAME_BYTES {
+                return Some(trimmed);
+            }
+        }
+        None
     }
 
     fn handle_leave(&mut self, device_pk: PubKey32, conn_id: u64) {
@@ -732,19 +787,27 @@ impl RoomActor {
                     return;
                 }
                 if !self
-                    .room_rate_limiter
+                    .realtime_rate_limiter
                     .try_consume(frame_bytes as f64, std::time::Instant::now())
                 {
                     tracing::debug!(room = %self.room_id, "room rate limit dropped StateRealtime");
                     return;
                 }
-                if env.msg_kind == E2eMsgKind::StateSnapshot
-                    && let Ok(env_bytes) = serde_json::to_vec(&env)
-                {
-                    self.latest_state = Some(Arc::new(Bytes::from(env_bytes)));
-                }
+                let frame_opt = if env.msg_kind == E2eMsgKind::StateSnapshot {
+                    if let Ok(env_bytes) = serde_json::to_vec(&env) {
+                        let frame = wrap_state_realtime_frame(&env_bytes);
+                        if env_bytes.len() <= MAX_STORED_STATE_BYTES {
+                            self.latest_state = Some(Arc::new(Bytes::from(env_bytes)));
+                        }
+                        frame
+                    } else {
+                        serialize_wire_arc(&WireMessage::StateRealtime(env))
+                    }
+                } else {
+                    serialize_wire_arc(&WireMessage::StateRealtime(env))
+                };
                 self.version.state_revision = self.version.state_revision.saturating_add(1);
-                if let Some(frame) = serialize_wire_arc(&WireMessage::StateRealtime(env)) {
+                if let Some(frame) = frame_opt {
                     for (pk, dev) in &self.devices {
                         if *pk != sender_pk {
                             dev.writer.send_realtime(Arc::clone(&frame));
@@ -765,7 +828,7 @@ impl RoomActor {
                     return;
                 }
                 if !self
-                    .room_rate_limiter
+                    .critical_rate_limiter
                     .try_consume(frame_bytes as f64, std::time::Instant::now())
                 {
                     tracing::debug!(room = %self.room_id, "room rate limit dropped CommandCritical");
@@ -796,7 +859,7 @@ impl RoomActor {
                     return;
                 }
                 if !self
-                    .room_rate_limiter
+                    .bulk_rate_limiter
                     .try_consume(frame_bytes as f64, std::time::Instant::now())
                 {
                     tracing::debug!(room = %self.room_id, "room rate limit dropped BulkTransfer");
@@ -1076,6 +1139,18 @@ impl RoomActor {
         if claim.device_pk != sender_pk || self.revoked_pks.contains(&sender_pk) {
             return;
         }
+        if claim.last_epoch >= u64::MAX - 1
+            || claim.last_epoch > self.version.playback_epoch.saturating_add(MAX_RECOVERY_EPOCH_JUMP)
+        {
+            tracing::warn!(
+                room = %self.room_id,
+                sender = %sender_pk,
+                last_epoch = claim.last_epoch,
+                current_epoch = self.version.playback_epoch,
+                "rejected RecoveryClaim with out-of-bounds last_epoch"
+            );
+            return;
+        }
         if claim.cert.room_id != self.room_id
             || claim.cert.device_pk != sender_pk
             || claim.cert.verify().is_err()
@@ -1168,7 +1243,10 @@ impl RoomActor {
             .cloned();
 
         let Some(winner) = winner_opt else {
-            self.active_device_pk = None;
+            if self.active_device_pk.take().is_some() {
+                self.version.state_revision = self.version.state_revision.saturating_add(1);
+                self.broadcast_presence_except(None);
+            }
             return;
         };
 
@@ -1178,7 +1256,21 @@ impl RoomActor {
             .map(|c| c.claim.last_epoch)
             .max()
             .unwrap_or(0);
-        let new_playback_epoch = max_claimed_epoch.max(self.version.playback_epoch).saturating_add(1);
+        let Some(new_playback_epoch) = max_claimed_epoch
+            .max(self.version.playback_epoch)
+            .checked_add(1)
+        else {
+            tracing::error!(
+                room = %self.room_id,
+                current_epoch = self.version.playback_epoch,
+                "playback_epoch exhausted u64::MAX during recovery; clearing active device"
+            );
+            if self.active_device_pk.take().is_some() {
+                self.version.state_revision = self.version.state_revision.saturating_add(1);
+                self.broadcast_presence_except(None);
+            }
+            return;
+        };
         self.version.playback_epoch = new_playback_epoch;
         self.version.state_revision = self.version.state_revision.saturating_add(1);
         self.active_device_pk = Some(winner.claim.device_pk);
@@ -1293,24 +1385,34 @@ impl RoomActor {
             return;
         }
 
-        self.revoked_pks.insert(revoke.target_device_pk);
+        if manifest.manifest_seq < self.latest_manifest_seq {
+            tracing::debug!(
+                room = %self.room_id,
+                sender = %sender_pk,
+                manifest_seq = manifest.manifest_seq,
+                latest = self.latest_manifest_seq,
+                "ignoring stale RevokeDeviceMsg"
+            );
+            return;
+        }
+
+        let mut newly_revoked = self.revoked_pks.insert(revoke.target_device_pk);
         for pk in &manifest.revoked_pks {
-            self.revoked_pks.insert(*pk);
+            newly_revoked |= self.revoked_pks.insert(*pk);
         }
 
         if manifest.manifest_seq > self.latest_manifest_seq {
             self.latest_manifest_seq = manifest.manifest_seq;
             self.manifest_blob = Some(Arc::new(manifest_blob.clone()));
-        }
-
-        for wk in &wrapped_keys {
-            if !self.revoked_pks.contains(&wk.recipient_device_pk)
-                && (self.pending_wrapped_keys.contains_key(&wk.recipient_device_pk)
-                    || self.pending_wrapped_keys.len() < 64)
-            {
-                self.pending_wrapped_keys
-                    .insert(wk.recipient_device_pk, wk.clone());
-            }
+            self.store_pending_wrapped_keys(&wrapped_keys);
+        } else if !newly_revoked {
+            tracing::debug!(
+                room = %self.room_id,
+                sender = %sender_pk,
+                manifest_seq = manifest.manifest_seq,
+                "ignoring replayed RevokeDeviceMsg at equal manifest_seq"
+            );
+            return;
         }
 
         let kicked_pks = self.kick_revoked_connected_devices();
@@ -1344,11 +1446,11 @@ impl RoomActor {
     fn handle_sync_manifest(
         &mut self,
         sender_pk: PubKey32,
-        manifest_seq: u64,
-        manifest_blob: Bytes,
-        wrapped_keys: Vec<WrappedGroupKey>,
-        wrapped_keys_sig: Option<Sig64>,
-        register_device: Option<RegisterDevice>,
+        mut manifest_seq: u64,
+        mut manifest_blob: Bytes,
+        mut wrapped_keys: Vec<WrappedGroupKey>,
+        mut wrapped_keys_sig: Option<Sig64>,
+        mut register_device: Option<RegisterDevice>,
     ) {
         if verify_sync_wrapped_keys(
             self.room_id,
@@ -1367,11 +1469,23 @@ impl RoomActor {
             return;
         }
 
+        if let Some(ref reg) = register_device
+            && (reg.room_id != self.room_id
+                || self.revoked_pks.contains(&reg.device_pk)
+                || reg.verify().is_err())
+        {
+            return;
+        }
+
+        let mut kicked_any = false;
         if !manifest_blob.is_empty() {
             let Ok(manifest) = serde_json::from_slice::<RoomManifest>(&manifest_blob) else {
                 return;
             };
-            if manifest.room_id != self.room_id || manifest.verify().is_err() {
+            if manifest.room_id != self.room_id
+                || manifest.verify().is_err()
+                || manifest.manifest_seq != manifest_seq
+            {
                 return;
             }
             if manifest.manifest_seq > self.latest_manifest_seq {
@@ -1380,25 +1494,57 @@ impl RoomActor {
                 for pk in &manifest.revoked_pks {
                     self.revoked_pks.insert(*pk);
                 }
-                for wk in &wrapped_keys {
-                    if !self.revoked_pks.contains(&wk.recipient_device_pk) {
-                        self.pending_wrapped_keys
-                            .insert(wk.recipient_device_pk, wk.clone());
-                    }
+                self.store_pending_wrapped_keys(&wrapped_keys);
+                kicked_any = !self.kick_revoked_connected_devices().is_empty();
+            } else if manifest.manifest_seq == self.latest_manifest_seq
+                && self
+                    .manifest_blob
+                    .as_deref()
+                    .is_some_and(|cur| cur.as_ref() != manifest_blob.as_ref())
+            {
+                // Equal-seq competing manifest (e.g., two peers joining a fresh room
+                // simultaneously at seq=1). Keep the relay's stored manifest/wrapped_keys
+                // intact, never store/rebroadcast old wrapped_keys, and forward the
+                // verified manifest so peers converge via deterministic tie-breaking.
+                for pk in &manifest.revoked_pks {
+                    self.revoked_pks.insert(*pk);
                 }
-                let kicked = self.kick_revoked_connected_devices();
-                if !kicked.is_empty() {
-                    self.version.state_revision = self.version.state_revision.saturating_add(1);
-                    self.broadcast_presence_except(None);
-                }
+                kicked_any = !self.kick_revoked_connected_devices().is_empty();
+                wrapped_keys = Vec::new();
+                wrapped_keys_sig = None;
+            } else if register_device.is_some() {
+                // Do not overwrite or rebroadcast stale manifest/wrapped_keys;
+                // forward only the verified RegisterDevice announcement.
+                manifest_seq = 0;
+                manifest_blob = Bytes::new();
+                wrapped_keys = Vec::new();
+                wrapped_keys_sig = None;
+            } else {
+                tracing::debug!(
+                    room = %self.room_id,
+                    sender = %sender_pk,
+                    manifest_seq = manifest.manifest_seq,
+                    latest = self.latest_manifest_seq,
+                    "ignoring stale SyncManifest"
+                );
+                return;
             }
+        } else if register_device.is_none() {
+            return;
         }
 
         if let Some(ref reg) = register_device
-            && (reg.room_id != self.room_id
-                || self.revoked_pks.contains(&reg.device_pk)
-                || reg.verify().is_err())
+            && self.revoked_pks.contains(&reg.device_pk)
         {
+            register_device = None;
+        }
+
+        if kicked_any {
+            self.version.state_revision = self.version.state_revision.saturating_add(1);
+            self.broadcast_presence_except(None);
+        }
+
+        if manifest_blob.is_empty() && register_device.is_none() {
             return;
         }
 
@@ -1420,6 +1566,20 @@ impl RoomActor {
                 writer.send_critical(Arc::clone(&frame));
             }
         }
+    }
+
+    fn store_pending_wrapped_keys(&mut self, wrapped_keys: &[WrappedGroupKey]) {
+        for wk in wrapped_keys {
+            if !self.revoked_pks.contains(&wk.recipient_device_pk)
+                && (self.pending_wrapped_keys.contains_key(&wk.recipient_device_pk)
+                    || self.pending_wrapped_keys.len() < MAX_PENDING_WRAPPED_KEYS)
+            {
+                self.pending_wrapped_keys
+                    .insert(wk.recipient_device_pk, wk.clone());
+            }
+        }
+        self.pending_wrapped_keys
+            .retain(|pk, _| !self.revoked_pks.contains(pk));
     }
 
     fn kick_revoked_connected_devices(&mut self) -> Vec<PubKey32> {
@@ -1492,6 +1652,18 @@ pub fn serialize_wire_arc(msg: &WireMessage) -> Option<Arc<Bytes>> {
     serde_json::to_vec(msg)
         .ok()
         .map(|v| Arc::new(Bytes::from(v)))
+}
+
+fn wrap_state_realtime_frame(env_bytes: &[u8]) -> Option<Arc<Bytes>> {
+    let rest = env_bytes.strip_prefix(b"{")?;
+    const PREFIX: &[u8] = br#"{"msg":"state_realtime","#;
+    if rest == b"}" {
+        return Some(Arc::new(Bytes::from_static(br#"{"msg":"state_realtime"}"#)));
+    }
+    let mut out = Vec::with_capacity(PREFIX.len() + rest.len());
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(rest);
+    Some(Arc::new(Bytes::from(out)))
 }
 
 async fn wait_until_opt(deadline: Option<Instant>) {

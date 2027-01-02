@@ -14,16 +14,20 @@ struct Region {
     bottom: u32,
 }
 
-// The keyline and exterior group shadow are absent on diffuse and
-// high-contrast glass. Copy and rasterize the same extent as Metal.
+// The outer silhouette hairline reaches 1.5 * scale whenever the lens is
+// active, non-contrast, and has refracting members; groups also include the
+// exterior drop shadow. Copy and rasterize the full extent so standalone
+// lenses do not clip their hairline.
 fn paint_outset(lens: &GlassBackdrop) -> f32 {
     if lens.inactive
         || lens.increased_contrast != 0
-        || !(lens.members > 1 || lens.button || lens.spacing < 0.)
+        || lens.members == 0
+        || !lens.scale.is_finite()
+        || lens.scale <= 0.
     {
         return 0.;
     }
-    lens.scale
+    (1.5 * lens.scale)
         .ceil()
         .max(lens.group_edge.shadow_outset(lens.scale))
 }
@@ -319,7 +323,7 @@ impl Warmup {
             {
                 slot.get_or_init(|| {
                     let source = [shared, include_str!("shaders/lifted.wgsl")].concat();
-                    lens_pipeline(device, self.format, &source, false)
+                    lens_pipeline(device, self.format, &source)
                 });
             }
             // Hardware uses the general shader. Only software has two variants.
@@ -480,11 +484,12 @@ fn pass<'a>(
     })
 }
 
-fn surface_shader(ordinary: bool) -> &'static str {
-    if ordinary {
-        include_str!("shaders/ordinary.wgsl")
+fn surface_shader(ordinary: bool) -> std::borrow::Cow<'static, str> {
+    let general = include_str!("shaders/glass.wgsl");
+    if ordinary && let Some((shared, _)) = general.split_once("@fragment fn fragment(") {
+        std::borrow::Cow::Owned([shared, include_str!("shaders/ordinary.wgsl")].concat())
     } else {
-        include_str!("shaders/glass.wgsl")
+        std::borrow::Cow::Borrowed(general)
     }
 }
 
@@ -492,7 +497,6 @@ fn lens_pipeline(
     device: &gpu::Device,
     format: gpu::TextureFormat,
     source: &str,
-    ordinary: bool,
 ) -> gpu::RenderPipeline {
     let alpha = gpu::BlendComponent {
         src_factor: gpu::BlendFactor::Constant,
@@ -508,11 +512,7 @@ fn lens_pipeline(
             color: alpha,
             alpha,
         }),
-        if ordinary {
-            &[("ordinary_surface", 1.)]
-        } else {
-            &[]
-        },
+        &[],
     )
 }
 
@@ -755,12 +755,8 @@ impl GlassTarget {
                 .map(|slot| &slot.pipeline)
                 .filter(|cell| standalone && (cell.get().is_some() || self.lens.get().is_none()));
             ordinary.unwrap_or(&self.lens).get_or_init(|| {
-                lens_pipeline(
-                    device,
-                    self.snapshot.format(),
-                    surface_shader(ordinary.is_some()),
-                    ordinary.is_some(),
-                )
+                let source = surface_shader(ordinary.is_some());
+                lens_pipeline(device, self.snapshot.format(), &source)
             })
         }
     }

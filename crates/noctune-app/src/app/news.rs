@@ -26,8 +26,8 @@ impl Reveal {
                 mix(origin.top(), destination.top()),
             ),
             size: size(
-                mix(origin.size.width, destination.size.width),
-                mix(origin.size.height, destination.size.height),
+                px(f32::from(mix(origin.size.width, destination.size.width)).max(0.0)),
+                px(f32::from(mix(origin.size.height, destination.size.height)).max(0.0)),
             ),
         }
     }
@@ -47,6 +47,8 @@ pub(super) struct News {
     selected: String,
     pub(super) releases: Vec<Release>,
     stable_rollback: Option<updater::StableRollbackTarget>,
+    loaded_with_prereleases: Option<bool>,
+    history_loaded: bool,
     loading: bool,
     failed: bool,
 }
@@ -137,18 +139,16 @@ impl NoctuneApp {
     pub(super) fn load_news(&mut self, tag: String, cx: &mut Context<Self>) {
         self.news.selected = tag;
         self.news.open = true;
+        let show_prereleases = self.ui.settings.beta_updates_enabled;
         if self.news.loading
-            || (self.news.stable_rollback.is_none()
+            || (self.news.history_loaded
                 && !self.news.failed
-                && self.news.releases.iter().any(|r| r.tag == self.news.selected))
+                && self.news.loaded_with_prereleases == Some(show_prereleases))
         {
             return;
         }
         self.news.loading = true;
         self.news.failed = false;
-        let show_prereleases = self.ui.settings.beta_updates_enabled;
-        // A test build refreshes the stable target when reopening history
-        // rather than keeping an older rollback target for the entire session.
         self.news.stable_rollback = None;
         let task = self.rt.spawn(async move {
             updater::release_history().await.map(|records| {
@@ -173,6 +173,8 @@ impl NoctuneApp {
                 if let Some((items, rollback)) = releases {
                     this.news.releases = items;
                     this.news.stable_rollback = rollback;
+                    this.news.history_loaded = true;
+                    this.news.loaded_with_prereleases = Some(show_prereleases);
                 } else {
                     this.news.failed = true;
                 }
@@ -245,8 +247,9 @@ impl NoctuneApp {
                 )
             })
             .on_click(cx.listener(|this, _, _, cx| {
-                this.news.open = !this.news.open;
                 if this.news.open {
+                    this.close_news();
+                } else {
                     let available_update = this.available_update.clone().or_else(|| {
                         this.ui
                             .settings
@@ -383,28 +386,39 @@ impl NoctuneApp {
         } else {
             None
         };
-        let width = (self.viewport_w - 48.).min(820.);
-        let height = (self.viewport_h - 78.).min(600.);
+        let vw = if self.viewport_w.is_finite() {
+            self.viewport_w.max(0.0)
+        } else {
+            820.0
+        };
+        let vh = if self.viewport_h.is_finite() {
+            self.viewport_h.max(0.0)
+        } else {
+            600.0
+        };
+        let width = (vw - 48.).clamp(280., 820.);
+        let height = (vh - 78.).clamp(180., 600.);
         let destination = Bounds {
             origin: point(
-                px((self.viewport_w - width) * 0.5),
-                px((self.viewport_h - height) * 0.5),
+                px(((vw - width) * 0.5).max(0.0)),
+                px(((vh - height) * 0.5).max(0.0)),
             ),
             size: size(px(width), px(height)),
         };
         let origin = self.news.bell.get().unwrap_or_else(|| Bounds {
-            origin: point(px(self.viewport_w - 76.), px(self.top_inset() + 8.)),
+            origin: point(px((vw - 76.).max(0.0)), px(self.top_inset() + 8.)),
             size: size(px(32.), px(32.)),
         });
         let frame = self.news.reveal.rect(origin, destination);
         let progress = theme::smoothstep(self.news.reveal.progress);
         let content = theme::smoothstep(((progress - 0.32) / 0.68).clamp(0., 1.));
-        let radius = 0.5 * f32::from(origin.size.width) * (1. - progress) + 22. * progress;
+        let radius = (0.5 * f32::from(origin.size.width) * (1. - progress) + 22. * progress).max(0.);
         let glass = self.is_liquid_glass();
         let accent = theme::accent_gold();
+        let versions_w = (width * 0.24).clamp(115., 172.).min(width * 0.45);
         let mut versions = div()
             .id("release_history")
-            .w(px((width * 0.24).clamp(115., 172.)))
+            .w(px(versions_w))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -665,7 +679,10 @@ impl NoctuneApp {
                                     .text_color(theme::text_on_accent())
                                     .hover(|s| s.bg(theme::accent_gold_hover()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.update_progress.is_some() {
+                                        if this.update_progress.is_some()
+                                            || this.update_checking
+                                            || this.prerelease_checking
+                                        {
                                             return;
                                         }
                                         this.update_progress = Some(0.0);
@@ -711,11 +728,14 @@ impl NoctuneApp {
                 .items_center()
                 .justify_center()
                 .occlude()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .absolute()
                         .inset_0()
                         .id("news_backdrop")
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .bg(theme::with_alpha(
                             rgb(0x000000).into(),
                             if glass {
@@ -724,10 +744,22 @@ impl NoctuneApp {
                                 0.5 * progress
                             },
                         ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.close_news();
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_news();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_news();
+                                cx.notify();
+                            }),
+                        ),
                 )
                 .child(
                     div()

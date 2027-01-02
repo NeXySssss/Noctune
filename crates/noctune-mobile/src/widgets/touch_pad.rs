@@ -123,6 +123,8 @@ script_mod! {
         height: Fill
         radius: 8.0
         press_feedback: false
+        a11y_is_switch: false
+        a11y_is_tab: false
     }
 }
 
@@ -164,6 +166,14 @@ pub struct TouchPad {
     pub radius: f32,
     #[live]
     pub a11y_name: makepad_platform::ArcStringMut,
+    #[live]
+    pub a11y_is_switch: bool,
+    #[live]
+    pub a11y_is_tab: bool,
+    #[rust]
+    a11y_checked: bool,
+    #[rust]
+    a11y_selected: bool,
     #[rust]
     axis: Axis,
     #[area]
@@ -190,6 +200,15 @@ impl TouchPad {
             self.fade = None;
             self.area.redraw(cx);
         }
+    }
+
+    pub fn set_switch_state(&mut self, checked: bool) {
+        self.a11y_is_switch = true;
+        self.a11y_checked = checked;
+    }
+
+    pub fn set_selected_state(&mut self, selected: bool) {
+        self.a11y_selected = selected;
     }
 
     fn stand_down(&mut self, cx: &mut Cx) {
@@ -230,17 +249,47 @@ impl TouchPadRef {
             inner.set_press_feedback(cx, enabled);
         }
     }
+
+    pub fn set_switch_state(&self, checked: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_switch_state(checked);
+        }
+    }
+
+    pub fn set_selected_state(&self, selected: bool) {
+        if let Some(mut inner) = self.borrow_mut() {
+            inner.set_selected_state(selected);
+        }
+    }
 }
 
 impl Widget for TouchPad {
     fn semantics(&self, _cx: &Cx, node: &mut makepad_platform::a11y_tree::Node) {
-        use makepad_platform::a11y_tree::{Actions, Role, States};
+        use makepad_platform::a11y_tree::{Actions, Role, States, Toggle};
         let name: &str = self.a11y_name.as_ref();
-        if !name.is_empty() {
+        if self.a11y_is_switch {
+            node.role = Role::Switch;
+            node.toggle = if self.a11y_checked {
+                Toggle::On
+            } else {
+                Toggle::Off
+            };
+            node.actions = Actions::PRESS | Actions::TOGGLE;
+            node.states = States::FOCUSABLE;
+        } else if self.a11y_is_tab {
+            node.role = Role::Tab;
+            node.actions = Actions::PRESS | Actions::SELECT;
+            node.states = States::FOCUSABLE | States::SELECTABLE;
+            if self.a11y_selected {
+                node.states.insert(States::SELECTED);
+            }
+        } else {
             node.role = Role::Button;
-            makepad_platform::a11y::set_string(&mut node.name, name);
             node.actions = Actions::PRESS;
             node.states = States::FOCUSABLE;
+        }
+        if !name.is_empty() {
+            makepad_platform::a11y::set_string(&mut node.name, name);
         }
     }
 
@@ -251,8 +300,10 @@ impl Widget for TouchPad {
         _scope: &mut Scope,
     ) -> makepad_platform::a11y_tree::ActionResult {
         use makepad_platform::a11y_tree::{ActionResult, Actions};
-        let name: &str = self.a11y_name.as_ref();
-        if !name.is_empty() && action.action == Actions::PRESS {
+        let accepted = action.action == Actions::PRESS
+            || (self.a11y_is_switch && action.action == Actions::TOGGLE)
+            || (self.a11y_is_tab && action.action == Actions::SELECT);
+        if accepted {
             cx.widget_action(self.uid, TouchAction::Tap);
             return ActionResult::Handled;
         }
@@ -270,7 +321,7 @@ impl Widget for TouchPad {
         }
 
         if let Event::FingerCancel(ce) = event {
-            if (self.active_digit == Some(ce.digit_id) || self.origin.is_some())
+            if self.active_digit == Some(ce.digit_id)
                 && cx.fingers.press_taken_away(ce.digit_id)
             {
                 self.cancel_active_gesture(cx);
@@ -282,6 +333,9 @@ impl Widget for TouchPad {
 
         match event.hits(cx, self.area) {
             Hit::FingerDown(fe) => {
+                if self.active_digit.is_some() || self.origin.is_some() {
+                    return;
+                }
                 if self.pull_player {
                     cx.claim_finger_drag(fe.digit_id);
                 }
@@ -365,6 +419,9 @@ impl Widget for TouchPad {
                 }
             }
             Hit::FingerLongPress(fe) => {
+                if self.active_digit.is_some_and(|d| d != fe.digit_id) {
+                    return;
+                }
                 if self.long_press_menu
                     && self.origin.is_some()
                     && self.travel <= 12.0

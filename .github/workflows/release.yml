@@ -11,7 +11,7 @@ on:
         required: true
         default: "v0.4.1"
       platform:
-        description: "Platform to build (all, linux, windows, macos, android, ios)"
+        description: "Platform to build: all (desktop only: linux, windows, macos), linux, windows, macos, android, ios (android is manual-only; ios runs on platform=ios or non-prerelease tag push)"
         required: false
         default: "all"
 

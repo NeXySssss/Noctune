@@ -10,9 +10,10 @@
 mode = "private"
 
 # Socket address to bind the HTTP/WebSocket listener on.
-# Keep on 127.0.0.1:8787 when fronted by Caddy/Nginx TLS reverse proxy on the same host,
-# or 0.0.0.0:8787 when exposing directly / inside Docker.
-listen_addr = "0.0.0.0:8787"
+# Default to 127.0.0.1:8787 when fronted by Caddy/Nginx TLS reverse proxy on the same host
+# so plaintext HTTP/WS is not exposed externally. Inside Docker, the container image sets
+# 0.0.0.0:8787 (or override via NOCTUNE_RELAY_LISTEN_ADDR).
+listen_addr = "127.0.0.1:8787"
 
 # Public WebSocket URL advertised in /v1/resolve RoomAssignment responses.
 # Must match the external TLS endpoint clients connect to (including /v1/ws).
@@ -27,8 +28,9 @@ relay_epoch = 1
 # relay_signing_key_hex = "0000000000000000000000000000000000000000000000000000000000000000"
 
 # Reverse-proxy peer IPs permitted to pass real client IPs via `X-Real-IP`.
-# IMPORTANT: Set to ["127.0.0.1", "::1"] when running behind local Caddy/Nginx!
-# Leave empty when exposing noctune-relay directly so clients cannot spoof X-Real-IP.
+# IMPORTANT: Set to ["127.0.0.1", "::1"] when running behind local Caddy/Nginx on the host.
+# Inside Docker behind a bridge/container proxy, set NOCTUNE_RELAY_TRUSTED_PROXIES to that
+# proxy's bridge IP; leave empty when exposing noctune-relay directly so clients cannot spoof X-Real-IP.
 trusted_proxies = ["127.0.0.1", "::1"]
 
 # Maximum simultaneous connections accepted from a single client IP.
@@ -50,9 +52,9 @@ max_pairing_slots_per_ip = 8
 resolve_burst = 20
 resolve_refill_per_sec = 5.0
 
-# Set to false on public relays to return minimal {"status":"ok"} on /healthz
+# Set to true only on private/internal probes; false returns minimal {"status":"ok"} on /healthz
 # without exposing live room/connection/memory counters to external scanners.
-expose_healthz_metrics = true
+expose_healthz_metrics = false
 
 # Global RAM semaphore budget for in-flight BulkTransfer payloads (QueueManifest / chunks).
 # Default: 134217728 bytes (128 MiB).

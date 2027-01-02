@@ -111,7 +111,9 @@ pub(crate) fn is_transient_load_error(raw: &str) -> bool {
         || raw.contains("no playable audio streams")
         || raw.contains("no playable YT audio format")
         || raw.contains("YouTube Music отключён")
-        || raw.contains("Пустой YouTube video_id"))
+        || raw.contains("Пустой YouTube video_id")
+        || raw.contains("Недостаточно метаданных для поиска")
+        || raw.contains("Совпадение на YouTube Music не найдено"))
 }
 
 pub(crate) fn clean_yt_artist_for_ym(raw: &str) -> String {
@@ -144,12 +146,15 @@ pub(crate) fn clean_yt_title_for_ym(raw: &str) -> String {
         "(HD)",
         "(4K)",
     ] {
-        let lower = s.to_lowercase();
-        let needle = noise.to_lowercase();
-        if let Some(pos) = lower.find(&needle) {
+        let needle = noise.to_ascii_lowercase();
+        let mut lower = s.to_ascii_lowercase();
+        while let Some(pos) = lower.find(&needle) {
             let end = pos + noise.len();
             if end <= s.len() && s.is_char_boundary(pos) && s.is_char_boundary(end) {
                 s.replace_range(pos..end, " ");
+                lower = s.to_ascii_lowercase();
+            } else {
+                break;
             }
         }
     }
@@ -382,19 +387,15 @@ impl PlayerCore {
                 format!("CACHE {}", cached.codec.to_uppercase())
             };
             return Ok((
-                PlayTrackRequest {
-                    track_id: track.id.clone(),
-                    media: TrackMediaInput::LocalFile {
-                        path: cached.path,
-                        codec_hint: Some(cached.codec.clone()),
-                    },
-                    duration_ms: track.duration_ms,
-                    r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
-                    r128_peak: None,
+                local_file_play_request(
+                    &track.id,
+                    cached.path,
+                    Some(cached.codec.clone()),
+                    track.duration_ms,
+                    (cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)), None),
                     start_playing,
-                    start_position_secs: 0.0,
-                    dj_analysis: cached_dj,
-                },
+                    cached_dj,
+                ),
                 effective_badge,
                 uncensor_badge.map(str::to_string),
                 Some((cached.codec, 0)),
@@ -462,19 +463,15 @@ impl PlayerCore {
                         format!("CACHE {}", cached.codec.to_uppercase())
                     };
                     return Ok((
-                        PlayTrackRequest {
-                            track_id: track.id.clone(),
-                            media: TrackMediaInput::LocalFile {
-                                path: cached.path,
-                                codec_hint: Some(cached.codec.clone()),
-                            },
-                            duration_ms: track.duration_ms,
-                            r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
-                            r128_peak: None,
+                        local_file_play_request(
+                            &track.id,
+                            cached.path,
+                            Some(cached.codec.clone()),
+                            track.duration_ms,
+                            (cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)), None),
                             start_playing,
-                            start_position_secs: 0.0,
-                            dj_analysis: cached_dj,
-                        },
+                            cached_dj,
+                        ),
                         effective_badge,
                         uncensor_badge.map(str::to_string),
                         Some((cached.codec, 0)),
@@ -485,66 +482,97 @@ impl PlayerCore {
         }
     }
 
+    async fn try_resolve_canonical_yt_link(
+        &self,
+        track: &Track,
+        kind: CanonicalLinkKind,
+        badge: &str,
+        start_playing: bool,
+        cached_dj: Option<noctune_audio::TrackDjAnalysis>,
+    ) -> Option<(PlayTrackRequest, String, Option<String>)> {
+        let cache = self.cache.clone();
+        let tid = track.id.clone();
+        let link = tokio::task::spawn_blocking(move || {
+            cache.get_canonical_link_for_ym(&tid, Some(kind))
+        })
+        .await
+        .ok()??;
+        match self
+            .resolve_yt_stream_with_meta(
+                track,
+                &link.yt_video_id,
+                badge,
+                Some(badge),
+                start_playing,
+                cached_dj,
+            )
+            .await
+        {
+            Ok((req, b, unc, _)) => Some((req, b, unc)),
+            Err(err) => {
+                tracing::warn!(
+                    "Cached YT {kind:?} link {} failed for track {}: {err:#}; invalidating stale link",
+                    link.yt_video_id,
+                    track.id
+                );
+                let cache = self.cache.clone();
+                let tid = track.id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = cache.delete_canonical_link(&tid, Some(kind));
+                })
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn persist_canonical_yt_link(
+        &self,
+        track: &Track,
+        yt_match: &YtTrack,
+        ym_artist: &str,
+        ym_title_disp: &str,
+        kind: CanonicalLinkKind,
+        codec_meta: Option<(String, u32)>,
+    ) {
+        let link = CanonicalTrackLink {
+            ym_track_id: track.id.clone(),
+            yt_video_id: yt_match.video_id.clone(),
+            isrc: None,
+            norm_artist: normalize_match_text(ym_artist),
+            norm_title: normalize_match_text(ym_title_disp),
+            ym_duration_ms: track.duration_ms,
+            yt_duration_ms: yt_match.duration_secs.unwrap_or(0).saturating_mul(1000),
+            link_kind: kind,
+            yt_codec: codec_meta.as_ref().map(|(c, _)| c.clone()),
+            yt_bitrate_kbps: codec_meta.and_then(|(_, kb)| (kb > 0).then_some(kb)),
+            updated_at: chrono::Utc::now().timestamp(),
+        };
+        let cache = self.cache.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = cache.upsert_canonical_link(&link);
+        })
+        .await;
+    }
+
     async fn resolve_yt_fallback_for_track(
         &self,
         track: &Track,
         start_playing: bool,
         cached_dj: Option<noctune_audio::TrackDjAnalysis>,
     ) -> Result<(PlayTrackRequest, String, Option<String>)> {
-        if let Some(link) = self
-            .cache
-            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Manual))
-        {
-            match self
-                .resolve_yt_stream_with_meta(
+        for kind in [CanonicalLinkKind::Manual, CanonicalLinkKind::Fallback] {
+            if let Some(res) = self
+                .try_resolve_canonical_yt_link(
                     track,
-                    &link.yt_video_id,
+                    kind,
                     "YT FALLBACK",
-                    Some("YT FALLBACK"),
                     start_playing,
                     cached_dj.clone(),
                 )
                 .await
             {
-                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
-                Err(err) => {
-                    tracing::warn!(
-                        "Cached manual YT link {} failed for track {}: {err:#}; invalidating stale link",
-                        link.yt_video_id,
-                        track.id
-                    );
-                    let _ = self
-                        .cache
-                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Manual));
-                }
-            }
-        }
-        if let Some(link) = self
-            .cache
-            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Fallback))
-        {
-            match self
-                .resolve_yt_stream_with_meta(
-                    track,
-                    &link.yt_video_id,
-                    "YT FALLBACK",
-                    Some("YT FALLBACK"),
-                    start_playing,
-                    cached_dj.clone(),
-                )
-                .await
-            {
-                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
-                Err(err) => {
-                    tracing::warn!(
-                        "Cached YT fallback link {} failed for track {}: {err:#}; invalidating stale link",
-                        link.yt_video_id,
-                        track.id
-                    );
-                    let _ = self
-                        .cache
-                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Fallback));
-                }
+                return Ok(res);
             }
         }
 
@@ -613,19 +641,15 @@ impl PlayerCore {
                 cached_dj,
             )
             .await?;
-        let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
-            ym_track_id: track.id.clone(),
-            yt_video_id: yt_match.video_id.clone(),
-            isrc: None,
-            norm_artist: normalize_match_text(&ym_artist),
-            norm_title: normalize_match_text(&ym_title_disp),
-            ym_duration_ms: track.duration_ms,
-            yt_duration_ms: yt_match.duration_secs.unwrap_or(0).saturating_mul(1000),
-            link_kind: CanonicalLinkKind::Fallback,
-            yt_codec: codec_meta.as_ref().map(|(c, _)| c.clone()),
-            yt_bitrate_kbps: codec_meta.and_then(|(_, kb)| (kb > 0).then_some(kb)),
-            updated_at: chrono::Utc::now().timestamp(),
-        });
+        self.persist_canonical_yt_link(
+            track,
+            &yt_match,
+            &ym_artist,
+            &ym_title_disp,
+            CanonicalLinkKind::Fallback,
+            codec_meta,
+        )
+        .await;
         Ok((req, badge, unc))
     }
 
@@ -635,33 +659,17 @@ impl PlayerCore {
         start_playing: bool,
         cached_dj: Option<noctune_audio::TrackDjAnalysis>,
     ) -> Result<(PlayTrackRequest, String, Option<String>)> {
-        if let Some(link) = self
-            .cache
-            .get_canonical_link_for_ym(&track.id, Some(CanonicalLinkKind::Uncut))
+        if let Some(res) = self
+            .try_resolve_canonical_yt_link(
+                track,
+                CanonicalLinkKind::Uncut,
+                "YT UNCUT",
+                start_playing,
+                cached_dj.clone(),
+            )
+            .await
         {
-            match self
-                .resolve_yt_stream_with_meta(
-                    track,
-                    &link.yt_video_id,
-                    "YT UNCUT",
-                    Some("YT UNCUT"),
-                    start_playing,
-                    cached_dj.clone(),
-                )
-                .await
-            {
-                Ok((req, badge, unc, _)) => return Ok((req, badge, unc)),
-                Err(err) => {
-                    tracing::warn!(
-                        "Cached YT uncut link {} failed for track {}: {err:#}; invalidating stale link",
-                        link.yt_video_id,
-                        track.id
-                    );
-                    let _ = self
-                        .cache
-                        .delete_canonical_link(&track.id, Some(CanonicalLinkKind::Uncut));
-                }
-            }
+            return Ok(res);
         }
 
         if track.artists.is_empty() || track.title.trim().is_empty() {
@@ -747,19 +755,15 @@ impl PlayerCore {
                 cached_dj,
             )
             .await?;
-        let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
-            ym_track_id: track.id.clone(),
-            yt_video_id: yt_match.video_id.clone(),
-            isrc: None,
-            norm_artist: normalize_match_text(&ym_artist),
-            norm_title: normalize_match_text(&ym_title_disp),
-            ym_duration_ms: track.duration_ms,
-            yt_duration_ms: yt_match.duration_secs.unwrap_or(0).saturating_mul(1000),
-            link_kind: CanonicalLinkKind::Uncut,
-            yt_codec: codec_meta.as_ref().map(|(c, _)| c.clone()),
-            yt_bitrate_kbps: codec_meta.and_then(|(_, kb)| (kb > 0).then_some(kb)),
-            updated_at: chrono::Utc::now().timestamp(),
-        });
+        self.persist_canonical_yt_link(
+            track,
+            &yt_match,
+            &ym_artist,
+            &ym_title_disp,
+            CanonicalLinkKind::Uncut,
+            codec_meta,
+        )
+        .await;
         Ok((req, badge, unc))
     }
 
@@ -808,16 +812,18 @@ impl PlayerCore {
                     .and_then(|e| e.to_str())
                     .map(|s| s.to_lowercase());
                 return Ok((
-                    PlayTrackRequest {
-                        track_id: track.id.clone(),
-                        media: TrackMediaInput::LocalFile { path, codec_hint },
-                        duration_ms: track.duration_ms,
-                        r128_lufs: track.r128.as_ref().map(|r| r.i),
-                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                    local_file_play_request(
+                        &track.id,
+                        path,
+                        codec_hint,
+                        track.duration_ms,
+                        (
+                            track.r128.as_ref().map(|r| r.i),
+                            track.r128.as_ref().map(|r| r.tp),
+                        ),
                         start_playing,
-                        start_position_secs: 0.0,
-                        dj_analysis: cached_dj,
-                    },
+                        cached_dj,
+                    ),
                     "LOCAL".to_string(),
                     Some("LOCAL".to_string()),
                 ));
@@ -840,19 +846,18 @@ impl PlayerCore {
                 let candidate = dir_path.join(format!("{}.{ext}", track.id));
                 if candidate.is_file() {
                     return Ok((
-                        PlayTrackRequest {
-                            track_id: track.id.clone(),
-                            media: TrackMediaInput::LocalFile {
-                                path: candidate,
-                                codec_hint: Some(ext.to_string()),
-                            },
-                            duration_ms: track.duration_ms,
-                            r128_lufs: track.r128.as_ref().map(|r| r.i),
-                            r128_peak: track.r128.as_ref().map(|r| r.tp),
+                        local_file_play_request(
+                            &track.id,
+                            candidate,
+                            Some(ext.to_string()),
+                            track.duration_ms,
+                            (
+                                track.r128.as_ref().map(|r| r.i),
+                                track.r128.as_ref().map(|r| r.tp),
+                            ),
                             start_playing,
-                            start_position_secs: 0.0,
-                            dj_analysis: cached_dj,
-                        },
+                            cached_dj,
+                        ),
                         "LOCAL".to_string(),
                         Some("LOCAL".to_string()),
                     ));
@@ -873,19 +878,18 @@ impl PlayerCore {
             if let Some(off) = self.cache.get_offline_track(alt_id) {
                 let badge = format!("OFFLINE {}", off.codec.to_uppercase());
                 return Ok((
-                    PlayTrackRequest {
-                        track_id: track.id.clone(),
-                        media: TrackMediaInput::LocalFile {
-                            path: off.file_path,
-                            codec_hint: Some(off.codec),
-                        },
-                        duration_ms: track.duration_ms,
-                        r128_lufs: track.r128.as_ref().map(|r| r.i),
-                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                    local_file_play_request(
+                        &track.id,
+                        off.file_path,
+                        Some(off.codec),
+                        track.duration_ms,
+                        (
+                            track.r128.as_ref().map(|r| r.i),
+                            track.r128.as_ref().map(|r| r.tp),
+                        ),
                         start_playing,
-                        start_position_secs: 0.0,
-                        dj_analysis: cached_dj,
-                    },
+                        cached_dj,
+                    ),
                     badge,
                     Some(manual_badge),
                 ));
@@ -950,19 +954,18 @@ impl PlayerCore {
         if let Some(off) = self.cache.get_offline_track(&track.id) {
             let badge = format!("OFFLINE {}", off.codec.to_uppercase());
             return Ok((
-                PlayTrackRequest {
-                    track_id: track.id.clone(),
-                    media: TrackMediaInput::LocalFile {
-                        path: off.file_path,
-                        codec_hint: Some(off.codec),
-                    },
-                    duration_ms: track.duration_ms,
-                    r128_lufs: track.r128.as_ref().map(|r| r.i),
-                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                local_file_play_request(
+                    &track.id,
+                    off.file_path,
+                    Some(off.codec),
+                    track.duration_ms,
+                    (
+                        track.r128.as_ref().map(|r| r.i),
+                        track.r128.as_ref().map(|r| r.tp),
+                    ),
                     start_playing,
-                    start_position_secs: 0.0,
-                    dj_analysis: cached_dj,
-                },
+                    cached_dj,
+                ),
                 badge,
                 None,
             ));
@@ -1012,19 +1015,15 @@ impl PlayerCore {
                 if let Some(cached) = self.stream_cache.get_any_fallback(&yt_key) {
                     let badge = format!("CACHE {}", cached.codec.to_uppercase());
                     return Ok((
-                        PlayTrackRequest {
-                            track_id: track.id.clone(),
-                            media: TrackMediaInput::LocalFile {
-                                path: cached.path,
-                                codec_hint: Some(cached.codec),
-                            },
-                            duration_ms: track.duration_ms,
-                            r128_lufs: cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)),
-                            r128_peak: None,
+                        local_file_play_request(
+                            &track.id,
+                            cached.path,
+                            Some(cached.codec),
+                            track.duration_ms,
+                            (cached.r128_lufs.or_else(|| track.r128.as_ref().map(|r| r.i)), None),
                             start_playing,
-                            start_position_secs: 0.0,
-                            dj_analysis: cached_dj,
-                        },
+                            cached_dj,
+                        ),
                         badge,
                         None,
                     ));
@@ -1119,19 +1118,18 @@ impl PlayerCore {
         {
             let badge = format!("CACHE {}", cached.codec.to_uppercase());
             return Ok((
-                PlayTrackRequest {
-                    track_id: track.id.clone(),
-                    media: TrackMediaInput::LocalFile {
-                        path: cached.path,
-                        codec_hint: Some(cached.codec),
-                    },
-                    duration_ms: track.duration_ms,
-                    r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
-                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                local_file_play_request(
+                    &track.id,
+                    cached.path,
+                    Some(cached.codec),
+                    track.duration_ms,
+                    (
+                        track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
+                        track.r128.as_ref().map(|r| r.tp),
+                    ),
                     start_playing,
-                    start_position_secs: 0.0,
-                    dj_analysis: cached_dj,
-                },
+                    cached_dj,
+                ),
                 badge,
                 None,
             ));
@@ -1213,16 +1211,28 @@ impl PlayerCore {
         // Synthetic `F_ckCensor` tracks do not exist in Yandex Music API — never call `get_file_info`.
         if crate::uncensor::is_synthetic_track_id(&track.id) {
             let mode = self.provider_mode();
-            if mode.uses_youtube()
-                && yt_enabled
-                && yt_settings.auto_fallback
-                && let Ok(Ok(res)) = tokio::time::timeout(
+            if mode.uses_youtube() && yt_enabled && yt_settings.auto_fallback {
+                match tokio::time::timeout(
                     std::time::Duration::from_secs(6),
                     self.resolve_yt_fallback_for_track(track, start_playing, cached_dj),
                 )
                 .await
-            {
-                return Ok(res);
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            "YT fallback failed for synthetic track {}: {err:#}",
+                            track.id
+                        );
+                        if mode.is_youtube_only() || is_transient_load_error(&err.to_string()) {
+                            return Err(err);
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!("YT fallback timed out for synthetic track {}", track.id);
+                        anyhow::bail!("Таймаут поиска трека на YouTube Music");
+                    }
+                }
             }
             anyhow::bail!(
                 "Восстановленный трек недоступен — подключите базу FkCensorData в модуле Uncensor"
@@ -1234,19 +1244,18 @@ impl PlayerCore {
             if let Some(cached) = self.stream_cache.get_any_fallback(&track.id) {
                 let badge = format!("CACHE {}", cached.codec.to_uppercase());
                 return Ok((
-                    PlayTrackRequest {
-                        track_id: track.id.clone(),
-                        media: TrackMediaInput::LocalFile {
-                            path: cached.path,
-                            codec_hint: Some(cached.codec),
-                        },
-                        duration_ms: track.duration_ms,
-                        r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
-                        r128_peak: track.r128.as_ref().map(|r| r.tp),
+                    local_file_play_request(
+                        &track.id,
+                        cached.path,
+                        Some(cached.codec),
+                        track.duration_ms,
+                        (
+                            track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
+                            track.r128.as_ref().map(|r| r.tp),
+                        ),
                         start_playing,
-                        start_position_secs: 0.0,
-                        dj_analysis: cached_dj,
-                    },
+                        cached_dj,
+                    ),
                     badge,
                     None,
                 ));
@@ -1259,14 +1268,29 @@ impl PlayerCore {
                         yt_settings.auto_fallback,
                         track,
                     ));
-            if yt_fallback_ok
-                && let Ok(Ok(res)) = tokio::time::timeout(
+            if yt_fallback_ok {
+                match tokio::time::timeout(
                     std::time::Duration::from_secs(6),
                     self.resolve_yt_fallback_for_track(track, start_playing, cached_dj),
                 )
                 .await
-            {
-                return Ok(res);
+                {
+                    Ok(Ok(res)) => return Ok(res),
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            "YT fallback failed for unauthenticated track {}: {err:#}",
+                            track.id
+                        );
+                        return Err(err);
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "YT fallback timed out for unauthenticated track {}",
+                            track.id
+                        );
+                        anyhow::bail!("Таймаут поиска трека на YouTube Music");
+                    }
+                }
             }
             anyhow::bail!("Не авторизован");
         };
@@ -1370,19 +1394,18 @@ impl PlayerCore {
         {
             let badge = format!("CACHE {}", cached.codec.to_uppercase());
             return Ok((
-                PlayTrackRequest {
-                    track_id: track.id.clone(),
-                    media: TrackMediaInput::LocalFile {
-                        path: cached.path,
-                        codec_hint: Some(cached.codec),
-                    },
-                    duration_ms: track.duration_ms,
-                    r128_lufs: track.r128.as_ref().map(|r| r.i),
-                    r128_peak: track.r128.as_ref().map(|r| r.tp),
+                local_file_play_request(
+                    &track.id,
+                    cached.path,
+                    Some(cached.codec),
+                    track.duration_ms,
+                    (
+                        track.r128.as_ref().map(|r| r.i),
+                        track.r128.as_ref().map(|r| r.tp),
+                    ),
                     start_playing,
-                    start_position_secs: 0.0,
-                    dj_analysis: cached_dj,
-                },
+                    cached_dj,
+                ),
                 badge,
                 uncensor_badge,
             ));
@@ -1468,19 +1491,18 @@ impl PlayerCore {
                 {
                     let badge = format!("CACHE {}", cached.codec.to_uppercase());
                     return Ok((
-                        PlayTrackRequest {
-                            track_id: track.id.clone(),
-                            media: TrackMediaInput::LocalFile {
-                                path: cached.path,
-                                codec_hint: Some(cached.codec),
-                            },
-                            duration_ms: track.duration_ms,
-                            r128_lufs: track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
-                            r128_peak: track.r128.as_ref().map(|r| r.tp),
+                        local_file_play_request(
+                            &track.id,
+                            cached.path,
+                            Some(cached.codec),
+                            track.duration_ms,
+                            (
+                                track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
+                                track.r128.as_ref().map(|r| r.tp),
+                            ),
                             start_playing,
-                            start_position_secs: 0.0,
-                            dj_analysis: cached_dj,
-                        },
+                            cached_dj,
+                        ),
                         badge,
                         uncensor_badge,
                     ));
@@ -1519,6 +1541,23 @@ impl PlayerCore {
     }
 
 
+    fn insert_yt_to_ym_cache(&self, vid: &str, value: Option<Track>) {
+        const MAX_ENTRIES: usize = 512;
+        const EVICT_BATCH: usize = 128;
+        let mut cache = self.yt_to_ym_cache.write();
+        if !cache.contains_key(vid) && cache.len() >= MAX_ENTRIES {
+            // Evict negative cache entries first so positive YM matches survive longer.
+            cache.retain(|_, v| v.is_some());
+            if cache.len() >= MAX_ENTRIES {
+                let drop_keys: Vec<String> = cache.keys().take(EVICT_BATCH).cloned().collect();
+                for k in drop_keys {
+                    cache.remove(&k);
+                }
+            }
+        }
+        cache.insert(vid.to_string(), value);
+    }
+
     pub(crate) async fn find_matching_ym_track_for_yt(
         &self,
         cli: &NoctuneApiClient,
@@ -1526,20 +1565,56 @@ impl PlayerCore {
         vid: &str,
     ) -> Option<Track> {
         if let Some(cached) = self.yt_to_ym_cache.read().get(vid).cloned() {
-            return cached;
+            match cached {
+                Some(tr) => {
+                    let blocked = {
+                        let st = self.state.read();
+                        Self::is_track_blocked_in_state(&st, &tr)
+                            || st.unavailable_track_ids.contains(&tr.id)
+                    };
+                    if !blocked {
+                        return Some(tr);
+                    }
+                    self.yt_to_ym_cache.write().remove(vid);
+                }
+                None => return None,
+            }
         }
         // Check persisted canonical link first (zero network latency!).
-        if let Some(link) = self.cache.get_canonical_link_for_yt(vid)
+        let (canonical_link, cached_ym_track) = {
+            let cache = self.cache.clone();
+            let vid_owned = vid.to_string();
+            tokio::task::spawn_blocking(move || {
+                let link = cache.get_canonical_link_for_yt(&vid_owned);
+                let tr = link
+                    .as_ref()
+                    .filter(|l| {
+                        !l.ym_track_id.is_empty()
+                            && !l.ym_track_id.starts_with(noctune_api::YT_ID_PREFIX)
+                    })
+                    .and_then(|l| cache.get_track(&l.ym_track_id));
+                (link, tr)
+            })
+            .await
+            .ok()
+            .unwrap_or((None, None))
+        };
+        if let Some(link) = canonical_link
             && !link.ym_track_id.is_empty()
             && !link.ym_track_id.starts_with(noctune_api::YT_ID_PREFIX)
         {
-            if let Some(tr) = self.cache.get_track(&link.ym_track_id)
+            if let Some(tr) = cached_ym_track
                 && tr.available
             {
-                self.yt_to_ym_cache
-                    .write()
-                    .insert(vid.to_string(), Some(tr.clone()));
-                return Some(tr);
+                let blocked = {
+                    let st = self.state.read();
+                    Self::is_track_blocked_in_state(&st, &tr)
+                        || st.unavailable_track_ids.contains(&tr.id)
+                };
+                if !blocked {
+                    self.insert_yt_to_ym_cache(vid, Some(tr.clone()));
+                    return Some(tr);
+                }
             }
             if let Ok(Ok(fetched)) = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
@@ -1549,11 +1624,21 @@ impl PlayerCore {
                 && let Some(tr) = fetched.into_iter().next()
                 && tr.available
             {
-                let _ = self.cache.upsert_tracks(std::slice::from_ref(&tr));
-                self.yt_to_ym_cache
-                    .write()
-                    .insert(vid.to_string(), Some(tr.clone()));
-                return Some(tr);
+                let blocked = {
+                    let st = self.state.read();
+                    Self::is_track_blocked_in_state(&st, &tr)
+                        || st.unavailable_track_ids.contains(&tr.id)
+                };
+                if !blocked {
+                    let cache = self.cache.clone();
+                    let tr_save = tr.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = cache.upsert_tracks(std::slice::from_ref(&tr_save));
+                    })
+                    .await;
+                    self.insert_yt_to_ym_cache(vid, Some(tr.clone()));
+                    return Some(tr);
+                }
             }
         }
 
@@ -1565,7 +1650,7 @@ impl PlayerCore {
             format!("{clean_artist} {clean_title}")
         };
         if query.trim().is_empty() {
-            self.yt_to_ym_cache.write().insert(vid.to_string(), None);
+            self.insert_yt_to_ym_cache(vid, None);
             return None;
         }
 
@@ -1582,28 +1667,40 @@ impl PlayerCore {
             let st = self.state.read();
             candidates
                 .into_iter()
-                .filter(|c| !Self::is_track_blocked_in_state(&st, c))
+                .filter(|c| {
+                    !Self::is_track_blocked_in_state(&st, c)
+                        && !st.unavailable_track_ids.contains(&c.id)
+                })
                 .filter_map(|c| score_ym_candidate_for_yt(yt_track, &c).map(|sc| (sc, c)))
                 .max_by_key(|(sc, _)| *sc)
                 .map(|(_, c)| c)
         };
         if let Some(ref ym) = best {
-            let _ = self.cache.upsert_tracks(std::slice::from_ref(ym));
-            if self.cache.get_canonical_link_for_yt(vid).is_none() {
-                let _ = self.cache.upsert_canonical_link(&CanonicalTrackLink {
-                    ym_track_id: ym.id.clone(),
-                    yt_video_id: vid.to_string(),
-                    isrc: None,
-                    norm_artist: noctune_cache::normalize_match_text(&clean_artist),
-                    norm_title: noctune_cache::normalize_match_text(&clean_title),
-                    ym_duration_ms: ym.duration_ms,
-                    yt_duration_ms: yt_track.duration_ms,
-                    link_kind: CanonicalLinkKind::Version,
-                    yt_codec: None,
-                    yt_bitrate_kbps: None,
-                    updated_at: chrono::Utc::now().timestamp(),
-                });
-            }
+            let cache = self.cache.clone();
+            let ym_save = ym.clone();
+            let vid_owned = vid.to_string();
+            let norm_artist = noctune_cache::normalize_match_text(&clean_artist);
+            let norm_title = noctune_cache::normalize_match_text(&clean_title);
+            let yt_duration_ms = yt_track.duration_ms;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cache.upsert_tracks(std::slice::from_ref(&ym_save));
+                if cache.get_canonical_link_for_yt(&vid_owned).is_none() {
+                    let _ = cache.upsert_canonical_link(&CanonicalTrackLink {
+                        ym_track_id: ym_save.id.clone(),
+                        yt_video_id: vid_owned,
+                        isrc: None,
+                        norm_artist,
+                        norm_title,
+                        ym_duration_ms: ym_save.duration_ms,
+                        yt_duration_ms,
+                        link_kind: CanonicalLinkKind::Version,
+                        yt_codec: None,
+                        yt_bitrate_kbps: None,
+                        updated_at: chrono::Utc::now().timestamp(),
+                    });
+                }
+            })
+            .await;
             tracing::info!(
                 yt_vid = %vid,
                 ym_id = %ym.id,
@@ -1611,11 +1708,7 @@ impl PlayerCore {
                 "Matched YouTube track to Yandex Music catalog (YM-first)"
             );
         }
-        let mut cache = self.yt_to_ym_cache.write();
-        if cache.len() >= 512 {
-            cache.clear();
-        }
-        cache.insert(vid.to_string(), best.clone());
+        self.insert_yt_to_ym_cache(vid, best.clone());
         best
     }
 
@@ -1643,23 +1736,22 @@ impl PlayerCore {
         {
             let badge = format!("CACHE {}", cached.codec.to_uppercase());
             return Ok((
-                PlayTrackRequest {
-                    track_id: yt_track.id.clone(),
-                    media: TrackMediaInput::LocalFile {
-                        path: cached.path,
-                        codec_hint: Some(cached.codec),
-                    },
-                    duration_ms: if ym_track.duration_ms > 0 {
+                local_file_play_request(
+                    &yt_track.id,
+                    cached.path,
+                    Some(cached.codec),
+                    if ym_track.duration_ms > 0 {
                         ym_track.duration_ms
                     } else {
                         yt_track.duration_ms
                     },
-                    r128_lufs: ym_track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
-                    r128_peak: ym_track.r128.as_ref().map(|r| r.tp),
+                    (
+                        ym_track.r128.as_ref().map(|r| r.i).or(cached.r128_lufs),
+                        ym_track.r128.as_ref().map(|r| r.tp),
+                    ),
                     start_playing,
-                    start_position_secs: 0.0,
-                    dj_analysis: cached_dj,
-                },
+                    cached_dj,
+                ),
                 badge,
                 uncensor_badge,
             ));
@@ -1785,12 +1877,6 @@ impl PlayerCore {
 
         // Mark an async track load in-flight so tick()'s safety-net NEVER rewinds queue_index
         // back to the previous track while resolve_track_request() is awaiting network!
-        struct LoadGuard(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for LoadGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
         self.loading_inflight
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _load_guard = LoadGuard(self.loading_inflight.clone());
@@ -1801,13 +1887,9 @@ impl PlayerCore {
             return;
         }
         if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-            let wants_play = self.state.read().is_playing;
-            if effective_start_playing && !wants_play {
-                return;
-            }
-            if !effective_start_playing && wants_play {
-                effective_start_playing = true;
-            }
+            // Do NOT abort after queue_index was already mutated by the caller; instead adopt
+            // the latest play/pause intent so current_track and AudioEngine stay in sync.
+            effective_start_playing = self.state.read().is_playing;
         }
 
         *self.play_session_id.write() = Uuid::new_v4().to_string();
@@ -1820,43 +1902,48 @@ impl PlayerCore {
         // Preserve AudioEngine's already-opened (or in-flight) `preloaded` decoder whenever the
         // user manually skips onto the preloaded next track — turning Next into an instant ~10ms
         // handoff instead of throwing away GVS warmup + Symphonia probing and re-resolving!
-        let matching_preload =
-            if self.preloaded_track_id.read().as_deref() == Some(track.id.as_str()) {
-                let req_opt = self.next_track_req.write().take();
+        let (matching_preload, clear_preload_audio) = {
+            let mut pre_id = self.preloaded_track_id.write();
+            if pre_id.as_deref() == Some(track.id.as_str()) {
+                let mut pre_meta = self.preloaded_track_meta.write();
                 let badges_opt = self.preloaded_track_badges.write().take();
+                let req_opt = self.next_track_req.write().take();
+                *pre_id = None;
+                *pre_meta = None;
                 if let (Some(mut req), Some((bid, badge, unc_badge, _origin))) =
                     (req_opt, badges_opt)
                     && bid == track.id
                 {
-                    *self.preloaded_track_id.write() = None;
-                    *self.preloaded_track_meta.write() = None;
                     req.start_playing = effective_start_playing;
-                    Some((req, badge, unc_badge))
+                    (Some((req, badge, unc_badge)), false)
                 } else {
                     // `maybe_preload_next` is still resolving this exact track in-flight: clear
                     // core preload markers WITHOUT sending ClearPreload so AudioEngine stays intact
                     // while single-flight dedup joins the active resolution cleanly.
-                    *self.preloaded_track_id.write() = None;
-                    *self.preloaded_track_meta.write() = None;
-                    None
+                    (None, false)
                 }
             } else {
-                self.clear_preload_sync();
-                None
-            };
+                (None, true)
+            }
+        };
+        if clear_preload_audio {
+            self.clear_preload_sync();
+        }
         // Immediately invalidate the outgoing track's live audio clock BEFORE async URL resolution
         // so seekbars & lyrics never render the previous track's position against the new duration.
         let audio_load_gen = self.audio.prepare_track_switch();
 
         {
             let dur = track.duration_secs();
-            let initial_pos = if start_position_secs > 0.0 && dur > 1.0 {
-                start_position_secs.clamp(0.0, (dur - 0.5).max(0.0))
-            } else {
-                start_position_secs.max(0.0)
-            };
+            let initial_pos = clamp_start_pos(start_position_secs, dur);
             let mut st = self.state.write();
-            st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
+            st.queue_index = st
+                .queue
+                .get(target_idx)
+                .is_some_and(|t| t.id == track.id)
+                .then_some(target_idx)
+                .or_else(|| st.queue.iter().position(|t| t.id == track.id))
+                .unwrap_or_else(|| st.queue_index.min(st.queue.len().saturating_sub(1)));
             st.current_track = Some(track.clone());
             st.is_playing = effective_start_playing;
             st.is_buffering = effective_start_playing;
@@ -1909,11 +1996,6 @@ impl PlayerCore {
         // Trigger background Wave refill early so rapid skips never exhaust the queue.
         self.maybe_refill_rotor_bg();
 
-        // Record local history (skip RAM history reload on headless speakers)
-        if !self.is_headless_speaker {
-            let _ = self.cache.record_history(&track);
-            self.state.write().history_tracks = self.cache.load_history(100);
-        }
         if self.is_headless_speaker || cfg!(feature = "lite") {
             noctune_audio::trim_process_heap();
         }
@@ -1931,243 +2013,309 @@ impl PlayerCore {
                     return;
                 }
                 if self.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
-                    let paused_early = {
-                        let mut st = self.state.write();
-                        let wants_play = st.is_playing;
-                        if effective_start_playing && !wants_play {
-                            if st.current_track.as_ref().is_some_and(|t| t.id == track.id) {
-                                st.is_buffering = false;
-                            }
-                            self.audio.send(AudioCommand::Stop);
-                            true
-                        } else {
-                            effective_start_playing = wants_play;
-                            req.start_playing = wants_play;
-                            false
-                        }
-                    };
-                    if paused_early {
-                        self.tick_wake.notify_one();
-                        return;
-                    }
+                    // Downgrade/upgrade play state rather than aborting after queue_index switched,
+                    // so current_track and AudioEngine stay loaded with the target track.
+                    let wants_play = self.state.read().is_playing;
+                    effective_start_playing = wants_play;
+                    req.start_playing = wants_play;
                 }
-                if start_position_secs > 0.0 {
-                    let dur = track.duration_secs();
-                    req.start_position_secs = if dur > 1.0 {
-                        start_position_secs.clamp(0.0, (dur - 0.5).max(0.0))
+                if start_position_secs.is_finite() && start_position_secs > 0.0 {
+                    let dur = if req.duration_ms > 0 {
+                        req.duration_ms as f64 / 1000.0
                     } else {
-                        start_position_secs.max(0.0)
+                        track.duration_secs()
                     };
+                    req.start_position_secs = clamp_start_pos(start_position_secs, dur);
                 }
-                let start_pos = req.start_position_secs;
-                {
-                    let mut st = self.state.write();
-                    if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
-                        return;
-                    }
-                    st.queue_index = target_idx.min(st.queue.len().saturating_sub(1));
-                    let hydrated_cur = st
-                        .queue
-                        .get(st.queue_index)
+                self.commit_and_start_track(
+                    my_load_gen,
+                    target_idx,
+                    &track,
+                    effective_start_playing,
+                    req,
+                    badge,
+                    uncensor_badge,
+                    audio_load_gen,
+                );
+            }
+            Err(e) => {
+                self.handle_track_load_error(
+                    my_load_gen,
+                    my_gen,
+                    &track,
+                    effective_start_playing,
+                    start_position_secs,
+                    auto_skip_on_wave_err,
+                    e,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_and_start_track(
+        self: &Arc<Self>,
+        my_load_gen: u64,
+        target_idx: usize,
+        track: &Track,
+        effective_start_playing: bool,
+        req: PlayTrackRequest,
+        badge: String,
+        uncensor_badge: Option<String>,
+        audio_load_gen: u64,
+    ) -> bool {
+        let start_pos = req.start_position_secs;
+        {
+            let mut st = self.state.write();
+            if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
+                return false;
+            }
+            // Verify track.id against queue so a concurrent remove_queue_item_local cannot be overwritten.
+            st.queue_index = st
+                .queue
+                .get(target_idx)
+                .is_some_and(|t| t.id == track.id)
+                .then_some(target_idx)
+                .or_else(|| st.queue.iter().position(|t| t.id == track.id))
+                .unwrap_or_else(|| st.queue_index.min(st.queue.len().saturating_sub(1)));
+            let hydrated_cur = st
+                .queue
+                .get(st.queue_index)
+                .filter(|t| t.id == track.id && !t.is_placeholder())
+                .cloned()
+                .or_else(|| {
+                    st.current_track
+                        .as_ref()
                         .filter(|t| t.id == track.id && !t.is_placeholder())
                         .cloned()
-                        .or_else(|| {
-                            st.current_track
-                                .as_ref()
-                                .filter(|t| t.id == track.id && !t.is_placeholder())
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| track.clone());
-                    let cur_dur = hydrated_cur.duration_secs();
-                    st.current_track = Some(hydrated_cur);
-                    if req.duration_ms > 0 {
-                        st.duration_secs = req.duration_ms as f64 / 1000.0;
-                    } else if cur_dur > 0.0 {
-                        st.duration_secs = cur_dur;
-                    }
-                    st.current_playback_origin =
-                        infer_playback_origin(&track, &badge, uncensor_badge.as_deref());
-                    st.quality_badge = badge;
-                    st.current_track_uncensor_badge = uncensor_badge;
-                    st.position_secs = start_pos;
-                    st.is_playing = effective_start_playing;
-                    if !effective_start_playing {
-                        st.is_buffering = false;
-                    }
-                    st.dj_neural_status.clear();
+                })
+                .unwrap_or_else(|| track.clone());
+            let cur_dur = hydrated_cur.duration_secs();
+            st.current_track = Some(hydrated_cur);
+            if req.duration_ms > 0 {
+                st.duration_secs = req.duration_ms as f64 / 1000.0;
+            } else if cur_dur > 0.0 {
+                st.duration_secs = cur_dur;
+            }
+            st.current_playback_origin =
+                infer_playback_origin(track, &badge, uncensor_badge.as_deref());
+            st.quality_badge = badge;
+            st.current_track_uncensor_badge = uncensor_badge;
+            st.position_secs = start_pos;
+            st.is_playing = effective_start_playing;
+            if !effective_start_playing {
+                st.is_buffering = false;
+            }
+            st.dj_neural_status.clear();
+        }
+        let req_copy = req.clone();
+        let is_network_media = req_copy.media.is_network();
+        if !self.audio.load_track_for_switch(req, audio_load_gen) {
+            if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
+                return false;
+            }
+            let audio_err = self
+                .audio
+                .snapshot()
+                .last_error
+                .unwrap_or_else(|| "Не удалось открыть аудиоустройство".to_string());
+            let msg = format!("Не удалось воспроизвести «{}»: {audio_err}", track.title);
+            {
+                let mut st = self.state.write();
+                st.is_playing = false;
+                st.is_buffering = false;
+                st.last_error = Some(msg.clone());
+            }
+            self.tick_wake.notify_one();
+            self.publish_connect_state();
+            self.emit(CoreNotification::Toast(msg));
+            return false;
+        }
+        // Record local history only after AudioEngine accepted the track, off the async worker thread.
+        if !self.is_headless_speaker {
+            let me_hist = self.clone();
+            let tr_hist = track.clone();
+            self.rt_handle.spawn(async move {
+                let cache = me_hist.cache.clone();
+                if let Ok(hist) = tokio::task::spawn_blocking(move || {
+                    let _ = cache.record_history(&tr_hist);
+                    cache.load_history(100)
+                })
+                .await
+                {
+                    me_hist.state.write().history_tracks = hist;
                 }
-                let req_copy = req.clone();
-                let is_network_media = req_copy.media.is_network();
-                if !self.audio.load_track_for_switch(req, audio_load_gen) {
-                    return;
+            });
+        }
+        self.wave_consecutive_err_skips
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.current_track_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.kill_neural_worker();
+        self.spawn_dj_analyze(&req_copy);
+        *self.active_track_req.write() = Some(req_copy);
+        *self.next_track_req.write() = None;
+        if effective_start_playing {
+            noctune_os_media::mobile_bridge::request_playback_service_start();
+        }
+        self.tick_wake.notify_one();
+        self.save_session_at(Some(start_pos));
+        self.trigger_dynamic_lights_for_track(track);
+        self.broadcast_jam_state_if_host();
+        self.publish_connect_state();
+        self.publish_connect_queue_window();
+        self.send_rotor_feedback("trackStarted", &track.id, None);
+        self.maybe_refill_rotor_bg();
+        let me_mpris = self.clone();
+        self.rt_handle.spawn(async move {
+            me_mpris.push_mpris_now().await;
+        });
+        let me_preload = self.clone();
+        self.rt_handle.spawn(async move {
+            if me_preload
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == my_load_gen
+            {
+                me_preload.maybe_preload_next().await;
+            }
+        });
+        self.spawn_lookahead_prefetch(is_network_media);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_track_load_error(
+        self: &Arc<Self>,
+        my_load_gen: u64,
+        my_gen: u64,
+        track: &Track,
+        effective_start_playing: bool,
+        start_position_secs: f64,
+        auto_skip_on_wave_err: bool,
+        e: anyhow::Error,
+    ) {
+        if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
+            return;
+        }
+        // Silence the outgoing track immediately so it cannot keep playing or emit a
+        // spurious `finished_now` auto-advance after this track fails to resolve.
+        self.audio.send(AudioCommand::Stop);
+        let raw = e.to_string();
+        let is_no_rights = raw.contains("no-rights") || raw.contains("track-download-info-error");
+        let transient_err = is_transient_load_error(&raw);
+        let (has_plus, yt_logged_in) = {
+            let st = self.state.read();
+            (
+                st.account
+                    .as_ref()
+                    .map(|a| a.has_active_plus())
+                    .unwrap_or(true),
+                !st.settings.yt_music.cookie_header.trim().is_empty()
+                    || !st.settings.yt_music.oauth_token.trim().is_empty(),
+            )
+        };
+        let is_yt_login_err = track.is_youtube()
+            && (is_yt_auth_or_bot_error(&raw)
+                || (!yt_logged_in && raw.contains("playability=UNPLAYABLE")));
+        let msg = if is_no_rights && !has_plus {
+            "Для прослушивания нужна подписка Яндекс Плюс".to_string()
+        } else if is_no_rights {
+            format!(
+                "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
+                track.title
+            )
+        } else if is_yt_login_err {
+            if yt_logged_in {
+                if cfg!(any(target_os = "android", target_os = "ios")) {
+                    format!(
+                        "«{}»: YouTube отклонил сессию или IP — проверь аккаунт или VPN в Настройках → YouTube Music",
+                        track.title
+                    )
+                } else {
+                    format!(
+                        "«{}»: сессия YouTube устарела — нажми «Войти из браузера» в Настройках → YouTube Music",
+                        track.title
+                    )
                 }
-                self.wave_consecutive_err_skips
-                    .store(0, std::sync::atomic::Ordering::Release);
-                self.current_track_gen
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                self.kill_neural_worker();
-                self.spawn_dj_analyze(&req_copy);
-                *self.active_track_req.write() = Some(req_copy);
-                *self.next_track_req.write() = None;
-                if effective_start_playing {
-                    noctune_os_media::mobile_bridge::request_playback_service_start();
+            } else {
+                format!(
+                    "«{}»: YouTube требует вход в аккаунт (Настройки → YouTube Music)",
+                    track.title
+                )
+            }
+        } else if effective_start_playing && transient_err {
+            "Нет сети — продолжу автоматически при подключении".to_string()
+        } else {
+            let clean: String = raw.chars().take(120).collect();
+            if raw.chars().count() > 120 {
+                format!("Не удалось загрузить «{}»: {clean}…", track.title)
+            } else {
+                format!("Не удалось загрузить «{}»: {clean}", track.title)
+            }
+        };
+        tracing::error!("Track load failed ({}): {raw}", track.id);
+        crate::diagnostics::record_diag_event(
+            "track_load_err",
+            format!("id={} err={raw}", track.id),
+        );
+        let is_wave_active = {
+            let mut st = self.state.write();
+            // Only mark genuine Yandex Music copyright/no-rights blocks in `unavailable_track_ids`
+            // (rendered in UI as a red "Заблокирован" badge). Never mark YouTube auth/stream
+            // failures as "Заблокирован".
+            if is_no_rights && has_plus && !track.is_youtube() {
+                st.unavailable_track_ids.insert(track.id.clone());
+            }
+            st.is_buffering = false;
+            st.is_playing = false;
+            st.last_error = Some(msg.clone());
+            st.wave_active
+        };
+        self.tick_wake.notify_one();
+        self.publish_connect_state();
+        if should_auto_skip_wave_error(
+            auto_skip_on_wave_err,
+            effective_start_playing,
+            transient_err,
+            is_wave_active,
+            is_yt_login_err,
+        ) {
+            let skips = self
+                .wave_consecutive_err_skips
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            if skips <= 5 {
+                tracing::warn!(
+                    track_id = %track.id,
+                    skips,
+                    "Skipping unplayable Wave track automatically"
+                );
+                if skips == 1 {
+                    self.emit(CoreNotification::Toast(format!(
+                        "«{}» недоступен — пропускаю",
+                        track.title
+                    )));
                 }
-                self.tick_wake.notify_one();
-                self.save_session_at(Some(start_pos));
-                self.trigger_dynamic_lights_for_track(&track);
-                self.broadcast_jam_state_if_host();
-                self.publish_connect_state();
-                self.publish_connect_queue_window();
-                self.send_rotor_feedback("trackStarted", &track.id, None);
-                self.maybe_refill_rotor_bg();
-                let me_mpris = self.clone();
+                let me_skip = self.clone();
                 self.rt_handle.spawn(async move {
-                    me_mpris.push_mpris_now().await;
-                });
-                let me_preload = self.clone();
-                self.rt_handle.spawn(async move {
-                    if me_preload
+                    if me_skip
                         .load_generation
                         .load(std::sync::atomic::Ordering::Acquire)
                         == my_load_gen
                     {
-                        me_preload.maybe_preload_next().await;
+                        me_skip.advance_track_local(true).await;
                     }
                 });
-                self.spawn_lookahead_prefetch(is_network_media);
+                return;
             }
-            Err(e) => {
-                if self.load_generation.load(std::sync::atomic::Ordering::Acquire) != my_load_gen {
-                    return;
-                }
-                // Silence the outgoing track immediately so it cannot keep playing or emit a
-                // spurious `finished_now` auto-advance after this track fails to resolve.
-                self.audio.send(AudioCommand::Stop);
-                let raw = e.to_string();
-                let is_no_rights =
-                    raw.contains("no-rights") || raw.contains("track-download-info-error");
-                let transient_err = is_transient_load_error(&raw);
-                let (has_plus, yt_logged_in) = {
-                    let st = self.state.read();
-                    (
-                        st.account
-                            .as_ref()
-                            .map(|a| a.has_active_plus())
-                            .unwrap_or(true),
-                        !st.settings.yt_music.cookie_header.trim().is_empty()
-                            || !st.settings.yt_music.oauth_token.trim().is_empty(),
-                    )
-                };
-                let is_yt_login_err = track.is_youtube()
-                    && (is_yt_auth_or_bot_error(&raw)
-                        || (!yt_logged_in && raw.contains("playability=UNPLAYABLE")));
-                let msg = if is_no_rights && !has_plus {
-                    "Для прослушивания нужна подписка Яндекс Плюс".to_string()
-                } else if is_no_rights {
-                    format!(
-                        "«{}» заблокирован или недоступен в Яндекс Музыке (нет прав)",
-                        track.title
-                    )
-                } else if is_yt_login_err {
-                    if yt_logged_in {
-                        if cfg!(any(target_os = "android", target_os = "ios")) {
-                            format!(
-                                "«{}»: YouTube отклонил сессию или IP — проверь аккаунт или VPN в Настройках → YouTube Music",
-                                track.title
-                            )
-                        } else {
-                            format!(
-                                "«{}»: сессия YouTube устарела — нажми «Войти из браузера» в Настройках → YouTube Music",
-                                track.title
-                            )
-                        }
-                    } else {
-                        format!(
-                            "«{}»: YouTube требует вход в аккаунт (Настройки → YouTube Music)",
-                            track.title
-                        )
-                    }
-                } else if effective_start_playing && transient_err {
-                    "Нет сети — продолжу автоматически при подключении".to_string()
-                } else {
-                    let clean: String = raw.chars().take(120).collect();
-                    if raw.chars().count() > 120 {
-                        format!("Не удалось загрузить «{}»: {clean}…", track.title)
-                    } else {
-                        format!("Не удалось загрузить «{}»: {clean}", track.title)
-                    }
-                };
-                tracing::error!("Track load failed ({}): {raw}", track.id);
-                crate::diagnostics::record_diag_event(
-                    "track_load_err",
-                    format!("id={} err={raw}", track.id),
-                );
-                let is_wave_active = {
-                    let mut st = self.state.write();
-                    // Only mark genuine Yandex Music copyright/no-rights blocks in `unavailable_track_ids`
-                    // (rendered in UI as a red "Заблокирован" badge). Never mark YouTube auth/stream
-                    // failures as "Заблокирован".
-                    if is_no_rights && has_plus && !track.is_youtube() {
-                        st.unavailable_track_ids.insert(track.id.clone());
-                    }
-                    st.is_buffering = false;
-                    st.is_playing = false;
-                    st.last_error = Some(msg.clone());
-                    st.wave_active
-                };
-                self.tick_wake.notify_one();
-                self.publish_connect_state();
-                if should_auto_skip_wave_error(
-                    auto_skip_on_wave_err,
-                    effective_start_playing,
-                    transient_err,
-                    is_wave_active,
-                    is_yt_login_err,
-                ) {
-                    let skips = self
-                        .wave_consecutive_err_skips
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                        + 1;
-                    if skips <= 5 {
-                        tracing::warn!(
-                            track_id = %track.id,
-                            skips,
-                            "Skipping unplayable Wave track automatically"
-                        );
-                        if skips == 1 {
-                            let skip_toast = if is_yt_login_err {
-                                format!("{msg} — пропускаю")
-                            } else {
-                                format!("«{}» недоступен — пропускаю", track.title)
-                            };
-                            self.emit(CoreNotification::Toast(skip_toast));
-                        }
-                        let me_skip = self.clone();
-                        self.rt_handle.spawn(async move {
-                            if me_skip
-                                .load_generation
-                                .load(std::sync::atomic::Ordering::Acquire)
-                                == my_load_gen
-                            {
-                                me_skip.advance_track_local(true).await;
-                            }
-                        });
-                        return;
-                    }
-                    self.wave_consecutive_err_skips
-                        .store(0, std::sync::atomic::Ordering::Release);
-                }
-                self.emit(CoreNotification::Toast(msg));
-                if effective_start_playing && transient_err {
-                    noctune_audio::record_network_issue();
-                    self.spawn_auto_reconnect(
-                        my_load_gen,
-                        my_gen,
-                        track.clone(),
-                        start_position_secs,
-                    );
-                }
-            }
+            self.wave_consecutive_err_skips
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+        self.emit(CoreNotification::Toast(msg));
+        if effective_start_playing && transient_err {
+            noctune_audio::record_network_issue();
+            self.spawn_auto_reconnect(my_load_gen, my_gen, track.clone(), start_position_secs);
         }
     }
 
@@ -2482,17 +2630,53 @@ impl PlayerCore {
                     return;
                 }
                 match me.resolve_track_request(&track, true).await {
-                    Ok(_) => {
-                        if me.load_generation.load(std::sync::atomic::Ordering::Acquire)
-                            == expected_load_gen
-                            && me.play_generation.load(std::sync::atomic::Ordering::Acquire)
-                                == expected_play_gen
+                    Ok((mut req, badge, uncensor_badge)) => {
+                        if me.play_generation.load(std::sync::atomic::Ordering::Acquire)
+                            != expected_play_gen
                         {
+                            return;
+                        }
+                        let Ok(prev_gen) = me.load_generation.compare_exchange(
+                            expected_load_gen,
+                            expected_load_gen + 1,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                        ) else {
+                            return;
+                        };
+                        let my_load_gen = prev_gen + 1;
+                        let target_idx = {
+                            let st = me.state.read();
+                            st.queue
+                                .iter()
+                                .position(|t| t.id == track.id)
+                                .unwrap_or_else(|| st.queue_index.min(st.queue.len().saturating_sub(1)))
+                        };
+                        let dur = if req.duration_ms > 0 {
+                            req.duration_ms as f64 / 1000.0
+                        } else {
+                            track.duration_secs()
+                        };
+                        req.start_position_secs = clamp_start_pos(resume_pos, dur);
+                        let audio_load_gen = me.audio.prepare_track_switch();
+                        let start_playing = me.play_generation.load(std::sync::atomic::Ordering::Acquire)
+                            == expected_play_gen
+                            || me.state.read().is_playing;
+                        req.start_playing = start_playing;
+                        if me.commit_and_start_track(
+                            my_load_gen,
+                            target_idx,
+                            &track,
+                            start_playing,
+                            req,
+                            badge,
+                            uncensor_badge,
+                            audio_load_gen,
+                        ) {
                             crate::diagnostics::record_diag_event(
                                 "auto_reconnect_ok",
                                 format!("id={} attempt={}", track.id, attempt + 1),
                             );
-                            me.play_current_index_at(true, resume_pos).await;
                         }
                         return;
                     }
@@ -2576,21 +2760,37 @@ impl PlayerCore {
         let expected_id = next.id.clone();
         let me = self.clone();
         self.rt_handle.spawn(async move {
-            if let Ok((req, badge, uncensor_badge)) = me.resolve_track_request(&next, true).await {
-                // Drop stale async preload if repeat mode or queue changed while resolving!
-                {
-                    let expected = me.preloaded_track_id.read();
-                    if expected.as_deref() != Some(expected_id.as_str()) {
-                        return;
-                    }
-                    let origin = infer_playback_origin(&next, &badge, uncensor_badge.as_deref());
-                    *me.preloaded_track_badges.write() =
-                        Some((expected_id, badge, uncensor_badge, origin));
-                    *me.next_track_req.write() = Some(req.clone());
+            match me.resolve_track_request(&next, true).await {
+                Ok((req, badge, uncensor_badge)) => {
+                    // Hold `preloaded_track_id` read lock across state update AND FIFO channel
+                    // send so `clear_preload_sync()` / `play_current_index_inner()` cannot
+                    // interleave and leave a stale `PreloadNext` queued after `ClearPreload`.
+                    let send_req = {
+                        let expected = me.preloaded_track_id.read();
+                        if expected.as_deref() != Some(expected_id.as_str()) {
+                            return;
+                        }
+                        let origin = infer_playback_origin(&next, &badge, uncensor_badge.as_deref());
+                        *me.preloaded_track_badges.write() =
+                            Some((expected_id, badge, uncensor_badge, origin));
+                        *me.next_track_req.write() = Some(req.clone());
+                        me.audio.send(AudioCommand::PreloadNext(req.clone()));
+                        req
+                    };
+                    me.spawn_dj_analyze(&send_req);
+                    me.maybe_spawn_neural_dj_render(None);
                 }
-                me.spawn_dj_analyze(&req);
-                me.audio.send(AudioCommand::PreloadNext(req));
-                me.maybe_spawn_neural_dj_render(None);
+                Err(_) => {
+                    // Clear preload marker on resolution failure so future calls can retry.
+                    let mut pre_id = me.preloaded_track_id.write();
+                    if pre_id.as_deref() == Some(expected_id.as_str()) {
+                        *pre_id = None;
+                        let mut pre_meta = me.preloaded_track_meta.write();
+                        if pre_meta.as_ref().is_some_and(|t| t.id == expected_id) {
+                            *pre_meta = None;
+                        }
+                    }
+                }
             }
         });
     }
@@ -2649,7 +2849,11 @@ impl PlayerCore {
                 bpm,
                 played_at: chrono::Utc::now().timestamp(),
             };
-            let _ = self.cache.record_play_event(&ev);
+            let cache = self.cache.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = cache.record_play_event(&ev);
+            })
+            .await;
             self.mark_sync_dirty();
         }
         if track.is_youtube() || crate::uncensor::is_synthetic_track_id(&track.id) {
@@ -2731,46 +2935,107 @@ impl PlayerCore {
             return;
         }
         if self.audio.snapshot().track_id.is_none() && self.state.read().current_track.is_some() {
-            // Restored session hasn't loaded into the audio engine yet — load & play from saved timestamp!
-            let load_gen = self.load_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-            let generation = self.play_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            // Restored session (or post-error retry) hasn't loaded into the audio engine yet.
+            // Mark loading_inflight + buffering immediately so repeated Play presses join instead
+            // of re-spawning, and share full clamping/error/auto-reconnect handling.
+            let (track_opt, pos, queue_idx_opt) = {
+                let st = self.state.read();
+                let cur = st.current_track.clone();
+                let q_idx = cur.as_ref().and_then(|c| {
+                    if !st.queue.is_empty() {
+                        let clamped_idx = st.queue_index.min(st.queue.len() - 1);
+                        if st.queue[clamped_idx].id == c.id {
+                            Some(clamped_idx)
+                        } else {
+                            st.queue.iter().position(|t| t.id == c.id)
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let safe_pos = if st.position_secs.is_finite() {
+                    st.position_secs.max(0.0)
+                } else {
+                    0.0
+                };
+                (cur, safe_pos, q_idx)
+            };
+            self.loading_inflight
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let load_guard = LoadGuard(self.loading_inflight.clone());
+            {
+                let mut st = self.state.write();
+                if let Some(idx) = queue_idx_opt {
+                    st.queue_index = idx;
+                }
+                st.is_playing = true;
+                st.is_buffering = true;
+                st.last_error = None;
+            }
             noctune_os_media::mobile_bridge::request_playback_service_start();
+            self.tick_wake.notify_one();
+            self.publish_connect_state();
             let me = self.clone();
             self.rt_handle.spawn(async move {
-                let (track, pos) = {
-                    let st = me.state.read();
-                    (st.current_track.clone(), st.position_secs)
+                let _load_guard = load_guard;
+                if queue_idx_opt.is_some() {
+                    let wants_play = me.state.read().is_playing;
+                    me.play_current_index_at(wants_play, pos).await;
+                    return;
+                }
+                let Some(tr) = track_opt else {
+                    return;
                 };
-                if let Some(tr) = track
-                    && let Ok((mut req, badge, uncensor_badge)) =
-                        me.resolve_track_request(&tr, true).await
-                    {
-                        if me.load_generation.load(std::sync::atomic::Ordering::Acquire) != load_gen
-                            || me.play_generation.load(std::sync::atomic::Ordering::Acquire) != generation
+                let my_load_gen = me
+                    .load_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                let my_gen = me
+                    .play_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                    + 1;
+                let audio_load_gen = me.audio.prepare_track_switch();
+                match me.resolve_track_request(&tr, true).await {
+                    Ok((mut req, badge, uncensor_badge)) => {
+                        if me.load_generation.load(std::sync::atomic::Ordering::Acquire)
+                            != my_load_gen
                         {
                             return;
                         }
-                    req.start_position_secs = pos;
-                        {
-                            let mut st = me.state.write();
-                            st.current_playback_origin =
-                                infer_playback_origin(&tr, &badge, uncensor_badge.as_deref());
-                            st.quality_badge = badge;
-                            st.current_track_uncensor_badge = uncensor_badge;
-                            st.is_playing = true;
+                        let mut effective_start_playing = true;
+                        if me.play_generation.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                            effective_start_playing = me.state.read().is_playing;
+                            req.start_playing = effective_start_playing;
                         }
-                        *me.active_track_req.write() = Some(req.clone());
-                        me.current_track_gen
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                        me.spawn_dj_analyze(&req);
-                        me.audio.send(AudioCommand::LoadTrack(req));
-                        noctune_os_media::mobile_bridge::request_playback_service_start();
-                        me.tick_wake.notify_one();
-                        me.trigger_dynamic_lights_for_track(&tr);
-                        me.broadcast_jam_state_if_host();
-                        me.publish_connect_state();
-                        me.maybe_preload_next().await;
+                        let dur = if req.duration_ms > 0 {
+                            req.duration_ms as f64 / 1000.0
+                        } else {
+                            tr.duration_secs()
+                        };
+                        req.start_position_secs = clamp_start_pos(pos, dur);
+                        me.commit_and_start_track(
+                            my_load_gen,
+                            0,
+                            &tr,
+                            effective_start_playing,
+                            req,
+                            badge,
+                            uncensor_badge,
+                            audio_load_gen,
+                        );
                     }
+                    Err(err) => {
+                        me.handle_track_load_error(
+                            my_load_gen,
+                            my_gen,
+                            &tr,
+                            true,
+                            pos,
+                            false,
+                            err,
+                        );
+                    }
+                }
             });
             return;
         }
@@ -2911,6 +3176,9 @@ impl PlayerCore {
     }
 
     pub async fn seek_secs(&self, secs: f64) {
+        if !secs.is_finite() {
+            return;
+        }
         if self.guard_jam_guest_transport() {
             return;
         }
@@ -2919,7 +3187,7 @@ impl PlayerCore {
             let (clamped, playing, speed) = {
                 let mut st = self.state.write();
                 let dur = st.duration_secs;
-                let clamped = if dur > 0.0 {
+                let clamped = if dur.is_finite() && dur > 0.0 {
                     secs.clamp(0.0, dur)
                 } else {
                     secs.max(0.0)
@@ -2950,8 +3218,11 @@ impl PlayerCore {
     }
 
     pub(super) async fn seek_secs_internal(&self, secs: f64) {
+        if !secs.is_finite() {
+            return;
+        }
         let dur = self.state.read().duration_secs;
-        let clamped = if dur > 0.0 {
+        let clamped = if dur.is_finite() && dur > 0.0 {
             secs.clamp(0.0, dur)
         } else {
             secs.max(0.0)
@@ -3149,23 +3420,24 @@ impl PlayerCore {
             if len == 0 {
                 None
             } else {
+                let cur = st.queue_index.min(len - 1);
                 let mut found = None;
-                for idx in (0..st.queue_index).rev() {
+                for idx in (0..cur).rev() {
                     if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
                         found = Some(idx);
                         break;
                     }
                 }
                 if found.is_none() && st.repeat == RepeatMode::Playlist {
-                    for idx in (st.queue_index + 1..len).rev() {
+                    for idx in (cur + 1..len).rev() {
                         if !Self::is_track_blocked_in_state(&st, &st.queue[idx]) {
                             found = Some(idx);
                             break;
                         }
                     }
                 }
-                if found.is_none() && !Self::is_track_blocked_in_state(&st, &st.queue[st.queue_index]) {
-                    found = Some(st.queue_index);
+                if found.is_none() && !Self::is_track_blocked_in_state(&st, &st.queue[cur]) {
+                    found = Some(cur);
                 }
                 found
             }
@@ -3238,6 +3510,46 @@ impl PlayerCore {
         };
         self.publish_connect_state();
         self.save_settings_async_if_persistent(settings_to_save);
+    }
+}
+
+struct LoadGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn clamp_start_pos(start_position_secs: f64, dur: f64) -> f64 {
+    if !start_position_secs.is_finite() || start_position_secs <= 0.0 {
+        return 0.0;
+    }
+    if dur.is_finite() && dur > 1.0 {
+        start_position_secs.clamp(0.0, (dur - 0.5).max(0.0))
+    } else {
+        start_position_secs
+    }
+}
+
+fn local_file_play_request(
+    track_id: &str,
+    path: std::path::PathBuf,
+    codec_hint: Option<String>,
+    duration_ms: u64,
+    r128: (Option<f32>, Option<f32>),
+    start_playing: bool,
+    dj_analysis: Option<noctune_audio::TrackDjAnalysis>,
+) -> PlayTrackRequest {
+    PlayTrackRequest {
+        track_id: track_id.to_string(),
+        media: TrackMediaInput::LocalFile { path, codec_hint },
+        duration_ms,
+        r128_lufs: r128.0,
+        r128_peak: r128.1,
+        start_playing,
+        start_position_secs: 0.0,
+        dj_analysis,
     }
 }
 

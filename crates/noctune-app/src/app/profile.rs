@@ -6,7 +6,8 @@ use crate::theme;
 use crate::widgets::soft_card_shadow;
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use gpui::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, Context, FontWeight,
+    div, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba, Context, FontWeight,
+    ObjectFit, SharedString,
 };
 use noctune_api::SubscriptionSummary;
 
@@ -148,6 +149,16 @@ fn humanize_auth_method(raw: &str) -> &str {
     }
 }
 
+struct YtProfileSummary {
+    yt_authed: bool,
+    yt_is_premium: bool,
+    display_name: String,
+    handle: String,
+    status_text: String,
+    badge_text: &'static str,
+    badge_color: gpui::Hsla,
+}
+
 struct SubscriptionCardData {
     headline: String,
     subtext: Option<String>,
@@ -184,14 +195,233 @@ impl NoctuneApp {
         cx.notify();
     }
 
-    fn render_youtube_profile(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let accent = theme::accent_gold();
-        let accent_hover = theme::accent_gold_hover();
-        let ink = theme::text_on_accent();
-        let card_bg = theme::bg_card();
-        let is_lg = self.is_liquid_glass();
-        let recessed = theme::bg_recessed();
+    fn trigger_yt_login_flow(&mut self, cx: &mut Context<Self>) {
+        if self.yt_auth_busy {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let browsers =
+                tokio::task::spawn_blocking(noctune_core::detect_installed_browsers)
+                    .await
+                    .unwrap_or_default();
+            let _ = tx.send(browsers);
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(browsers) = rx.await {
+                let _ = this.update(cx, |this, cx| {
+                    let has_browsers = !browsers.is_empty();
+                    this.yt_detected_browsers = browsers;
+                    if has_browsers {
+                        this.yt_login_from_browser(None, cx);
+                    } else {
+                        this.yt_auth_show_manual = true;
+                        this.navigate(Page::Settings, cx);
+                        this.show_toast("Войди в YouTube Music в разделе настроек");
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
 
+    fn profile_info_tile(
+        &self,
+        label: &'static str,
+        value: String,
+        value_col: gpui::Hsla,
+    ) -> gpui::Div {
+        let tile_r = self.lg_card_cover_radius(10.0);
+        div()
+            .flex_1()
+            .min_w(self.spx(148.))
+            .overflow_hidden()
+            .p_3p5()
+            .rounded(px(tile_r))
+            .bg(theme::bg_recessed())
+            .border_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(self.spx(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_muted())
+                    .child(label),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(value_col)
+                    .child(value),
+            )
+    }
+
+    fn profile_stat_card(
+        &self,
+        id: &'static str,
+        ic: Icon,
+        label: &'static str,
+        count: usize,
+        tab: CollectionTab,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let accent = theme::accent_gold();
+        let is_lg = self.is_liquid_glass();
+        let stat_card_r = self.lg_card_radius(12.0);
+        div()
+            .id(id)
+            .flex_1()
+            .min_w(self.spx(136.))
+            .p_4()
+            .rounded(px(stat_card_r))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(theme::hairline())
+            .hover(|s| s.bg(theme::bg_card_hover()))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate(Page::Collection(tab), cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(icon(ic, self.s(15.0), accent))
+                    .child(
+                        div()
+                            .text_size(self.spx(11.0))
+                            .text_color(theme::text_muted())
+                            .child("→"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_color(theme::white())
+                    .when(is_lg, |d| d.font_features(lg_tabular_nums()))
+                    .child(count.to_string()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_secondary())
+                    .child(label),
+            )
+    }
+
+    fn profile_library_grid(&self, is_yt_only: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let (likes_id, pl_id, alb_id, art_id, off_id) = if is_yt_only {
+            (
+                "prof_yt_stat_likes",
+                "prof_yt_stat_pl",
+                "prof_yt_stat_alb",
+                "prof_yt_stat_art",
+                "prof_yt_stat_off",
+            )
+        } else {
+            (
+                "prof_stat_likes",
+                "prof_stat_pl",
+                "prof_stat_alb",
+                "prof_stat_art",
+                "prof_stat_off",
+            )
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(self.profile_stat_card(
+                likes_id,
+                Icon::HeartFilled,
+                "Любимые треки",
+                self.ui.liked_tracks.len(),
+                CollectionTab::Likes,
+                cx,
+            ))
+            .child(self.profile_stat_card(
+                pl_id,
+                Icon::Playlist,
+                "Плейлисты",
+                self.ui.playlists.len(),
+                CollectionTab::Playlists,
+                cx,
+            ))
+            .child(self.profile_stat_card(
+                alb_id,
+                Icon::Disc,
+                "Альбомы",
+                self.ui.liked_albums.len(),
+                CollectionTab::Albums,
+                cx,
+            ))
+            .child(self.profile_stat_card(
+                art_id,
+                Icon::Artist,
+                "Исполнители",
+                self.ui.liked_artists.len(),
+                CollectionTab::Artists,
+                cx,
+            ))
+            .child(self.profile_stat_card(
+                off_id,
+                Icon::Offline,
+                "Офлайн-треки",
+                self.ui.offline_tracks.len(),
+                CollectionTab::Offline,
+                cx,
+            ))
+    }
+
+    fn profile_page_shell(&self, hero_card: gpui::Div, sections: Vec<gpui::Div>) -> gpui::Div {
+        if self.is_liquid_glass() {
+            let hero_band = self.lg_hero_band(
+                self.cur_header_tint,
+                div().px_6().pb_1().child(hero_card),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .pb_8()
+                .child(hero_band)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .px_6()
+                        .children(sections),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .px_6()
+                .pb_8()
+                .child(hero_card)
+                .children(sections)
+        }
+    }
+
+    fn yt_profile_summary(&self) -> YtProfileSummary {
         let yt = &self.ui.settings.yt_music;
         let yt_authed = self.is_yt_authenticated();
         let yt_is_premium = yt_authed && yt.account_is_premium;
@@ -204,18 +434,369 @@ impl NoctuneApp {
         };
         let handle = yt.account_handle.trim().to_string();
         let status_text = if self.yt_status_text.trim().is_empty() {
-            self.ui.yt_transport_status.ui_label()
+            self.ui.yt_transport_status.ui_label().to_string()
         } else {
             self.yt_status_text.clone()
         };
-
         let (badge_text, badge_color) = if yt_is_premium {
-            ("YouTube Premium", accent)
+            ("YouTube Premium", theme::accent_gold())
         } else if yt_authed {
             ("Авторизован", theme::badge_green())
         } else {
             ("Гость", theme::text_secondary())
         };
+        YtProfileSummary {
+            yt_authed,
+            yt_is_premium,
+            display_name,
+            handle,
+            status_text,
+            badge_text,
+            badge_color,
+        }
+    }
+
+    fn yt_avatar_circle(&self, size_px: f32, display_name: &str) -> gpui::Div {
+        let sz = self.s(size_px);
+        let rad = sz * 0.5;
+        let url_str = self.ui.settings.yt_music.account_avatar_url.trim();
+        let initial = display_name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "Y".into());
+        let base = div()
+            .size(px(sz))
+            .flex_shrink_0()
+            .rounded_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        if !url_str.is_empty() {
+            if let Some(path) = self.cover_paths.get(url_str) {
+                return base.bg(theme::bg_card_hover()).child(
+                    img(path.clone())
+                        .size(px(sz))
+                        .rounded(px(rad))
+                        .object_fit(ObjectFit::Cover),
+                );
+            }
+            if self.requested_covers.borrow_mut().insert(url_str.to_string()) {
+                self.pending_covers.borrow_mut().push(url_str.to_string());
+            }
+        }
+        base.bg(theme::danger_red())
+            .text_size(px((sz * 0.44).clamp(10.0, 38.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme::white())
+            .child(initial)
+    }
+
+    fn yt_action_buttons(
+        &self,
+        id_prefix: &'static str,
+        yt_authed: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let accent_hover = theme::accent_gold_hover();
+        let ink = theme::text_on_accent();
+        let mut row = div().flex().flex_wrap().items_center().gap_2();
+        if yt_authed {
+            row = row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}_import_lib_btn")))
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(accent)
+                        .hover(move |s| s.bg(accent_hover))
+                        .active(|s| s.opacity(0.78))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ink)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.yt_import_personal_library(cx);
+                        }))
+                        .child(if self.yt_library_sync_busy {
+                            "Загружаю…"
+                        } else {
+                            "Загрузить медиатеку YT"
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}_verify_btn")))
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(theme::bg_chip())
+                        .hover(|s| s.bg(theme::bg_chip_hover()))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::white())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.yt_verify_account(cx);
+                        }))
+                        .child(if self.yt_auth_busy {
+                            "Проверяю…"
+                        } else {
+                            "Проверить сессию"
+                        }),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}_logout_btn")))
+                        .px_3p5()
+                        .h(self.spx(34.))
+                        .rounded_full()
+                        .bg(if self.confirm_yt_logout {
+                            theme::danger_red()
+                        } else {
+                            rgba(0xff4d4f18).into()
+                        })
+                        .hover(|s| {
+                            s.bg(if self.confirm_yt_logout {
+                                theme::danger_red()
+                            } else {
+                                rgba(0xff4d4f2c).into()
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if self.confirm_yt_logout {
+                            theme::white()
+                        } else {
+                            theme::danger_red()
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.confirm_yt_logout {
+                                this.clear_yt_cookies(cx);
+                            } else {
+                                this.confirm_yt_logout = true;
+                                this.show_toast(
+                                    "Нажми «Точно выйти?» ещё раз для выхода из YouTube Music",
+                                );
+                                cx.notify();
+                            }
+                        }))
+                        .child(if self.confirm_yt_logout {
+                            "Точно выйти?"
+                        } else {
+                            "Выйти из YT"
+                        }),
+                );
+        } else {
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}_login_btn")))
+                    .px_3p5()
+                    .h(self.spx(34.))
+                    .rounded_full()
+                    .bg(accent)
+                    .hover(move |s| s.bg(accent_hover))
+                    .active(|s| s.opacity(0.78))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ink)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_yt_login_flow(cx);
+                    }))
+                    .child(if self.yt_auth_busy {
+                        "Подключаю браузер…"
+                    } else {
+                        "Войти в YouTube Music"
+                    }),
+            );
+        }
+        row
+    }
+
+    fn yt_session_tiles(
+        &self,
+        yt_is_premium: bool,
+        badge_text: &'static str,
+        badge_color: gpui::Hsla,
+        status_text: String,
+    ) -> gpui::Div {
+        let session_tiles = vec![
+            (
+                "Режим сервисов",
+                self.provider_mode().label_ru().to_string(),
+                theme::white(),
+            ),
+            ("Статус аккаунта", badge_text.to_string(), badge_color),
+            ("Транспорт YT", status_text, theme::text_secondary()),
+            (
+                "Качество аудио",
+                if yt_is_premium {
+                    "Opus / AAC (до 256 кбит/с)".into()
+                } else {
+                    "Opus / AAC (YouTube Music)".into()
+                },
+                theme::white(),
+            ),
+        ];
+        let mut row = div().flex().flex_wrap().gap_3();
+        for (lbl, val, col) in session_tiles {
+            row = row.child(self.profile_info_tile(lbl, val, col));
+        }
+        row
+    }
+
+    fn render_youtube_hybrid_card(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let YtProfileSummary {
+            yt_authed,
+            yt_is_premium,
+            display_name,
+            handle,
+            status_text,
+            badge_text,
+            badge_color,
+        } = self.yt_profile_summary();
+        let hero_card_r = self.lg_card_radius(14.0);
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !handle.is_empty() {
+            meta_parts.push(if handle.starts_with('@') {
+                handle
+            } else {
+                format!("@{handle}")
+            });
+        }
+        meta_parts.push(status_text.clone());
+
+        let mut card = div()
+            .p_5()
+            .rounded(px(hero_card_r))
+            .bg(theme::bg_card())
+            .border_1()
+            .border_color(if yt_authed {
+                theme::with_alpha(theme::danger_red(), 0.24)
+            } else {
+                theme::hairline()
+            })
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .min_w_0()
+                            .child(self.yt_avatar_circle(44.0, &display_name))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(theme::white())
+                                                    .truncate()
+                                                    .child(display_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2p5()
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(theme::with_alpha(badge_color, 0.16))
+                                                    .border_1()
+                                                    .border_color(theme::with_alpha(
+                                                        badge_color,
+                                                        0.38,
+                                                    ))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(badge_color)
+                                                    .child(badge_text),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme::text_secondary())
+                                            .truncate()
+                                            .child(meta_parts.join(" • ")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.spx(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text_muted())
+                            .child("YOUTUBE MUSIC"),
+                    ),
+            )
+            .child(self.yt_action_buttons("prof_hyb_yt", yt_authed, cx))
+            .child(self.yt_session_tiles(yt_is_premium, badge_text, badge_color, status_text));
+
+        if let Some(ref msg) = self.yt_auth_status_msg {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::badge_green())
+                    .child(msg.clone()),
+            );
+        }
+        if let Some(ref err) = self.yt_auth_error {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::danger_red())
+                    .child(err.clone()),
+            );
+        }
+        card
+    }
+
+    fn render_youtube_profile(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let accent = theme::accent_gold();
+        let card_bg = theme::bg_card();
+        let YtProfileSummary {
+            yt_authed,
+            yt_is_premium,
+            display_name,
+            handle,
+            status_text,
+            badge_text,
+            badge_color,
+        } = self.yt_profile_summary();
 
         let avatar_ring = div()
             .p(px(3.))
@@ -253,97 +834,9 @@ impl NoctuneApp {
         meta_parts.push(status_text.clone());
 
         let hero_card_r = self.lg_card_radius(14.0);
-        let tile_r = self.lg_card_cover_radius(10.0);
-        let stat_card_r = self.lg_card_radius(12.0);
-        let has_browsers = !self.yt_detected_browsers.is_empty();
 
-        let mut action_row = div().flex().flex_wrap().items_center().gap_2();
-        if yt_authed {
-            action_row = action_row
-                .child(
-                    div()
-                        .id("prof_yt_import_lib_btn")
-                        .px_3p5()
-                        .h(self.spx(34.))
-                        .rounded_full()
-                        .bg(accent)
-                        .hover(move |s| s.bg(accent_hover))
-                        .active(|s| s.opacity(0.78))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.yt_import_personal_library(cx);
-                        }))
-                        .child(if self.yt_library_sync_busy {
-                            "Загружаю…"
-                        } else {
-                            "Загрузить медиатеку YT"
-                        }),
-                )
-                .child(
-                    div()
-                        .id("prof_yt_verify_btn")
-                        .px_3p5()
-                        .h(self.spx(34.))
-                        .rounded_full()
-                        .bg(theme::bg_chip())
-                        .hover(|s| s.bg(theme::bg_chip_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::white())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.yt_verify_account(cx);
-                        }))
-                        .child(if self.yt_auth_busy {
-                            "Проверяю…"
-                        } else {
-                            "Проверить сессию"
-                        }),
-                );
-        } else {
-            action_row = action_row.child(
-                div()
-                    .id("prof_yt_login_btn")
-                    .px_3p5()
-                    .h(self.spx(34.))
-                    .rounded_full()
-                    .bg(accent)
-                    .hover(move |s| s.bg(accent_hover))
-                    .active(|s| s.opacity(0.78))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(ink)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if has_browsers {
-                            this.yt_login_from_browser(None, cx);
-                        } else {
-                            this.yt_auth_show_manual = true;
-                            this.navigate(Page::Settings, cx);
-                            this.show_toast("Войди в YouTube Music в разделе настроек");
-                        }
-                    }))
-                    .child(if self.yt_auth_busy {
-                        "Подключаю браузер…"
-                    } else {
-                        "Войти в YouTube Music"
-                    }),
-            );
-        }
-
-        action_row = action_row
+        let action_row = self
+            .yt_action_buttons("prof_yt", yt_authed, cx)
             .child(
                 div()
                     .id("prof_yt_switch_hybrid_btn")
@@ -407,53 +900,6 @@ impl NoctuneApp {
                         }))
                         .child(icon(Icon::ChartBar, self.s(13.0), theme::text_secondary()))
                         .child("Статистика"),
-                )
-            })
-            .when(yt_authed, |d| {
-                d.child(
-                    div()
-                        .id("prof_yt_logout_btn")
-                        .px_3p5()
-                        .h(self.spx(34.))
-                        .rounded_full()
-                        .bg(if self.confirm_yt_logout {
-                            theme::danger_red()
-                        } else {
-                            rgba(0xff4d4f18).into()
-                        })
-                        .hover(|s| {
-                            s.bg(if self.confirm_yt_logout {
-                                theme::danger_red()
-                            } else {
-                                rgba(0xff4d4f2c).into()
-                            })
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if self.confirm_yt_logout {
-                            theme::white()
-                        } else {
-                            theme::danger_red()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.confirm_yt_logout {
-                                this.clear_yt_cookies(cx);
-                            } else {
-                                this.confirm_yt_logout = true;
-                                this.show_toast(
-                                    "Нажми «Точно выйти?» ещё раз для выхода из YouTube Music",
-                                );
-                                cx.notify();
-                            }
-                        }))
-                        .child(if self.confirm_yt_logout {
-                            "Точно выйти?"
-                        } else {
-                            "Выйти из YT"
-                        }),
                 )
             });
 
@@ -581,144 +1027,7 @@ impl NoctuneApp {
             );
         }
 
-        let stat_card = |id: &'static str,
-                         ic: Icon,
-                         label: &'static str,
-                         count: usize,
-                         tab: CollectionTab,
-                         cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w(self.spx(132.))
-                .p_4()
-                .rounded(px(stat_card_r))
-                .bg(card_bg)
-                .border_1()
-                .border_color(theme::hairline())
-                .hover(|s| s.bg(theme::bg_card_hover()))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate(Page::Collection(tab), cx);
-                }))
-                .child(icon(ic, self.s(18.0), accent))
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(theme::white())
-                        .when(is_lg, |d| d.font_features(lg_tabular_nums()))
-                        .child(count.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(label),
-                )
-        };
-
-        let library_grid = div()
-            .flex()
-            .flex_wrap()
-            .gap_3()
-            .child(stat_card(
-                "prof_yt_stat_likes",
-                Icon::HeartFilled,
-                "Любимые треки",
-                self.ui.liked_tracks.len(),
-                CollectionTab::Likes,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_yt_stat_pl",
-                Icon::Playlist,
-                "Плейлисты",
-                self.ui.playlists.len(),
-                CollectionTab::Playlists,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_yt_stat_alb",
-                Icon::Disc,
-                "Альбомы",
-                self.ui.liked_albums.len(),
-                CollectionTab::Albums,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_yt_stat_art",
-                Icon::Artist,
-                "Исполнители",
-                self.ui.liked_artists.len(),
-                CollectionTab::Artists,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_yt_stat_off",
-                Icon::Offline,
-                "Офлайн-треки",
-                self.ui.offline_tracks.len(),
-                CollectionTab::Offline,
-                cx,
-            ));
-
-        let info_tile = |label: &'static str, value: String, value_col: gpui::Hsla| {
-            div()
-                .flex_1()
-                .min_w(self.spx(148.))
-                .overflow_hidden()
-                .p_3p5()
-                .rounded(px(tile_r))
-                .bg(recessed)
-                .border_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(self.spx(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_muted())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(value_col)
-                        .child(value),
-                )
-        };
-
-        let session_tiles = vec![
-            (
-                "Режим сервисов",
-                self.provider_mode().label_ru().to_string(),
-                theme::white(),
-            ),
-            ("Статус аккаунта", badge_text.to_string(), badge_color),
-            ("Транспорт YT", status_text, theme::text_secondary()),
-            (
-                "Качество аудио",
-                if yt_is_premium {
-                    "Opus / AAC (до 256 кбит/с)".into()
-                } else {
-                    "Opus / AAC (YouTube Music)".into()
-                },
-                theme::white(),
-            ),
-        ];
+        let library_grid = self.profile_library_grid(true, cx);
 
         let session_card = div()
             .p_5()
@@ -736,45 +1045,9 @@ impl NoctuneApp {
                     .text_color(theme::white())
                     .child("Сессия и транспорт YouTube Music"),
             )
-            .child({
-                let mut row = div().flex().flex_wrap().gap_3();
-                for (lbl, val, col) in session_tiles {
-                    row = row.child(info_tile(lbl, val, col));
-                }
-                row
-            });
+            .child(self.yt_session_tiles(yt_is_premium, badge_text, badge_color, status_text));
 
-        if is_lg {
-            let hero_band = self.lg_hero_band(
-                self.cur_header_tint,
-                div().px_6().pb_1().child(hero_card),
-            );
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .pb_8()
-                .child(hero_band)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .px_6()
-                        .child(library_grid)
-                        .child(session_card),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .px_6()
-                .pb_8()
-                .child(hero_card)
-                .child(library_grid)
-                .child(session_card)
-        }
+        self.profile_page_shell(hero_card, vec![library_grid, session_card])
     }
 
     pub(super) fn render_profile(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -782,52 +1055,109 @@ impl NoctuneApp {
             return self.render_youtube_profile(cx);
         }
 
+        let is_hybrid = self.provider_mode().is_hybrid();
         let accent = theme::accent_gold();
         let accent_hover = theme::accent_gold_hover();
         let ink = theme::text_on_accent();
         let card_bg = theme::bg_card();
         let is_lg = self.is_liquid_glass();
-        let recessed = theme::bg_recessed();
 
         let Some(ref acc) = self.ui.account else {
-            return div()
-                .px_6()
-                .py_8()
-                .when(is_lg, |d| d.pt(px(self.lg_hero_top_clearance())))
+            let empty_card = div()
+                .p_6()
+                .rounded(px(self.lg_card_radius(14.0)))
+                .bg(card_bg)
+                .border_1()
+                .border_color(theme::hairline())
                 .flex()
                 .flex_col()
                 .items_start()
                 .gap_3()
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme::text_secondary())
-                        .child("Аккаунт не загружен."),
+                        .text_size(self.spx(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text_muted())
+                        .child("ПРОФИЛЬ ЯНДЕКС"),
                 )
                 .child(
                     div()
-                        .id("prof_empty_refresh_btn")
-                        .px_4()
-                        .h(self.spx(34.))
-                        .rounded_full()
-                        .bg(accent)
-                        .hover(move |s| s.bg(accent_hover))
-                        .active(|s| s.opacity(0.78))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_profile_refresh(cx);
-                        }))
-                        .child(if self.profile_refreshing {
-                            "Обновляю…"
+                        .text_sm()
+                        .text_color(theme::text_secondary())
+                        .child(if is_hybrid {
+                            "Аккаунт Яндекс Музыки не загружен."
                         } else {
-                            "Обновить статус"
+                            "Аккаунт не загружен."
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("prof_empty_refresh_btn")
+                                .px_4()
+                                .h(self.spx(34.))
+                                .rounded_full()
+                                .bg(accent)
+                                .hover(move |s| s.bg(accent_hover))
+                                .active(|s| s.opacity(0.78))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(ink)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_profile_refresh(cx);
+                                }))
+                                .child(if self.profile_refreshing {
+                                    "Обновляю…"
+                                } else {
+                                    "Обновить статус"
+                                }),
+                        )
+                        .when(is_hybrid && self.is_yt_authenticated(), |d| {
+                            d.child(
+                                div()
+                                    .id("prof_empty_switch_yt_btn")
+                                    .px_4()
+                                    .h(self.spx(34.))
+                                    .rounded_full()
+                                    .bg(theme::bg_chip())
+                                    .hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::white())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_provider_mode(
+                                            noctune_core::MusicProviderMode::YoutubeOnly,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Только YouTube Music"),
+                            )
                         }),
                 );
+            return if is_hybrid {
+                let yt_card = self.render_youtube_hybrid_card(cx);
+                let library_grid = self.profile_library_grid(false, cx);
+                self.profile_page_shell(empty_card, vec![yt_card, library_grid])
+            } else {
+                div()
+                    .px_6()
+                    .py_8()
+                    .when(is_lg, |d| d.pt(px(self.lg_hero_top_clearance())))
+                    .flex()
+                    .flex_col()
+                    .child(empty_card)
+            };
         };
 
         let display_name = acc.best_display_name();
@@ -903,8 +1233,6 @@ impl NoctuneApp {
         }
 
         let hero_card_r = self.lg_card_radius(14.0);
-        let tile_r = self.lg_card_cover_radius(10.0);
-        let stat_card_r = self.lg_card_radius(12.0);
 
         let hero_card = div()
             .p_6()
@@ -1091,9 +1419,37 @@ impl NoctuneApp {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::white())
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let _ = open::that("https://plus.yandex.ru/my");
-                                this.show_toast("Открыл управление Яндекс Плюсом в браузере");
-                                cx.notify();
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                this.rt.spawn(async move {
+                                    let res = tokio::task::spawn_blocking(|| {
+                                        open::that("https://plus.yandex.ru/my")
+                                            .map_err(|e| e.to_string())
+                                    })
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r);
+                                    let _ = tx.send(res);
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(res) = rx.await {
+                                        let _ = this.update(cx, |this, cx| {
+                                            match res {
+                                                Ok(()) => {
+                                                    this.show_toast(
+                                                        "Открыл управление Яндекс Плюсом в браузере",
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    this.show_toast(format!(
+                                                        "Не удалось открыть браузер: {e}"
+                                                    ));
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
                             }))
                             .child(icon(Icon::Star, self.s(13.0), accent))
                             .child("Управление Плюсом ↗"),
@@ -1200,12 +1556,25 @@ impl NoctuneApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if this.confirm_logout {
                                     this.confirm_logout = false;
-                                    this.auth_provider_mode = this.provider_mode();
-                                    this.core.logout();
-                                    this.auth_required = true;
-                                    this.auth_tab = super::auth::AuthTab::Qr;
+                                    this.profile_refreshing = false;
                                     this.active_field = ActiveField::None;
-                                    this.start_magic_qr_auth(true, cx);
+                                    if this.provider_mode().is_hybrid() && this.is_yt_authenticated()
+                                    {
+                                        this.core.logout();
+                                        this.set_provider_mode(
+                                            noctune_core::MusicProviderMode::YoutubeOnly,
+                                            cx,
+                                        );
+                                        this.show_toast(
+                                            "Вышли из Яндекс Музыки — продолжаем в режиме YouTube Music",
+                                        );
+                                    } else {
+                                        this.auth_provider_mode = this.provider_mode();
+                                        this.core.logout();
+                                        this.auth_required = true;
+                                        this.auth_tab = super::auth::AuthTab::Qr;
+                                        this.start_magic_qr_auth(true, cx);
+                                    }
                                 } else {
                                     this.confirm_logout = true;
                                     this.show_toast("Нажми «Точно выйти?» ещё раз для выхода");
@@ -1221,41 +1590,6 @@ impl NoctuneApp {
             );
 
         // ── Yandex Plus Subscription Card ─────────────────────────────────────────────────────────
-        let info_tile = |label: &'static str, value: String, value_col: gpui::Hsla| {
-            div()
-                .flex_1()
-                .min_w(self.spx(148.))
-                .overflow_hidden()
-                .p_3p5()
-                .rounded(px(tile_r))
-                .bg(recessed)
-                .border_1()
-                .border_color(theme::hairline())
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(self.spx(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::text_muted())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(value_col)
-                        .child(value),
-                )
-        };
-
         let sub_data = match summary {
             SubscriptionSummary::AutoRenewable {
                 expires,
@@ -1562,7 +1896,7 @@ impl NoctuneApp {
             .child({
                 let mut row = div().flex().flex_wrap().gap_3();
                 for (lbl, val, col) in sub_tiles {
-                    row = row.child(info_tile(lbl, val, col));
+                    row = row.child(self.profile_info_tile(lbl, val, col));
                 }
                 row
             });
@@ -1610,102 +1944,7 @@ impl NoctuneApp {
         }
 
         // ── Library Summary Bento Row ─────────────────────────────────────────────────────────────
-        let stat_card = |id: &'static str,
-                         ic: Icon,
-                         label: &'static str,
-                         count: usize,
-                         tab: CollectionTab,
-                         cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w(self.spx(136.))
-                .p_4()
-                .rounded(px(stat_card_r))
-                .bg(card_bg)
-                .border_1()
-                .border_color(theme::hairline())
-                .hover(|s| s.bg(theme::bg_card_hover()))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.navigate(Page::Collection(tab), cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(icon(ic, self.s(15.0), accent))
-                        .child(
-                            div()
-                                .text_size(self.spx(11.0))
-                                .text_color(theme::text_muted())
-                                .child("→"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(FontWeight::EXTRA_BOLD)
-                        .text_color(theme::white())
-                        .when(is_lg, |d| d.font_features(lg_tabular_nums()))
-                        .child(count.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_secondary())
-                        .child(label),
-                )
-        };
-
-        let library_grid = div()
-            .flex()
-            .flex_wrap()
-            .gap_3()
-            .child(stat_card(
-                "prof_stat_likes",
-                Icon::HeartFilled,
-                "Любимые треки",
-                self.ui.liked_tracks.len(),
-                CollectionTab::Likes,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_stat_pl",
-                Icon::Playlist,
-                "Плейлисты",
-                self.ui.playlists.len(),
-                CollectionTab::Playlists,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_stat_alb",
-                Icon::Disc,
-                "Альбомы",
-                self.ui.liked_albums.len(),
-                CollectionTab::Albums,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_stat_art",
-                Icon::Artist,
-                "Исполнители",
-                self.ui.liked_artists.len(),
-                CollectionTab::Artists,
-                cx,
-            ))
-            .child(stat_card(
-                "prof_stat_off",
-                Icon::Offline,
-                "Офлайн-треки",
-                self.ui.offline_tracks.len(),
-                CollectionTab::Offline,
-                cx,
-            ));
+        let library_grid = self.profile_library_grid(false, cx);
 
         // ── Session & Technical Account Info Card ─────────────────────────────────────────────────
         let mut session_tiles = vec![
@@ -1752,44 +1991,18 @@ impl NoctuneApp {
             .child({
                 let mut row = div().flex().flex_wrap().gap_3();
                 for (lbl, val, col) in session_tiles {
-                    row = row.child(info_tile(lbl, val, col));
+                    row = row.child(self.profile_info_tile(lbl, val, col));
                 }
                 row
             });
 
-        if is_lg {
-            let hero_band = self.lg_hero_band(
-                self.cur_header_tint,
-                div().px_6().pb_1().child(hero_card),
-            );
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .pb_8()
-                .child(hero_band)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .px_6()
-                        .child(plus_card)
-                        .child(library_grid)
-                        .child(session_card),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .px_6()
-                .pb_8()
-                .child(hero_card)
-                .child(plus_card)
-                .child(library_grid)
-                .child(session_card)
+        let mut sections = vec![plus_card];
+        if is_hybrid {
+            sections.push(self.render_youtube_hybrid_card(cx));
         }
+        sections.push(library_grid);
+        sections.push(session_card);
+        self.profile_page_shell(hero_card, sections)
     }
 }
 

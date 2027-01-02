@@ -9,7 +9,8 @@ use noctune_connect_proto::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -36,6 +37,14 @@ pub trait ConnectVaultCipher: Send + Sync {
 }
 
 static VAULT_CIPHER_HOOK: OnceLock<Arc<dyn ConnectVaultCipher>> = OnceLock::new();
+static VAULT_IO_LOCK: Mutex<()> = Mutex::new(());
+static NEXT_VAULT_REV: AtomicU64 = AtomicU64::new(1);
+
+fn lock_vault_io() -> MutexGuard<'static, ()> {
+    VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Register a process-wide platform vault cipher (Android Keystore AES-GCM or iOS Keychain).
 pub fn set_connect_vault_hooks(cipher: Arc<dyn ConnectVaultCipher>) {
@@ -323,16 +332,67 @@ fn decode_hex32(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct VaultStamp {
+    saved_at_ms: u64,
+    rev: u64,
+}
+
+#[derive(Serialize)]
+struct VersionedVaultRef<'a> {
+    #[serde(flatten)]
+    blob: &'a ConnectSecretsBlob,
+    vault_saved_at_ms: u64,
+    vault_rev: u64,
+}
+
+#[derive(Deserialize)]
+struct VaultStampOnly {
+    #[serde(default)]
+    vault_saved_at_ms: u64,
+    #[serde(default)]
+    vault_rev: u64,
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn next_vault_stamp(prev: VaultStamp) -> VaultStamp {
+    let now_ms = current_unix_ms();
+    let local_rev = NEXT_VAULT_REV.fetch_add(1, Ordering::Relaxed);
+    let rev = local_rev.max(prev.rev.saturating_add(1));
+    NEXT_VAULT_REV.fetch_max(rev.saturating_add(1), Ordering::Relaxed);
+    VaultStamp {
+        saved_at_ms: now_ms.max(prev.saved_at_ms),
+        rev,
+    }
+}
+
+fn file_starts_with_hook_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; HOOK_MAGIC.len()];
+    file.read_exact(&mut header).is_ok() && header.as_slice() == HOOK_MAGIC
+}
+
 enum VaultReadResult {
-    Found(Box<ConnectSecretsBlob>),
+    Found(Box<ConnectSecretsBlob>, VaultStamp),
     Missing,
+    HookUnavailable(String),
     Corrupt(String),
 }
 
 trait KeyringBackend {
     fn store(&self, bytes: &[u8]) -> bool;
     fn load(&self) -> Option<Zeroizing<Vec<u8>>>;
-    fn clear(&self);
+    fn clear(&self) -> bool;
 }
 
 struct SystemKeyring;
@@ -346,8 +406,8 @@ impl KeyringBackend for SystemKeyring {
         try_load_os_keyring()
     }
 
-    fn clear(&self) {
-        clear_os_keyring();
+    fn clear(&self) -> bool {
+        clear_os_keyring()
     }
 }
 
@@ -359,15 +419,26 @@ fn use_default_os_keyring(path: &Path) -> bool {
     !is_portable_or_override_storage() && path == connect_secrets_path()
 }
 
-/// Load existing Connect secrets if present and valid. Returns `None` if missing or if the
-/// stored blob was corrupt (quarantining unreadable blobs safely without panicking).
+/// Load existing Connect secrets if present and valid. Returns `None` if missing, if a
+/// hook-sealed vault is encountered before [`set_connect_vault_hooks`] has been called
+/// (leaving the vault untouched), or if the stored blob was corrupt (quarantining unreadable
+/// blobs safely without panicking).
 pub fn load_connect_secrets() -> Option<ConnectSecretsBlob> {
+    let _guard = lock_vault_io();
     let path = connect_secrets_path();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     let keyring = keyring_for(hook.is_none() && use_default_os_keyring(&path));
     match read_vault_at(&path, hook, keyring) {
-        VaultReadResult::Found(blob) => Some(*blob),
+        VaultReadResult::Found(blob, _) => Some(*blob),
         VaultReadResult::Missing => None,
+        VaultReadResult::HookUnavailable(reason) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason = %reason,
+                "Connect vault requires registered ConnectVaultCipher; leaving vault untouched"
+            );
+            None
+        }
         VaultReadResult::Corrupt(reason) => {
             tracing::warn!(
                 path = %path.display(),
@@ -382,11 +453,13 @@ pub fn load_connect_secrets() -> Option<ConnectSecretsBlob> {
 
 /// Load existing Connect secrets, recovering gracefully from corruption by regenerating a fresh
 /// `DeviceIdentity` and automatically deriving `room_secret` from [`CloudSyncConfig`] when
-/// configured.
+/// configured. Returns an error without quarantining or overwriting if a hook-sealed vault is
+/// present before [`set_connect_vault_hooks`] has been called.
 pub fn load_or_init_connect_secrets() -> Result<ConnectSecretsBlob> {
-    let path = connect_secrets_path();
     let sync = CloudSyncConfig::load();
     let sync_opt = sync.is_configured().then_some(&sync);
+    let _guard = lock_vault_io();
+    let path = connect_secrets_path();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     let keyring = keyring_for(hook.is_none() && use_default_os_keyring(&path));
     let (blob, _) = load_or_init_at_with_hook(&path, sync_opt, hook, keyring)?;
@@ -394,6 +467,7 @@ pub fn load_or_init_connect_secrets() -> Result<ConnectSecretsBlob> {
 }
 
 pub fn save_connect_secrets(blob: &ConnectSecretsBlob) -> Result<()> {
+    let _guard = lock_vault_io();
     let path = connect_secrets_path();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     let keyring = keyring_for(hook.is_none() && use_default_os_keyring(&path));
@@ -401,9 +475,16 @@ pub fn save_connect_secrets(blob: &ConnectSecretsBlob) -> Result<()> {
 }
 
 pub fn clear_connect_secrets() -> Result<()> {
+    let _guard = lock_vault_io();
     let path = connect_secrets_path();
-    if let Some(keyring) = keyring_for(VAULT_CIPHER_HOOK.get().is_none() && use_default_os_keyring(&path)) {
-        keyring.clear();
+    if let Some(keyring) =
+        keyring_for(VAULT_CIPHER_HOOK.get().is_none() && use_default_os_keyring(&path))
+        && !keyring.clear()
+    {
+        tracing::warn!(
+            path = %path.display(),
+            "OS keyring clear failed during clear_connect_secrets; entry may persist"
+        );
     }
     if path.exists() {
         std::fs::remove_file(&path)?;
@@ -412,10 +493,19 @@ pub fn clear_connect_secrets() -> Result<()> {
 }
 
 pub fn load_connect_secrets_from_path(path: &Path) -> Option<ConnectSecretsBlob> {
+    let _guard = lock_vault_io();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     match read_vault_at(path, hook, None) {
-        VaultReadResult::Found(blob) => Some(*blob),
+        VaultReadResult::Found(blob, _) => Some(*blob),
         VaultReadResult::Missing => None,
+        VaultReadResult::HookUnavailable(reason) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason = %reason,
+                "Connect vault file requires registered ConnectVaultCipher; leaving vault untouched"
+            );
+            None
+        }
         VaultReadResult::Corrupt(reason) => {
             tracing::warn!(
                 path = %path.display(),
@@ -429,6 +519,7 @@ pub fn load_connect_secrets_from_path(path: &Path) -> Option<ConnectSecretsBlob>
 }
 
 pub fn save_connect_secrets_to_path(path: &Path, blob: &ConnectSecretsBlob) -> Result<()> {
+    let _guard = lock_vault_io();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     save_to_path_with_hook(path, blob, hook, None)
 }
@@ -439,6 +530,7 @@ pub fn load_or_init_connect_secrets_at(
     path: &Path,
     sync: Option<&CloudSyncConfig>,
 ) -> Result<(ConnectSecretsBlob, bool)> {
+    let _guard = lock_vault_io();
     let hook = VAULT_CIPHER_HOOK.get().map(Arc::as_ref);
     load_or_init_at_with_hook(path, sync, hook, None)
 }
@@ -451,11 +543,19 @@ fn load_or_init_at_with_hook(
 ) -> Result<(ConnectSecretsBlob, bool)> {
     let mut recovered = false;
     let mut dirty = false;
-    let mut blob = match read_vault_at(path, hook, keyring) {
-        VaultReadResult::Found(b) => *b,
+    let (mut blob, prev_stamp) = match read_vault_at(path, hook, keyring) {
+        VaultReadResult::Found(b, stamp) => (*b, stamp),
         VaultReadResult::Missing => {
             dirty = true;
-            ConnectSecretsBlob::new_fresh()?
+            (ConnectSecretsBlob::new_fresh()?, VaultStamp::default())
+        }
+        VaultReadResult::HookUnavailable(reason) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason = %reason,
+                "Connect vault requires registered ConnectVaultCipher; refusing to quarantine or overwrite"
+            );
+            anyhow::bail!("{reason}");
         }
         VaultReadResult::Corrupt(reason) => {
             tracing::warn!(
@@ -466,7 +566,7 @@ fn load_or_init_at_with_hook(
             quarantine_corrupt_vault(path, keyring);
             recovered = true;
             dirty = true;
-            ConnectSecretsBlob::new_fresh()?
+            (ConnectSecretsBlob::new_fresh()?, VaultStamp::default())
         }
     };
 
@@ -479,7 +579,7 @@ fn load_or_init_at_with_hook(
     }
 
     if dirty {
-        save_to_path_with_hook(path, &blob, hook, keyring)?;
+        save_to_path_with_stamp(path, &blob, hook, keyring, prev_stamp)?;
     }
 
     Ok((blob, recovered))
@@ -491,10 +591,32 @@ fn save_to_path_with_hook(
     hook: Option<&dyn ConnectVaultCipher>,
     keyring: Option<&dyn KeyringBackend>,
 ) -> Result<()> {
+    save_to_path_with_stamp(path, blob, hook, keyring, VaultStamp::default())
+}
+
+fn save_to_path_with_stamp(
+    path: &Path,
+    blob: &ConnectSecretsBlob,
+    hook: Option<&dyn ConnectVaultCipher>,
+    keyring: Option<&dyn KeyringBackend>,
+    prev_stamp: VaultStamp,
+) -> Result<()> {
     if !blob.is_valid() {
         anyhow::bail!("refusing to persist invalid ConnectSecretsBlob");
     }
-    let json_bytes = Zeroizing::new(serde_json::to_vec_pretty(blob)?);
+    if hook.is_none() && file_starts_with_hook_magic(path) {
+        anyhow::bail!(
+            "refusing to overwrite hook-sealed vault file without registered ConnectVaultCipher"
+        );
+    }
+
+    let stamp = next_vault_stamp(prev_stamp);
+    let record = VersionedVaultRef {
+        blob,
+        vault_saved_at_ms: stamp.saved_at_ms,
+        vault_rev: stamp.rev,
+    };
+    let json_bytes = Zeroizing::new(serde_json::to_vec_pretty(&record)?);
 
     if let Some(cipher) = hook {
         match cipher.seal(&json_bytes) {
@@ -526,7 +648,12 @@ fn save_to_path_with_hook(
         }
         // Clear any stale OS keyring entry so future reads never load obsolete secrets
         // instead of the newer 0600 local fallback file.
-        kr.clear();
+        if !kr.clear() {
+            tracing::warn!(
+                path = %path.display(),
+                "OS keyring clear failed after store failure; relying on vault revision stamp for local fallback"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -558,14 +685,64 @@ fn read_vault_at(
     hook: Option<&dyn ConnectVaultCipher>,
     keyring: Option<&dyn KeyringBackend>,
 ) -> VaultReadResult {
-    if let Some(kr) = keyring
-        && let Some(bytes) = kr.load()
-    {
-        return parse_validated_blob(&bytes);
+    let file_res = read_vault_file(path, hook);
+    let Some(kr) = keyring else {
+        return file_res;
+    };
+
+    // Never ignore a hook-sealed vault file when no cipher hook is registered yet.
+    if matches!(file_res, VaultReadResult::HookUnavailable(_)) {
+        return file_res;
     }
 
+    let Some(kr_bytes) = kr.load() else {
+        return file_res;
+    };
+    let kr_res = parse_validated_blob(&kr_bytes);
+
+    match (kr_res, file_res) {
+        (VaultReadResult::Found(kr_blob, kr_stamp), VaultReadResult::Found(file_blob, file_stamp)) => {
+            if file_stamp >= kr_stamp {
+                tracing::warn!(
+                    path = %path.display(),
+                    kr_saved_at_ms = kr_stamp.saved_at_ms,
+                    kr_rev = kr_stamp.rev,
+                    file_saved_at_ms = file_stamp.saved_at_ms,
+                    file_rev = file_stamp.rev,
+                    "Local Connect vault file is newer than or equal to OS keyring entry; using local file"
+                );
+                VaultReadResult::Found(file_blob, file_stamp)
+            } else {
+                VaultReadResult::Found(kr_blob, kr_stamp)
+            }
+        }
+        (VaultReadResult::Found(kr_blob, kr_stamp), VaultReadResult::Missing) => {
+            VaultReadResult::Found(kr_blob, kr_stamp)
+        }
+        (VaultReadResult::Found(kr_blob, kr_stamp), VaultReadResult::Corrupt(reason)) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason = %reason,
+                "Ignoring corrupt local Connect vault file because OS keyring entry is valid"
+            );
+            VaultReadResult::Found(kr_blob, kr_stamp)
+        }
+        (VaultReadResult::Corrupt(reason), VaultReadResult::Found(file_blob, file_stamp)) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason = %reason,
+                "Ignoring corrupt OS keyring Connect vault entry because local file is valid"
+            );
+            VaultReadResult::Found(file_blob, file_stamp)
+        }
+        (kr_err, VaultReadResult::Missing) => kr_err,
+        (_, file_err) => file_err,
+    }
+}
+
+fn read_vault_file(path: &Path, hook: Option<&dyn ConnectVaultCipher>) -> VaultReadResult {
     let raw = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+        Ok(bytes) => Zeroizing::new(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return VaultReadResult::Missing,
         Err(err) => return VaultReadResult::Corrupt(format!("failed reading vault file: {err}")),
     };
@@ -581,8 +758,8 @@ fn read_vault_at(
                 Err(err) => VaultReadResult::Corrupt(format!("platform cipher open failed: {err}")),
             };
         }
-        if let VaultReadResult::Found(blob) = parse_validated_blob(&raw) {
-            return VaultReadResult::Found(blob);
+        if let VaultReadResult::Found(blob, stamp) = parse_validated_blob(&raw) {
+            return VaultReadResult::Found(blob, stamp);
         }
         return match cipher.open(&raw) {
             Ok(plain) => parse_validated_blob(&Zeroizing::new(plain)),
@@ -593,7 +770,7 @@ fn read_vault_at(
     }
 
     if raw.starts_with(HOOK_MAGIC) {
-        return VaultReadResult::Corrupt(
+        return VaultReadResult::HookUnavailable(
             "hook-sealed vault file found without registered ConnectVaultCipher".to_string(),
         );
     }
@@ -610,16 +787,29 @@ fn read_vault_at(
 }
 
 fn parse_validated_blob(bytes: &[u8]) -> VaultReadResult {
-    match serde_json::from_slice::<ConnectSecretsBlob>(bytes) {
-        Ok(blob) if blob.is_valid() => VaultReadResult::Found(Box::new(blob)),
-        Ok(_) => VaultReadResult::Corrupt("ConnectSecretsBlob failed key validation".to_string()),
-        Err(err) => VaultReadResult::Corrupt(format!("invalid ConnectSecretsBlob JSON: {err}")),
-    }
+    let blob = match serde_json::from_slice::<ConnectSecretsBlob>(bytes) {
+        Ok(blob) if blob.is_valid() => blob,
+        Ok(_) => {
+            return VaultReadResult::Corrupt(
+                "ConnectSecretsBlob failed key validation".to_string(),
+            );
+        }
+        Err(err) => {
+            return VaultReadResult::Corrupt(format!("invalid ConnectSecretsBlob JSON: {err}"));
+        }
+    };
+    let stamp = serde_json::from_slice::<VaultStampOnly>(bytes)
+        .map(|s| VaultStamp {
+            saved_at_ms: s.vault_saved_at_ms,
+            rev: s.vault_rev,
+        })
+        .unwrap_or_default();
+    VaultReadResult::Found(Box::new(blob), stamp)
 }
 
 fn quarantine_corrupt_vault(path: &Path, keyring: Option<&dyn KeyringBackend>) {
     if let Some(kr) = keyring {
-        kr.clear();
+        let _ = kr.clear();
     }
     if !path.exists() {
         return;
@@ -649,7 +839,9 @@ fn try_load_os_keyring() -> Option<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn clear_os_keyring() {}
+fn clear_os_keyring() -> bool {
+    true
+}
 
 #[cfg(target_os = "windows")]
 fn dpapi_transform(input: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
@@ -842,13 +1034,13 @@ fn try_load_os_keyring() -> Option<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(target_os = "linux")]
-fn clear_os_keyring() {
+fn clear_os_keyring() -> bool {
     use std::process::{Command, Stdio};
 
     let Some(tool) = find_secret_tool() else {
-        return;
+        return false;
     };
-    let _ = Command::new(&tool)
+    match Command::new(&tool)
         .args([
             "clear",
             "service",
@@ -858,8 +1050,27 @@ fn clear_os_keyring() {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::warn!(
+                status = ?out.status.code(),
+                stderr = %stderr.trim(),
+                "secret-tool clear failed; keyring entry may be stale"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to run secret-tool clear; keyring entry may be stale"
+            );
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1075,12 +1286,12 @@ mod macos_keychain {
         }
     }
 
-    pub fn clear() {
+    pub fn clear() -> bool {
         let Some(svc) = cf_string(KEYCHAIN_SERVICE) else {
-            return;
+            return false;
         };
         let Some(acct) = cf_string(KEYCHAIN_ACCOUNT) else {
-            return;
+            return false;
         };
         let query_pairs = unsafe {
             [
@@ -1090,9 +1301,18 @@ mod macos_keychain {
             ]
         };
         let Some(query) = cf_dict(&query_pairs) else {
-            return;
+            return false;
         };
-        let _ = unsafe { SecItemDelete(query.0) };
+        let status = unsafe { SecItemDelete(query.0) };
+        if status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND {
+            true
+        } else {
+            tracing::warn!(
+                status,
+                "macOS Keychain SecItemDelete failed; keyring entry may be stale"
+            );
+            false
+        }
     }
 }
 
@@ -1107,8 +1327,8 @@ fn try_load_os_keyring() -> Option<Zeroizing<Vec<u8>>> {
 }
 
 #[cfg(target_os = "macos")]
-fn clear_os_keyring() {
-    macos_keychain::clear();
+fn clear_os_keyring() -> bool {
+    macos_keychain::clear()
 }
 
 #[cfg(test)]
@@ -1352,6 +1572,7 @@ mod tests {
         struct MockKeyring {
             entry: Mutex<Option<Vec<u8>>>,
             fail_store: AtomicBool,
+            fail_clear: AtomicBool,
         }
 
         impl KeyringBackend for MockKeyring {
@@ -1367,8 +1588,12 @@ mod tests {
                 self.entry.lock().clone().map(Zeroizing::new)
             }
 
-            fn clear(&self) {
+            fn clear(&self) -> bool {
+                if self.fail_clear.load(Ordering::Acquire) {
+                    return false;
+                }
                 *self.entry.lock() = None;
+                true
             }
         }
 
@@ -1377,6 +1602,7 @@ mod tests {
         let keyring = MockKeyring {
             entry: Mutex::new(None),
             fail_store: AtomicBool::new(false),
+            fail_clear: AtomicBool::new(false),
         };
 
         let mut blob_v1 = ConnectSecretsBlob::new_fresh().expect("blob v1");
@@ -1403,6 +1629,119 @@ mod tests {
         assert!(!recovered);
         assert_eq!(loaded.persisted_last_seq, 200);
         assert_eq!(loaded.room_secret().as_deref(), Some(&[0x22u8; 32]));
+
+        // Even if keyring store AND clear both fail (leaving stale entry in keyring),
+        // revision stamps ensure the newer 0600 fallback file always wins.
+        keyring.fail_store.store(false, Ordering::Release);
+        save_to_path_with_hook(&path, &blob_v1, None, Some(&keyring)).expect("re-seed stale v1");
+        assert!(keyring.entry.lock().is_some());
+        assert!(!path.exists());
+
+        keyring.fail_store.store(true, Ordering::Release);
+        keyring.fail_clear.store(true, Ordering::Release);
+        save_to_path_with_hook(&path, &blob_v2, None, Some(&keyring))
+            .expect("fallback save when clear fails must succeed");
+        assert!(keyring.entry.lock().is_some());
+        assert!(path.exists());
+
+        let (loaded_after_failed_clear, recovered2) =
+            load_or_init_at_with_hook(&path, None, None, Some(&keyring))
+                .expect("newer fallback must beat stale keyring");
+        assert!(!recovered2);
+        assert_eq!(loaded_after_failed_clear.persisted_last_seq, 200);
+        assert_eq!(
+            loaded_after_failed_clear.room_secret().as_deref(),
+            Some(&[0x22u8; 32])
+        );
+
+        // Conversely, if keyring holds a newer entry and an older local file remained on disk
+        // (e.g. failed remove_file), the newer keyring entry wins.
+        let stale_file_bytes = std::fs::read(&path).expect("read v2 file");
+        let mut blob_v3 = blob_v1.clone();
+        blob_v3.set_room_secret(&[0x33u8; 32]);
+        blob_v3.persisted_last_seq = 300;
+        keyring.fail_store.store(false, Ordering::Release);
+        save_to_path_with_hook(&path, &blob_v3, None, Some(&keyring)).expect("store v3");
+        std::fs::write(&path, &stale_file_bytes).expect("restore stale v2 file");
+
+        let (loaded_newer_kr, recovered3) =
+            load_or_init_at_with_hook(&path, None, None, Some(&keyring))
+                .expect("newer keyring must beat stale local file");
+        assert!(!recovered3);
+        assert_eq!(loaded_newer_kr.persisted_last_seq, 300);
+        assert_eq!(
+            loaded_newer_kr.room_secret().as_deref(),
+            Some(&[0x33u8; 32])
+        );
+    }
+
+    #[test]
+    fn hook_sealed_vault_without_hook_is_not_quarantined_or_overwritten() {
+        let dir = TempDirGuard::new("noctune-vault-hook-missing");
+        let path = dir.path().join("connect_secrets.json");
+
+        let cipher = XorTestCipher {
+            key: 0x5A,
+            fail_open: false,
+            fail_seal: false,
+        };
+        let (orig, recovered) =
+            load_or_init_at_with_hook(&path, None, Some(&cipher), None).expect("init with hook");
+        assert!(!recovered);
+        let original_bytes = std::fs::read(&path).expect("read sealed vault");
+        assert!(original_bytes.starts_with(HOOK_MAGIC));
+
+        assert!(matches!(
+            read_vault_at(&path, None, None),
+            VaultReadResult::HookUnavailable(_)
+        ));
+        assert!(load_or_init_at_with_hook(&path, None, None, None).is_err());
+
+        let other = ConnectSecretsBlob::new_fresh().expect("other blob");
+        assert!(save_to_path_with_hook(&path, &other, None, None).is_err());
+
+        assert_eq!(std::fs::read(&path).expect("vault untouched"), original_bytes);
+        let corrupt_copies: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(corrupt_copies.is_empty());
+
+        let (reloaded, recovered2) =
+            load_or_init_at_with_hook(&path, None, Some(&cipher), None).expect("reload with hook");
+        assert!(!recovered2);
+        assert_eq!(reloaded.device_id(), orig.device_id());
+    }
+
+    #[test]
+    fn concurrent_load_or_init_generates_single_identity() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = TempDirGuard::new("noctune-vault-concurrent");
+        let path = Arc::new(dir.path().join("connect_secrets.json"));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let path = Arc::clone(&path);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (blob, recovered) =
+                        load_or_init_connect_secrets_at(&path, None).expect("load_or_init");
+                    assert!(!recovered);
+                    blob.device_id().expect("device id")
+                })
+            })
+            .collect();
+
+        let ids: Vec<String> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        let first = ids.first().expect("at least one id");
+        assert!(ids.iter().all(|id| id == first));
     }
 
     #[test]

@@ -14,7 +14,7 @@ script_mod! {
             btn_queue_back := ClassicHeaderIcon{
                 ClassicIconBack{} press_pad.a11y_name: "Назад"
             }
-            ClassicScreenTitle{ text: "Очередь" }
+            queue_title := ClassicScreenTitle{ text: "Очередь" }
             btn_queue_dj := ClassicHeaderIcon{
                 width: 80
                 dj_btn_label := Label{ padding: 0 text: "Сведение" draw_text.color: #xffe1a6 draw_text.text_style: theme.font_bold{font_size: 9.0} }
@@ -75,8 +75,8 @@ script_mod! {
                     press_pad := TouchPad{ a11y_name: "Открыть текущий трек в плеере" }
                 }
                 btn_queue_transport := ClassicHeaderIcon{
-                    queue_play_icon := View{ visible: true width: Fit height: Fit ClassicIconPlayWhite{} }
-                    queue_pause_icon := View{ visible: false width: Fit height: Fit ClassicIconPauseWhite{} }
+                    queue_play_icon := View{ visible: true width: Fit height: Fit icon := IconPlayWhite{} }
+                    queue_pause_icon := View{ visible: false width: Fit height: Fit icon := IconPauseWhite{} }
                     press_pad.a11y_name: "Воспроизвести или поставить на паузу"
                 }
             }
@@ -92,7 +92,7 @@ script_mod! {
             draw_bg.border_size: 1.0
             draw_bg.border_color: #x36303d
             flow: Down spacing: 10
-            ClassicScreenKicker{ text: "Сохранить как плейлист" }
+            queue_form_kicker := ClassicScreenKicker{ text: "Сохранить как плейлист" }
             queue_name := mod.widgets.ClassicTextField{
                 input.empty_text: "Название плейлиста"
                 input.return_key_type: Done
@@ -257,22 +257,46 @@ pub(crate) fn sync(
             super::apply_queue_now_cover(ui, cx, resolved);
         }
     } else if state.route == NavRoute::Queue {
-        let snap = render_snapshot().read();
-        let count = MobileState::visible_queue_range(
-            snap.queue_entries.len(),
-            snap.queue_index,
-            snap.queue_has_current,
-            snap.queue_show_played,
-        )
-        .len();
+        let (count, show_played) = {
+            let snap = render_snapshot().read();
+            let count = MobileState::visible_queue_range(
+                snap.queue_entries.len(),
+                snap.queue_index,
+                snap.queue_has_current,
+                snap.queue_show_played,
+            )
+            .len();
+            (count, snap.queue_show_played)
+        };
+        ui.view(cx, ids!(btn_queue_more)).set_visible(cx, false);
+        ui.view(cx, ids!(btn_queue_dj)).set_visible(cx, false);
+        ui.view(cx, ids!(queue_now)).set_visible(cx, false);
+        ui.view(cx, ids!(btn_queue_upcoming)).set_visible(cx, false);
+        ui.view(cx, ids!(btn_queue_transport)).set_visible(cx, false);
+        ui.label(cx, ids!(queue_now_state)).set_text(cx, "");
+        ui.label(cx, ids!(queue_now_title)).set_text(cx, "");
+        ui.label(cx, ids!(queue_now_artist)).set_text(cx, "");
+        super::apply_queue_now_cover(ui, cx, None);
+        ui.label(cx, ids!(queue_list_title)).set_text(
+            cx,
+            if show_played {
+                "Уже прозвучали"
+            } else {
+                "Далее"
+            },
+        );
         ui.label(cx, ids!(queue_count_label))
             .set_text(cx, &plural_ru(count, "трек", "трека", "треков"));
     }
 }
 
 pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette) {
+    ui.label(cx, ids!(queue_title))
+        .set_text_color(cx, palette.text_primary);
     ui.label(cx, ids!(btn_queue_dj.dj_btn_label))
         .set_text_color(cx, palette.accent_primary);
+    ui.label(cx, ids!(queue_now_state))
+        .set_text_color(cx, palette.text_muted);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(queue_now_card)),
@@ -285,12 +309,28 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.accent_surface,
         palette.border_strong,
     );
+    ui.label(cx, ids!(queue_now_title))
+        .set_text_color(cx, palette.text_primary);
+    ui.label(cx, ids!(queue_now_artist))
+        .set_text_color(cx, palette.text_secondary);
+    crate::widgets::primitives::set_vector_tint(
+        cx,
+        ui.widget(cx, ids!(queue_play_icon.icon)),
+        palette.text_primary,
+    );
+    crate::widgets::primitives::set_vector_tint(
+        cx,
+        ui.widget(cx, ids!(queue_pause_icon.icon)),
+        palette.text_primary,
+    );
     tint_with_border(
         cx,
         ui.widget(cx, ids!(queue_form)),
         palette.bg_card,
         palette.border_subtle,
     );
+    ui.label(cx, ids!(queue_form_kicker))
+        .set_text_color(cx, palette.text_muted);
     tint_with_border(
         cx,
         ui.widget(cx, ids!(queue_name)),
@@ -299,6 +339,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     );
     let mut input = ui.widget(cx, ids!(queue_name.input));
     script_apply_eval!(cx, input, {
+        draw_text +: {
+            color: #(palette.text_primary),
+            color_hover: #(palette.text_primary),
+            color_focus: #(palette.text_primary),
+            color_down: #(palette.text_primary),
+            color_empty: #(palette.text_muted),
+            color_empty_hover: #(palette.text_muted),
+            color_empty_focus: #(palette.text_muted),
+        }
         draw_cursor +: { color: #(palette.accent_primary) }
     });
 
@@ -329,6 +378,10 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(btn_queue_upcoming.label))
         .set_text_color(cx, palette.text_primary);
 
+    ui.label(cx, ids!(queue_list_title))
+        .set_text_color(cx, palette.text_muted);
+    ui.label(cx, ids!(queue_count_label))
+        .set_text_color(cx, palette.text_muted);
     tint(cx, ui.widget(cx, ids!(queue_divider)), palette.border_subtle);
 }
 
@@ -417,6 +470,11 @@ pub(crate) fn handle_actions(
         let Some(entry) = slice.get(item_id) else {
             continue;
         };
+        if let Some(switch_action) = &entry.alt_switch_action
+            && tapped(item.widget(cx, ids!(btn_row_source_switch)), actions, cx)
+        {
+            return vec![switch_action.clone()];
+        }
         let swipe = contact(item.widget(cx, ids!(row_pad)), actions);
         let trailing = entry.can_like
             || entry.yt_versions_track.is_some()

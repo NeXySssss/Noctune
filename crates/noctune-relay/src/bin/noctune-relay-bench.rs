@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -18,10 +18,10 @@ use noctune_connect_proto::{
 };
 use noctune_relay::config::{RelayConfig, RelayMode};
 use noctune_relay::{RelayHandle, spawn_relay};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::time::{interval, sleep};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -33,6 +33,10 @@ const HANDSHAKE_CONCURRENCY: usize = 64;
 const PROC_SAMPLE_INTERVAL_MS: u64 = 250;
 const SERVER_LINK_MBPS: f64 = 200.0;
 const SAFE_UTILIZATION_RATIO: f64 = 0.80;
+const PENDING_PING_TTL: Duration = Duration::from_secs(30);
+const PENDING_PING_MAX_ENTRIES: usize = 64;
+const HEALTHZ_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 struct BenchArgs {
@@ -250,14 +254,65 @@ fn find_sibling_relay_binary() -> Option<PathBuf> {
     }
 }
 
-fn reserve_ephemeral_port() -> Result<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .context("failed to bind ephemeral loopback port")?;
-    let addr = listener
-        .local_addr()
-        .context("failed to read ephemeral local_addr")?;
-    drop(listener);
-    Ok(addr)
+fn parse_listen_addr_from_log_line(line: &str) -> Option<SocketAddr> {
+    if !line.contains("noctune-relay listening") {
+        return None;
+    }
+    let after = line.split("listen=").nth(1)?;
+    let token = after
+        .split(|c: char| c.is_whitespace() || c == '\x1b')
+        .next()?;
+    let cleaned = token.trim_matches(|c: char| {
+        !c.is_ascii_alphanumeric() && c != '.' && c != ':' && c != '[' && c != ']'
+    });
+    cleaned.parse::<SocketAddr>().ok()
+}
+
+async fn read_bound_addr_from_stdout(child: &mut Child, timeout: Duration) -> Result<SocketAddr> {
+    let stdout = child
+        .stdout
+        .take()
+        .context("spawned relay stdout pipe missing")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to poll spawned relay status")?
+        {
+            bail!("spawned relay exited with status {status} before reporting listen address");
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out waiting for spawned relay to report bound listen address");
+        }
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(addr) = parse_listen_addr_from_log_line(&line) {
+                    // Drain remaining stdout so the child never blocks on a full pipe.
+                    tokio::spawn(async move {
+                        while let Ok(Some(_)) = lines.next_line().await {}
+                    });
+                    return Ok(addr);
+                }
+            }
+            Ok(Ok(None)) => {
+                let status = child
+                    .try_wait()
+                    .context("failed to poll spawned relay status after stdout EOF")?;
+                bail!(
+                    "spawned relay closed stdout before reporting listen address (status: {status:?})"
+                );
+            }
+            Ok(Err(err)) => {
+                return Err(err).context("failed reading spawned relay stdout");
+            }
+            Err(_) => {
+                bail!("timed out waiting for spawned relay to report bound listen address");
+            }
+        }
+    }
 }
 
 fn build_bench_relay_config(listen_addr: &str, connections: usize, rooms: usize) -> RelayConfig {
@@ -287,16 +342,32 @@ async fn wait_for_healthz(
     host_header: &str,
     path: &str,
     timeout: Duration,
+    mut child: Option<&mut Child>,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Ok(mut stream) = TcpStream::connect(tcp_addr).await {
+        if let Some(proc_child) = child.as_deref_mut()
+            && let Some(status) = proc_child
+                .try_wait()
+                .context("failed to poll spawned relay child status")?
+        {
+            bail!(
+                "spawned relay exited prematurely with status {status} before /healthz was ready"
+            );
+        }
+        if let Ok(Ok(mut stream)) =
+            tokio::time::timeout(HEALTHZ_PROBE_TIMEOUT, TcpStream::connect(tcp_addr)).await
+        {
             let req = format!(
                 "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
             );
-            if stream.write_all(req.as_bytes()).await.is_ok() {
+            if matches!(
+                tokio::time::timeout(HEALTHZ_PROBE_TIMEOUT, stream.write_all(req.as_bytes())).await,
+                Ok(Ok(()))
+            ) {
                 let mut buf = [0_u8; 512];
-                if let Ok(n) = stream.read(&mut buf).await
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(HEALTHZ_PROBE_TIMEOUT, stream.read(&mut buf)).await
                     && let Some(head_bytes) = buf.get(..n)
                     && !head_bytes.is_empty()
                 {
@@ -321,7 +392,14 @@ async fn prepare_target(args: &BenchArgs) -> Result<(TargetEndpoints, SpawnedRel
             endpoints.healthz_tcp_addr.as_deref(),
             endpoints.healthz_host_header.as_deref(),
         ) {
-            wait_for_healthz(addr, host, &endpoints.healthz_path, Duration::from_secs(10)).await?;
+            wait_for_healthz(
+                addr,
+                host,
+                &endpoints.healthz_path,
+                Duration::from_secs(10),
+                None,
+            )
+            .await?;
         }
         let guard = SpawnedRelayGuard {
             child: None,
@@ -342,15 +420,16 @@ async fn prepare_target(args: &BenchArgs) -> Result<(TargetEndpoints, SpawnedRel
     };
 
     if let Some(bin) = binary_path {
-        let addr = reserve_ephemeral_port()?;
-        let addr_str = addr.to_string();
-        let cfg = build_bench_relay_config(&addr_str, args.connections, args.rooms);
+        let cfg = build_bench_relay_config("127.0.0.1:0", args.connections, args.rooms);
         let toml_text = toml::to_string_pretty(&cfg)
             .context("failed to serialize temporary bench RelayConfig to TOML")?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let config_path = env::temp_dir().join(format!(
-            "noctune-relay-bench-{}-{}.toml",
+            "noctune-relay-bench-{}-{nonce}.toml",
             std::process::id(),
-            addr.port()
         ));
         fs::write(&config_path, toml_text)
             .with_context(|| format!("failed to write temp config {}", config_path.display()))?;
@@ -358,14 +437,16 @@ async fn prepare_target(args: &BenchArgs) -> Result<(TargetEndpoints, SpawnedRel
         let child = Command::new(&bin)
             .arg("--config")
             .arg(&config_path)
+            .env("RUST_LOG", "info,noctune_relay=info")
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("failed to spawn relay binary {}", bin.display()))?;
         let pid = child.id();
 
-        let guard = SpawnedRelayGuard {
+        let mut guard = SpawnedRelayGuard {
             child: Some(child),
             config_path: Some(config_path),
             in_process: None,
@@ -377,8 +458,31 @@ async fn prepare_target(args: &BenchArgs) -> Result<(TargetEndpoints, SpawnedRel
             ),
         };
 
-        if let Err(err) =
-            wait_for_healthz(&addr_str, &addr_str, "/healthz", Duration::from_secs(10)).await
+        let addr = match guard.child.as_mut() {
+            Some(proc_child) => {
+                match read_bound_addr_from_stdout(proc_child, Duration::from_secs(10)).await {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        guard.shutdown().await;
+                        return Err(err);
+                    }
+                }
+            }
+            None => {
+                guard.shutdown().await;
+                bail!("spawned relay child handle missing");
+            }
+        };
+        let addr_str = addr.to_string();
+
+        if let Err(err) = wait_for_healthz(
+            &addr_str,
+            &addr_str,
+            "/healthz",
+            Duration::from_secs(10),
+            guard.child.as_mut(),
+        )
+        .await
         {
             guard.shutdown().await;
             return Err(err);
@@ -771,10 +875,11 @@ where
 struct BenchContext {
     ws_url: String,
     handshake_sem: Arc<Semaphore>,
-    start_barrier: Arc<Notify>,
+    start_tx: Arc<watch::Sender<bool>>,
+    start_rx: watch::Receiver<bool>,
     ready_counter: Arc<AtomicU64>,
     total_devices: usize,
-    stop_flag: Arc<AtomicBool>,
+    stop_rx: watch::Receiver<bool>,
     metrics: Arc<BenchMetrics>,
     sample_manifest: Vec<u8>,
 }
@@ -906,18 +1011,16 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
     }
     ctx.metrics.auth_ok.fetch_add(1, Ordering::Relaxed);
     if ctx.ready_counter.fetch_add(1, Ordering::AcqRel) + 1 == ctx.total_devices as u64 {
-        ctx.start_barrier.notify_waiters();
+        let _ = ctx.start_tx.send(true);
     }
 
     // Wait for all peers (or stop signal if aborted) before starting steady-state load
+    let mut start_rx = ctx.start_rx.clone();
+    let mut stop_rx = ctx.stop_rx.clone();
     tokio::select! {
-        _ = ctx.start_barrier.notified() => {}
-        _ = async {
-            while !ctx.stop_flag.load(Ordering::Relaxed) {
-                sleep(Duration::from_millis(50)).await;
-            }
-        } => {
-            let _ = sink.close().await;
+        _ = async { let _ = start_rx.wait_for(|started| *started).await; } => {}
+        _ = async { let _ = stop_rx.wait_for(|stopped| *stopped).await; } => {
+            let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
             return;
         }
     }
@@ -925,7 +1028,13 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
     // Stagger initial timers per device so 1,024 clients don't fire in lockstep
     let stagger_ms = (dev.index as u64 * 13) % 900;
     if stagger_ms > 0 {
-        sleep(Duration::from_millis(stagger_ms)).await;
+        tokio::select! {
+            _ = sleep(Duration::from_millis(stagger_ms)) => {}
+            _ = async { let _ = stop_rx.wait_for(|stopped| *stopped).await; } => {
+                let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
+                return;
+            }
+        }
     }
 
     let mut state_tick = interval(Duration::from_millis(1000));
@@ -947,9 +1056,12 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
     let mut pending_pings: HashMap<i64, Instant> = HashMap::new();
     let mut local_rtts_us: Vec<u64> = Vec::with_capacity(32);
 
-    while !ctx.stop_flag.load(Ordering::Relaxed) {
+    while !*stop_rx.borrow() {
         tokio::select! {
             biased;
+            _ = async { let _ = stop_rx.wait_for(|stopped| *stopped).await; } => {
+                break;
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -1127,7 +1239,16 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
                     client_ms = last_ping_ms.saturating_add(1);
                 }
                 last_ping_ms = client_ms;
-                pending_pings.insert(client_ms, Instant::now());
+                let now = Instant::now();
+                pending_pings.retain(|_, sent_at| {
+                    now.saturating_duration_since(*sent_at) < PENDING_PING_TTL
+                });
+                if pending_pings.len() >= PENDING_PING_MAX_ENTRIES
+                    && let Some(oldest_key) = pending_pings.keys().min().copied()
+                {
+                    pending_pings.remove(&oldest_key);
+                }
+                pending_pings.insert(client_ms, now);
                 let ping = WireMessage::Ping { client_ms };
                 if send_wire_msg(&mut sink, &ping, &ctx.metrics).await.is_err() {
                     ctx.metrics.ws_errors.fetch_add(1, Ordering::Relaxed);
@@ -1240,7 +1361,7 @@ async fn run_virtual_device(dev: VirtualDevice, ctx: Arc<BenchContext>) {
         let mut guard = ctx.metrics.ping_rtts_us.lock().await;
         guard.extend_from_slice(&local_rtts_us);
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
 }
 
 fn percentile_ms(sorted_us: &[u64], pct: f64) -> f64 {
@@ -1329,17 +1450,19 @@ async fn main() -> Result<()> {
     let sample_manifest = build_sample_manifest_bytes(1)?;
     let metrics = Arc::new(BenchMetrics::new());
     let handshake_sem = Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY));
-    let start_barrier = Arc::new(Notify::new());
+    let (start_tx, start_rx) = watch::channel(false);
+    let start_tx = Arc::new(start_tx);
     let ready_counter = Arc::new(AtomicU64::new(0));
-    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = watch::channel(false);
 
     let bench_ctx = Arc::new(BenchContext {
         ws_url: endpoints.ws_url.clone(),
         handshake_sem,
-        start_barrier: Arc::clone(&start_barrier),
+        start_tx: Arc::clone(&start_tx),
+        start_rx,
         ready_counter,
         total_devices: args.connections,
-        stop_flag: Arc::clone(&stop_flag),
+        stop_rx,
         metrics: Arc::clone(&metrics),
         sample_manifest,
     });
@@ -1378,7 +1501,7 @@ async fn main() -> Result<()> {
         sleep(Duration::from_millis(50)).await;
     }
     // Always release ready tasks even if some connections failed auth.
-    start_barrier.notify_waiters();
+    let _ = start_tx.send(true);
     let ramp_secs = ramp_start.elapsed().as_secs_f64();
 
     // Begin steady-state measurement window
@@ -1390,8 +1513,7 @@ async fn main() -> Result<()> {
     metrics.stop_measuring();
 
     let proc_report = proc_sampler.finish().await;
-    stop_flag.store(true, Ordering::Release);
-    start_barrier.notify_waiters();
+    let _ = stop_tx.send(true);
 
     for task in device_tasks {
         let _ = task.await;

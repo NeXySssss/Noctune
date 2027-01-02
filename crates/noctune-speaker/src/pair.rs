@@ -102,14 +102,22 @@ fn apply_relay_overrides(
     relay_mode: Option<SpeakerRelayMode>,
     relay_url: Option<&str>,
 ) -> Result<()> {
+    let prev_mode = cfg.relay_mode;
+    let prev_private_url = cfg.private_relay_url.clone();
     if let Some(mode) = relay_mode {
         cfg.relay_mode = mode.to_connect_relay_mode();
+        if !cfg.relay_mode.is_private() {
+            cfg.pinned_relay_pk = None;
+        }
     }
     if let Some(raw_url) = relay_url.map(str::trim).filter(|s| !s.is_empty()) {
         let norm_http = normalize_relay_http_base(raw_url)
             .ok_or_else(|| anyhow!("invalid relay_url '{raw_url}'"))?;
         if cfg.relay_mode.is_private() {
             cfg.set_private_relay_url(raw_url);
+            if !prev_mode.is_private() || cfg.private_relay_url != prev_private_url {
+                cfg.pinned_relay_pk = None;
+            }
         } else {
             cfg.coordinator_url = norm_http;
         }
@@ -120,18 +128,24 @@ fn apply_relay_overrides(
     Ok(())
 }
 
-fn apply_pairing_uri_relay(cfg: &mut ConnectConfig, relay_url: &str) {
-    let Ok(incoming_ws) = normalize_relay_ws_url(relay_url) else {
-        return;
-    };
+fn apply_pairing_uri_relay(cfg: &mut ConnectConfig, relay_url: &str) -> Result<()> {
+    let incoming_ws = normalize_relay_ws_url(relay_url)
+        .map_err(|e| anyhow!("invalid relay_url '{relay_url}' in pairing URI: {e}"))?;
     let official_ws = normalize_relay_ws_url(&cfg.effective_coordinator_url()).ok();
     if official_ws.as_deref() == Some(incoming_ws.as_str()) {
         cfg.relay_mode = ConnectRelayMode::Official;
         cfg.pinned_relay_pk = None;
     } else {
+        let prev_private_ws = normalize_relay_ws_url(&cfg.private_relay_url).ok();
+        if cfg.relay_mode != ConnectRelayMode::Private
+            || prev_private_ws.as_deref() != Some(incoming_ws.as_str())
+        {
+            cfg.pinned_relay_pk = None;
+        }
         cfg.relay_mode = ConnectRelayMode::Private;
         cfg.set_private_relay_url(&incoming_ws);
     }
+    Ok(())
 }
 
 fn apply_room_secret_for_speaker(
@@ -165,12 +179,17 @@ fn apply_room_secret_for_speaker(
 }
 
 fn parse_sync_key_config(raw: &str) -> Result<CloudSyncConfig> {
+    const SYNC_URI_PREFIX: &str = "noctune://sync?";
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("sync key must not be empty");
     }
-    if trimmed.starts_with("noctune://sync?") || trimmed.starts_with("NOCTUNE://SYNC?") {
-        return CloudSyncConfig::from_pairing_input(trimmed)
+    if let Some(prefix) = trimmed.get(..SYNC_URI_PREFIX.len())
+        && prefix.eq_ignore_ascii_case(SYNC_URI_PREFIX)
+        && let Some(rest) = trimmed.get(SYNC_URI_PREFIX.len()..)
+    {
+        let normalized_uri = format!("{SYNC_URI_PREFIX}{rest}");
+        return CloudSyncConfig::from_pairing_input(&normalized_uri)
             .ok_or_else(|| anyhow!("invalid noctune://sync URI"));
     }
     if trimmed.chars().count() < 12 {
@@ -198,6 +217,7 @@ pub async fn pair_speaker(opts: PairOptions) -> Result<PairOutcome> {
         cfg.device_name = DEFAULT_SPEAKER_NAME.to_string();
     }
 
+    let mut pending_sync_cfg: Option<CloudSyncConfig> = None;
     match opts.source {
         PairSource::Code(raw_code) => {
             let norm_code = normalize_spake2_code(&raw_code)
@@ -228,7 +248,7 @@ pub async fn pair_speaker(opts: PairOptions) -> Result<PairOutcome> {
                 anyhow!("invalid Noctune Connect v2 pairing URI (expected noctune-connect://v2/pair?...)")
             })?;
             if opts.relay_mode.is_none() && opts.relay_url.is_none() {
-                apply_pairing_uri_relay(&mut cfg, &parsed.relay_url);
+                apply_pairing_uri_relay(&mut cfg, &parsed.relay_url)?;
             } else {
                 apply_relay_overrides(&mut cfg, opts.relay_mode, opts.relay_url.as_deref())?;
             }
@@ -244,19 +264,22 @@ pub async fn pair_speaker(opts: PairOptions) -> Result<PairOutcome> {
             let sync_cfg = parse_sync_key_config(&raw_key)?;
             let derived = derive_room_secret_from_sync(&sync_cfg)
                 .ok_or_else(|| anyhow!("failed to derive room_secret from sync key"))?;
-            save_sync_config(data_dir, &sync_cfg)?;
             apply_room_secret_for_speaker(
                 &mut secrets,
                 &device_identity,
                 &cfg.device_name,
                 *derived,
             )?;
+            pending_sync_cfg = Some(sync_cfg);
         }
     }
 
     cfg.enabled = true;
     cfg.device_id = device_identity.device_id.clone();
     save_config_and_secrets(data_dir, &cfg, &secrets)?;
+    if let Some(ref sync_cfg) = pending_sync_cfg {
+        save_sync_config(data_dir, sync_cfg)?;
+    }
 
     let room_id = secrets
         .room_secret()
@@ -460,5 +483,41 @@ mod tests {
         let expected_secret = derive_room_secret_from_sync(&expected_sync).unwrap();
         let expected_room = RoomIdentity::from_secret(*expected_secret).unwrap();
         assert_eq!(out.room_id, expected_room.room_id().to_hex());
+
+        // Mixed-case noctune://sync? URI scheme parses identically
+        let mixed_uri = format!("Noctune://Sync?m=nostr&k={key}");
+        let parsed_mixed = parse_sync_key_config(&mixed_uri).unwrap();
+        assert_eq!(parsed_mixed.backend, CloudSyncBackend::Nostr);
+        assert_eq!(parsed_mixed.nostr_sync_key, key);
+    }
+
+    #[test]
+    fn relay_uri_errors_propagate_and_mode_switch_clears_pinned_pk() {
+        let mut cfg = ConnectConfig {
+            relay_mode: ConnectRelayMode::Private,
+            pinned_relay_pk: Some("cd".repeat(32)),
+            ..Default::default()
+        };
+        cfg.set_private_relay_url("wss://old.example.com/v1/ws");
+
+        let before = cfg.clone();
+        assert!(apply_pairing_uri_relay(&mut cfg, "ftp://invalid-relay").is_err());
+        assert_eq!(cfg.relay_mode, before.relay_mode);
+        assert_eq!(cfg.private_relay_url, before.private_relay_url);
+        assert_eq!(cfg.pinned_relay_pk, before.pinned_relay_pk);
+
+        apply_relay_overrides(&mut cfg, Some(SpeakerRelayMode::Official), None).unwrap();
+        assert_eq!(cfg.relay_mode, ConnectRelayMode::Official);
+        assert!(cfg.pinned_relay_pk.is_none());
+
+        cfg.relay_mode = ConnectRelayMode::Private;
+        cfg.pinned_relay_pk = Some("ef".repeat(32));
+        apply_relay_overrides(
+            &mut cfg,
+            Some(SpeakerRelayMode::Private),
+            Some("wss://new.example.com/v1/ws"),
+        )
+        .unwrap();
+        assert!(cfg.pinned_relay_pk.is_none());
     }
 }

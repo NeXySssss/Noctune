@@ -25,6 +25,168 @@ const QUEUE_BPM_TO_TRAILING_GAP_W: f32 = 6.0;
 const QUEUE_TRAILING_SLOT_W: f32 = 22.0;
 const QUEUE_ROW_PX_W: f32 = 6.0; // matches `.px_1p5()` (0.375rem = 6px * ui_scale)
 const QUEUE_REORD_GAP_W: f32 = 4.0;
+const MAX_QUEUE_REM_SECS: f64 = 365.0 * 86_400.0;
+
+fn format_deck_summary(
+    cur_dj: Option<&noctune_audio::TrackDjAnalysis>,
+    next_dj: Option<&noctune_audio::TrackDjAnalysis>,
+) -> String {
+    let valid = |a: &noctune_audio::TrackDjAnalysis| {
+        a.bpm.is_finite() && a.bpm > 0.0 && a.bpm.round() >= 1.0
+    };
+    match (cur_dj.filter(|a| valid(a)), next_dj.filter(|b| valid(b))) {
+        (Some(a), Some(b)) => format!(
+            "{:.0} BPM {}  →  {:.0} BPM {}",
+            a.bpm, a.camelot, b.bpm, b.camelot
+        ),
+        (Some(a), None) => format!("Сейчас: {:.0} BPM {}", a.bpm, a.camelot),
+        (None, Some(b)) => format!("Далее: {:.0} BPM {}", b.bpm, b.camelot),
+        (None, None) => "Плавное сведение с разделением вокала".to_string(),
+    }
+}
+
+fn format_queue_remaining_and_finish(
+    cur_rem: f64,
+    upcoming_secs: f64,
+    playback_speed: f32,
+    now: chrono::DateTime<chrono::Local>,
+) -> Option<(String, String)> {
+    let cur = if cur_rem.is_finite() && cur_rem > 0.0 {
+        cur_rem.min(MAX_QUEUE_REM_SECS)
+    } else {
+        0.0
+    };
+    let up = if upcoming_secs.is_finite() && upcoming_secs > 0.0 {
+        upcoming_secs.min(MAX_QUEUE_REM_SECS)
+    } else {
+        0.0
+    };
+    let speed = if playback_speed.is_finite() && playback_speed > 0.0 {
+        (playback_speed as f64).max(0.5)
+    } else {
+        1.0
+    };
+    let raw_rem = (cur + up) / speed;
+    if !raw_rem.is_finite() || raw_rem < 0.0 {
+        return None;
+    }
+    let rem_secs = raw_rem.min(MAX_QUEUE_REM_SECS);
+    let total_secs = rem_secs.round() as u64;
+    let total_secs_i64 = i64::try_from(total_secs).ok()?;
+    let delta = chrono::Duration::try_seconds(total_secs_i64)?;
+    let finish_dt = now.checked_add_signed(delta)?;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let dur_text = if hours > 0 {
+        format!("{hours} ч {mins:02} мин")
+    } else if mins > 0 {
+        format!("{mins} мин {secs:02} с")
+    } else {
+        format!("{secs} с")
+    };
+    let finish_at = finish_dt.format("%H:%M").to_string();
+    Some((dur_text, finish_at))
+}
+
+fn estimate_queue_header_height(
+    dj_on: bool,
+    dj_settings_open: bool,
+    has_neural_status: bool,
+    has_dj_mixing_bar: bool,
+    has_queue_time: bool,
+    panel_w: f32,
+    scale: f32,
+) -> f32 {
+    let s = if scale.is_finite() && scale > 0.1 {
+        scale
+    } else {
+        1.0
+    };
+    let mut h = if dj_on && dj_settings_open {
+        355.0
+    } else if dj_on {
+        200.0
+    } else {
+        145.0
+    };
+    if has_neural_status {
+        h += 26.0;
+    }
+    if has_dj_mixing_bar {
+        h += 12.0;
+    }
+    if has_queue_time {
+        h += 20.0;
+    }
+    if panel_w.is_finite() && panel_w > 0.0 && panel_w < 360.0 * s {
+        h += 30.0;
+    }
+    h * s
+}
+
+fn queue_virtual_window(
+    q_total: usize,
+    scroll_y: f32,
+    header_est: f32,
+    vp_h: f32,
+    q_row_h: f32,
+    overscan: usize,
+) -> (usize, usize) {
+    if q_total == 0 {
+        return (0, 0);
+    }
+    let row_h = if q_row_h.is_finite() && q_row_h >= 1.0 {
+        q_row_h
+    } else {
+        54.0
+    };
+    let safe_vp = if vp_h.is_finite() && vp_h > 0.0 {
+        vp_h
+    } else {
+        700.0
+    };
+    let safe_scroll = if scroll_y.is_finite() && scroll_y > 0.0 {
+        scroll_y
+    } else {
+        0.0
+    };
+    let safe_header = if header_est.is_finite() && header_est > 0.0 {
+        header_est
+    } else {
+        0.0
+    };
+    let max_list_scroll = (q_total as f32 * row_h - safe_vp).max(0.0);
+    let list_scroll = (safe_scroll - safe_header).max(0.0).min(max_list_scroll);
+    let q_start = ((list_scroll / row_h).floor() as usize)
+        .saturating_sub(overscan)
+        .min(q_total);
+    let q_vis = ((safe_vp / row_h).ceil() as usize)
+        .saturating_add(overscan.saturating_mul(2))
+        .saturating_add(4);
+    let q_end = q_start.saturating_add(q_vis).min(q_total);
+    (q_start, q_end)
+}
+
+fn compute_eq_group_delta(gains: &[f32], start: usize, end: usize, target_db: f32) -> Option<f32> {
+    if !target_db.is_finite() || start >= end || end > gains.len() {
+        return None;
+    }
+    let slice = &gains[start..end];
+    let mut sum = 0.0f32;
+    let mut min_g = f32::INFINITY;
+    let mut max_g = f32::NEG_INFINITY;
+    for &g in slice {
+        let safe = if g.is_finite() { g.clamp(-12.0, 12.0) } else { 0.0 };
+        sum += safe;
+        min_g = min_g.min(safe);
+        max_g = max_g.max(safe);
+    }
+    let live_avg = sum / slice.len() as f32;
+    let min_delta = -12.0 - min_g;
+    let max_delta = (12.0 - max_g).max(min_delta);
+    Some((target_db - live_avg).clamp(min_delta, max_delta))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QueueDjCells {
@@ -219,7 +381,7 @@ impl NoctuneApp {
                                 this.right_open = false;
                                 cx.notify();
                             }))
-                            .child(icon(Icon::Close, 14.0, theme::text_secondary())),
+                            .child(icon(Icon::Close, self.s(14.0), theme::text_secondary())),
                     ),
             ),
             noctune_cache::LayoutMode::LiquidGlass => {
@@ -304,7 +466,7 @@ impl NoctuneApp {
                                     this.right_open = false;
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Close, 13.0, theme::text_secondary())),
+                                .child(icon(Icon::Close, self.s(13.0), theme::text_secondary())),
                         ),
                 )
             }
@@ -394,6 +556,7 @@ impl NoctuneApp {
         } else {
             theme::text_muted()
         };
+        let is_jam_guest = self.ui.jam.role == noctune_core::JamRole::Guest;
 
         let content: gpui::Div = match effective_tab {
             RightTab::Menu => self.render_mobile_menu_tab(cx),
@@ -424,9 +587,9 @@ impl NoctuneApp {
                         .child(
                             div()
                                 .id("np_speed_toggle")
-                                .h(px(32.))
+                                .h(self.spx(32.))
                                 .px_1()
-                                .rounded(px(6.))
+                                .rounded(self.spx(6.))
                                 .hover(|s| s.bg(theme::bg_row_hover()))
                                 .active(|s| s.opacity(0.75))
                                 .cursor_pointer()
@@ -451,7 +614,7 @@ impl NoctuneApp {
                                         .items_center()
                                         .gap_1p5()
                                         .whitespace_nowrap()
-                                        .text_size(px(11.0))
+                                        .text_size(self.spx(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if modified {
                                             theme::accent_gold()
@@ -492,7 +655,7 @@ impl NoctuneApp {
                                     .hover(|s| s.bg(theme::bg_chip_hover()))
                                     .active(|s| s.opacity(0.75))
                                     .cursor_pointer()
-                                    .text_size(px(10.5))
+                                    .text_size(self.spx(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if sel {
                                         theme::accent_gold()
@@ -509,17 +672,19 @@ impl NoctuneApp {
                             );
                         }
 
+                        let ui_scale = self.ui_scale;
                         fn sp_step_btn(
                             id: &'static str,
                             text: &'static str,
+                            scale: f32,
                             on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)
                                 + 'static,
                         ) -> impl IntoElement {
                             div()
                                 .id(id)
-                                .w(px(24.))
-                                .h(px(22.))
-                                .rounded(px(6.))
+                                .w(px(24. * scale))
+                                .h(px(22. * scale))
+                                .rounded(px(6. * scale))
                                 .bg(theme::bg_chip())
                                 .hover(|s| s.bg(theme::bg_chip_hover()))
                                 .active(|s| s.opacity(0.75))
@@ -547,7 +712,7 @@ impl NoctuneApp {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(self.spx(11.0))
                                                 .text_color(theme::text_secondary())
                                                 .whitespace_nowrap()
                                                 .child("Скорость"),
@@ -560,6 +725,7 @@ impl NoctuneApp {
                                                 .child(sp_step_btn(
                                                     "np_spd_dec",
                                                     "−",
+                                                    ui_scale,
                                                     cx.listener(|this, _, _, cx| {
                                                         let cur = if this.ui.playback_speed > 0.0 {
                                                             this.ui.playback_speed
@@ -577,7 +743,7 @@ impl NoctuneApp {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .min_w(px(42.))
+                                                        .min_w(self.spx(42.))
                                                         .text_center()
                                                         .whitespace_nowrap()
                                                         .text_xs()
@@ -588,6 +754,7 @@ impl NoctuneApp {
                                                 .child(sp_step_btn(
                                                     "np_spd_inc",
                                                     "+",
+                                                    ui_scale,
                                                     cx.listener(|this, _, _, cx| {
                                                         let cur = if this.ui.playback_speed > 0.0 {
                                                             this.ui.playback_speed
@@ -613,7 +780,7 @@ impl NoctuneApp {
                                         .gap_2()
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(self.spx(11.0))
                                                 .text_color(theme::text_secondary())
                                                 .whitespace_nowrap()
                                                 .child("Тон"),
@@ -626,6 +793,7 @@ impl NoctuneApp {
                                                 .child(sp_step_btn(
                                                     "np_pit_dec",
                                                     "−",
+                                                    ui_scale,
                                                     cx.listener(|this, _, _, cx| {
                                                         let spd = if this.ui.playback_speed > 0.0 {
                                                             this.ui.playback_speed
@@ -642,7 +810,7 @@ impl NoctuneApp {
                                                 ))
                                                 .child(
                                                     div()
-                                                        .min_w(px(42.))
+                                                        .min_w(self.spx(42.))
                                                         .text_center()
                                                         .whitespace_nowrap()
                                                         .text_xs()
@@ -653,6 +821,7 @@ impl NoctuneApp {
                                                 .child(sp_step_btn(
                                                     "np_pit_inc",
                                                     "+",
+                                                    ui_scale,
                                                     cx.listener(|this, _, _, cx| {
                                                         let spd = if this.ui.playback_speed > 0.0 {
                                                             this.ui.playback_speed
@@ -857,7 +1026,7 @@ impl NoctuneApp {
                                                         } else {
                                                             Icon::HeartOutline
                                                         },
-                                                        18.0,
+                                                        18.0 * self.ui_scale,
                                                         if liked {
                                                             if self.is_liquid_glass() {
                                                                 theme::lg_heart_ink()
@@ -894,7 +1063,7 @@ impl NoctuneApp {
                                                     )
                                                     .child(icon(
                                                         Icon::More,
-                                                        17.0,
+                                                        self.s(17.0),
                                                         theme::text_secondary(),
                                                     )),
                                             ),
@@ -949,7 +1118,7 @@ impl NoctuneApp {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(icon(Icon::Wave, 14.0, theme::accent_gold()))
+                                        .child(icon(Icon::Wave, self.s(14.0), theme::accent_gold()))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -968,7 +1137,7 @@ impl NoctuneApp {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(px(10.5))
+                                                        .text_size(self.spx(10.5))
                                                         .text_color(theme::text_secondary())
                                                         .child(meta_line),
                                                 ),
@@ -1015,7 +1184,7 @@ impl NoctuneApp {
                                                         ))
                                                         .child(icon(
                                                             Icon::StarFilled,
-                                                            12.0,
+                                                            self.s(12.0),
                                                             theme::accent_gold(),
                                                         ))
                                                         .child("Сохранить"),
@@ -1095,7 +1264,7 @@ impl NoctuneApp {
                                     });
                                     cx.notify();
                                 }))
-                                .child(icon(Icon::Wave, 13.0, theme::accent_gold()))
+                                .child(icon(Icon::Wave, self.s(13.0), theme::accent_gold()))
                                 .child("Бесшовно продолжить волной"),
                         );
                     }
@@ -1145,7 +1314,7 @@ impl NoctuneApp {
                                         }))
                                         .child(icon(
                                             if filled { Icon::StarFilled } else { Icon::Star },
-                                            14.0,
+                                            self.s(14.0),
                                             if filled {
                                                 theme::accent_gold()
                                             } else {
@@ -1169,7 +1338,7 @@ impl NoctuneApp {
                                     .py_0p5()
                                     .rounded(px(5.))
                                     .bg(rgba(0xffffff0e))
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .text_color(theme::white())
                                     .child(div().whitespace_nowrap().child(format!("#{tag}")))
                                     .child(
@@ -1241,12 +1410,12 @@ impl NoctuneApp {
                                         this.rt.spawn(async move { c.seek_secs(pos).await });
                                         cx.notify();
                                     }))
-                                    .child(icon(Icon::Bookmark, 11.5, theme::accent_gold()))
+                                    .child(icon(Icon::Bookmark, self.s(11.5), theme::accent_gold()))
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(theme::accent_gold())
                                             .child(format_mmss(pos)),
@@ -1256,7 +1425,7 @@ impl NoctuneApp {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(11.0))
+                                            .text_size(self.spx(11.0))
                                             .text_color(theme::text_secondary())
                                             .child(note_lbl),
                                     )
@@ -1397,7 +1566,7 @@ impl NoctuneApp {
                             .ui
                             .dj_analyses
                             .get(&cur.id)
-                            .filter(|a| a.bpm > 0.0)
+                            .filter(|a| a.bpm.is_finite() && a.bpm > 0.0)
                             .map(|a| {
                                 if a.camelot.is_empty() {
                                     format!("{:.0} BPM", a.bpm)
@@ -1438,7 +1607,7 @@ impl NoctuneApp {
                                             d.child(
                                                 div()
                                                     .whitespace_nowrap()
-                                                    .text_size(px(11.0))
+                                                    .text_size(self.spx(11.0))
                                                     .text_color(muted_ink)
                                                     .child(txt),
                                             )
@@ -1474,7 +1643,7 @@ impl NoctuneApp {
                                                     .gap(px(1.))
                                                     .child(
                                                         div()
-                                                            .text_size(px(10.5))
+                                                            .text_size(self.spx(10.5))
                                                             .text_color(muted_ink)
                                                             .child(item.title.clone()),
                                                     )
@@ -1513,14 +1682,15 @@ impl NoctuneApp {
                     }
 
                     // "Далее в очереди" card (respects RepeatMode::Track & RepeatMode::Playlist wrap-around)
+                    let next_q_idx = self.ui.queue_index.saturating_add(1);
                     let next_entry: Option<(usize, &noctune_api::Track, &'static str)> =
                         match self.ui.repeat {
                             RepeatMode::Track => Some((self.ui.queue_index, cur, "Повтор трека")),
                             RepeatMode::Playlist => self
                                 .ui
                                 .queue
-                                .get(self.ui.queue_index + 1)
-                                .map(|t| (self.ui.queue_index + 1, t, "Далее в очереди"))
+                                .get(next_q_idx)
+                                .map(|t| (next_q_idx, t, "Далее в очереди"))
                                 .or_else(|| {
                                     self.ui
                                         .queue
@@ -1530,8 +1700,8 @@ impl NoctuneApp {
                             RepeatMode::None => self
                                 .ui
                                 .queue
-                                .get(self.ui.queue_index + 1)
-                                .map(|t| (self.ui.queue_index + 1, t, "Далее в очереди")),
+                                .get(next_q_idx)
+                                .map(|t| (next_q_idx, t, "Далее в очереди")),
                         };
                     if let Some((next_idx, next_tr, next_heading)) = next_entry {
                         let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
@@ -1584,8 +1754,10 @@ impl NoctuneApp {
                                         .gap_2p5()
                                         .p_1p5()
                                         .rounded(px(6.))
-                                        .hover(|s| s.bg(theme::bg_row_hover()))
-                                        .cursor_pointer()
+                                        .when(!is_jam_guest, |d| {
+                                            d.hover(|s| s.bg(theme::bg_row_hover()))
+                                                .cursor_pointer()
+                                        })
                                         .on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(
@@ -1601,12 +1773,21 @@ impl NoctuneApp {
                                                 },
                                             ),
                                         )
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            let c = this.core.clone();
-                                            this.rt.spawn(async move {
-                                                c.jump_to_queue_index(next_idx).await
-                                            });
-                                        }))
+                                        .when(!is_jam_guest, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                                    this.show_toast(
+                                                        "В режиме Jam гостя переключение треков доступно хосту",
+                                                    );
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let c = this.core.clone();
+                                                this.rt.spawn(async move {
+                                                    c.jump_to_queue_index(next_idx).await
+                                                });
+                                            }))
+                                        })
                                         .child(self.cover_img(next_tr.cover_url(100), 42.0, 5.0))
                                         .child(
                                             div()
@@ -1701,20 +1882,14 @@ impl NoctuneApp {
                 let next_dj = self
                     .ui
                     .queue
-                    .get(self.ui.queue_index + 1)
+                    .get(self.ui.queue_index.saturating_add(1))
                     .and_then(|t| self.ui.dj_analyses.get(&t.id));
 
-                let deck_summary = match (cur_dj, next_dj) {
-                    (Some(a), Some(b)) => format!(
-                        "{:.0} BPM {}  →  {:.0} BPM {}",
-                        a.bpm, a.camelot, b.bpm, b.camelot
-                    ),
-                    (Some(a), None) if a.bpm > 0.0 => {
-                        format!("Сейчас: {:.0} BPM {}", a.bpm, a.camelot)
-                    }
-                    _ => "Плавное сведение с разделением вокала".to_string(),
-                };
+                let deck_summary = format_deck_summary(cur_dj, next_dj);
                 let dj_settings_open = DJ_SETTINGS_OPEN.with(std::cell::Cell::get);
+                let has_neural_status =
+                    dj_on && !self.ui.dj_neural_status.is_empty() && !self.ui.dj_mixing;
+                let has_dj_mixing_bar = self.ui.dj_mixing;
 
                 let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                 let mut dj_card = div()
@@ -1773,10 +1948,15 @@ impl NoctuneApp {
                                                 } else {
                                                     self.ui.dj_active_fx.as_str()
                                                 };
-                                                format!(
-                                                    "⚡ {fx} {}%",
-                                                    (self.ui.dj_mix_progress * 100.0).round() as u32
-                                                )
+                                                let mix_pct = if self.ui.dj_mix_progress.is_finite() {
+                                                    (self.ui.dj_mix_progress.clamp(0.0, 1.0)
+                                                        * 100.0)
+                                                        .round()
+                                                        as u32
+                                                } else {
+                                                    0
+                                                };
+                                                format!("⚡ {fx} {mix_pct}%")
                                             } else {
                                                 "Club AI DJ".to_string()
                                             }),
@@ -1833,7 +2013,7 @@ impl NoctuneApp {
                             .child(deck_summary),
                     );
 
-                if dj_on && !self.ui.dj_neural_status.is_empty() && !self.ui.dj_mixing {
+                if has_neural_status {
                     let is_ready = self.ui.dj_neural_status.starts_with('✓');
                     dj_card = dj_card.child(
                         div()
@@ -1845,7 +2025,7 @@ impl NoctuneApp {
                             } else {
                                 theme::with_alpha(theme::accent_secondary(), 0.14)
                             })
-                            .text_size(px(10.5))
+                            .text_size(self.spx(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_ready {
                                 rgb(0x4ade80).into()
@@ -1856,18 +2036,23 @@ impl NoctuneApp {
                     );
                 }
 
-                if self.ui.dj_mixing {
+                if has_dj_mixing_bar {
+                    let mix_w = if self.ui.dj_mix_progress.is_finite() {
+                        self.ui.dj_mix_progress.clamp(0.02, 1.0)
+                    } else {
+                        0.02
+                    };
                     dj_card = dj_card.child(
                         div()
                             .w_full()
-                            .h(px(4.))
+                            .h(self.spx(4.))
                             .rounded_full()
                             .bg(rgba(0xffffff1a))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(self.ui.dj_mix_progress.clamp(0.02, 1.0)))
+                                    .w(relative(mix_w))
                                     .rounded_full()
                                     .bg(theme::accent_gold()),
                             ),
@@ -1876,30 +2061,35 @@ impl NoctuneApp {
 
                 if dj_on {
                     // Instant Pioneer CDJ "Drop / Mix Now!" button
-                    dj_card = dj_card.child(
-                        div()
-                            .id("dj_mix_now_btn")
-                            .w_full()
-                            .py_1p5()
-                            .rounded(px(8.))
-                            .bg(theme::accent_gold())
-                            .hover(|s| s.bg(theme::accent_gold_hover()))
-                            .active(|s| s.opacity(0.8))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .text_color(theme::text_on_accent())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let c = this.core.clone();
-                                this.rt.spawn(async move { c.trigger_dj_mix_now().await });
-                                cx.notify();
-                            }))
-                            .child("⚡ Свести сейчас в следующий трек"),
-                    );
+                    if !is_jam_guest {
+                        dj_card = dj_card.child(
+                            div()
+                                .id("dj_mix_now_btn")
+                                .w_full()
+                                .py_1p5()
+                                .rounded(px(8.))
+                                .bg(theme::accent_gold())
+                                .hover(|s| s.bg(theme::accent_gold_hover()))
+                                .active(|s| s.opacity(0.8))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(theme::text_on_accent())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                        return;
+                                    }
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move { c.trigger_dj_mix_now().await });
+                                    cx.notify();
+                                }))
+                                .child("⚡ Свести сейчас в следующий трек"),
+                        );
+                    }
 
                     // Toggleable advanced DJ settings row so queue tracks stay visible above the fold
                     let dj_cfg_summary = format!(
@@ -1930,7 +2120,7 @@ impl NoctuneApp {
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_size(px(11.0))
+                                    .text_size(self.spx(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::white())
                                     .child(if dj_settings_open {
@@ -1943,7 +2133,7 @@ impl NoctuneApp {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(10.5))
+                                    .text_size(self.spx(10.5))
                                     .text_color(muted_ink)
                                     .child(dj_cfg_summary),
                             ),
@@ -2120,82 +2310,94 @@ impl NoctuneApp {
                             .child(mode_row)
                             .child(st_row)
                             .child(len_row)
-                            .child(
-                                div()
-                                    .id("dj_sort_btn")
-                                    .w_full()
-                                    .py_1p5()
-                                    .rounded(px(7.))
-                                    .bg(rgba(0xffffff12))
-                                    .hover(|s| s.bg(rgba(0xffffff20)))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::white())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let c = this.core.clone();
-                                        this.rt
-                                            .spawn(async move { c.sort_queue_for_dj_mix().await });
-                                        cx.notify();
-                                    }))
-                                    .child(if self.ui.dj_sorting {
-                                        "Анализирую треки..."
-                                    } else {
-                                        "Упорядочить по темпу и гармонии"
-                                    }),
-                            );
+                            .when(!is_jam_guest, |d| {
+                                d.child(
+                                    div()
+                                        .id("dj_sort_btn")
+                                        .w_full()
+                                        .py_1p5()
+                                        .rounded(px(7.))
+                                        .bg(rgba(0xffffff12))
+                                        .hover(|s| s.bg(rgba(0xffffff20)))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::white())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                                return;
+                                            }
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.sort_queue_for_dj_mix().await
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(if self.ui.dj_sorting {
+                                            "Анализирую треки..."
+                                        } else {
+                                            "Упорядочить по темпу и гармонии"
+                                        }),
+                                )
+                            });
                     }
                 }
 
+                let q_rev = self.ui.queue_revision;
+                let q_idx = self.ui.queue_index;
                 let queue_time_banner =
                     if self.ui.settings.modules.queue_time && !self.ui.queue.is_empty() {
-                        let cur_rem = (self.ui.duration_secs - self.live_pos_secs).max(0.0);
+                        let cur_rem = if self.ui.duration_secs.is_finite()
+                            && self.live_pos_secs.is_finite()
+                        {
+                            (self.ui.duration_secs - self.live_pos_secs).max(0.0)
+                        } else {
+                            0.0
+                        };
                         let upcoming = self
                             .ui
                             .queue
-                            .get(self.ui.queue_index.saturating_add(1)..)
+                            .get(q_idx.saturating_add(1)..)
                             .unwrap_or(&[]);
                         let upcoming_secs: f64 = upcoming
                             .iter()
-                            .filter(|t| !noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, t))
+                            .filter(|t| {
+                                !noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, t)
+                            })
                             .map(|t| t.duration_secs())
-                            .sum();
-                        let speed = (self.ui.playback_speed as f64).max(0.5);
-                        let rem_secs = ((cur_rem + upcoming_secs) / speed).max(0.0);
-                        let total_secs = rem_secs.round() as u64;
-                        let hours = total_secs / 3600;
-                        let mins = (total_secs % 3600) / 60;
-                        let secs = total_secs % 60;
-                        let dur_text = if hours > 0 {
-                            format!("{hours} ч {mins:02} мин")
-                        } else if mins > 0 {
-                            format!("{mins} мин {secs:02} с")
-                        } else {
-                            format!("{secs} с")
-                        };
-                        let finish_at =
-                            (chrono::Local::now() + chrono::Duration::seconds(total_secs as i64))
-                                .format("%H:%M")
-                                .to_string();
-                        Some((dur_text, finish_at))
+                            .filter(|&s| s.is_finite() && s > 0.0 && s <= MAX_QUEUE_REM_SECS)
+                            .fold(0.0f64, |acc, s| (acc + s).min(MAX_QUEUE_REM_SECS));
+                        format_queue_remaining_and_finish(
+                            cur_rem,
+                            upcoming_secs,
+                            self.ui.playback_speed,
+                            chrono::Local::now(),
+                        )
                     } else {
                         None
                     };
                 let has_queue_time = queue_time_banner.is_some();
 
                 let q_total = self.ui.queue.len();
-                let q_row_h: f32 = self.s(54.0);
-                let header_est: f32 = self.s(if dj_on && dj_settings_open {
-                    355.0
-                } else if dj_on {
-                    200.0
+                let q_row_h: f32 = self.s(54.0).max(1.0);
+                let eff_rp_w = if mode == noctune_cache::LayoutMode::LiquidGlass {
+                    self.liquid_glass_geometry().right_w
                 } else {
-                    145.0
-                }) + if has_queue_time { self.s(20.0) } else { 0.0 };
+                    self.effective_pane_widths().2
+                };
+                let header_est: f32 = estimate_queue_header_height(
+                    dj_on,
+                    dj_settings_open,
+                    has_neural_status,
+                    has_dj_mixing_bar,
+                    has_queue_time,
+                    eff_rp_w,
+                    self.ui_scale,
+                );
 
                 let mut col = div()
                     .flex()
@@ -2210,7 +2412,7 @@ impl NoctuneApp {
                                 .px_1()
                                 .pb_0p5()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(self.spx(11.0))
                                 .text_color(muted_ink)
                                 .child(format!("Осталось {dur_text} · до {finish_at}")),
                         )
@@ -2253,7 +2455,7 @@ impl NoctuneApp {
                                                 .active(|s| s.opacity(0.75))
                                                 .cursor_pointer()
                                                 .whitespace_nowrap()
-                                                .text_size(px(10.5))
+                                                .text_size(self.spx(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme::accent_gold())
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2278,17 +2480,22 @@ impl NoctuneApp {
                                     .flex_wrap()
                                     .items_center()
                                     .gap_1()
-                                    .child(self.action_chip(
-                                        "q_smart_add",
-                                        "✦ +AI",
-                                        cx.listener(|this, _, _, cx| {
-                                            let c = this.core.clone();
-                                            this.rt.spawn(async move {
-                                                c.inject_smart_shuffle_tracks(None).await;
-                                            });
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    .when(!is_jam_guest, |d| {
+                                        d.child(self.action_chip(
+                                            "q_smart_add",
+                                            "✦ +AI",
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                                    return;
+                                                }
+                                                let c = this.core.clone();
+                                                this.rt.spawn(async move {
+                                                    c.inject_smart_shuffle_tracks(None).await;
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
                                     .child(self.action_chip(
                                         "q_to_playlist",
                                         "+ Плейлист",
@@ -2308,45 +2515,54 @@ impl NoctuneApp {
                                             );
                                         }),
                                     ))
-                                    .child(self.action_chip(
-                                        "q_clear",
-                                        "Очистить",
-                                        cx.listener(|this, _, _, cx| {
-                                            let removed = this.core.clear_upcoming_queue();
-                                            if !removed.is_empty() {
-                                                let count = removed.len();
-                                                let snap = this.core.state.read();
-                                                this.ui.queue = snap.queue.clone();
-                                                this.ui.queue_index = snap.queue_index;
-                                                this.ui.queue_revision = snap.queue_revision;
-                                                this.ui.wave_active = snap.wave_active;
-                                                this.ui.wave_generative_active =
-                                                    snap.wave_generative_active;
-                                                drop(snap);
-                                                this.show_toast_with_undo(
-                                                    format!("Очередь очищена ({count} треков)"),
-                                                    ToastUndoAction::ClearQueue {
-                                                        upcoming: removed,
-                                                    },
-                                                );
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .when(!is_jam_guest, |d| {
+                                        d.child(self.action_chip(
+                                            "q_clear",
+                                            "Очистить",
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                                    return;
+                                                }
+                                                if let Some(removed) = this
+                                                    .core
+                                                    .clear_upcoming_queue_at(q_rev, q_idx)
+                                                    && !removed.is_empty()
+                                                {
+                                                    let count = removed.len();
+                                                    let snap = this.core.state.read();
+                                                    this.ui.queue = snap.queue.clone();
+                                                    this.ui.queue_index = snap.queue_index;
+                                                    this.ui.queue_revision = snap.queue_revision;
+                                                    this.ui.wave_active = snap.wave_active;
+                                                    this.ui.wave_generative_active =
+                                                        snap.wave_generative_active;
+                                                    drop(snap);
+                                                    this.show_toast_with_undo(
+                                                        format!("Очередь очищена ({count} треков)"),
+                                                        ToastUndoAction::ClearQueue {
+                                                            upcoming: removed,
+                                                        },
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    }),
                             ),
                     );
                 // Dynamically virtualize Queue list so even 1,000+ tracks only render ~22 visible rows
                 // (prevents decoding hundreds of off-screen cover textures into RAM!)
-                let q_rev = self.ui.queue_revision;
                 let scroll_y = (-f32::from(self.right_scroll.offset().y)).max(0.0);
                 let vp_h = f32::from(self.right_scroll.bounds().size.height).max(700.0);
-                let list_scroll = (scroll_y - header_est).max(0.0);
                 let overscan = 6usize;
-                let q_start = ((list_scroll / q_row_h).floor() as usize)
-                    .saturating_sub(overscan)
-                    .min(q_total);
-                let q_vis = ((vp_h / q_row_h).ceil() as usize) + overscan * 2 + 4;
-                let q_end = (q_start + q_vis).min(q_total);
+                let (q_start, q_end) = queue_virtual_window(
+                    q_total,
+                    scroll_y,
+                    header_est,
+                    vp_h,
+                    q_row_h,
+                    overscan,
+                );
                 if q_start < q_end
                     && self.ui.queue[q_start..q_end]
                         .iter()
@@ -2355,10 +2571,13 @@ impl NoctuneApp {
                     self.core.hydrate_queue_range(q_start..q_end);
                 }
                 let q_top_pad = q_start as f32 * q_row_h;
-                let q_bot_pad = (q_total - q_end) as f32 * q_row_h;
+                let q_bot_pad = q_total.saturating_sub(q_end) as f32 * q_row_h;
 
                 // Dedicated gap_0 container keeps total virtualized height invariant across q_start transitions
-                let dj_cols = QueueDjColumns::from_queue(&self.ui.queue, &self.ui.dj_analyses);
+                let dj_cols = QueueDjColumns::from_queue(
+                    &self.ui.queue[q_start..q_end],
+                    &self.ui.dj_analyses,
+                );
                 let mut q_list = div().w_full().flex().flex_col().gap_0();
                 if q_top_pad > 0.5 {
                     q_list = q_list.child(div().h(px(q_top_pad)).flex_shrink_0());
@@ -2368,8 +2587,8 @@ impl NoctuneApp {
                     let played = i < self.ui.queue_index;
                     let cur = i == self.ui.queue_index;
                     let upcoming = i > self.ui.queue_index;
-                    let can_up = upcoming && i > self.ui.queue_index + 1;
-                    let can_down = upcoming && i + 1 < q_total;
+                    let can_up = upcoming && i > self.ui.queue_index.saturating_add(1);
+                    let can_down = upcoming && i.saturating_add(1) < q_total;
                     let is_blocked_ym = self.is_track_blocked_by_ym(tr);
                     let is_blocked = !cur && noctune_core::PlayerCore::is_track_blocked_in_state(&self.ui, tr);
                     let is_ai = self.ui.ai_injected_ids.contains(&tr.id);
@@ -2400,7 +2619,7 @@ impl NoctuneApp {
                                 self.s(14.0),
                             ))
                         })
-                        .when(!cur, |d| {
+                        .when(!cur && !is_jam_guest, |d| {
                             d.child(
                                 div()
                                     .id(SharedString::from(format!("qrm_{i}")))
@@ -2416,6 +2635,9 @@ impl NoctuneApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                            return;
+                                        }
                                         if let Some(removed) =
                                             this.core.remove_at_revision(i, q_rev)
                                         {
@@ -2492,7 +2714,7 @@ impl NoctuneApp {
                     // Floating hover-only reorder pill: positioned outside flex flow so BPM and
                     // track titles never shift on hover, and `.invisible().group_hover(...visible())`
                     // evaluates GroupHitboxes live on every paint frame (including wheel scroll).
-                    let reorder_overlay = if upcoming && (can_up || can_down) {
+                    let reorder_overlay = if !is_jam_guest && upcoming && (can_up || can_down) {
                         Some(
                             div()
                                 .absolute()
@@ -2543,7 +2765,20 @@ impl NoctuneApp {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            if this.core.move_queue_item(i, i - 1) {
+                                                            if this.ui.jam.role
+                                                                == noctune_core::JamRole::Guest
+                                                            {
+                                                                return;
+                                                            }
+                                                            let cur_rev =
+                                                                this.core.state.read().queue_revision;
+                                                            if cur_rev != q_rev {
+                                                                return;
+                                                            }
+                                                            let Some(to) = i.checked_sub(1) else {
+                                                                return;
+                                                            };
+                                                            if this.core.move_queue_item(i, to) {
                                                                 let snap = this.core.state.read();
                                                                 this.ui.queue = snap.queue.clone();
                                                                 this.ui.queue_index =
@@ -2584,7 +2819,20 @@ impl NoctuneApp {
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            if this.core.move_queue_item(i, i + 1) {
+                                                            if this.ui.jam.role
+                                                                == noctune_core::JamRole::Guest
+                                                            {
+                                                                return;
+                                                            }
+                                                            let cur_rev =
+                                                                this.core.state.read().queue_revision;
+                                                            if cur_rev != q_rev {
+                                                                return;
+                                                            }
+                                                            let Some(to) = i.checked_add(1) else {
+                                                                return;
+                                                            };
+                                                            if this.core.move_queue_item(i, to) {
                                                                 let snap = this.core.state.read();
                                                                 this.ui.queue = snap.queue.clone();
                                                                 this.ui.queue_index =
@@ -2638,8 +2886,10 @@ impl NoctuneApp {
                                     })
                                     .when(is_blocked, |d| d.opacity(0.45))
                                     .when(!is_blocked && played, |d| d.opacity(0.55))
-                                    .hover(|s| s.bg(theme::bg_row_hover()))
-                                    .cursor_pointer()
+                                    .when(!is_jam_guest, |d| {
+                                        d.hover(|s| s.bg(theme::bg_row_hover()))
+                                            .cursor_pointer()
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -2655,10 +2905,21 @@ impl NoctuneApp {
                                             }
                                         }),
                                     )
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        let c = this.core.clone();
-                                        this.rt.spawn(async move { c.jump_to_queue_index(i).await });
-                                    }))
+                                    .when(!is_jam_guest, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.ui.jam.role == noctune_core::JamRole::Guest {
+                                                this.show_toast(
+                                                    "В режиме Jam гостя переключение треков доступно хосту",
+                                                );
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let c = this.core.clone();
+                                            this.rt.spawn(async move {
+                                                c.jump_to_queue_index(i).await
+                                            });
+                                        }))
+                                    })
                                     .child(self.cover_img(tr.cover_url(100), 38.0, 5.0))
                                     .child(
                                         div()
@@ -2797,7 +3058,7 @@ impl NoctuneApp {
                 let is_lg = mode == noctune_cache::LayoutMode::LiquidGlass;
                 let mut curve_bars = div()
                     .relative()
-                    .h(px(52.))
+                    .h(self.spx(52.))
                     .px_2()
                     .py_1p5()
                     .rounded(px(8.))
@@ -2817,8 +3078,15 @@ impl NoctuneApp {
                         ))
                     });
                 for &db in &gains_norm {
-                    let n = ((db + 12.0) / 24.0).clamp(0.0, 1.0);
-                    let (top_f, h_f, col) = if n >= 0.5 {
+                    let safe_db = if db.is_finite() {
+                        db.clamp(-12.0, 12.0)
+                    } else {
+                        0.0
+                    };
+                    let n = ((safe_db + 12.0) / 24.0).clamp(0.0, 1.0);
+                    let (top_f, h_f, col) = if safe_db.abs() < 0.05 {
+                        (0.48, 0.04, muted_ink)
+                    } else if safe_db > 0.0 {
                         let h = (n - 0.5).max(0.05);
                         (0.5 - h, h, theme::accent_gold())
                     } else {
@@ -2871,10 +3139,15 @@ impl NoctuneApp {
                         theme::bg_chip(),
                         None,
                         cx.listener(|this, &ratio: &f32, _, cx| {
+                            if !ratio.is_finite() {
+                                return;
+                            }
                             this.confirm_reset_eq = false;
                             let mut next = this.ui.settings.eq.clone();
                             next.ensure_32();
-                            next.preamp_db = ((ratio * 18.0 - 12.0) * 2.0).round() / 2.0;
+                            next.preamp_db =
+                                (((ratio.clamp(0.0, 1.0) * 18.0 - 12.0) * 2.0).round() / 2.0)
+                                    .clamp(-12.0, 6.0);
                             next.enabled = true;
                             next.preset_name = "Свой".into();
                             this.core.set_eq(next.clone());
@@ -2897,14 +3170,27 @@ impl NoctuneApp {
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_reset_eq = false;
+                                if this.ui.settings.eq.preamp_db.is_finite()
+                                    && this.ui.settings.eq.preamp_db.abs() < 0.05
+                                {
+                                    return;
+                                }
                                 let mut next = this.ui.settings.eq.clone();
+                                next.ensure_32();
                                 next.preamp_db = 0.0;
                                 next.preset_name = "Свой".into();
                                 this.core.set_eq(next.clone());
                                 this.ui.settings.eq = next;
                                 cx.notify();
                             }))
-                            .child(format!("{:+.1}", eq.preamp_db)),
+                            .child(format!(
+                                "{:+.1}",
+                                if eq.preamp_db.is_finite() && eq.preamp_db.abs() >= 0.05 {
+                                    eq.preamp_db
+                                } else {
+                                    0.0
+                                }
+                            )),
                     );
 
                 let mut bands = div().flex().flex_col().gap_1p5();
@@ -2944,12 +3230,26 @@ impl NoctuneApp {
                                 theme::bg_chip(),
                                 None,
                                 cx.listener(move |this, &ratio: &f32, _, cx| {
+                                    if !ratio.is_finite() {
+                                        return;
+                                    }
                                     this.confirm_reset_eq = false;
+                                    let v =
+                                        ((ratio.clamp(0.0, 1.0) * 24.0 - 12.0) * 2.0).round() / 2.0;
+                                    let live_gains = this.ui.settings.eq.normalized_gains();
+                                    let Some(delta) =
+                                        compute_eq_group_delta(&live_gains, i, end, v)
+                                    else {
+                                        return;
+                                    };
+                                    if this.ui.settings.eq.enabled && delta.abs() < 0.05 {
+                                        return;
+                                    }
                                     let mut next = this.ui.settings.eq.clone();
-                                    let v = ((ratio * 24.0 - 12.0) * 2.0).round() / 2.0;
-                                    let gains = next.normalized_gains();
-                                    for (band, gain) in gains.iter().enumerate().take(end).skip(i) {
-                                        next.set_gain(band, (*gain + v - db).clamp(-12., 12.));
+                                    next.ensure_32();
+                                    for (band, &gain) in live_gains.iter().enumerate().take(end).skip(i)
+                                    {
+                                        next.set_gain(band, (gain + delta).clamp(-12.0, 12.0));
                                     }
                                     next.enabled = true;
                                     next.preset_name = "Свой".into();
@@ -2975,6 +3275,22 @@ impl NoctuneApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.confirm_reset_eq = false;
+                                        let gains = this.ui.settings.eq.normalized_gains();
+                                        let needs_reset = (i..end).any(|band| {
+                                            let raw = this
+                                                .ui
+                                                .settings
+                                                .eq
+                                                .gains_db
+                                                .get(band)
+                                                .copied()
+                                                .unwrap_or(0.0);
+                                            !raw.is_finite()
+                                                || gains.get(band).is_some_and(|g| g.abs() >= 0.05)
+                                        });
+                                        if !needs_reset {
+                                            return;
+                                        }
                                         let mut next = this.ui.settings.eq.clone();
                                         for band in i..end {
                                             next.set_gain(band, 0.0);
@@ -2984,7 +3300,14 @@ impl NoctuneApp {
                                         this.ui.settings.eq = next;
                                         cx.notify();
                                     }))
-                                    .child(format!("{:+.1}", db)),
+                                    .child(format!(
+                                        "{:+.1}",
+                                        if db.is_finite() && db.abs() >= 0.05 {
+                                            db
+                                        } else {
+                                            0.0
+                                        }
+                                    )),
                             ),
                     );
                 }
@@ -3086,7 +3409,7 @@ impl NoctuneApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(self.spx(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(muted_ink)
                                     .child("Кривая EQ"),
@@ -3197,7 +3520,7 @@ impl NoctuneApp {
                                                     }
                                                 }
                                             }))
-                                            .child(icon(Icon::Copy, 12.0, theme::text_secondary()))
+                                            .child(icon(Icon::Copy, self.s(12.0), theme::text_secondary()))
                                             .child("Копировать"),
                                     )
                                 })
@@ -3228,7 +3551,7 @@ impl NoctuneApp {
                                             this.ensure_lyrics_for_current();
                                             cx.notify();
                                         }))
-                                        .child(icon(Icon::Fullscreen, 12.0, theme::text_secondary()))
+                                        .child(icon(Icon::Fullscreen, self.s(12.0), theme::text_secondary()))
                                         .child("Во весь экран"),
                                 ),
                         )
@@ -3475,5 +3798,91 @@ mod tests {
         assert!((compute_right_panel_cover_unscaled(540.0, 1.0) - 508.0).abs() < 1e-3);
         assert!((compute_right_panel_cover_unscaled(500.0, 1.25) - 368.0).abs() < 1e-2);
         assert!((compute_right_panel_cover_unscaled(400.0, 1.5) - 234.6667).abs() < 1e-2);
+    }
+
+    #[test]
+    fn format_deck_summary_rejects_non_positive_and_nan_bpm() {
+        let valid_a = dummy_analysis(124.0, "8A");
+        let valid_b = dummy_analysis(126.0, "9A");
+        let zero = dummy_analysis(0.0, "8A");
+        let nan = dummy_analysis(f32::NAN, "9A");
+        let tiny = dummy_analysis(0.2, "8A");
+        assert_eq!(
+            format_deck_summary(Some(&valid_a), Some(&valid_b)),
+            "124 BPM 8A  →  126 BPM 9A"
+        );
+        assert_eq!(
+            format_deck_summary(Some(&zero), Some(&nan)),
+            "Плавное сведение с разделением вокала"
+        );
+        assert_eq!(
+            format_deck_summary(Some(&tiny), Some(&zero)),
+            "Плавное сведение с разделением вокала"
+        );
+        assert_eq!(
+            format_deck_summary(Some(&valid_a), Some(&zero)),
+            "Сейчас: 124 BPM 8A"
+        );
+        assert_eq!(
+            format_deck_summary(Some(&nan), Some(&valid_b)),
+            "Далее: 126 BPM 9A"
+        );
+    }
+
+    #[test]
+    fn format_queue_remaining_handles_overflow_and_non_finite_durations() {
+        let now = chrono::Local::now();
+        let (dur, finish) = format_queue_remaining_and_finish(125.0, 240.0, 1.0, now)
+            .expect("normal remaining time");
+        assert_eq!(dur, "6 мин 05 с");
+        assert_eq!(finish.len(), 5);
+
+        assert!(format_queue_remaining_and_finish(f64::NAN, f64::INFINITY, 1.0, now).is_some());
+        let (capped, _) = format_queue_remaining_and_finish(u64::MAX as f64, u64::MAX as f64, 0.0, now)
+            .expect("clamped remaining time");
+        assert_eq!(capped, "8760 ч 00 мин");
+    }
+
+    #[test]
+    fn queue_virtual_window_clamps_stale_scroll_on_queue_shrink() {
+        // Long queue scrolled to bottom shrinks from 500 -> 5 tracks
+        let (start, end) = queue_virtual_window(5, 25_000.0, 200.0, 700.0, 54.0, 6);
+        assert_eq!((start, end), (0, 5));
+
+        // Shrinks from 500 -> 50 tracks: must cover the bottom viewport, never 0 rows
+        let (start, end) = queue_virtual_window(50, 25_000.0, 200.0, 700.0, 54.0, 6);
+        assert!(start < end && end == 50);
+
+        // Empty queue returns empty range
+        assert_eq!(queue_virtual_window(0, 500.0, 200.0, 700.0, 54.0, 6), (0, 0));
+
+        // Non-finite scroll resets safely
+        assert_eq!(queue_virtual_window(20, f32::NAN, 200.0, 700.0, 54.0, 6).0, 0);
+    }
+
+    #[test]
+    fn compute_eq_group_delta_uses_live_average_and_preserves_offsets() {
+        let mut gains = vec![0.0, 4.0];
+        let d1 = compute_eq_group_delta(&gains, 0, 2, 5.0).expect("delta 1");
+        assert!((d1 - 3.0).abs() < 1e-4);
+        for g in &mut gains {
+            *g = (*g + d1).clamp(-12.0, 12.0);
+        }
+        // Repeated event with the same target before re-render must not overshoot.
+        let d2 = compute_eq_group_delta(&gains, 0, 2, 5.0).expect("delta 2");
+        assert!(d2.abs() < 1e-4);
+
+        // Dragging to ceiling and back must preserve the 4 dB relative offset.
+        let d_up = compute_eq_group_delta(&gains, 0, 2, 12.0).expect("delta up");
+        for g in &mut gains {
+            *g += d_up;
+        }
+        assert!((gains[0] - 8.0).abs() < 1e-4 && (gains[1] - 12.0).abs() < 1e-4);
+        let d_back = compute_eq_group_delta(&gains, 0, 2, 5.0).expect("delta back");
+        for g in &mut gains {
+            *g += d_back;
+        }
+        assert!((gains[0] - 3.0).abs() < 1e-4 && (gains[1] - 7.0).abs() < 1e-4);
+        assert_eq!(compute_eq_group_delta(&gains, 0, 2, f32::NAN), None);
     }
 }

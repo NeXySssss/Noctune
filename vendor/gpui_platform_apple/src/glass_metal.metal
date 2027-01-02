@@ -180,7 +180,8 @@ struct GlassRim {
 static GlassRim compute_glass_rim(float distance,
                                   constant GlassMaterial &material) {
   bool contrast = material.increased_contrast > 0.5;
-  float scale = material.scale * (contrast ? 1.0 : material.rim_width);
+  float scale =
+      max(material.scale, 1e-4) * (contrast ? 1.0 : max(material.rim_width, 1e-4));
   float highlight = contrast ? 1.0 : material.highlight;
   float halo = contrast ? 1.0 : material.halo;
   float line = saturate(2.8 * (1.12 + distance / scale));
@@ -508,7 +509,7 @@ fragment float4 glass_fragment(GlassVertexOut input [[stage_in]],
   }
 
   GlassRim rim = compute_glass_rim(distance, material);
-  float facing = pow(abs(normal.y), 2.4);
+  float facing = pow(max(abs(normal.y), 1e-5), 2.4);
   float strength = mix(1.0, 0.58 - 0.06 * normal.y, regular_mix);
   float3 clear = saturate(1.04 * color - 0.15 * dot(color, luma) + 0.16);
   if (minify) {

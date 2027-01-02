@@ -287,6 +287,7 @@ impl OpenCancelToken {
 
 enum ChunkFetchError {
     FatalStatus(u16),
+    RangeNotSatisfiable(Option<u64>),
     Transient(String),
     Cancelled,
 }
@@ -296,12 +297,61 @@ fn is_fatal_status(code: u16) -> bool {
     matches!(code, 401 | 403 | 404 | 410 | 451)
 }
 
-fn run_http<T: Send + 'static>(
+fn sleep_until_or_cancel(total_ms: u64, cancel: Option<&OpenCancelToken>) -> bool {
+    let mut rem = total_ms;
+    while rem > 0 {
+        if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+            return true;
+        }
+        let step = rem.min(25);
+        std::thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+    cancel.is_some_and(OpenCancelToken::is_cancelled)
+}
+
+fn is_open_cancelled_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted)
+    })
+}
+
+fn run_http_cancellable<T: Send + 'static>(
     fut: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    cancel: Option<&OpenCancelToken>,
 ) -> Result<T> {
+    if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Stream open cancelled by newer track switch",
+        )
+        .into());
+    }
+    let cancel_async = cancel.cloned();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     STREAM_HTTP.0.spawn(async move {
-        let _ = tx.send(fut.await);
+        let res = if let Some(tok) = cancel_async {
+            let cancel_fut = async move {
+                loop {
+                    if tok.is_cancelled() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                r = fut => r,
+                () = cancel_fut => Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Stream open cancelled by newer track switch",
+                ).into()),
+            }
+        } else {
+            fut.await
+        };
+        let _ = tx.send(res);
     });
     rx.recv().context("noctune-audio HTTP worker channel closed")?
 }
@@ -348,6 +398,11 @@ fn http_get_range_bytes_cancellable(
                 .map_err(|e| ChunkFetchError::Transient(format!("HTTP Range request failed: {e}")))?;
             let status = resp.status();
             let code = status.as_u16();
+            if code == 416 {
+                return Err(ChunkFetchError::RangeNotSatisfiable(
+                    parse_content_range_total(resp.headers()),
+                ));
+            }
             if !status.is_success() && code != 206 {
                 return Err(if is_fatal_status(code) {
                     ChunkFetchError::FatalStatus(code)
@@ -394,35 +449,51 @@ fn http_get_range_bytes_cancellable(
     match &res {
         Ok((data, _, _)) => record_network_sample(data.len(), started.elapsed()),
         Err(ChunkFetchError::Transient(_)) => record_network_issue(),
-        Err(ChunkFetchError::FatalStatus(_) | ChunkFetchError::Cancelled) => {}
+        Err(
+            ChunkFetchError::FatalStatus(_)
+            | ChunkFetchError::Cancelled
+            | ChunkFetchError::RangeNotSatisfiable(_),
+        ) => {}
     }
     res
 }
 
-fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+fn http_get_bytes_cancellable(url: &str, cancel: Option<&OpenCancelToken>) -> Result<Vec<u8>> {
     let url = url.to_string();
-    run_http(async move {
-        let resp = STREAM_HTTP
-            .1
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.bytes().await?.to_vec())
-    })
+    run_http_cancellable(
+        async move {
+            let resp = STREAM_HTTP.1.get(&url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                if is_fatal_status(code) {
+                    return Err(anyhow::Error::new(HttpFatalStatusError { status: code }));
+                }
+                return Err(anyhow::anyhow!("HTTP {status}"));
+            }
+            Ok(resp.bytes().await?.to_vec())
+        },
+        cancel,
+    )
 }
 
-fn http_get_text(url: &str) -> Result<String> {
+fn http_get_text_cancellable(url: &str, cancel: Option<&OpenCancelToken>) -> Result<String> {
     let url = url.to_string();
-    run_http(async move {
-        let resp = STREAM_HTTP
-            .1
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.text().await?)
-    })
+    run_http_cancellable(
+        async move {
+            let resp = STREAM_HTTP.1.get(&url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                if is_fatal_status(code) {
+                    return Err(anyhow::Error::new(HttpFatalStatusError { status: code }));
+                }
+                return Err(anyhow::anyhow!("HTTP {status}"));
+            }
+            Ok(resp.text().await?)
+        },
+        cancel,
+    )
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -620,8 +691,11 @@ struct SharedStream {
     opened_at: Instant,
     key: Option<[u8; 16]>,
     headers: Vec<(String, String)>,
-    total_len: u64,
-    total_chunks: u64,
+    total_len: AtomicU64,
+    length_known: AtomicBool,
+    /// Populated when the server ignored `Range` and returned a complete HTTP `200 OK` body.
+    /// Avoids chunk-cache eviction and prevents bogus Range / AES-CTR offset requests.
+    full_body: Option<Vec<u8>>,
     cache: Mutex<ChunkCache>,
     cv: Condvar,
     prefetch_cv: Condvar,
@@ -651,6 +725,54 @@ impl Drop for StallGuard<'_> {
 }
 
 impl SharedStream {
+    #[inline]
+    fn known_total_len(&self) -> Option<u64> {
+        self.length_known
+            .load(Ordering::Acquire)
+            .then(|| self.total_len.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn is_eof_known(&self, pos: u64) -> bool {
+        self.length_known.load(Ordering::Acquire) && pos >= self.total_len.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn is_chunk_past_eof(&self, chunk_idx: u64) -> bool {
+        if !self.length_known.load(Ordering::Acquire) {
+            return false;
+        }
+        let total = self.total_len.load(Ordering::Acquire);
+        let total_chunks = total.div_ceil(CHUNK_SIZE).max(1);
+        chunk_idx >= total_chunks
+    }
+
+    #[inline]
+    fn record_eof(&self, eof_pos: u64) {
+        self.total_len.store(eof_pos, Ordering::Release);
+        self.length_known.store(true, Ordering::Release);
+    }
+
+    fn note_total_or_chunk_end(
+        &self,
+        start: u64,
+        chunk_len: u64,
+        reported_total: Option<u64>,
+        is_partial: bool,
+    ) {
+        if let Some(t) = reported_total {
+            self.total_len.fetch_max(t, Ordering::Release);
+            self.length_known.store(true, Ordering::Release);
+        } else if !self.length_known.load(Ordering::Acquire) {
+            let chunk_end = start.saturating_add(chunk_len);
+            if chunk_len < CHUNK_SIZE || !is_partial {
+                self.record_eof(chunk_end);
+            } else {
+                self.total_len.fetch_max(chunk_end, Ordering::Release);
+            }
+        }
+    }
+
     /// Sleep for `dur` while waking up immediately if `self.closed` turns true.
     /// Returns `true` if cancelled via `closed`.
     fn sleep_cancellable(&self, dur: Duration) -> bool {
@@ -662,12 +784,48 @@ impl SharedStream {
         self.closed.load(Ordering::Acquire)
     }
 
+    fn finalize_chunk(
+        &self,
+        chunk_idx: u64,
+        start: u64,
+        mut data: Vec<u8>,
+        reported_total: Option<u64>,
+        is_partial: bool,
+    ) -> io::Result<Vec<u8>> {
+        if !is_partial {
+            if chunk_idx > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Server returned HTTP 200 OK instead of 206 Partial Content for Range request",
+                ));
+            }
+            if data.len() as u64 > CHUNK_SIZE {
+                data.truncate(CHUNK_SIZE as usize);
+            }
+        }
+        self.note_total_or_chunk_end(start, data.len() as u64, reported_total, is_partial);
+        if !data.is_empty()
+            && let Some(ref k) = self.key
+        {
+            decrypt_encraw_in_place(k, start, &mut data);
+        }
+        Ok(data)
+    }
+
     fn download_chunk_raw(&self, chunk_idx: u64, urgent: bool) -> io::Result<Vec<u8>> {
-        let start = chunk_idx * CHUNK_SIZE;
-        if start >= self.total_len {
+        let start = chunk_idx.saturating_mul(CHUNK_SIZE);
+        let known_total = self.known_total_len();
+        if let Some(total) = known_total
+            && start >= total
+        {
             return Ok(Vec::new());
         }
-        let end = (start + CHUNK_SIZE - 1).min(self.total_len.saturating_sub(1));
+        let end = match known_total {
+            Some(total) => start
+                .saturating_add(CHUNK_SIZE - 1)
+                .min(total.saturating_sub(1)),
+            None => start.saturating_add(CHUNK_SIZE - 1),
+        };
         let range = format!("bytes={start}-{end}");
 
         // Fast path for Chunks 0..=7 (< 1 MiB): use the instant-start `head_url` (`pyv=true`) first,
@@ -681,18 +839,21 @@ impl SharedStream {
                     "Stream closed",
                 ));
             }
-            match http_get_range_bytes(
-                &self.client,
-                hurl,
-                &range,
-                &self.headers,
-                Some(self.total_len),
-            ) {
-                Ok((mut data, _, _)) => {
-                    if let Some(ref k) = self.key {
-                        decrypt_encraw_in_place(k, start, &mut data);
-                    }
-                    return Ok(data);
+            match http_get_range_bytes(&self.client, hurl, &range, &self.headers, known_total) {
+                Ok((data, reported_total, is_partial)) => {
+                    return self.finalize_chunk(
+                        chunk_idx,
+                        start,
+                        data,
+                        reported_total,
+                        is_partial,
+                    );
+                }
+                Err(ChunkFetchError::RangeNotSatisfiable(_)) => {
+                    tracing::debug!(
+                        chunk_idx,
+                        "YT head_url chunk returned HTTP 416, falling back to primary url"
+                    );
                 }
                 Err(ChunkFetchError::Cancelled) => {
                     return Err(io::Error::new(
@@ -738,13 +899,24 @@ impl SharedStream {
                 &self.url,
                 &range,
                 &self.headers,
-                Some(self.total_len),
+                self.known_total_len(),
             ) {
-                Ok((mut data, _, _)) => {
-                    if let Some(ref k) = self.key {
-                        decrypt_encraw_in_place(k, start, &mut data);
+                Ok((data, reported_total, is_partial)) => {
+                    return self.finalize_chunk(
+                        chunk_idx,
+                        start,
+                        data,
+                        reported_total,
+                        is_partial,
+                    );
+                }
+                Err(ChunkFetchError::RangeNotSatisfiable(total_opt)) => {
+                    if let Some(t) = total_opt {
+                        self.record_eof(t);
+                    } else if !self.length_known.load(Ordering::Acquire) {
+                        self.record_eof(start);
                     }
-                    return Ok(data);
+                    return Ok(Vec::new());
                 }
                 Err(ChunkFetchError::FatalStatus(403))
                     if self.head_url.is_some()
@@ -799,7 +971,7 @@ impl SharedStream {
     /// Ensure `chunk_idx` is cached. If the background prefetcher is already downloading it,
     /// wait cleanly on the condvar instead of issuing a duplicate HTTP request.
     fn ensure_chunk(&self, chunk_idx: u64) -> io::Result<()> {
-        if chunk_idx >= self.total_chunks {
+        if self.full_body.is_some() || self.is_chunk_past_eof(chunk_idx) {
             return Ok(());
         }
         let _stall_guard;
@@ -863,7 +1035,7 @@ fn prefetcher_loop(shared: Arc<SharedStream>) {
             let mut guard = shared.cache.lock();
             for offset in 1..=READAHEAD_CHUNKS {
                 let idx = cur + offset;
-                if idx >= shared.total_chunks {
+                if shared.is_chunk_past_eof(idx) {
                     break;
                 }
                 if guard.get(idx).is_none() && !guard.inflight.contains(&idx) {
@@ -1053,19 +1225,6 @@ impl StreamingHttpSource {
             _ => None,
         };
 
-        let sleep_until_or_cancel = |total_ms: u64| -> bool {
-            let mut rem = total_ms;
-            while rem > 0 {
-                if cancel.is_some_and(OpenCancelToken::is_cancelled) {
-                    return true;
-                }
-                let step = rem.min(25);
-                std::thread::sleep(Duration::from_millis(step));
-                rem -= step;
-            }
-            cancel.is_some_and(OpenCancelToken::is_cancelled)
-        };
-
         // Fetch first chunk (0..CHUNK_SIZE-1):
         // 1) If Dual-URL `head_url` (`pyv=true`) is present, try it first for instant HTTP 206
         //    at `t = 0` with zero ad-gate 403 warmup delay.
@@ -1087,6 +1246,12 @@ impl StreamingHttpSource {
                 }
                 Err(ChunkFetchError::Cancelled) => {
                     anyhow::bail!("Stream open cancelled by newer track switch");
+                }
+                Err(ChunkFetchError::RangeNotSatisfiable(_)) => {
+                    tracing::debug!(
+                        "YT head_url initial chunk returned HTTP 416, falling back to primary url"
+                    );
+                    head_url = None;
                 }
                 Err(ChunkFetchError::FatalStatus(code)) => {
                     tracing::debug!(
@@ -1135,7 +1300,7 @@ impl StreamingHttpSource {
                             "YT initial chunk HTTP 403 warmup retry {yt_403_idx}/{} in {ms}ms",
                             YT_403_WARMUP_MS.len()
                         );
-                        if sleep_until_or_cancel(ms) {
+                        if sleep_until_or_cancel(ms, cancel) {
                             anyhow::bail!("Stream open cancelled during YT 403 warmup");
                         }
                     }
@@ -1143,12 +1308,16 @@ impl StreamingHttpSource {
                         return Err(anyhow::Error::new(HttpFatalStatusError { status: code })
                             .context(format!("HTTP Range initial request failed: HTTP {code}")));
                     }
+                    Err(ChunkFetchError::RangeNotSatisfiable(_)) => {
+                        initial = Some((Vec::new(), Some(0), true));
+                        break;
+                    }
                     Err(ChunkFetchError::Transient(msg)) => {
                         last_err = Some(msg);
                         if transient_idx < OPEN_BACKOFF_MS.len() {
                             let ms = OPEN_BACKOFF_MS[transient_idx];
                             transient_idx += 1;
-                            if sleep_until_or_cancel(ms) {
+                            if sleep_until_or_cancel(ms, cancel) {
                                 anyhow::bail!("Stream open cancelled during retry backoff");
                             }
                         } else {
@@ -1167,27 +1336,32 @@ impl StreamingHttpSource {
         };
         let full_response_returned = !is_partial
             && (reported_total.is_none() || reported_total == Some(first_chunk.len() as u64));
-        let total_len = if let Some(t) = reported_total {
-            t.max(first_chunk.len() as u64)
+        if !is_partial && !full_response_returned && first_chunk.len() as u64 > CHUNK_SIZE {
+            first_chunk.truncate(CHUNK_SIZE as usize);
+        }
+        let (total_len, length_known) = if full_response_returned {
+            (first_chunk.len() as u64, true)
+        } else if let Some(t) = reported_total {
+            (t.max(first_chunk.len() as u64), true)
         } else {
-            first_chunk.len() as u64
+            let len = first_chunk.len() as u64;
+            (len, !is_partial || len < CHUNK_SIZE)
         };
-        let total_chunks = total_len.div_ceil(CHUNK_SIZE).max(1);
 
         if let Some(ref k) = key {
             decrypt_encraw_in_place(k, 0, &mut first_chunk);
         }
 
         let mut cache = ChunkCache::new();
-        if full_response_returned && first_chunk.len() as u64 > CHUNK_SIZE {
-            // Server ignored `Range` and returned the whole audio file in a single 200 OK body:
-            // slice it directly into CHUNK_SIZE cache entries so Read never re-fetches chunk 1!
-            for (idx, piece) in first_chunk.chunks(CHUNK_SIZE as usize).enumerate() {
-                cache.insert(idx as u64, piece.to_vec(), 0);
-            }
+        let full_body = if full_response_returned {
+            // Server ignored `Range` and returned the whole audio body in a single `200 OK`:
+            // serve directly from `full_body` without chunk-cache eviction or Range re-fetches.
+            Some(first_chunk)
         } else {
             cache.insert(0, first_chunk, 0);
-        }
+            None
+        };
+        let spawn_readahead = full_body.is_none();
 
         let shared = Arc::new(SharedStream {
             client,
@@ -1196,8 +1370,9 @@ impl StreamingHttpSource {
             opened_at: Instant::now(),
             key,
             headers,
-            total_len,
-            total_chunks,
+            total_len: AtomicU64::new(total_len),
+            length_known: AtomicBool::new(length_known),
+            full_body,
             cache: Mutex::new(cache),
             cv: Condvar::new(),
             prefetch_cv: Condvar::new(),
@@ -1207,10 +1382,12 @@ impl StreamingHttpSource {
             stalled,
         });
 
-        let bg = shared.clone();
-        let _ = std::thread::Builder::new()
-            .name("noctune-readahead".into())
-            .spawn(move || prefetcher_loop(bg));
+        if spawn_readahead {
+            let bg = shared.clone();
+            let _ = std::thread::Builder::new()
+                .name("noctune-readahead".into())
+                .spawn(move || prefetcher_loop(bg));
+        }
 
         Ok(Self { shared, pos: 0 })
     }
@@ -1224,7 +1401,23 @@ fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64
 
 impl Read for StreamingHttpSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos >= self.shared.total_len || buf.is_empty() {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ref body) = self.shared.full_body {
+            let Ok(start) = usize::try_from(self.pos) else {
+                return Ok(0);
+            };
+            if start >= body.len() {
+                return Ok(0);
+            }
+            let avail = body.len() - start;
+            let to_copy = avail.min(buf.len());
+            buf[..to_copy].copy_from_slice(&body[start..start + to_copy]);
+            self.pos += to_copy as u64;
+            return Ok(to_copy);
+        }
+        if self.shared.is_eof_known(self.pos) {
             return Ok(0);
         }
         let chunk_idx = self.pos / CHUNK_SIZE;
@@ -1249,10 +1442,19 @@ impl Read for StreamingHttpSource {
 
 impl Seek for StreamingHttpSource {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        let new_pos: i64 = match style {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(n) => self.shared.total_len as i64 + n,
-            SeekFrom::Current(n) => self.pos as i64 + n,
+        let known_total = self.shared.known_total_len();
+        let new_pos: i128 = match style {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(n) => {
+                let Some(total) = known_total else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Cannot seek from end on stream with unknown length",
+                    ));
+                };
+                i128::from(total) + i128::from(n)
+            }
+            SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
         };
         if new_pos < 0 {
             return Err(io::Error::new(
@@ -1260,56 +1462,216 @@ impl Seek for StreamingHttpSource {
                 "Negative seek position",
             ));
         }
-        self.pos = (new_pos as u64).min(self.shared.total_len);
-        self.shared.wake_prefetcher(self.pos / CHUNK_SIZE);
+        let clamped = u64::try_from(new_pos).unwrap_or(u64::MAX);
+        self.pos = match known_total {
+            Some(total) => clamped.min(total),
+            None => clamped,
+        };
+        if self.shared.full_body.is_none() {
+            self.shared.wake_prefetcher(self.pos / CHUNK_SIZE);
+        }
         Ok(self.pos)
     }
 }
 
 impl MediaSource for StreamingHttpSource {
     fn is_seekable(&self) -> bool {
-        true
+        self.shared.length_known.load(Ordering::Acquire)
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.shared.total_len)
+        self.shared.known_total_len()
+    }
+}
+
+fn parse_ts_packet_header(pkt: &[u8]) -> Option<(bool, u16, u8, usize)> {
+    if pkt.len() < 188 || pkt[0] != 0x47 {
+        return None;
+    }
+    let pusi = (pkt[1] & 0x40) != 0;
+    let pid = (u16::from(pkt[1] & 0x1F) << 8) | u16::from(pkt[2]);
+    let afc = (pkt[3] & 0x30) >> 4;
+    let mut pos = 4usize;
+    if afc == 2 || afc == 3 {
+        if pos >= 188 {
+            return None;
+        }
+        let adapt_len = usize::from(pkt[pos]);
+        pos = pos.saturating_add(1 + adapt_len);
+    }
+    Some((pusi, pid, afc, pos))
+}
+
+fn parse_pat_section(payload: &[u8], pmt_pids: &mut Vec<u16>, skip_pids: &mut Vec<u16>) {
+    let Some(&ptr_field) = payload.first() else {
+        return;
+    };
+    let Some(sec_start) = 1usize.checked_add(usize::from(ptr_field)) else {
+        return;
+    };
+    if sec_start >= payload.len() {
+        return;
+    }
+    let sec = &payload[sec_start..];
+    if sec.len() < 12 || sec[0] != 0x00 || (sec[1] & 0x80) == 0 {
+        return;
+    }
+    let section_length = (usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]);
+    let Some(end) = 3usize.checked_add(section_length) else {
+        return;
+    };
+    if end > sec.len() || end < 12 {
+        return;
+    }
+    let section_end = end - 4;
+    let mut p = 8usize;
+    while p.checked_add(4).is_some_and(|e| e <= section_end) {
+        let program_number = (u16::from(sec[p]) << 8) | u16::from(sec[p + 1]);
+        let table_pid = (u16::from(sec[p + 2] & 0x1F) << 8) | u16::from(sec[p + 3]);
+        if !skip_pids.contains(&table_pid) {
+            skip_pids.push(table_pid);
+        }
+        if program_number != 0 && !pmt_pids.contains(&table_pid) {
+            pmt_pids.push(table_pid);
+        }
+        p += 4;
+    }
+}
+
+fn parse_pmt_section(payload: &[u8], audio_pids: &mut Vec<u16>) {
+    let Some(&ptr_field) = payload.first() else {
+        return;
+    };
+    let Some(sec_start) = 1usize.checked_add(usize::from(ptr_field)) else {
+        return;
+    };
+    if sec_start >= payload.len() {
+        return;
+    }
+    let sec = &payload[sec_start..];
+    if sec.len() < 16 || sec[0] != 0x02 || (sec[1] & 0x80) == 0 {
+        return;
+    }
+    let section_length = (usize::from(sec[1] & 0x0F) << 8) | usize::from(sec[2]);
+    let Some(end) = 3usize.checked_add(section_length) else {
+        return;
+    };
+    if end > sec.len() || end < 16 {
+        return;
+    }
+    let section_end = end - 4;
+    let program_info_length = (usize::from(sec[10] & 0x0F) << 8) | usize::from(sec[11]);
+    let Some(mut p) = 12usize.checked_add(program_info_length) else {
+        return;
+    };
+    while p.checked_add(5).is_some_and(|e| e <= section_end) {
+        let stream_type = sec[p];
+        let elem_pid = (u16::from(sec[p + 1] & 0x1F) << 8) | u16::from(sec[p + 2]);
+        let es_info_length = (usize::from(sec[p + 3] & 0x0F) << 8) | usize::from(sec[p + 4]);
+        // MPEG-1/2 Audio (0x03/0x04), ADTS AAC (0x0F), LATM AAC (0x11), AC-3 (0x81), E-AC-3 (0x87)
+        if matches!(stream_type, 0x03 | 0x04 | 0x0F | 0x11 | 0x81 | 0x87)
+            && !audio_pids.contains(&elem_pid)
+        {
+            audio_pids.push(elem_pid);
+        }
+        let Some(next_p) = p.checked_add(5).and_then(|v| v.checked_add(es_info_length)) else {
+            break;
+        };
+        if next_p > section_end {
+            break;
+        }
+        p = next_p;
     }
 }
 
 /// Extract raw elementary audio frames (MP3 / ADTS AAC) from 188-byte MPEG-TS packets.
 fn demux_mpegts_audio(ts_data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(ts_data.len());
+    let mut pmt_pids = Vec::new();
+    let mut skip_pids = Vec::new();
+    let mut audio_pids = Vec::new();
+
+    // Pass 1: discover PMT (and NIT) PIDs from PAT (PID 0x0000).
     let mut i = 0usize;
     while i + 188 <= ts_data.len() {
-        if ts_data[i] != 0x47 {
+        let pkt = &ts_data[i..i + 188];
+        if pkt[0] != 0x47 {
+            i += 1;
+            continue;
+        }
+        if let Some((pusi, pid, afc, pos)) = parse_ts_packet_header(pkt)
+            && pusi
+            && (afc == 1 || afc == 3)
+            && pos < 188
+            && pid == 0x0000
+        {
+            parse_pat_section(&pkt[pos..188], &mut pmt_pids, &mut skip_pids);
+        }
+        i += 188;
+    }
+
+    // Pass 2: discover audio elementary PIDs from discovered PMT(s).
+    if !pmt_pids.is_empty() {
+        i = 0;
+        while i + 188 <= ts_data.len() {
+            let pkt = &ts_data[i..i + 188];
+            if pkt[0] != 0x47 {
+                i += 1;
+                continue;
+            }
+            if let Some((pusi, pid, afc, pos)) = parse_ts_packet_header(pkt)
+                && pusi
+                && (afc == 1 || afc == 3)
+                && pos < 188
+                && pmt_pids.contains(&pid)
+            {
+                parse_pmt_section(&pkt[pos..188], &mut audio_pids);
+            }
+            i += 188;
+        }
+    }
+
+    // Pass 3: extract elementary audio payload bytes.
+    let mut out = Vec::with_capacity(ts_data.len());
+    i = 0;
+    while i + 188 <= ts_data.len() {
+        let pkt = &ts_data[i..i + 188];
+        if pkt[0] != 0x47 {
             // Resync to next 0x47 sync byte
             i += 1;
             continue;
         }
-        let pusi = (ts_data[i + 1] & 0x40) != 0;
-        let pid = (((ts_data[i + 1] & 0x1F) as u16) << 8) | (ts_data[i + 2] as u16);
-        let afc = (ts_data[i + 3] & 0x30) >> 4;
-        let mut pos = i + 4;
-        if afc == 2 || afc == 3 {
-            if pos >= i + 188 {
-                i += 188;
-                continue;
-            }
-            let adapt_len = ts_data[pos] as usize;
-            pos = pos.saturating_add(1 + adapt_len);
-        }
-        // Skip PAT (0x0000), CAT (0x0001), PMT (typically 0x1000), NULL (0x1FFF)
-        if (afc == 1 || afc == 3) && pos < i + 188 && pid >= 0x0020 && pid != 0x1000 && pid != 0x1FFF {
-            let mut payload = &ts_data[pos..i + 188];
-            if pusi && payload.len() >= 9 && payload[0] == 0x00 && payload[1] == 0x00 && payload[2] == 0x01 {
-                let hdr_len = 9 + (payload[8] as usize);
-                if hdr_len <= payload.len() {
-                    payload = &payload[hdr_len..];
-                } else {
-                    payload = &[];
+        if let Some((pusi, pid, afc, pos)) = parse_ts_packet_header(pkt)
+            && (afc == 1 || afc == 3)
+            && pos < 188
+        {
+            let keep = if !audio_pids.is_empty() {
+                audio_pids.contains(&pid)
+            } else {
+                // Fallback when segment lacks a parseable PAT/PMT: skip PSI (< 0x0020),
+                // PAT-reported PMT/NIT PIDs, NULL (0x1FFF), and default PMT (0x1000) only if no
+                // PAT was parsed.
+                pid >= 0x0020
+                    && pid != 0x1FFF
+                    && !skip_pids.contains(&pid)
+                    && (!pmt_pids.is_empty() || pid != 0x1000)
+            };
+            if keep {
+                let mut payload = &pkt[pos..188];
+                if pusi
+                    && payload.len() >= 9
+                    && payload[0] == 0x00
+                    && payload[1] == 0x00
+                    && payload[2] == 0x01
+                {
+                    let hdr_len = 9 + usize::from(payload[8]);
+                    if hdr_len <= payload.len() {
+                        payload = &payload[hdr_len..];
+                    } else {
+                        payload = &[];
+                    }
                 }
+                out.extend_from_slice(payload);
             }
-            out.extend_from_slice(payload);
         }
         i += 188;
     }
@@ -1346,19 +1708,36 @@ pub struct HlsAudioSource {
 
 impl HlsAudioSource {
     pub fn open(master_url: String) -> Result<Self> {
+        Self::open_with_cancel(master_url, None)
+    }
+
+    pub fn open_with_cancel(
+        master_url: String,
+        cancel: Option<&OpenCancelToken>,
+    ) -> Result<Self> {
         let mut master_txt = None;
         let mut last_err = None;
         for attempt in 0..3 {
-            match http_get_text(&master_url) {
+            if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+                anyhow::bail!("Stream open cancelled by newer track switch");
+            }
+            match http_get_text_cancellable(&master_url, cancel) {
                 Ok(t) => {
                     master_txt = Some(t);
                     break;
                 }
                 Err(e) => {
+                    if is_open_cancelled_err(&e)
+                        || cancel.is_some_and(OpenCancelToken::is_cancelled)
+                    {
+                        anyhow::bail!("Stream open cancelled by newer track switch");
+                    }
                     record_network_issue();
                     last_err = Some(e);
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    if attempt < 2
+                        && sleep_until_or_cancel(400 * (attempt as u64 + 1), cancel)
+                    {
+                        anyhow::bail!("Stream open cancelled by newer track switch");
                     }
                 }
             }
@@ -1384,16 +1763,26 @@ impl HlsAudioSource {
         let mut last_pl_err = None;
         let mut refreshed = false;
         for attempt in 0..3 {
-            match src.refresh_playlist() {
+            if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+                anyhow::bail!("Stream open cancelled by newer track switch");
+            }
+            match src.refresh_playlist_cancellable(cancel) {
                 Ok(()) => {
                     refreshed = true;
                     break;
                 }
                 Err(e) => {
+                    if is_open_cancelled_err(&e)
+                        || cancel.is_some_and(OpenCancelToken::is_cancelled)
+                    {
+                        anyhow::bail!("Stream open cancelled by newer track switch");
+                    }
                     record_network_issue();
                     last_pl_err = Some(e);
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(400 * (attempt as u64 + 1)));
+                    if attempt < 2
+                        && sleep_until_or_cancel(400 * (attempt as u64 + 1), cancel)
+                    {
+                        anyhow::bail!("Stream open cancelled by newer track switch");
                     }
                 }
             }
@@ -1404,13 +1793,24 @@ impl HlsAudioSource {
             )
             .context("Failed to fetch initial HLS media playlist");
         }
-        src.fetch_next_segment()
+        let fetched = src
+            .fetch_next_segment_cancellable(cancel)
             .context("Failed to fetch initial HLS audio segment")?;
+        if !fetched {
+            if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+                anyhow::bail!("Stream open cancelled by newer track switch");
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "No HLS audio segments could be fetched",
+            ))
+            .context("Failed to fetch initial HLS audio segment");
+        }
         Ok(src)
     }
 
-    fn refresh_playlist(&mut self) -> Result<()> {
-        let txt = http_get_text(&self.media_playlist_url)?;
+    fn refresh_playlist_cancellable(&mut self, cancel: Option<&OpenCancelToken>) -> Result<()> {
+        let txt = http_get_text_cancellable(&self.media_playlist_url, cancel)?;
         for line in txt.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
@@ -1430,25 +1830,52 @@ impl HlsAudioSource {
     }
 
     fn fetch_next_segment(&mut self) -> io::Result<bool> {
+        self.fetch_next_segment_cancellable(None)
+    }
+
+    fn fetch_next_segment_cancellable(
+        &mut self,
+        cancel: Option<&OpenCancelToken>,
+    ) -> io::Result<bool> {
         const BACKOFF_MS: [u64; 5] = [500, 1000, 1500, 2000, 2500];
         for (attempt, delay_ms) in BACKOFF_MS.iter().copied().map(Some).chain([None]).enumerate() {
+            if cancel.is_some_and(OpenCancelToken::is_cancelled) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Stream open cancelled by newer track switch",
+                ));
+            }
             if self.pending_urls.is_empty() {
-                if let Err(e) = self.refresh_playlist() {
+                if let Err(e) = self.refresh_playlist_cancellable(cancel) {
+                    if is_open_cancelled_err(&e)
+                        || cancel.is_some_and(OpenCancelToken::is_cancelled)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "Stream open cancelled by newer track switch",
+                        ));
+                    }
                     record_network_issue();
                     tracing::warn!("HLS playlist refresh error: {e:#}");
                 }
                 if self.pending_urls.is_empty() {
                     if let Some(ms) = delay_ms {
-                        std::thread::sleep(Duration::from_millis(ms));
+                        if sleep_until_or_cancel(ms, cancel) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Stream open cancelled by newer track switch",
+                            ));
+                        }
                         continue;
                     }
                     return Ok(false);
                 }
             }
-            if let Some(url) = self.pending_urls.pop_front() {
+            if let Some(url) = self.pending_urls.front().cloned() {
                 let started = Instant::now();
-                match http_get_bytes(&url) {
+                match http_get_bytes_cancellable(&url, cancel) {
                     Ok(b) => {
+                        self.pending_urls.pop_front();
                         record_network_sample(b.len(), started.elapsed());
                         let audio = demux_mpegts_audio(&b);
                         if !audio.is_empty() {
@@ -1458,10 +1885,28 @@ impl HlsAudioSource {
                         }
                     }
                     Err(e) => {
+                        if is_open_cancelled_err(&e)
+                            || cancel.is_some_and(OpenCancelToken::is_cancelled)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Stream open cancelled by newer track switch",
+                            ));
+                        }
                         record_network_issue();
+                        // Drop expired segments (404/410) so we advance instead of stalling;
+                        // keep transient failures at front so the next attempt retries them.
+                        if matches!(extract_http_fatal_status(&e), Some(404 | 410)) {
+                            self.pending_urls.pop_front();
+                        }
                         tracing::warn!("HLS segment HTTP error (attempt {}): {e}", attempt + 1);
-                        if let Some(ms) = delay_ms {
-                            std::thread::sleep(Duration::from_millis(ms));
+                        if let Some(ms) = delay_ms
+                            && sleep_until_or_cancel(ms, cancel)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "Stream open cancelled by newer track switch",
+                            ));
                         }
                     }
                 }
@@ -1543,7 +1988,7 @@ pub fn open_media_source_with_cancel(
             Ok(Box::new(src))
         }
         TrackMediaInput::HlsStream { master_url, .. } => {
-            let src = HlsAudioSource::open(master_url.clone())?;
+            let src = HlsAudioSource::open_with_cancel(master_url.clone(), cancel)?;
             Ok(Box::new(src))
         }
         TrackMediaInput::YtStreamUrl {
@@ -1615,7 +2060,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let res = rt.block_on(async { run_http(async { Ok(42usize) }) });
+        let res = rt.block_on(async { run_http_cancellable(async { Ok(42usize) }, None) });
         assert_eq!(res.unwrap(), 42);
     }
 

@@ -1,13 +1,12 @@
 use crate::{MediaEvent, MediaEventReceiver, MediaEventSender, MediaStateSnapshot, PlaybackStatus};
 use anyhow::Result;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::ffi::CString;
 use std::os::raw::c_char;
-use std::sync::OnceLock;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-static EVENT_TX: OnceLock<MediaEventSender> = OnceLock::new();
+static EVENT_TX: RwLock<Option<MediaEventSender>> = RwLock::new(None);
 
 unsafe extern "C" {
     fn noctune_macos_media_init(cb: extern "C" fn(i32, i64));
@@ -29,7 +28,9 @@ unsafe extern "C" {
 }
 
 extern "C" fn on_macos_media_event(kind: i32, arg: i64) {
-    let Some(tx) = EVENT_TX.get() else { return };
+    let Some(tx) = EVENT_TX.read().clone() else {
+        return;
+    };
     let ev = match kind {
         1 => MediaEvent::Play,
         2 => MediaEvent::Pause,
@@ -64,7 +65,7 @@ impl OsMediaController {
         _enable_tray: bool,
     ) -> Result<(Self, MediaEventReceiver)> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let _ = EVENT_TX.set(tx);
+        *EVENT_TX.write() = Some(tx);
         unsafe {
             noctune_macos_media_init(on_macos_media_event);
         }
@@ -86,32 +87,38 @@ impl OsMediaController {
     }
 
     pub async fn update(&self, next: MediaStateSnapshot) {
-        let should_push = {
-            let guard = self.last.lock();
-            match guard.as_ref() {
-                None => true,
-                Some(prev) => {
-                    let meta_changed = prev.snap.status != next.status
-                        || prev.snap.track_id != next.track_id
-                        || prev.snap.title != next.title
-                        || prev.snap.artists != next.artists
-                        || prev.snap.album != next.album
-                        || prev.snap.art_url != next.art_url
-                        || prev.snap.duration_us != next.duration_us
-                        || prev.snap.can_go_next != next.can_go_next
-                        || prev.snap.can_go_previous != next.can_go_previous
-                        || prev.snap.is_liked != next.is_liked
-                        || prev.snap.origin != next.origin
-                        || (prev.snap.volume - next.volume).abs() > 0.01;
-                    if meta_changed {
-                        true
-                    } else if next.status == PlaybackStatus::Playing {
-                        let expected_us = prev.snap.position_us
-                            + (prev.at.elapsed().as_secs_f64() * 1_000_000.0) as i64;
-                        (next.position_us - expected_us).abs() > 1_500_000
-                    } else {
-                        (next.position_us - prev.snap.position_us).abs() > 500_000
-                    }
+        // Hold the mutex across the FFI call so `self.last` updates and
+        // `dispatch_async(main_queue, ...)` submissions stay strictly ordered.
+        let mut guard = self.last.lock();
+        let next_speed = sanitize_playback_speed(next.playback_speed);
+        let next_volume = sanitize_volume(next.volume);
+        let should_push = match guard.as_ref() {
+            None => true,
+            Some(prev) => {
+                let prev_speed = sanitize_playback_speed(prev.snap.playback_speed);
+                let prev_volume = sanitize_volume(prev.snap.volume);
+                let meta_changed = prev.snap.status != next.status
+                    || prev.snap.track_id != next.track_id
+                    || prev.snap.title != next.title
+                    || prev.snap.artists != next.artists
+                    || prev.snap.album != next.album
+                    || prev.snap.art_url != next.art_url
+                    || prev.snap.duration_us != next.duration_us
+                    || (prev_speed - next_speed).abs() > 0.01
+                    || prev.snap.can_go_next != next.can_go_next
+                    || prev.snap.can_go_previous != next.can_go_previous
+                    || prev.snap.is_liked != next.is_liked
+                    || prev.snap.origin != next.origin
+                    || (prev_volume - next_volume).abs() > 0.01;
+                if meta_changed {
+                    true
+                } else if next.status == PlaybackStatus::Playing {
+                    let expected_us = prev.snap.position_us.saturating_add(
+                        (prev.at.elapsed().as_secs_f64() * next_speed * 1_000_000.0) as i64,
+                    );
+                    next.position_us.abs_diff(expected_us) > 1_500_000
+                } else {
+                    next.position_us.abs_diff(prev.snap.position_us) > 500_000
                 }
             }
         };
@@ -140,6 +147,9 @@ impl OsMediaController {
         let album_c = to_cstring(&album_display);
         let art_path = next.art_url.strip_prefix("file://").unwrap_or("");
         let art_c = to_cstring(art_path);
+        let has_track = next.status != PlaybackStatus::Stopped && !next.title.is_empty();
+        let can_next = has_track && next.can_go_next;
+        let can_prev = has_track && next.can_go_previous;
 
         unsafe {
             noctune_macos_media_update(
@@ -148,30 +158,57 @@ impl OsMediaController {
                 artist_c.as_ptr(),
                 album_c.as_ptr(),
                 art_c.as_ptr(),
-                next.duration_us as f64 / 1_000_000.0,
-                next.position_us as f64 / 1_000_000.0,
-                next.volume.clamp(0.0, 1.0),
-                next.can_go_next,
-                next.can_go_previous,
+                safe_non_negative_secs(next.duration_us),
+                safe_non_negative_secs(next.position_us),
+                next_volume,
+                can_next,
+                can_prev,
                 next.is_liked,
             );
         }
 
-        *self.last.lock() = Some(LastPushed {
+        *guard = Some(LastPushed {
             snap: next,
             at: Instant::now(),
         });
     }
 
     pub async fn emit_seeked(&self, position_us: i64) {
-        let secs = (position_us.max(0) as f64) / 1_000_000.0;
+        let mut guard = self.last.lock();
+        let clamped = position_us.max(0);
+        let secs = safe_non_negative_secs(clamped);
         unsafe {
             noctune_macos_media_seeked(secs);
         }
-        if let Some(ref mut prev) = *self.last.lock() {
-            prev.snap.position_us = position_us.max(0);
+        if let Some(ref mut prev) = *guard {
+            prev.snap.position_us = clamped;
             prev.at = Instant::now();
         }
+    }
+}
+
+fn sanitize_playback_speed(speed: f64) -> f64 {
+    if speed.is_finite() && speed > 0.05 && speed <= 4.0 {
+        speed
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_volume(volume: f64) -> f64 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn safe_non_negative_secs(us: i64) -> f64 {
+    let secs = (us.max(0) as f64) / 1_000_000.0;
+    if secs.is_finite() && secs >= 0.0 {
+        secs
+    } else {
+        0.0
     }
 }
 

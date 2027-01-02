@@ -578,8 +578,10 @@ impl GlassGroup {
         let gap = gpui::DefiniteLength::Absolute(AbsoluteLength::from(self.spec.spacing));
         if self.spec.vertical {
             self.style.gap.height = Some(gap);
+            self.style.gap.width = None;
         } else {
             self.style.gap.width = Some(gap);
+            self.style.gap.height = None;
         }
     }
 }
@@ -739,48 +741,58 @@ fn paint_glass_chrome_and_children(
 ) {
     let increased_contrast = window.increased_contrast();
     let chrome_opacity = resolved_chrome_opacity(style);
+    if chrome_opacity <= 0.0 {
+        paint_children(style, mask, children, window, cx);
+        return;
+    }
     if chrome_opacity < 1.0 {
         lens.strength = (lens.strength * chrome_opacity).clamp(0.0, 1.0);
     }
 
-    let mut drop_shadows: Vec<BoxShadow> = style
-        .box_shadow
-        .iter()
-        .cloned()
-        .map(|mut shadow| {
-            shadow.color = shadow.color.opacity(chrome_opacity);
-            shadow
-        })
-        .collect();
-    if elevated && drop_shadows.is_empty() {
-        // Two-stage elevation shadow: broad soft ambient lift + crisp contact shadow.
-        drop_shadows.push(BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.38 } else { 0.14 }).opacity(chrome_opacity),
-            offset: point(px(0.0), px(12.0)),
-            blur_radius: px(30.0),
-            spread_radius: px(-2.0),
-            inset: false,
-        });
-        drop_shadows.push(BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.24 } else { 0.08 }).opacity(chrome_opacity),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(8.0),
-            spread_radius: px(0.0),
-            inset: false,
-        });
-    }
-    let mut inset_shadows: Vec<BoxShadow> = style
-        .box_shadow
-        .iter()
-        .cloned()
-        .map(|mut shadow| {
-            shadow.color = shadow.color.opacity(chrome_opacity);
-            shadow
-        })
-        .collect();
-
     if let Some(_scope_guard) = GlassScope::try_enter() {
-        window.paint_drop_shadows(bounds, corner_radii, &drop_shadows);
+        let mut drop_shadows: SmallVec<[BoxShadow; 2]> = style
+            .box_shadow
+            .iter()
+            .filter(|shadow| !shadow.inset)
+            .cloned()
+            .map(|mut shadow| {
+                shadow.color = shadow.color.opacity(chrome_opacity);
+                shadow
+            })
+            .collect();
+        if elevated && drop_shadows.is_empty() {
+            // Two-stage elevation shadow: broad soft ambient lift + crisp contact shadow.
+            drop_shadows.push(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.38 } else { 0.14 })
+                    .opacity(chrome_opacity),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(30.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            });
+            drop_shadows.push(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if dark_mode { 0.24 } else { 0.08 })
+                    .opacity(chrome_opacity),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(8.0),
+                spread_radius: px(0.0),
+                inset: false,
+            });
+        }
+        if !drop_shadows.is_empty() {
+            window.paint_drop_shadows(bounds, corner_radii, &drop_shadows);
+        }
+
+        let mut inset_shadows: SmallVec<[BoxShadow; 2]> = style
+            .box_shadow
+            .iter()
+            .filter(|shadow| shadow.inset)
+            .cloned()
+            .map(|mut shadow| {
+                shadow.color = shadow.color.opacity(chrome_opacity);
+                shadow
+            })
+            .collect();
 
         lens.dark_override = Some(dark_mode);
         let gpu_glass = !solid_override && window.try_paint_glass_surface(bounds, lens);
@@ -868,7 +880,9 @@ fn paint_glass_chrome_and_children(
             );
         }
 
-        window.paint_inset_shadows(bounds, corner_radii, &inset_shadows);
+        if !inset_shadows.is_empty() {
+            window.paint_inset_shadows(bounds, corner_radii, &inset_shadows);
+        }
 
         // Foreground text/icons always render crisp AFTER glass/background effects
         // (style.opacity only affects glass chrome, never foreground text opacity).
@@ -885,7 +899,19 @@ fn paint_glass_chrome_and_children(
             chrome_opacity,
             window,
         );
-        window.paint_inset_shadows(bounds, corner_radii, &inset_shadows);
+        if style.box_shadow.iter().any(|shadow| shadow.inset) {
+            let inset_shadows: SmallVec<[BoxShadow; 2]> = style
+                .box_shadow
+                .iter()
+                .filter(|shadow| shadow.inset)
+                .cloned()
+                .map(|mut shadow| {
+                    shadow.color = shadow.color.opacity(chrome_opacity);
+                    shadow
+                })
+                .collect();
+            window.paint_inset_shadows(bounds, corner_radii, &inset_shadows);
+        }
         paint_children(style, mask, children, window, cx);
     }
 }
@@ -959,7 +985,12 @@ fn paint_optional_style_background(
     chrome_opacity: f32,
     window: &mut Window,
 ) {
-    if let Some(bg) = style.background.as_ref().and_then(Fill::color) {
+    // In this GPUI version, `Fill` only has `Fill::Color(Background)`; gradients
+    // live inside `Background` (`BackgroundTag::LinearGradient`) and
+    // `Background::opacity` scales both solid and gradient stops.
+    if let Some(bg) = style.background.as_ref().and_then(Fill::color)
+        && !bg.is_transparent()
+    {
         window.paint_quad(quad(
             bounds,
             corner_radii,
@@ -980,31 +1011,32 @@ fn paint_rim_or_border(
     window: &mut Window,
 ) {
     let rem_size = window.rem_size();
-    let has_custom_border = style
-        .border_color
-        .is_some_and(|color| !color.is_transparent())
-        && style.border_widths != Edges::default();
-
-    if has_custom_border {
-        let border_widths = style.border_widths.to_pixels(rem_size);
-        let border_color = style.border_color.unwrap_or_default().opacity(chrome_opacity);
-        window.paint_quad(quad(
-            bounds,
-            corner_radii,
-            transparent_black(),
-            border_widths,
-            border_color,
-            style.border_style,
-        ));
-    } else if default_rim_color.a > 0.0 {
-        window.paint_quad(quad(
-            bounds,
-            corner_radii,
-            transparent_black(),
-            Edges::all(px(GlassTokens::RIM_WIDTH)),
-            default_rim_color,
-            BorderStyle::Solid,
-        ));
+    match style.border_color {
+        Some(raw_border_color) if style.border_widths != Edges::default() => {
+            let border_color = raw_border_color.opacity(chrome_opacity);
+            if border_color.a > 0.0 {
+                let border_widths = style.border_widths.to_pixels(rem_size);
+                window.paint_quad(quad(
+                    bounds,
+                    corner_radii,
+                    transparent_black(),
+                    border_widths,
+                    border_color,
+                    style.border_style,
+                ));
+            }
+        }
+        _ if default_rim_color.a > 0.0 => {
+            window.paint_quad(quad(
+                bounds,
+                corner_radii,
+                transparent_black(),
+                Edges::all(px(GlassTokens::RIM_WIDTH)),
+                default_rim_color,
+                BorderStyle::Solid,
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -1140,5 +1172,26 @@ mod tests {
         assert!((resolved_chrome_opacity(&style) - 0.5).abs() < f32::EPSILON);
         style.opacity = Some(f32::NAN);
         assert!((resolved_chrome_opacity(&style) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn glass_group_clears_cross_axis_gap_on_orientation_toggle() {
+        let vertical = glass_group().spacing(px(12.0)).vertical(true);
+        let expected = gpui::DefiniteLength::Absolute(AbsoluteLength::from(px(12.0)));
+        assert_eq!(vertical.style.gap.height, Some(expected));
+        assert_eq!(vertical.style.gap.width, None);
+
+        let horizontal_again = vertical.vertical(false);
+        assert_eq!(horizontal_again.style.gap.width, Some(expected));
+        assert_eq!(horizontal_again.style.gap.height, None);
+
+        let via_spec = glass_group().spec(GlassGroupSpec {
+            vertical: true,
+            spacing: px(9.0),
+            ..Default::default()
+        });
+        let spec_gap = gpui::DefiniteLength::Absolute(AbsoluteLength::from(px(9.0)));
+        assert_eq!(via_spec.style.gap.height, Some(spec_gap));
+        assert_eq!(via_spec.style.gap.width, None);
     }
 }

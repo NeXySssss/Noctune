@@ -15,7 +15,9 @@ set -euo pipefail
 #   ./scripts/build-ios-linux.sh --bundle-id <ID>       # Custom CFBundleIdentifier (default: ru.nexys.noctune.ios)
 #   ./scripts/build-ios-linux.sh --out <PATH>           # Custom output .ipa path (default: dist/Noctune-iOS.ipa)
 #   ./scripts/build-ios-linux.sh --live-activity-dir <DIR> # Bundle prebuilt NoctuneLiveActivityHost.framework + NoctuneLiveActivity.appex
+#   ./scripts/build-ios-linux.sh --udid <UDID>          # Target specific iOS device UDID
 #   ./scripts/build-ios-linux.sh --sdk-root <DIR>       # Override SDK cache dir (default: ~/.local/share/noctune-ios-sdk)
+#   ./scripts/build-ios-linux.sh -h | --help            # Show this help
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
@@ -25,6 +27,7 @@ IOS_DEPLOYMENT_TARGET="15.0"
 APP_NAME="Noctune"
 BIN_NAME="noctune-mobile"
 BUNDLE_ID="ru.nexys.noctune.ios"
+BUNDLE_ID_EXPLICIT=0
 PROFILE="release"
 DO_INSTALL=0
 DO_LAUNCH=0
@@ -36,7 +39,7 @@ LIVE_ACTIVITY_DIR=""
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
 usage() {
-    sed -n '4,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '4,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -71,6 +74,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --bundle-id)
             BUNDLE_ID="${2:?--bundle-id requires a bundle identifier}"
+            BUNDLE_ID_EXPLICIT=1
             shift 2
             ;;
         --out)
@@ -107,6 +111,10 @@ mkdir -p "$(dirname "$OUT_IPA")"
 OUT_IPA="$(cd "$(dirname "$OUT_IPA")" && pwd)/$(basename "$OUT_IPA")"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+if [[ "$SDK_DIR" == *" "* ]]; then
+    echo "ERROR: SDK_ROOT/iPhoneOS.sdk path must not contain spaces (cc-rs/bindgen split CFLAGS on whitespace): $SDK_DIR" >&2
+    exit 1
+fi
 if [[ ! -d "$SDK_DIR/System/Library/Frameworks/UIKit.framework" ]]; then
     echo "ERROR: iPhoneOS.sdk not found at $SDK_DIR" >&2
     echo "Copy iPhoneOS.sdk from Xcode into $SDK_DIR first." >&2
@@ -135,12 +143,12 @@ mkdir -p "$BIN_DIR"
 
 cat > "$BIN_DIR/ios-cc" <<'EOF'
 #!/usr/bin/env bash
-exec clang --target=arm64-apple-ios15.0 -isysroot "$NOCTUNE_IOS_SDK" -Wno-unused-command-line-argument "$@"
+exec clang --target="arm64-apple-ios${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" -isysroot "$NOCTUNE_IOS_SDK" -Wno-unused-command-line-argument "$@"
 EOF
 
 cat > "$BIN_DIR/ios-cxx" <<'EOF'
 #!/usr/bin/env bash
-exec clang++ --target=arm64-apple-ios15.0 -isysroot "$NOCTUNE_IOS_SDK" -stdlib=libc++ -Wno-unused-command-line-argument "$@"
+exec clang++ --target="arm64-apple-ios${IPHONEOS_DEPLOYMENT_TARGET:-15.0}" -isysroot "$NOCTUNE_IOS_SDK" -stdlib=libc++ -Wno-unused-command-line-argument "$@"
 EOF
 
 cat > "$BIN_DIR/ios-ld" <<'EOF'
@@ -307,6 +315,8 @@ PY
 # Copy precompiled Assets.car + loose fallback icons
 if [[ -f "$ASSETS_CAR" ]]; then
     cp "$ASSETS_CAR" "$APP_DIR/Assets.car"
+else
+    echo "WARNING: Precompiled Assets.car not found at $ASSETS_CAR; IPA will lack compiled asset catalog." >&2
 fi
 ICONSET="$ROOT/crates/noctune-mobile/packaging/ios/icons/Assets.xcassets/AppIcon.appiconset"
 [[ -f "$ICONSET/AppIcon120x120.png" ]] && cp "$ICONSET/AppIcon120x120.png" "$APP_DIR/AppIcon60x60@2x.png"
@@ -326,6 +336,8 @@ if os.path.isfile(sdk_meta_path):
     for k, v in meta.items():
         if k not in d:
             d[k] = v
+else:
+    print(f"WARNING: SDK metadata not found at {sdk_meta_path}; Info.plist will omit CFBundleIcons/DTSDK* keys.", file=sys.stderr)
 d["CFBundleIdentifier"] = bundle_id
 d["CFBundleExecutable"] = exe_name
 d["CFBundleInfoDictionaryVersion"] = "6.0"
@@ -392,21 +404,43 @@ out_ipa = Path(sys.argv[2])
 app_name = sys.argv[3]
 
 with zipfile.ZipFile(out_ipa, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-    for root_s, dirs, files in os.walk(app_dir):
+    for root_s, dirs, files in os.walk(app_dir, followlinks=False):
         root_p = Path(root_s)
+        dirs.sort()
+        files.sort()
         rel_dir = root_p.relative_to(app_dir)
         arc_dir = (Path("Payload") / f"{app_name}.app" / rel_dir).as_posix().rstrip("/") + "/"
         zi = zipfile.ZipInfo(arc_dir)
+        zi.create_system = 3
         zi.external_attr = (stat.S_IFDIR | 0o755) << 16
         zf.writestr(zi, b"")
-        for fname in sorted(files):
+        for dname in dirs:
+            dpath = root_p / dname
+            if dpath.is_symlink():
+                arc = (Path("Payload") / f"{app_name}.app" / dpath.relative_to(app_dir)).as_posix()
+                target = os.readlink(dpath).encode("utf-8")
+                zi = zipfile.ZipInfo(arc)
+                zi.create_system = 3
+                zi.compress_type = zipfile.ZIP_STORED
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, target)
+        for fname in files:
             fpath = root_p / fname
             arc = (Path("Payload") / f"{app_name}.app" / fpath.relative_to(app_dir)).as_posix()
-            st = fpath.stat()
-            zi = zipfile.ZipInfo(arc)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = (st.st_mode & 0xFFFF) << 16
-            zf.writestr(zi, fpath.read_bytes())
+            if fpath.is_symlink():
+                target = os.readlink(fpath).encode("utf-8")
+                zi = zipfile.ZipInfo(arc)
+                zi.create_system = 3
+                zi.compress_type = zipfile.ZIP_STORED
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, target)
+            else:
+                st = fpath.lstat()
+                zi = zipfile.ZipInfo(arc)
+                zi.create_system = 3
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = (st.st_mode & 0xFFFF) << 16
+                zf.writestr(zi, fpath.read_bytes())
 PY
 
 SIZE_MB="$(du -sh --apparent-size "$OUT_IPA" | awk '{print $1}')"
@@ -449,6 +483,24 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
             if ! command -v xtool >/dev/null 2>&1; then
                 echo "ERROR: xtool not found in PATH (~/.local/bin/xtool)." >&2
                 exit 1
+            fi
+            if [[ "$SKIP_BUILD" -eq 1 && "$BUNDLE_ID_EXPLICIT" -eq 1 ]]; then
+                echo "ERROR: --signer xtool cannot override --bundle-id when --skip-build is used. Drop --skip-build or use --signer plumesign." >&2
+                exit 1
+            fi
+            if [[ "$SKIP_BUILD" -eq 1 && "$BUNDLE_ID_EXPLICIT" -eq 0 ]]; then
+                IPA_BUNDLE_ID="$(python3 - "$OUT_IPA" <<'PY'
+import plistlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    for name in zf.namelist():
+        if name.startswith("Payload/") and name.count("/") == 2 and name.endswith("/Info.plist"):
+            print(plistlib.loads(zf.read(name)).get("CFBundleIdentifier", ""))
+            break
+PY
+                )"
+                if [[ -n "$IPA_BUNDLE_ID" ]]; then
+                    BUNDLE_ID="$IPA_BUNDLE_ID"
+                fi
             fi
             XTOOL_ARGS=()
             if [[ -n "$UDID" ]]; then

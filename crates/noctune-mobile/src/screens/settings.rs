@@ -903,7 +903,11 @@ pub(crate) fn sync_preferences(
     ui.view(cx, ids!(pref_quality)).set_visible(cx, ym_used);
     ui.view(cx, ids!(pref_adaptive_quality))
         .set_visible(cx, ym_used);
+    ui.view(cx, ids!(section_uncensor))
+        .set_visible(cx, ym_used);
     ui.label(cx, ids!(settings_heading_uncensor))
+        .set_visible(cx, ym_used);
+    ui.view(cx, ids!(settings_card_uncensor))
         .set_visible(cx, ym_used);
     ui.view(cx, ids!(pref_uncensor)).set_visible(cx, ym_used);
     ui.view(cx, ids!(pref_uncensor_manifests))
@@ -1003,25 +1007,57 @@ const GROUPS: &[(&[LiveId], usize, &str)] = &[
     (ids!(section_audio), 0, "звук музыка качество адаптивное нормализация кроссфейд эквалайзер eq flac aac"),
     (ids!(section_connect), 1, "связь noctune connect сопряжение устройства код qr relay"),
     (ids!(section_sync), 1, "связь облачная синхронизация webdav ключ e2e"),
-    (ids!(section_uncensor), 2, "youtube оригинальные explicit версии цензура"),
+    (ids!(section_uncensor), 0, "основное оригинальные explicit версии цензура подмены локальные"),
     (ids!(section_yt), 2, "youtube music ютуб прокси proxy socks5 http lan импорт авторизация"),
     (ids!(section_theme), 3, "дизайн оформление тема интерфейс цвет акцент фон стекло масштаб подписи текст песен караоке смещение анимации"),
     (ids!(section_storage), 4, "память кэш кеш хранилище офлайн загрузки устройства данные статистика диагностика fps"),
     (ids!(section_winter), 5, "система зимние эффекты снег гирлянда кот окрас android auto разрешения фон уведомления камера отладка отчёт"),
 ];
 
+fn active_provider_mode(state: &MobileState) -> noctune_cache::MusicProviderMode {
+    runtime::get_core()
+        .map(|c| c.state.read().settings.effective_provider_mode())
+        .unwrap_or(state.provider_mode)
+}
+
+fn section_allowed_for_mode(id: &[LiveId], mode: noctune_cache::MusicProviderMode) -> bool {
+    if id == ids!(section_uncensor) {
+        mode.uses_yandex()
+    } else {
+        true
+    }
+}
+
+fn group_search_keywords(
+    id: &[LiveId],
+    keywords: &'static str,
+    mode: noctune_cache::MusicProviderMode,
+) -> &'static str {
+    if id == ids!(section_yt) && !mode.uses_youtube() {
+        "youtube music ютуб"
+    } else {
+        keywords
+    }
+}
+
 fn sync_sections(ui: &WidgetRef, cx: &mut Cx, state: &MobileState) {
     let query = state.settings_query.trim().to_lowercase();
     let searching = !query.is_empty();
+    let mode = active_provider_mode(state);
     ui.view(cx, ids!(settings_tabs)).set_visible(cx, !searching);
     ui.view(cx, ids!(settings_reset)).set_visible(cx, searching);
     let mut found = false;
     for &(id, tab, keywords) in GROUPS {
-        let visible = if searching {
-            query.split_whitespace().all(|word| keywords.contains(word))
-        } else {
-            tab == state.settings_section
-        };
+        let allowed = section_allowed_for_mode(id, mode);
+        let search_keywords = group_search_keywords(id, keywords, mode);
+        let visible = allowed
+            && if searching {
+                query
+                    .split_whitespace()
+                    .all(|word| search_keywords.contains(word))
+            } else {
+                tab == state.settings_section
+            };
         found |= visible;
         ui.view(cx, id).set_visible(cx, visible);
     }
@@ -1059,6 +1095,37 @@ pub(crate) fn back(ui: &WidgetRef, cx: &mut Cx, state: &mut MobileState) -> bool
         return false;
     }
     true
+}
+
+thread_local! {
+    static LAST_AVATAR_LOAD: std::cell::RefCell<Option<(WidgetUid, std::path::PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn sync_account_avatar(ui: &WidgetRef, cx: &mut Cx, avatar_path: Option<std::path::PathBuf>) {
+    ui.label(cx, ids!(account_avatar_initial))
+        .set_visible(cx, avatar_path.is_none());
+    let img_widget = ui.widget(cx, ids!(account_avatar_img));
+    let uid = img_widget.widget_uid();
+    img_widget.set_visible(cx, avatar_path.is_some());
+    let next = avatar_path.map(|p| (uid, p));
+    let changed = LAST_AVATAR_LOAD.with(|slot| {
+        let mut prev = slot.borrow_mut();
+        if *prev != next {
+            *prev = next.clone();
+            true
+        } else {
+            false
+        }
+    });
+    if changed {
+        let img = ui.image(cx, ids!(account_avatar_img));
+        if let Some((_, ref p)) = next {
+            let _ = img.load_image_file_in_background(cx, p);
+        } else {
+            img.set_texture(cx, None);
+        }
+    }
 }
 
 pub(crate) fn sync(
@@ -1122,15 +1189,7 @@ pub(crate) fn sync(
                 } else {
                     None
                 };
-                ui.label(cx, ids!(account_avatar_initial))
-                    .set_visible(cx, avatar_path.is_none());
-                ui.widget(cx, ids!(account_avatar_img))
-                    .set_visible(cx, avatar_path.is_some());
-                if let Some(ref p) = avatar_path {
-                    let _ = ui
-                        .image(cx, ids!(account_avatar_img))
-                        .load_image_file_in_background(cx, p);
-                }
+                sync_account_avatar(ui, cx, avatar_path);
                 ui.label(cx, ids!(btn_account_action.label)).set_text(
                     cx,
                     if yt_authed {
@@ -1174,15 +1233,7 @@ pub(crate) fn sync(
                     .and_then(|acc| acc.avatar_url())
                     .as_deref()
                     .and_then(visible_cover);
-                ui.label(cx, ids!(account_avatar_initial))
-                    .set_visible(cx, avatar_path.is_none());
-                ui.widget(cx, ids!(account_avatar_img))
-                    .set_visible(cx, avatar_path.is_some());
-                if let Some(ref p) = avatar_path {
-                    let _ = ui
-                        .image(cx, ids!(account_avatar_img))
-                        .load_image_file_in_background(cx, p);
-                }
+                sync_account_avatar(ui, cx, avatar_path);
                 ui.label(cx, ids!(btn_account_action.label)).set_text(
                     cx,
                     if st.account.is_some() {
@@ -1478,10 +1529,7 @@ pub(crate) fn sync(
                 .set_text(cx, "YouTube Music · Гость");
             ui.label(cx, ids!(account_avatar_initial))
                 .set_text(cx, "YT");
-            ui.label(cx, ids!(account_avatar_initial))
-                .set_visible(cx, true);
-            ui.widget(cx, ids!(account_avatar_img))
-                .set_visible(cx, false);
+            sync_account_avatar(ui, cx, None);
             ui.label(cx, ids!(account_sub_label))
                 .set_text(cx, "Режим без Яндекс Музыки");
             ui.label(cx, ids!(btn_account_action.label))
@@ -1513,6 +1561,11 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.bg_card
     };
     tint(cx, ui.widget(cx, ids!(settings_query)), surface);
+    let mut query_input = ui.widget(cx, ids!(settings_query.input));
+    script_apply_eval!(cx, query_input, {
+        draw_text +: { color: #(palette.ivory), color_empty: #(palette.text_muted) }
+        draw_cursor +: { color: #(palette.accent_primary) }
+    });
     for id in TABS {
         let chip = ui.widget(cx, id);
         tint(cx, chip.widget(cx, ids!(idle)), surface);

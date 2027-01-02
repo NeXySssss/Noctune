@@ -168,12 +168,50 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn oauth_http_client() -> anyhow::Result<reqwest::Client> {
+static OAUTH_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static PASSPORT_NO_REDIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn oauth_http_client() -> anyhow::Result<&'static reqwest::Client> {
     crate::init_tls_crypto_provider();
-    Ok(reqwest::Client::builder()
+    if let Some(client) = OAUTH_HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10))
-        .build()?)
+        .build()?;
+    Ok(OAUTH_HTTP_CLIENT.get_or_init(|| built))
+}
+
+fn passport_no_redirect_client() -> anyhow::Result<&'static reqwest::Client> {
+    crate::init_tls_crypto_provider();
+    if let Some(client) = PASSPORT_NO_REDIRECT_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(10))
+        .build()?;
+    Ok(PASSPORT_NO_REDIRECT_CLIENT.get_or_init(|| built))
+}
+
+fn is_yandex_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: &[&str] = &[
+        "yandex.ru",
+        "yandex.net",
+        "ya.ru",
+        "yandex.com",
+        "yandex.by",
+        "yandex.kz",
+    ];
+    SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.')))
 }
 
 pub fn oauth_authorize_url() -> String {
@@ -493,32 +531,90 @@ fn cookie_header_string(jar: &std::collections::BTreeMap<String, String>) -> Str
 }
 
 fn extract_pwl_csrf(html: &str) -> Option<String> {
-    let idx = html.find("__CSRF__")?;
-    let rest = &html[idx + "__CSRF__".len()..];
-    let q1 = rest.find('"')?;
-    let after = &rest[q1 + 1..];
-    let q2 = after.find('"')?;
-    let tok = after[..q2].trim();
-    (!tok.is_empty()).then(|| tok.to_string())
+    let needle = "__CSRF__";
+    let mut search = html;
+    while let Some(idx) = search.find(needle) {
+        let rest = &search[idx + needle.len()..];
+        search = rest;
+        let after_key = rest
+            .strip_prefix('"')
+            .or_else(|| rest.strip_prefix('\''))
+            .unwrap_or(rest)
+            .trim_start();
+        let Some(after_sep) = after_key
+            .strip_prefix(':')
+            .or_else(|| after_key.strip_prefix('='))
+        else {
+            continue;
+        };
+        let after_sep = after_sep.trim_start();
+        let Some((quote, after_q)) = after_sep
+            .strip_prefix('"')
+            .map(|s| ('"', s))
+            .or_else(|| after_sep.strip_prefix('\'').map(|s| ('\'', s)))
+        else {
+            continue;
+        };
+        let Some(end) = after_q.find(quote) else {
+            continue;
+        };
+        let tok = after_q[..end].trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
+        }
+    }
+    None
 }
 
 /// Start a native Yandex Passport Magic QR sign-in session (`qrsecure`).
 /// Scanning the returned `qr_link` opens the Yandex / Yandex Music app directly on mobile
 /// for 1-tap approval without typing any code.
 pub async fn start_magic_qr() -> anyhow::Result<MagicQrSession> {
+    let passport_client = passport_no_redirect_client()?;
     let client = oauth_http_client()?;
     let mut cookies = std::collections::BTreeMap::new();
 
-    // 1. Bootstrap Passport pwl-yandex session + CSRF token
-    let r1 = client
-        .get(PASSPORT_PWL_URL)
-        .header(reqwest::header::USER_AGENT, PASSPORT_UA)
-        .send()
-        .await?;
-    if !r1.status().is_success() {
-        anyhow::bail!("Яндекс Паспорт вернул HTTP {}", r1.status().as_u16());
+    // 1. Bootstrap Passport pwl-yandex session + CSRF token, capturing Set-Cookie on every redirect hop.
+    const MAX_REDIRECTS: usize = 10;
+    let mut current_url = reqwest::Url::parse(PASSPORT_PWL_URL)?;
+    let mut r1 = None;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut req = passport_client
+            .get(current_url.clone())
+            .header(reqwest::header::USER_AGENT, PASSPORT_UA);
+        if !cookies.is_empty() && is_yandex_host(current_url.host_str()) {
+            req = req.header(reqwest::header::COOKIE, cookie_header_string(&cookies));
+        }
+        let resp = req.send().await?;
+        absorb_set_cookies(resp.headers(), &mut cookies);
+        if resp.status().is_redirection() {
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                anyhow::bail!(
+                    "Яндекс Паспорт вернул редирект HTTP {} без заголовка Location",
+                    resp.status().as_u16()
+                );
+            };
+            let next = resp
+                .url()
+                .join(loc)
+                .map_err(|_| anyhow::anyhow!("Некорректный URL редиректа Яндекс Паспорта"))?;
+            if next.scheme() != "https" || !is_yandex_host(next.host_str()) {
+                anyhow::bail!("Недопустимый редирект Яндекс Паспорта");
+            }
+            current_url = next;
+            continue;
+        }
+        if !resp.status().is_success() {
+            anyhow::bail!("Яндекс Паспорт вернул HTTP {}", resp.status().as_u16());
+        }
+        r1 = Some(resp);
+        break;
     }
-    absorb_set_cookies(r1.headers(), &mut cookies);
+    let r1 = r1.ok_or_else(|| anyhow::anyhow!("Слишком много редиректов Яндекс Паспорта"))?;
     let html = r1.text().await?;
     let csrf_token = extract_pwl_csrf(&html)
         .ok_or_else(|| anyhow::anyhow!("Не удалось получить CSRF-токен Яндекс Паспорта"))?;
@@ -612,7 +708,7 @@ pub async fn exchange_x_token_for_music_token(x_token: &str) -> anyhow::Result<O
 /// Passport `Session_id` cookies -> `x_token` -> Yandex Music OAuth token automatically.
 pub async fn poll_magic_qr(session: &mut MagicQrSession) -> MagicQrPollResult {
     let Ok(client) = oauth_http_client() else {
-        return MagicQrPollResult::Pending;
+        return MagicQrPollResult::Error("Не удалось инициализировать HTTP-клиент".into());
     };
     let resp = match client
         .post(format!("{PASSPORT_PWL_URL}/api/passport/auth/magic/code/status"))
@@ -628,6 +724,12 @@ pub async fn poll_magic_qr(session: &mut MagicQrSession) -> MagicQrPollResult {
         Ok(r) => r,
         Err(_) => return MagicQrPollResult::Pending,
     };
+    if !resp.status().is_success() {
+        return MagicQrPollResult::Error(format!(
+            "Ошибка проверки статуса QR (HTTP {})",
+            resp.status().as_u16()
+        ));
+    }
     absorb_set_cookies(resp.headers(), &mut session.cookies);
     let Ok(val) = resp.json::<serde_json::Value>().await else {
         return MagicQrPollResult::Pending;
@@ -658,8 +760,16 @@ pub async fn poll_magic_qr(session: &mut MagicQrSession) -> MagicQrPollResult {
             Ok(r) => r,
             Err(e) => return MagicQrPollResult::Error(format!("Ошибка получения сессии: {e}")),
         };
+        if !r_sess.status().is_success() {
+            return MagicQrPollResult::Error(format!(
+                "Ошибка получения сессии (HTTP {})",
+                r_sess.status().as_u16()
+            ));
+        }
         absorb_set_cookies(r_sess.headers(), &mut session.cookies);
-        let _ = r_sess.bytes().await;
+        if let Err(e) = r_sess.bytes().await {
+            return MagicQrPollResult::Error(format!("Ошибка чтения ответа сессии: {e}"));
+        }
 
         let cookie_str = cookie_header_string(&session.cookies);
         // Exchange Passport Session_id cookies -> x_token
@@ -677,9 +787,25 @@ pub async fn poll_magic_qr(session: &mut MagicQrSession) -> MagicQrPollResult {
             Ok(r) => r,
             Err(e) => return MagicQrPollResult::Error(format!("Ошибка обмена сессии: {e}")),
         };
+        let xtok_status = r_xtok.status();
         let Ok(j_xtok) = r_xtok.json::<serde_json::Value>().await else {
-            return MagicQrPollResult::Error("Некорректный ответ token_by_sessionid".into());
+            return MagicQrPollResult::Error(format!(
+                "Некорректный ответ token_by_sessionid (HTTP {})",
+                xtok_status.as_u16()
+            ));
         };
+        if !xtok_status.is_success() {
+            let err = j_xtok
+                .get("errors")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    format!("Ошибка token_by_sessionid (HTTP {})", xtok_status.as_u16())
+                });
+            return MagicQrPollResult::Error(err);
+        }
         let Some(x_token) = j_xtok
             .get("access_token")
             .and_then(|v| v.as_str())
@@ -822,10 +948,24 @@ fn dpapi_transform(input: &[u8], protect: bool) -> std::io::Result<Vec<u8>> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
-    let out = slice.to_vec();
-    unsafe {
-        let _ = LocalFree(out_blob.pb_data.cast::<std::ffi::c_void>());
+    let out = if out_blob.cb_data == 0 {
+        Vec::new()
+    } else if out_blob.pb_data.is_null() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DPAPI returned null buffer with non-zero length",
+        ));
+    } else {
+        // SAFETY: `pb_data` is non-null and valid for `cb_data` bytes allocated by DPAPI.
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
+        slice.to_vec()
+    };
+    if !out_blob.pb_data.is_null() {
+        // SAFETY: `pb_data` was allocated by CryptProtectData/CryptUnprotectData.
+        unsafe {
+            let _ = LocalFree(out_blob.pb_data.cast::<std::ffi::c_void>());
+        }
     }
     Ok(out)
 }
@@ -879,19 +1019,95 @@ pub fn auto_discover_token() -> Option<String> {
     discover_external_token()
 }
 
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
+    unsafe { geteuid() }
+}
+
+#[cfg(unix)]
+fn unix_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"),
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86"),
+    ))]
+    {
+        0o0400000 | 0o0004000 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"))]
+    {
+        0o0100000 | 0o0004000 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    {
+        0x0100 | 0x0004 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(not(any(
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86_64"),
+        all(any(target_os = "linux", target_os = "android"), target_arch = "x86"),
+        all(any(target_os = "linux", target_os = "android"), target_arch = "aarch64"),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn read_owned_regular_tmp_file(path: &std::path::Path, euid: u32) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_TMP_AUTH_BYTES: u64 = 64 * 1024;
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if !lmeta.file_type().is_file()
+        || lmeta.uid() != euid
+        || lmeta.mode() & 0o002 != 0
+        || lmeta.len() > MAX_TMP_AUTH_BYTES
+    {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_nofollow_nonblock_flags())
+        .open(path)
+        .ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.file_type().is_file()
+        || fmeta.uid() != euid
+        || fmeta.mode() & 0o002 != 0
+        || fmeta.dev() != lmeta.dev()
+        || fmeta.ino() != lmeta.ino()
+        || fmeta.len() > MAX_TMP_AUTH_BYTES
+    {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_TMP_AUTH_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
 /// Scan only external apps on this machine (cider-ctl / official Yandex Music Electron LevelDB),
 /// ignoring Noctune's own saved `auth.json`.
 pub fn discover_external_token() -> Option<String> {
     // 1. Check cider-ctl token cache on Linux
     #[cfg(unix)]
     {
+        let euid = current_euid();
         if let Ok(entries) = std::fs::read_dir("/tmp") {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with("cider_ctl_ym_auth_")
                     && name.ends_with(".json")
-                    && let Ok(text) = std::fs::read_to_string(entry.path())
+                    && let Some(text) = read_owned_regular_tmp_file(&entry.path(), euid)
                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
                     && let Some(tok) = val.get("token").and_then(|v| v.as_str())
                     && tok.starts_with("y0_")
@@ -1041,6 +1257,68 @@ mod tests {
         let (side, modules) = encode_qr_matrix(&url).expect("QR encoding must succeed");
         assert!(side >= 21 && modules.len() == side * side);
         assert!(modules.iter().any(|&m| m) && modules.iter().any(|&m| !m));
+    }
+
+    #[test]
+    fn extract_pwl_csrf_handles_js_and_json_formats() {
+        assert_eq!(
+            extract_pwl_csrf(r#"{"__CSRF__":"123456:7890"}"#).as_deref(),
+            Some("123456:7890")
+        );
+        assert_eq!(
+            extract_pwl_csrf(r#"{"__CSRF__" : "abc:def"}"#).as_deref(),
+            Some("abc:def")
+        );
+        assert_eq!(
+            extract_pwl_csrf(r#"window.__CSRF__ = "js_tok:42";"#).as_deref(),
+            Some("js_tok:42")
+        );
+        assert_eq!(
+            extract_pwl_csrf("const cfg = {'__CSRF__': 'single:tok'};").as_deref(),
+            Some("single:tok")
+        );
+        assert_eq!(
+            extract_pwl_csrf(r#"if (k === "__CSRF__") {} {"__CSRF__PREFIX":"bad","__CSRF__":"ok"}"#)
+                .as_deref(),
+            Some("ok")
+        );
+        assert!(extract_pwl_csrf(r#"{"__CSRF__":""}"#).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_owned_regular_tmp_file_rejects_symlinks_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("noctune_auth_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let euid = current_euid();
+
+        let good = dir.join("cider_ctl_ym_auth_good.json");
+        std::fs::write(&good, r#"{"token":"y0_test_token_12345678901234567890"}"#)
+            .expect("write good file");
+        assert!(read_owned_regular_tmp_file(&good, euid).is_some());
+        assert!(read_owned_regular_tmp_file(&good, euid.wrapping_add(1)).is_none());
+
+        let link = dir.join("cider_ctl_ym_auth_link.json");
+        symlink(&good, &link).expect("create symlink");
+        assert!(read_owned_regular_tmp_file(&link, euid).is_none());
+
+        let big = dir.join("cider_ctl_ym_auth_big.json");
+        std::fs::write(&big, vec![b'a'; 65 * 1024]).expect("write oversized file");
+        assert!(read_owned_regular_tmp_file(&big, euid).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_yandex_host_matches_only_yandex_domains() {
+        assert!(is_yandex_host(Some("passport.yandex.ru")));
+        assert!(is_yandex_host(Some("sso.ya.ru.")));
+        assert!(is_yandex_host(Some("yandex.com")));
+        assert!(!is_yandex_host(Some("evil-yandex.ru")));
+        assert!(!is_yandex_host(Some("yandex.ru.evil.com")));
+        assert!(!is_yandex_host(None));
     }
 
     #[tokio::test]

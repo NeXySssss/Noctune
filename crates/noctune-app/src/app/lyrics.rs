@@ -6,6 +6,61 @@ use gpui::{
     Context, FontWeight, ScrollHandle, SharedString,
 };
 
+#[derive(PartialEq, Eq)]
+struct LyricsLayoutExtraKey {
+    show_translations: bool,
+    translations_len: usize,
+    translations_hash: u64,
+    translations_track_id: Option<String>,
+    track_id: String,
+    large: bool,
+}
+
+fn lyrics_layout_extra_unchanged(
+    is_fs_lyrics: bool,
+    show_translations: bool,
+    translations: &[String],
+    translations_track_id: Option<&str>,
+    track_id: &str,
+    large: bool,
+) -> bool {
+    use std::hash::{Hash, Hasher};
+    let translations_hash = if show_translations {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        translations.hash(&mut h);
+        h.finish()
+    } else {
+        0
+    };
+    thread_local! {
+        static PREV: std::cell::RefCell<[Option<LyricsLayoutExtraKey>; 2]> =
+            const { std::cell::RefCell::new([None, None]) };
+    }
+    PREV.with(|cell| {
+        let mut slots = cell.borrow_mut();
+        let slot = &mut slots[is_fs_lyrics as usize];
+        let unchanged = slot.as_ref().is_some_and(|prev| {
+            prev.show_translations == show_translations
+                && prev.translations_len == translations.len()
+                && prev.translations_hash == translations_hash
+                && prev.translations_track_id.as_deref() == translations_track_id
+                && prev.track_id == track_id
+                && prev.large == large
+        });
+        if !unchanged {
+            *slot = Some(LyricsLayoutExtraKey {
+                show_translations,
+                translations_len: translations.len(),
+                translations_hash,
+                translations_track_id: translations_track_id.map(str::to_owned),
+                track_id: track_id.to_owned(),
+                large,
+            });
+        }
+        unchanged
+    })
+}
+
 impl NoctuneApp {
     /// Full Karaoke synchronized lyrics scroller:
     /// - Direct children indexed by `ScrollHandle::bounds_for_item(i + 1)` for smooth spring auto-scroll
@@ -39,14 +94,14 @@ impl NoctuneApp {
                         .absolute()
                         .inset_0()
                         .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
-                            // Pause auto-scroll briefly and glide smoothly with mouse wheel!
-                            this.lyrics_user_cooldown = 3.5;
                             let handled = if is_fs_lyrics {
                                 this.fs_lyrics_scroll.on_wheel(ev)
                             } else {
                                 this.lyrics_scroll.on_wheel(ev)
                             };
                             if handled {
+                                // Pause auto-scroll briefly and glide smoothly with mouse wheel!
+                                this.lyrics_user_cooldown = 3.5;
                                 cx.stop_propagation();
                                 cx.notify();
                             }
@@ -183,8 +238,18 @@ impl NoctuneApp {
         } else {
             (self.effective_pane_widths().2, self.right_width_anim)
         };
-        let measured = self.lyrics_layouts[is_fs_lyrics as usize]
-            .unchanged(width, self.ui_scale, centered, transition)
+        let layout_unchanged = self.lyrics_layouts[is_fs_lyrics as usize]
+            .unchanged(width, self.ui_scale, centered, transition);
+        let extra_unchanged = lyrics_layout_extra_unchanged(
+            is_fs_lyrics,
+            show_translations,
+            &self.lyrics_translations,
+            self.lyrics_translations_track_id.as_deref(),
+            &lyr.track_id,
+            large,
+        );
+        let measured = layout_unchanged
+            && extra_unchanged
             && scroll_handle.children_count() == lyr.lines.len() + 2;
         let near = scroll_handle.top_item().saturating_sub(6)..=scroll_handle.bottom_item() + 6;
 

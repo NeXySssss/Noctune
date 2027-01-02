@@ -12,6 +12,7 @@ use gpui::{
 impl NoctuneApp {
     pub(super) fn set_sidebar_collapsed(&mut self, collapsed: bool) {
         self.sidebar_collapsed = collapsed;
+        self.ui.settings.desktop_sidebar_collapsed = collapsed;
         self.core.mutate_settings(|settings| settings.desktop_sidebar_collapsed = collapsed);
     }
 
@@ -40,31 +41,58 @@ impl NoctuneApp {
         let shell = div().w(px(sb_w)).flex_shrink_0().h_full().overflow_hidden()
             .flex().flex_col().gap_2().child(header);
         if compact {
-            let mut rail = div().flex().flex_col().items_center().gap_1()
-                .opacity(self.sidebar_content_alpha());
-            for (id, glyph, page) in [
-                ("rail_home", Icon::Home, Page::Home),
-                ("rail_search", Icon::Search, Page::Search),
-                ("rail_wave", Icon::Wave, Page::Wave),
-                ("rail_ai", Icon::Sliders, Page::AiPlaylist),
-                ("rail_modules", Icon::Star, Page::Modules),
-                ("rail_library", Icon::Library, Page::Collection(CollectionTab::Playlists)),
-            ] {
+            let rail_item = |id: &'static str, glyph: Icon, page: Page, cx: &mut Context<Self>| {
                 let active = self.page == page;
-                rail = rail.child(div().id(id).size(self.spx(42.0)).rounded(px(9.))
-                    .cursor_pointer().flex().items_center().justify_center()
+                div()
+                    .id(id)
+                    .size(self.spx(42.0))
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .when(active, |d| d.bg(theme::bg_row_active()))
                     .hover(|s| s.bg(theme::bg_row_hover()))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        let is_search = page == Page::Search;
                         this.navigate(page.clone(), cx);
-                        if page == Page::Search {
+                        if is_search {
                             this.active_field = ActiveField::Search;
+                            this.input_select_all = !this.search_query.is_empty();
                             this.focus_handle.focus(window, cx);
                             cx.notify();
                         }
                     }))
-                    .child(icon(glyph, self.s(19.), if active { theme::accent_gold() } else { theme::text_secondary() })));
-            }
+                    .child(icon(
+                        glyph,
+                        self.s(19.),
+                        if active {
+                            theme::accent_gold()
+                        } else {
+                            theme::text_secondary()
+                        },
+                    ))
+            };
+            let rail = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .opacity(self.sidebar_content_alpha())
+                .child(rail_item("rail_home", Icon::Home, Page::Home, cx))
+                .child(rail_item("rail_search", Icon::Search, Page::Search, cx))
+                .child(rail_item("rail_wave", Icon::Wave, Page::Wave, cx))
+                .child(rail_item("rail_ai", Icon::Sliders, Page::AiPlaylist, cx))
+                .child(rail_item("rail_modules", Icon::Star, Page::Modules, cx))
+                .when(self.ui.settings.modules.listening_stats, |d| {
+                    d.child(rail_item("rail_stats", Icon::ChartBar, Page::Stats, cx))
+                })
+                .child(rail_item(
+                    "rail_library",
+                    Icon::Library,
+                    Page::Collection(CollectionTab::Playlists),
+                    cx,
+                ));
             return shell.child(rail);
         }
         let nav_item = |id: &'static str,
@@ -593,12 +621,60 @@ impl NoctuneApp {
             sb_w_raw + 16.0
         };
 
-        // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
-        if matches!(
+        let gap_px = 4.0f32;
+        let item_row_h = (self.s(46.0) + 16.0).max(52.0);
+        let stride_h = item_row_h + gap_px;
+        let pinned_h = if embedded_in_hub {
+            self.s(32.0) + 22.0 + gap_px
+        } else {
+            2.0 * (self.s(46.0) + 16.0 + gap_px)
+        };
+        let show_folders = matches!(
             self.sidebar_filter,
             SidebarFilter::Playlists | SidebarFilter::Albums
-        ) && !self.ui.settings.folders.is_empty()
-        {
+        ) && !self.ui.settings.folders.is_empty();
+        let folders_h = if show_folders {
+            self.ui.settings.folders.len() as f32 * (self.s(46.0) + 18.0 + gap_px)
+        } else {
+            0.0
+        };
+        let header_offset_px = pinned_h + folders_h;
+        let raw_scroll_y = (-f32::from(self.sidebar_scroll.offset().y)).max(0.0);
+        let scroll_y = if raw_scroll_y.is_finite() {
+            raw_scroll_y
+        } else {
+            0.0
+        };
+        let measured_vp = f32::from(self.sidebar_scroll.bounds().size.height);
+        let vp_h = if measured_vp.is_finite() && measured_vp > 0.0 {
+            measured_vp
+        } else {
+            self.viewport_h.max(900.0)
+        };
+        let list_scroll = (scroll_y - header_offset_px).max(0.0);
+        let overscan = 4usize;
+        let virtual_range = |total: usize| -> (usize, usize, f32, f32) {
+            let start = ((list_scroll / stride_h).floor() as usize)
+                .saturating_sub(overscan)
+                .min(total);
+            let visible_count = ((vp_h / stride_h).ceil() as usize) + overscan * 2 + 1;
+            let end = start.saturating_add(visible_count).min(total);
+            let top_pad = if start > 0 {
+                (start as f32 * stride_h - gap_px).max(0.0)
+            } else {
+                0.0
+            };
+            let bot_count = total.saturating_sub(end);
+            let bot_pad = if bot_count > 0 {
+                (bot_count as f32 * stride_h - gap_px).max(0.0)
+            } else {
+                0.0
+            };
+            (start, end, top_pad, bot_pad)
+        };
+
+        // Folders (visible in Playlists & Albums views; click opens floating popover, drop moves item in!)
+        if show_folders {
             let valid_keys: std::collections::HashSet<String> = self
                 .ui
                 .playlists
@@ -767,7 +843,11 @@ impl NoctuneApp {
                         .unwrap_or((1usize, i))
                 });
 
-                for i in indices {
+                let (start, end, top_pad, bot_pad) = virtual_range(indices.len());
+                if top_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for &i in indices.iter().take(end).skip(start) {
                     let pl = &self.ui.playlists[i];
                     let owner = pl.owner_uid();
                     let kind = pl.kind;
@@ -796,6 +876,8 @@ impl NoctuneApp {
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_pl_{i}")))
+                            .h(px(item_row_h))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -870,6 +952,9 @@ impl NoctuneApp {
                             }),
                     );
                 }
+                if bot_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
             }
             SidebarFilter::Albums => {
                 let mut indices: Vec<usize> = self
@@ -895,7 +980,11 @@ impl NoctuneApp {
                         .unwrap_or((1usize, i))
                 });
 
-                for i in indices {
+                let (start, end, top_pad, bot_pad) = virtual_range(indices.len());
+                if top_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for &i in indices.iter().take(end).skip(start) {
                     let alb = &self.ui.liked_albums[i];
                     let aid = alb.id.clone();
                     let key = album_key(&aid);
@@ -916,6 +1005,8 @@ impl NoctuneApp {
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_alb_{i}")))
+                            .h(px(item_row_h))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -984,9 +1075,16 @@ impl NoctuneApp {
                             }),
                     );
                 }
+                if bot_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(bot_pad)).flex_shrink_0());
+                }
             }
             SidebarFilter::Artists => {
-                for (i, a) in self.ui.liked_artists.iter().enumerate() {
+                let (start, end, top_pad, bot_pad) = virtual_range(self.ui.liked_artists.len());
+                if top_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(top_pad)).flex_shrink_0());
+                }
+                for (i, a) in self.ui.liked_artists.iter().enumerate().take(end).skip(start) {
                     let aid = a.id.clone();
                     let active = matches!(&self.page, Page::Artist(id) if id == &aid);
                     let rmb_id = a.id.clone();
@@ -995,6 +1093,8 @@ impl NoctuneApp {
                     lib_list = lib_list.child(
                         div()
                             .id(SharedString::from(format!("sb_art_{i}")))
+                            .h(px(item_row_h))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -1017,6 +1117,7 @@ impl NoctuneApp {
                                 }),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_all_popovers();
                                 this.navigate(Page::Artist(aid.clone()), cx);
                             }))
                             .child(self.cover_img(a.cover_url(100), 46.0, 23.0))
@@ -1048,6 +1149,9 @@ impl NoctuneApp {
                                     ),
                             ),
                     );
+                }
+                if bot_pad > 0.5 {
+                    lib_list = lib_list.child(div().h(px(bot_pad)).flex_shrink_0());
                 }
             }
         }

@@ -203,6 +203,16 @@ script_mod! {
     }
 }
 
+fn band_db_color(palette: &ThemePalette, slot: usize, gain: f32) -> Vec4f {
+    if slot == 8 {
+        palette.mint
+    } else if gain.is_finite() && gain.abs() >= 0.05 {
+        palette.accent_primary
+    } else {
+        palette.ivory
+    }
+}
+
 pub(crate) fn sync_eq(ui: &WidgetRef, cx: &mut Cx, eq_group: usize, eq: &EqSettings) {
     if crate::screens::is_classic(ui, cx) {
         classic::sync_eq(ui, cx, eq_group, eq);
@@ -236,16 +246,7 @@ pub(crate) fn sync_eq(ui: &WidgetRef, cx: &mut Cx, eq_group: usize, eq: &EqSetti
         let gain = eq_band_gain(eq, eq_group, slot);
         let db_lbl = row.label(cx, ids!(db));
         db_lbl.set_text(cx, &format!("{gain:+.1} дБ").replace('.', ","));
-        db_lbl.set_text_color(
-            cx,
-            if slot == 8 {
-                palette.mint
-            } else if gain.abs() >= 0.05 {
-                palette.accent_primary
-            } else {
-                palette.ivory
-            },
-        );
+        db_lbl.set_text_color(cx, band_db_color(&palette, slot, gain));
         row.redraw(cx);
     }
     set_player_rail_active(ui, cx, ids!(eq_rail), PlayerRailTarget::Equalizer);
@@ -336,16 +337,15 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
 
     tint(cx, ui.widget(cx, ids!(eq_pre_div)), palette.hairline_hi);
 
+    let (eq_group, eq) = {
+        let snap = render_snapshot().read();
+        (snap.eq_group, snap.eq_settings.clone())
+    };
     for (slot, id) in BANDS.into_iter().enumerate() {
         let row = ui.widget(cx, id);
-        row.label(cx, ids!(db)).set_text_color(
-            cx,
-            if slot == 8 {
-                palette.mint
-            } else {
-                palette.accent_primary
-            },
-        );
+        let gain = eq_band_gain(&eq, eq_group, slot);
+        row.label(cx, ids!(db))
+            .set_text_color(cx, band_db_color(palette, slot, gain));
         row.label(cx, ids!(freq)).set_text_color(
             cx,
             if slot == 8 {

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use noctune_audio::list_output_devices;
 use noctune_speaker::{
-    DEFAULT_YT_LAN_GATEWAY_PORT, LoginMethod, PairOptions, PairSource, ResolvedRunConfig,
+    LoginMethod, PairOptions, PairSource, ResolvedRunConfig,
     RunCliOverrides, ShutdownListener, SpeakerDaemon, SpeakerDaemonOptions, SpeakerProviderMode,
     SpeakerQuality, SpeakerRelayMode, SpeakerTomlConfig, SpeakerUncensorMode, login, pair_speaker,
     speaker_status, unpair_speaker,
@@ -177,12 +177,16 @@ struct RunArgs {
     yt_proxy: Option<String>,
 
     /// Host an authenticated Connect LAN YouTube Music gateway for mobile/desktop peers
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_yt_lan_gateway")]
     yt_lan_gateway: bool,
 
-    /// TCP listen port for the Connect LAN YouTube Music gateway
-    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_YT_LAN_GATEWAY_PORT)]
-    yt_lan_gateway_port: u16,
+    /// Disable the Connect LAN YouTube Music gateway even if enabled in TOML config
+    #[arg(long)]
+    no_yt_lan_gateway: bool,
+
+    /// TCP listen port for the Connect LAN YouTube Music gateway [default: 47480]
+    #[arg(long, value_name = "PORT")]
+    yt_lan_gateway_port: Option<u16>,
 
     /// Music provider mode override: hybrid, yandex-only, or youtube-only (no Yandex login required)
     #[arg(long, value_enum)]
@@ -240,6 +244,52 @@ fn main() -> Result<()> {
     rt.block_on(async_main())
 }
 
+fn ensure_data_dir(dir: Option<&std::path::Path>) -> Result<()> {
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed creating data_dir {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn resolve_run_config(
+    toml_cfg: &SpeakerTomlConfig,
+    args: RunArgs,
+    cli_data_dir: Option<PathBuf>,
+) -> Result<ResolvedRunConfig> {
+    let yt_lan_gateway = if args.yt_lan_gateway {
+        Some(true)
+    } else if args.no_yt_lan_gateway {
+        Some(false)
+    } else {
+        None
+    };
+    ResolvedRunConfig::resolve(
+        toml_cfg,
+        &RunCliOverrides {
+            name: args.name,
+            audio_device: args.audio_device,
+            quality: args.quality,
+            volume: args.volume,
+            max_volume: args.max_volume,
+            idle_release_secs: args.idle_release_secs,
+            cache_mb: args.cache_mb,
+            cache_dir: args.cache_dir,
+            data_dir: cli_data_dir,
+            relay_mode: args.relay_mode,
+            relay_url: args.relay_url,
+            uncensor: args.uncensor,
+            uncensor_manifests: args.uncensor_manifests,
+            local_audio_dir: args.local_audio_dir,
+            headless_audio: args.headless_audio,
+            yt_proxy: args.yt_proxy,
+            yt_lan_gateway,
+            yt_lan_gateway_port: args.yt_lan_gateway_port,
+            provider_mode: args.provider_mode,
+        },
+    )
+}
+
 async fn async_main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -249,15 +299,15 @@ async fn async_main() -> Result<()> {
         None => SpeakerTomlConfig::default(),
     };
 
-    if let Some(dir) = cli.data_dir.clone().or_else(|| toml_cfg.data_dir.clone()) {
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("failed creating data_dir {}", dir.display()))?;
+    let effective_data_dir = cli.data_dir.clone().or_else(|| toml_cfg.data_dir.clone());
+    if let Some(ref dir) = effective_data_dir {
         noctune_api::set_auth_root(dir.clone());
-        noctune_cache::set_storage_root(dir);
+        noctune_cache::set_storage_root(dir.clone());
     }
 
     match cli.command {
         Command::Login(args) => {
+            ensure_data_dir(effective_data_dir.as_deref())?;
             let method = if let Some(tok) = args.token {
                 LoginMethod::Token(tok)
             } else if args.qr {
@@ -274,6 +324,7 @@ async fn async_main() -> Result<()> {
             );
         }
         Command::Pair(args) => {
+            ensure_data_dir(effective_data_dir.as_deref())?;
             let (source, is_qr) = if let Some(code) = args.code {
                 (PairSource::Code(code), false)
             } else if let Some(qr) = args.qr {
@@ -340,6 +391,7 @@ async fn async_main() -> Result<()> {
             println!("  trusted_devices: {}", st.trusted_device_count);
         }
         Command::Unpair => {
+            ensure_data_dir(effective_data_dir.as_deref())?;
             unpair_speaker(None)?;
             println!("Speaker unpaired and Noctune Connect disabled.");
         }
@@ -364,30 +416,9 @@ async fn async_main() -> Result<()> {
             }
         }
         Command::Run(args) => {
-            let resolved = ResolvedRunConfig::resolve(
-                &toml_cfg,
-                &RunCliOverrides {
-                    name: args.name,
-                    audio_device: args.audio_device,
-                    quality: args.quality,
-                    volume: args.volume,
-                    max_volume: args.max_volume,
-                    idle_release_secs: args.idle_release_secs,
-                    cache_mb: args.cache_mb,
-                    cache_dir: args.cache_dir,
-                    data_dir: cli.data_dir,
-                    relay_mode: args.relay_mode,
-                    relay_url: args.relay_url,
-                    uncensor: args.uncensor,
-                    uncensor_manifests: args.uncensor_manifests,
-                    local_audio_dir: args.local_audio_dir,
-                    headless_audio: args.headless_audio,
-                    yt_proxy: args.yt_proxy,
-                    yt_lan_gateway: args.yt_lan_gateway,
-                    yt_lan_gateway_port: args.yt_lan_gateway_port,
-                    provider_mode: args.provider_mode,
-                },
-            )?;
+            ensure_data_dir(effective_data_dir.as_deref())?;
+            let allow_unauthenticated = args.allow_unauthenticated;
+            let resolved = resolve_run_config(&toml_cfg, args, cli.data_dir)?;
 
             tracing::info!(
                 quality = %resolved.quality,
@@ -410,7 +441,7 @@ async fn async_main() -> Result<()> {
                 config: resolved,
                 isolated_dir: None,
                 coordinator_pk_override: None,
-                allow_unauthenticated: args.allow_unauthenticated,
+                allow_unauthenticated,
                 bus_suffix: None,
             })
             .await?;
@@ -499,7 +530,7 @@ mod tests {
                 assert!(r.headless_audio);
                 assert_eq!(r.yt_proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
                 assert!(r.yt_lan_gateway);
-                assert_eq!(r.yt_lan_gateway_port, 47489);
+                assert_eq!(r.yt_lan_gateway_port, Some(47489));
                 assert_eq!(r.provider_mode, Some(SpeakerProviderMode::YoutubeOnly));
             }
             other => panic!("unexpected command: {other:?}"),
@@ -510,7 +541,7 @@ mod tests {
             Command::Run(r) => {
                 assert_eq!(r.yt_proxy, None);
                 assert!(!r.yt_lan_gateway);
-                assert_eq!(r.yt_lan_gateway_port, DEFAULT_YT_LAN_GATEWAY_PORT);
+                assert_eq!(r.yt_lan_gateway_port, None);
                 assert_eq!(r.provider_mode, None);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -529,5 +560,48 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_yt_lan_gateway_port_overrides_toml_including_default() {
+        use noctune_speaker::DEFAULT_YT_LAN_GATEWAY_PORT;
+        let toml_cfg = SpeakerTomlConfig {
+            yt_lan_gateway_port: 48123,
+            ..Default::default()
+        };
+
+        let parse_run = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run(r) => r,
+            other => panic!("unexpected command: {other:?}"),
+        };
+
+        let inherited =
+            resolve_run_config(&toml_cfg, parse_run(&["noctune-speaker", "run"]), None).unwrap();
+        assert_eq!(inherited.yt_lan_gateway_port, 48123);
+
+        let default_port_arg = DEFAULT_YT_LAN_GATEWAY_PORT.to_string();
+        let reset_to_default = resolve_run_config(
+            &toml_cfg,
+            parse_run(&[
+                "noctune-speaker",
+                "run",
+                "--yt-lan-gateway-port",
+                &default_port_arg,
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            reset_to_default.yt_lan_gateway_port,
+            DEFAULT_YT_LAN_GATEWAY_PORT
+        );
+
+        let custom = resolve_run_config(
+            &toml_cfg,
+            parse_run(&["noctune-speaker", "run", "--yt-lan-gateway-port", "49000"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(custom.yt_lan_gateway_port, 49000);
     }
 }

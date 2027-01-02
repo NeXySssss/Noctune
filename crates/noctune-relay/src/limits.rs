@@ -6,17 +6,17 @@ use std::time::{Duration, Instant};
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_PAIR_BODY_BYTES: usize = 16 * 1024;
-pub const MAX_DEVICES_PER_ROOM: usize = 16;
-pub const MAX_CONNS_PER_IP: usize = 32;
-pub const MAX_TOTAL_CONNS: usize = 4096;
+pub const MAX_DEVICES_PER_ROOM: usize = crate::config::DEFAULT_MAX_DEVICES_PER_ROOM;
+pub const MAX_CONNS_PER_IP: usize = crate::config::DEFAULT_MAX_CONNS_PER_IP;
+pub const MAX_TOTAL_CONNS: usize = crate::config::DEFAULT_MAX_TOTAL_CONNS;
 pub const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HTTP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 pub const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(55);
 
-pub const HANDSHAKE_BURST_DEFAULT: f64 = 10.0;
-pub const HANDSHAKE_REFILL_DEFAULT: f64 = 2.0;
+pub const HANDSHAKE_BURST_DEFAULT: f64 = crate::config::DEFAULT_HANDSHAKE_BURST as f64;
+pub const HANDSHAKE_REFILL_DEFAULT: f64 = crate::config::DEFAULT_HANDSHAKE_REFILL_PER_SEC;
 
 pub const DEVICE_MSG_BURST: f64 = 60.0;
 pub const DEVICE_MSG_REFILL_PER_SEC: f64 = 30.0;
@@ -28,6 +28,7 @@ pub const ROOM_BYTES_REFILL_PER_SEC: f64 = 512.0 * 1024.0;
 
 const MAX_IP_BUCKETS: usize = 65_536;
 const IP_BUCKET_IDLE_TTL: Duration = Duration::from_secs(300);
+const IP_BUCKET_IDLE_EVICT_BATCH: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct TokenBucket {
@@ -43,11 +44,20 @@ impl TokenBucket {
     }
 
     pub fn with_now(capacity: f64, refill_per_sec: f64, now: Instant) -> Self {
-        let cap = capacity.max(0.0);
+        let cap = if capacity.is_finite() {
+            capacity.max(0.0)
+        } else {
+            0.0
+        };
+        let refill = if refill_per_sec.is_finite() {
+            refill_per_sec.max(0.0)
+        } else {
+            0.0
+        };
         Self {
             capacity: cap,
             tokens: cap,
-            refill_per_sec: refill_per_sec.max(0.0),
+            refill_per_sec: refill,
             last_refill: now,
         }
     }
@@ -116,11 +126,160 @@ impl Default for DeviceRateLimiter {
 }
 
 #[derive(Debug)]
+struct BucketNode {
+    ip: IpAddr,
+    bucket: TokenBucket,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) LRU cache of per-IP token buckets.
+///
+/// Only entries idle for at least `IP_BUCKET_IDLE_TTL` are evicted from the tail
+/// (in small bounded batches). When full with active entries, unseen IPs share a
+/// dedicated `overflow` bucket instead of triggering O(N) scans or resetting an
+/// active IP's tokens back to full burst.
+#[derive(Debug)]
+struct IpBucketCache {
+    map: HashMap<IpAddr, usize>,
+    nodes: Vec<BucketNode>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    overflow: TokenBucket,
+    max_entries: usize,
+}
+
+impl IpBucketCache {
+    fn new(max_entries: usize, overflow_burst: f64, overflow_refill: f64) -> Self {
+        Self {
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            overflow: TokenBucket::new(overflow_burst, overflow_refill),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn consume(&mut self, ip: IpAddr, burst: f64, refill: f64, now: Instant) -> bool {
+        if let Some(&idx) = self.map.get(&ip) {
+            self.move_to_front(idx);
+            return self
+                .nodes
+                .get_mut(idx)
+                .is_some_and(|node| node.bucket.try_consume(1.0, now));
+        }
+
+        if self.map.len() >= self.max_entries {
+            self.evict_idle_tail_batch(now, IP_BUCKET_IDLE_EVICT_BATCH);
+        }
+        if self.map.len() >= self.max_entries {
+            return self.overflow.try_consume(1.0, now);
+        }
+
+        let mut bucket = TokenBucket::with_now(burst, refill, now);
+        let allowed = bucket.try_consume(1.0, now);
+        let idx = if let Some(slot) = self.free.pop() {
+            if let Some(node) = self.nodes.get_mut(slot) {
+                *node = BucketNode {
+                    ip,
+                    bucket,
+                    prev: None,
+                    next: None,
+                };
+            }
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(BucketNode {
+                ip,
+                bucket,
+                prev: None,
+                next: None,
+            });
+            slot
+        };
+        self.attach_front(idx);
+        self.map.insert(ip, idx);
+        allowed
+    }
+
+    fn evict_idle_tail_batch(&mut self, now: Instant, max_evict: usize) {
+        for _ in 0..max_evict {
+            let Some(tail_idx) = self.tail else {
+                break;
+            };
+            let Some(node) = self.nodes.get(tail_idx) else {
+                break;
+            };
+            if now.saturating_duration_since(node.bucket.last_seen()) < IP_BUCKET_IDLE_TTL {
+                break;
+            }
+            let ip = node.ip;
+            self.detach(tail_idx);
+            self.map.remove(&ip);
+            self.free.push(tail_idx);
+        }
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.attach_front(idx);
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes.get(idx) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(pnode) = self.nodes.get_mut(p) {
+                pnode.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nnode) = self.nodes.get_mut(n) {
+                nnode.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes.get_mut(idx) {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn attach_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes.get_mut(idx) {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(hnode) = self.nodes.get_mut(h) {
+                hnode.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+}
+
+#[derive(Debug)]
 struct IpTableInner {
     active_conns: HashMap<IpAddr, usize>,
     total_conns: usize,
-    handshake_buckets: HashMap<IpAddr, TokenBucket>,
-    resolve_buckets: HashMap<IpAddr, TokenBucket>,
+    handshake_buckets: IpBucketCache,
+    resolve_buckets: IpBucketCache,
 }
 
 #[derive(Debug, Clone)]
@@ -145,8 +304,8 @@ impl IpLimiterTable {
             MAX_TOTAL_CONNS,
             handshake_burst,
             handshake_refill_per_sec,
-            20,
-            5.0,
+            crate::config::DEFAULT_RESOLVE_BURST,
+            crate::config::DEFAULT_RESOLVE_REFILL_PER_SEC,
         )
     }
 
@@ -158,18 +317,28 @@ impl IpLimiterTable {
         resolve_burst: u32,
         resolve_refill_per_sec: f64,
     ) -> Self {
+        let hs_burst = f64::from(handshake_burst);
+        let rs_burst = f64::from(resolve_burst);
         Self {
             max_conns_per_ip,
             max_total_conns,
-            handshake_burst: f64::from(handshake_burst),
+            handshake_burst: hs_burst,
             handshake_refill_per_sec,
-            resolve_burst: f64::from(resolve_burst),
+            resolve_burst: rs_burst,
             resolve_refill_per_sec,
             inner: Arc::new(Mutex::new(IpTableInner {
                 active_conns: HashMap::new(),
                 total_conns: 0,
-                handshake_buckets: HashMap::new(),
-                resolve_buckets: HashMap::new(),
+                handshake_buckets: IpBucketCache::new(
+                    MAX_IP_BUCKETS,
+                    hs_burst,
+                    handshake_refill_per_sec,
+                ),
+                resolve_buckets: IpBucketCache::new(
+                    MAX_IP_BUCKETS,
+                    rs_burst,
+                    resolve_refill_per_sec,
+                ),
             })),
         }
     }
@@ -230,8 +399,7 @@ impl IpLimiterTable {
 
     pub fn allow_handshake_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut inner = self.inner.lock();
-        Self::consume_bucket(
-            &mut inner.handshake_buckets,
+        inner.handshake_buckets.consume(
             ip,
             self.handshake_burst,
             self.handshake_refill_per_sec,
@@ -245,39 +413,12 @@ impl IpLimiterTable {
 
     pub fn allow_resolve_at(&self, ip: IpAddr, now: Instant) -> bool {
         let mut inner = self.inner.lock();
-        Self::consume_bucket(
-            &mut inner.resolve_buckets,
+        inner.resolve_buckets.consume(
             ip,
             self.resolve_burst,
             self.resolve_refill_per_sec,
             now,
         )
-    }
-
-    fn consume_bucket(
-        buckets: &mut HashMap<IpAddr, TokenBucket>,
-        ip: IpAddr,
-        burst: f64,
-        refill: f64,
-        now: Instant,
-    ) -> bool {
-        if buckets.len() >= MAX_IP_BUCKETS && !buckets.contains_key(&ip) {
-            buckets.retain(|_, bucket| {
-                now.saturating_duration_since(bucket.last_seen()) < IP_BUCKET_IDLE_TTL
-            });
-            if buckets.len() >= MAX_IP_BUCKETS
-                && let Some(oldest_ip) = buckets
-                    .iter()
-                    .min_by_key(|(_, b)| b.last_seen())
-                    .map(|(k, _)| *k)
-            {
-                buckets.remove(&oldest_ip);
-            }
-        }
-        let bucket = buckets
-            .entry(ip)
-            .or_insert_with(|| TokenBucket::with_now(burst, refill, now));
-        bucket.try_consume(1.0, now)
     }
 
     pub fn total_active_conns(&self) -> usize {
@@ -364,5 +505,32 @@ mod tests {
             assert!(rl_bytes.allow_at(64 * 1024, now));
         }
         assert!(!rl_bytes.allow_at(1024, now));
+    }
+
+    #[test]
+    fn ip_bucket_cache_preserves_active_entries_and_evicts_idle_tail() {
+        let mut cache = IpBucketCache::new(2, 1.0, 0.0);
+        let start = Instant::now();
+        let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let ip4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
+
+        // Exhaust burst for ip1 and ip2 while both remain active.
+        assert!(cache.consume(ip1, 1.0, 0.0, start));
+        assert!(cache.consume(ip2, 1.0, 0.0, start + Duration::from_secs(1)));
+        assert_eq!(cache.map.len(), 2);
+
+        // Cache full with active entries: ip3 shares overflow bucket (1 token total),
+        // ip4 is denied, and ip1 is NOT evicted back to full burst.
+        let t_active = start + Duration::from_secs(2);
+        assert!(cache.consume(ip3, 1.0, 0.0, t_active));
+        assert!(!cache.consume(ip4, 1.0, 0.0, t_active));
+        assert!(!cache.consume(ip1, 1.0, 0.0, t_active));
+
+        // After idle TTL, tail (ip2, since ip1 was just touched at t_active) is evicted.
+        let t_expired = start + IP_BUCKET_IDLE_TTL + Duration::from_secs(1);
+        assert!(cache.consume(ip3, 1.0, 0.0, t_expired));
+        assert!(cache.map.contains_key(&ip3));
     }
 }

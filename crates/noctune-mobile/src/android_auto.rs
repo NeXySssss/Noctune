@@ -37,10 +37,18 @@ pub(crate) fn start_playback_service() -> anyhow::Result<()> {
             "(Landroid/content/Context;Ljava/lang/String;)Landroid/content/Intent;",
             &[JValue::Object(&context), JValue::Object(&name)],
         )?;
+        let sdk = env
+            .get_static_field("android/os/Build$VERSION", "SDK_INT", "I")?
+            .i()?;
+        let start_method = if sdk >= 26 {
+            "startForegroundService"
+        } else {
+            "startService"
+        };
         let component = env
             .call_method(
                 &context,
-                "startService",
+                start_method,
                 "(Landroid/content/Intent;)Landroid/content/ComponentName;",
                 &[JValue::Object(&intent)],
             )?
@@ -173,15 +181,15 @@ pub(crate) fn open_activity(destination: Destination<'_>) -> anyhow::Result<()> 
 pub(crate) fn check_permission_granted(permission: &str) -> bool {
     use jni::objects::{JObject, JValue};
     if !runtime::has_android_context() {
-        return true;
+        return false;
     }
     let ctx = ndk_context::android_context();
     // SAFETY: application context and JavaVM live for the process lifetime.
     let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else {
-        return true;
+        return false;
     };
     let Ok(mut env) = vm.attach_current_thread() else {
-        return true;
+        return false;
     };
     let granted = env
         .with_local_frame(16, |env| -> jni::errors::Result<bool> {
@@ -200,7 +208,7 @@ pub(crate) fn check_permission_granted(permission: &str) -> bool {
                     )?
                     .l()?;
                 if mgr.is_null() {
-                    return Ok(true);
+                    return Ok(false);
                 }
                 return env
                     .call_method(&mgr, "areNotificationsEnabled", "()Z", &[])?
@@ -228,17 +236,19 @@ pub(crate) fn check_permission_granted(permission: &str) -> bool {
                         &[JValue::Object(&svc_name)],
                     )?
                     .l()?;
-                if !mgr.is_null() {
-                    return env
-                        .call_method(&mgr, "areNotificationsEnabled", "()Z", &[])?
-                        .z();
+                if mgr.is_null() {
+                    return Ok(false);
                 }
+                return env
+                    .call_method(&mgr, "areNotificationsEnabled", "()Z", &[])?
+                    .z();
             }
             Ok(true)
         })
-        .unwrap_or(true);
+        .unwrap_or(false);
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
+        return false;
     }
     granted
 }
@@ -500,6 +510,27 @@ fn to_jstring(env: &JNIEnv, s: &str) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity("file://".len() + 1 + bytes.len());
+    out.push_str("file://");
+    if !bytes.starts_with(b"/") {
+        out.push('/');
+    }
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeInitHeadless(
     mut env: JNIEnv,
@@ -513,9 +544,9 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeInitHeadles
     {
         let _ = SERVICE_CLASS.set(global_cls);
     }
-    if let (Ok(vm), Ok(global_ctx)) = (env.get_java_vm(), env.new_global_ref(&app_context)) {
+    if let Ok(vm) = env.get_java_vm() {
         let raw_vm = vm.get_java_vm_pointer() as *mut std::ffi::c_void;
-        let raw_ctx = global_ctx.as_raw() as *mut std::ffi::c_void;
+        let raw_ctx = app_context.as_raw() as *mut std::ffi::c_void;
         runtime::ensure_ndk_context(raw_vm, raw_ctx);
     }
     let dir = read_jstring(&mut env, data_dir);
@@ -588,8 +619,9 @@ pub extern "system" fn Java_ru_nexys_ymrust_YmAutoMediaService_nativeGetPlayback
             snapshot.can_prev = !state.queue.is_empty();
             snapshot.art_url = state
                 .current_cover_path
-                .as_ref()
-                .map(|p| format!("file://{}", p.display()))
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(path_to_file_uri)
                 .unwrap_or_default();
         } else {
             snapshot = Default::default();

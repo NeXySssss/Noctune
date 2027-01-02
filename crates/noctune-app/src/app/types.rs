@@ -542,6 +542,41 @@ pub(super) struct SmoothScroll {
     pub(super) active_y: bool,
 }
 
+/// Pure vertical wheel math shared by `SmoothScroll` and unit tests.
+/// Returns `Some(new_target_y)` when the scroll view should consume the wheel event,
+/// or `None` when deltas are non-finite/horizontal or the view cannot scroll further in that direction.
+pub(super) fn compute_vertical_wheel_target(
+    cur_y: f32,
+    prev_target_y: f32,
+    active_y: bool,
+    max_y: f32,
+    dx: f32,
+    dy: f32,
+    precise: bool,
+) -> Option<f32> {
+    if !dx.is_finite()
+        || !dy.is_finite()
+        || !cur_y.is_finite()
+        || !max_y.is_finite()
+        || max_y <= 0.5
+    {
+        return None;
+    }
+    if dy.abs() < 0.05 || (precise && dx.abs() > dy.abs() * 1.25) {
+        return None;
+    }
+    let base = if active_y && prev_target_y.is_finite() {
+        prev_target_y
+    } else {
+        cur_y
+    };
+    let next = (base + dy).clamp(-max_y, 0.0);
+    if (next - cur_y).abs() <= 0.35 && (next - base).abs() <= 0.35 {
+        return None;
+    }
+    Some(next)
+}
+
 impl SmoothScroll {
     pub(super) fn new() -> Self {
         Self {
@@ -556,15 +591,20 @@ impl SmoothScroll {
             gpui::ScrollDelta::Lines(d) => (d.x * 68.0, d.y * 68.0),
             gpui::ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
         };
-        if dy.abs() < 0.05 || (ev.delta.precise() && dx.abs() > dy.abs() * 1.25) {
-            return false;
-        }
         let max_y = f32::from(self.handle.max_offset().y).max(0.0);
         let cur_y = f32::from(self.handle.offset().y);
-        if !self.active_y {
-            self.target_y = cur_y;
-        }
-        self.target_y = (self.target_y + dy).clamp(-max_y, 0.0);
+        let Some(next) = compute_vertical_wheel_target(
+            cur_y,
+            self.target_y,
+            self.active_y,
+            max_y,
+            dx,
+            dy,
+            ev.delta.precise(),
+        ) else {
+            return false;
+        };
+        self.target_y = next;
         self.active_y = (self.target_y - cur_y).abs() > 0.35;
         true
     }
@@ -625,14 +665,23 @@ pub(super) fn compute_horizontal_wheel_target(
     dx: f32,
     dy: f32,
 ) -> Option<f32> {
-    if max_x <= 0.5 {
+    if !dx.is_finite()
+        || !dy.is_finite()
+        || !cur_x.is_finite()
+        || !max_x.is_finite()
+        || max_x <= 0.5
+    {
         return None;
     }
     let delta = if dx.abs() >= dy.abs() { dx } else { dy };
     if delta.abs() < 0.05 {
         return None;
     }
-    let base = if active_x { prev_target_x } else { cur_x };
+    let base = if active_x && prev_target_x.is_finite() {
+        prev_target_x
+    } else {
+        cur_x
+    };
     let next = (base + delta).clamp(-max_x, 0.0);
     if (next - cur_x).abs() <= 0.35 && (next - base).abs() <= 0.35 {
         return None;
@@ -875,7 +924,15 @@ impl TrackpadNavGesture {
                 if self.triggered_in_gesture || self.cooldown_until.is_some_and(|t| now < t) {
                     return TrackpadNavAction::None;
                 }
-                self.accum_x += dx;
+                if !dx.is_finite() || !dy.is_finite() {
+                    return TrackpadNavAction::None;
+                }
+                let next_x = self.accum_x + dx;
+                self.accum_x = if (next_x > 0.0 && !can_back) || (next_x < 0.0 && !can_forward) {
+                    0.0
+                } else {
+                    next_x
+                };
                 self.accum_y += dy;
                 if self.accum_x.abs() >= TRACKPAD_NAV_COMMIT_PX
                     && self.accum_x.abs() >= self.accum_y.abs() * TRACKPAD_NAV_RATIO
@@ -941,9 +998,7 @@ impl TrackpadNavGesture {
                 .last_event_at
                 .is_some_and(|t| now.saturating_duration_since(t) > std::time::Duration::from_millis(240))
         {
-            self.accum_x = 0.0;
-            self.accum_y = 0.0;
-            self.in_gesture = false;
+            self.reset();
             return true;
         }
         false
@@ -1097,6 +1152,68 @@ mod smooth_scroll_x_tests {
     }
 
     #[test]
+    fn vertical_wheel_passes_through_at_bounds_and_rejects_nan() {
+        use super::compute_vertical_wheel_target;
+        assert_eq!(
+            compute_vertical_wheel_target(0.0, 0.0, false, 0.0, 0.0, -68.0, false),
+            None
+        );
+        assert_eq!(
+            compute_vertical_wheel_target(0.0, 0.0, false, 400.0, 0.0, 68.0, false),
+            None
+        );
+        assert_eq!(
+            compute_vertical_wheel_target(-400.0, -400.0, false, 400.0, 0.0, -68.0, false),
+            None
+        );
+        assert_eq!(
+            compute_vertical_wheel_target(0.0, 0.0, false, 400.0, 0.0, f32::NAN, false),
+            None
+        );
+        assert_eq!(
+            compute_vertical_wheel_target(0.0, 0.0, false, 400.0, f32::NAN, -68.0, false),
+            None
+        );
+        assert_eq!(
+            compute_vertical_wheel_target(0.0, 0.0, false, 400.0, 0.0, -68.0, false),
+            Some(-68.0)
+        );
+        assert_eq!(
+            super::compute_horizontal_wheel_target(0.0, 0.0, false, 400.0, f32::NAN, -92.0),
+            None
+        );
+    }
+
+    #[test]
+    fn trackpad_nav_expire_stale_resets_triggered_and_disabled_dir_does_not_accumulate() {
+        use std::time::{Duration, Instant};
+        let mut g = super::TrackpadNavGesture::new();
+        let t0 = Instant::now();
+
+        // Trigger Back, then expire stale gesture: triggered_in_gesture must reset
+        g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, true, true, t0);
+        assert_eq!(
+            g.on_scroll_at(80.0, 0.0, true, gpui::TouchPhase::Moved, true, true, t0 + Duration::from_millis(16)),
+            super::TrackpadNavAction::Back
+        );
+        assert!(g.expire_stale(t0 + Duration::from_millis(300)));
+        assert!(!g.triggered_in_gesture);
+
+        // Disabled Back direction must not accumulate opposite delta before reversing Forward
+        let t1 = t0 + Duration::from_millis(700);
+        g.on_scroll_at(0.0, 0.0, true, gpui::TouchPhase::Started, false, true, t1);
+        assert_eq!(
+            g.on_scroll_at(200.0, 1.0, true, gpui::TouchPhase::Moved, false, true, t1 + Duration::from_millis(16)),
+            super::TrackpadNavAction::None
+        );
+        assert_eq!(g.accum_x, 0.0);
+        assert_eq!(
+            g.on_scroll_at(-80.0, 1.0, true, gpui::TouchPhase::Moved, false, true, t1 + Duration::from_millis(32)),
+            super::TrackpadNavAction::Forward
+        );
+    }
+
+    #[test]
     fn trackpad_nav_suppressed_after_horizontal_shelf_scroll() {
         use std::time::{Duration, Instant};
         let mut g = super::TrackpadNavGesture::new();
@@ -1123,12 +1240,36 @@ pub(super) enum SidebarFilter {
 
 
 pub(super) fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut iter = s.char_indices();
+    let Some((cut_idx, _)) = iter.nth(max_chars - 1) else {
+        return s.to_string();
+    };
+    if iter.next().is_some() {
+        let mut out = String::with_capacity(cut_idx + '…'.len_utf8());
+        out.push_str(&s[..cut_idx]);
         out.push('…');
         out
+    } else {
+        s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod truncate_tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_handles_zero_and_utf8_boundaries() {
+        assert_eq!(truncate("hello", 0), "");
+        assert_eq!(truncate("", 0), "");
+        assert_eq!(truncate("hello", 1), "…");
+        assert_eq!(truncate("a", 1), "a");
+        assert_eq!(truncate("привет", 4), "при…");
+        assert_eq!(truncate("привет", 6), "привет");
+        assert_eq!(truncate("привет", 10), "привет");
     }
 }
 

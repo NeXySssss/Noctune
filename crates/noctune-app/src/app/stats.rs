@@ -100,6 +100,9 @@ struct RankedRowArgs {
 
 impl NoctuneApp {
     pub(super) fn reload_stats(&mut self, days: Option<i64>, cx: &mut Context<Self>) {
+        if self.stats_days != days {
+            self.stats_report = None;
+        }
         self.stats_days = days;
         self.stats_loading = true;
         self.core.load_listening_stats(days);
@@ -346,6 +349,7 @@ impl NoctuneApp {
             .child(self.render_stats_top_artists(&rep.top_artists, cx));
 
         div().w_full().min_w_0().flex().flex_col().gap_4()
+            .when(self.stats_loading, |d| d.opacity(0.68))
             .when(!stats_enabled, |d| {
                 d.child(
                     div()

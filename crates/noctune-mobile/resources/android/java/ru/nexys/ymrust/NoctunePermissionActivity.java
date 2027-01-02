@@ -1,6 +1,8 @@
 package ru.nexys.ymrust;
 
 import android.app.Activity;
+import android.app.NotificationManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -26,10 +28,15 @@ public class NoctunePermissionActivity extends Activity {
     public static final String EXTRA_FALLBACK_SETTINGS = "noctune_fallback_settings";
     private static final int REQ_PERMISSION = 4101;
 
+    private static final String STATE_RATIONALE_BEFORE = "noctune_rationale_before";
+    private static final String STATE_PENDING_FINISH = "noctune_pending_finish";
+    private static final String STATE_REQUEST_ISSUED = "noctune_request_issued";
+
     private String permission;
     private boolean fallbackSettings;
     private boolean rationaleBefore;
     private boolean pendingFinish;
+    private boolean requestIssued;
     private boolean finishScheduled;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -54,8 +61,17 @@ public class NoctunePermissionActivity extends Activity {
         root.addView(hint, lp);
         setContentView(root);
 
+        if (savedInstanceState != null) {
+            rationaleBefore = savedInstanceState.getBoolean(STATE_RATIONALE_BEFORE, false);
+            pendingFinish = savedInstanceState.getBoolean(STATE_PENDING_FINISH, false);
+            requestIssued = savedInstanceState.getBoolean(STATE_REQUEST_ISSUED, false);
+        }
+
         permission = getIntent().getStringExtra(EXTRA_PERMISSION);
         fallbackSettings = getIntent().getBooleanExtra(EXTRA_FALLBACK_SETTINGS, false);
+        if (pendingFinish) {
+            return;
+        }
         if (permission == null || permission.isEmpty()) {
             scheduleFinish();
             return;
@@ -67,17 +83,38 @@ public class NoctunePermissionActivity extends Activity {
         }
         if ("android.permission.POST_NOTIFICATIONS".equals(permission)
                 && Build.VERSION.SDK_INT < 33) {
-            report(true);
+            boolean enabled = areNotificationsEnabled();
+            if (!enabled && fallbackSettings) {
+                openSystemPermissionSettings();
+            }
+            report(enabled);
             scheduleFinish();
             return;
         }
         if (checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
-            report(true);
+            boolean effective = !"android.permission.POST_NOTIFICATIONS".equals(permission)
+                    || areNotificationsEnabled();
+            if (!effective && fallbackSettings) {
+                openSystemPermissionSettings();
+            }
+            report(effective);
             scheduleFinish();
             return;
         }
+        if (savedInstanceState != null && requestIssued) {
+            return;
+        }
         rationaleBefore = shouldShowRequestPermissionRationale(permission);
+        requestIssued = true;
         requestPermissions(new String[]{permission}, REQ_PERMISSION);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean(STATE_RATIONALE_BEFORE, rationaleBefore);
+        outState.putBoolean(STATE_PENDING_FINISH, pendingFinish);
+        outState.putBoolean(STATE_REQUEST_ISSUED, requestIssued);
     }
 
     @Override
@@ -112,6 +149,18 @@ public class NoctunePermissionActivity extends Activity {
             }
         }
         scheduleFinish();
+    }
+
+    private boolean areNotificationsEnabled() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return true;
+        }
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            return nm == null || nm.areNotificationsEnabled();
+        } catch (Throwable ignored) {
+            return true;
+        }
     }
 
     private void openSystemPermissionSettings() {

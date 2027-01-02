@@ -1,5 +1,4 @@
 use super::*;
-use crate::theme::srgb;
 use crate::widgets::tint_with_border;
 
 script_mod! {
@@ -43,7 +42,7 @@ script_mod! {
                     example_run := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Спорт 130+" }
                     example_indie := ClassicSubtleBtn{ width: Fill height: 48 content.label.text: "Инди" }
                 }
-                Label{
+                ai_hdr_balance := Label{
                     padding: 0 text: "Доля своей музыки"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -55,7 +54,7 @@ script_mod! {
                     opt_balance_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "70%" active.lbl.text: "70%" }
                     opt_balance_3 := ClassicSegBtn{ height: 48 idle.lbl.text: "100%" active.lbl.text: "100%" }
                 }
-                Label{
+                ai_hdr_length := Label{
                     padding: 0 text: "Количество треков"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -67,7 +66,7 @@ script_mod! {
                     opt_length_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "40" active.lbl.text: "40" }
                     opt_length_3 := ClassicSegBtn{ height: 48 idle.lbl.text: "60" active.lbl.text: "60" }
                 }
-                Label{
+                ai_hdr_arc := Label{
                     padding: 0 text: "Динамика"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -82,7 +81,7 @@ script_mod! {
                     opt_arc_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "Ровно" active.lbl.text: "Ровно" }
                     opt_arc_3 := ClassicSegBtn{ height: 48 idle.lbl.text: "Спад" active.lbl.text: "Спад" }
                 }
-                Label{
+                ai_hdr_tempo := Label{
                     padding: 0 text: "Темп · BPM"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -100,7 +99,7 @@ script_mod! {
             }
             mix_options := View{
                 width: Fill height: Fit flow: Down spacing: 10
-                Label{
+                mix_hdr_div := Label{
                     padding: 0 text: "Характер"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -115,7 +114,7 @@ script_mod! {
                     opt_diversity_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "Новое" active.lbl.text: "Новое" }
                     opt_diversity_3 := ClassicSegBtn{ height: 48 idle.lbl.text: "Хиты" active.lbl.text: "Хиты" }
                 }
-                Label{
+                mix_hdr_lang := Label{
                     padding: 0 text: "Язык"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -130,7 +129,7 @@ script_mod! {
                     opt_lang_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "Другой" active.lbl.text: "Другой" }
                     opt_lang_3 := ClassicSegBtn{ height: 48 idle.lbl.text: "Без слов" active.lbl.text: "Без слов" }
                 }
-                Label{
+                mix_hdr_mood := Label{
                     padding: 0 text: "Настроение"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -141,7 +140,7 @@ script_mod! {
                     opt_mood_1 := ClassicSegBtn{ height: 48 idle.lbl.text: "Грустнее" active.lbl.text: "Грустнее" }
                     opt_mood_2 := ClassicSegBtn{ height: 48 idle.lbl.text: "Веселее" active.lbl.text: "Веселее" }
                 }
-                Label{
+                mix_hdr_energy := Label{
                     padding: 0 text: "Энергия"
                     draw_text.color: #xc3bfca
                     draw_text.text_style: theme.font_bold{font_size: 10.5}
@@ -272,16 +271,72 @@ script_mod! {
 }
 
 pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Option<&PlayerCore>) {
-    let st = core
-        .map(|c| c.state.read().clone())
-        .unwrap_or_else(PlayerUiState::default);
-    let provider_mode = core
-        .map(|c| c.state.read().settings.effective_provider_mode())
-        .unwrap_or(state.provider_mode);
-    let uses_yandex = provider_mode.uses_yandex();
     let s = &state.studio;
     let req = &s.request;
-    let cfg = &st.settings;
+    let (
+        provider_mode,
+        wave_incognito,
+        wave_child_safe,
+        wave_ai_reduced,
+        wave_allow_explicit,
+        has_current_track,
+        preset_name,
+        rooms_len,
+        room_state,
+    ) = if let Some(c) = core {
+        let st = c.state.read();
+        let cfg = &st.settings;
+        let preset_name = cfg
+            .wave_presets
+            .iter()
+            .chain(cfg.recent_waves.iter())
+            .nth(s.preset)
+            .or_else(|| cfg.wave_presets.iter().chain(cfg.recent_waves.iter()).next())
+            .map(|p| p.name.clone());
+        let room_state = st
+            .multivibe_rooms
+            .get(s.room)
+            .or_else(|| st.multivibe_rooms.first())
+            .map(|r| {
+                let ready = r.is_ready();
+                let info = format!(
+                    "{} · {} · {}",
+                    r.display_name(),
+                    if ready {
+                        "Готова"
+                    } else {
+                        "Ожидаем участника"
+                    },
+                    r.invite_url()
+                );
+                (ready, info)
+            });
+        (
+            cfg.effective_provider_mode(),
+            cfg.wave_incognito,
+            cfg.wave_child_safe,
+            cfg.wave_ai_reduced,
+            cfg.wave_allow_explicit,
+            st.current_track.is_some(),
+            preset_name,
+            st.multivibe_rooms.len(),
+            room_state,
+        )
+    } else {
+        let cfg = noctune_cache::AppSettings::default();
+        (
+            state.provider_mode,
+            cfg.wave_incognito,
+            cfg.wave_child_safe,
+            cfg.wave_ai_reduced,
+            cfg.wave_allow_explicit,
+            false,
+            None,
+            0,
+            None,
+        )
+    };
+    let uses_yandex = provider_mode.uses_yandex();
 
     macro_rules! text_at {
         ($id:ident, $v:expr) => {
@@ -395,14 +450,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     }
 
     for (id, enabled) in [
-        (ids!(mix_private), cfg.wave_incognito),
-        (ids!(mix_child), cfg.wave_child_safe),
+        (ids!(mix_private), wave_incognito),
+        (ids!(mix_child), wave_child_safe),
         (
             ids!(reduce_ai),
             if s.ai {
                 req.ai_content_reduced
             } else {
-                cfg.wave_ai_reduced
+                wave_ai_reduced
             },
         ),
         (
@@ -410,7 +465,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             if s.ai {
                 !req.allow_explicit
             } else {
-                !cfg.wave_allow_explicit
+                !wave_allow_explicit
             },
         ),
         (ids!(anchor), s.anchor),
@@ -418,7 +473,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         set_switch_visual(ui, cx, id, enabled);
     }
     ui.widget(cx, ids!(anchor))
-        .set_visible(cx, st.current_track.is_some());
+        .set_visible(cx, s.ai && has_current_track);
 
     let chosen = s
         .selected
@@ -436,13 +491,15 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     );
 
     let count = s.matches().count();
+    let pages = count.div_ceil(4);
+    let page = s.page.min(pages.saturating_sub(1));
     ui.view(cx, ids!(station_pages)).set_visible(cx, count > 4);
     ui.view(cx, ids!(station_reset))
         .set_visible(cx, !s.selected.is_empty());
     ui.label(cx, ids!(chosen))
         .set_visible(cx, count > 0 || !s.selected.is_empty());
 
-    let mut items = s.matches().skip(s.page * 4);
+    let mut items = s.matches().skip(page.saturating_mul(4));
     for id in [
         ids!(station_0),
         ids!(station_1),
@@ -473,8 +530,8 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         format!(
             "{} · страница {} из {}",
             plural_ru(count, "станция", "станции", "станций"),
-            s.page + 1,
-            count.div_ceil(4)
+            page + 1,
+            pages
         )
     };
     text_at!(station_total, &total);
@@ -502,14 +559,16 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
             "Собрать плейлист"
         }
     );
-    text_at!(
-        studio_status,
-        if s.ai {
-            &s.status
-        } else {
-            "Пресеты сохраняют уже запущенную волну"
-        }
-    );
+    let status_text = if !s.status.is_empty() {
+        s.status.as_str()
+    } else if !s.ai && uses_yandex {
+        "Пресеты сохраняют уже запущенную волну"
+    } else {
+        ""
+    };
+    ui.label(cx, ids!(studio_status))
+        .set_visible(cx, !status_text.is_empty());
+    text_at!(studio_status, status_text);
     caption!(
         result_save,
         if s.saving {
@@ -525,29 +584,23 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         caption!(last_station, &format!("Продолжить: {}", last.name));
     }
 
-    let preset = cfg
-        .wave_presets
-        .iter()
-        .chain(cfg.recent_waves.iter())
-        .nth(s.preset);
+    let has_preset = preset_name.is_some();
     caption!(
         preset_next,
-        &preset
-            .map(|p| format!("{}  ›", p.name))
+        &preset_name
+            .map(|name| format!("{name}  ›"))
             .unwrap_or_else(|| "Пока нет волн".into())
     );
-    ui.view(cx, ids!(preset_next))
-        .set_visible(cx, preset.is_some());
+    ui.view(cx, ids!(preset_next)).set_visible(cx, has_preset);
     text_at!(
         presets_title,
-        if preset.is_some() {
+        if has_preset {
             "Пресеты и недавние"
         } else {
             "Сохранить волну"
         }
     );
-    ui.view(cx, ids!(preset_play))
-        .set_visible(cx, preset.is_some());
+    ui.view(cx, ids!(preset_play)).set_visible(cx, has_preset);
 
     ui.label(cx, ids!(neuro_title)).set_visible(cx, uses_yandex);
     ui.view(cx, ids!(neuro_row_0)).set_visible(cx, uses_yandex);
@@ -572,23 +625,12 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.view(cx, ids!(room_bot_row)).set_visible(cx, uses_yandex);
 
     ui.view(cx, ids!(room_next))
-        .set_visible(cx, uses_yandex && st.multivibe_rooms.len() > 1);
-    let room = st.multivibe_rooms.get(s.room);
+        .set_visible(cx, uses_yandex && rooms_len > 1);
+    let room_ready = room_state.as_ref().is_some_and(|(ready, _)| *ready);
     ui.view(cx, ids!(room_play))
-        .set_visible(cx, uses_yandex && room.is_some_and(|r| r.is_ready()));
-    let info = room
-        .map(|r| {
-            format!(
-                "{} · {} · {}",
-                r.display_name(),
-                if r.is_ready() {
-                    "Готова"
-                } else {
-                    "Ожидаем участника"
-                },
-                r.invite_url()
-            )
-        })
+        .set_visible(cx, uses_yandex && room_ready);
+    let info = room_state
+        .map(|(_, info)| info)
         .unwrap_or_else(|| "Создайте комнату или войдите по приглашению".into());
     text_at!(room_info, &info);
 }
@@ -610,6 +652,19 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     }
     ui.label(cx, ids!(studio_hint))
         .set_text_color(cx, palette.text_muted);
+    for hdr_id in [
+        ids!(ai_hdr_balance),
+        ids!(ai_hdr_length),
+        ids!(ai_hdr_arc),
+        ids!(ai_hdr_tempo),
+        ids!(mix_hdr_div),
+        ids!(mix_hdr_lang),
+        ids!(mix_hdr_mood),
+        ids!(mix_hdr_energy),
+    ] {
+        ui.label(cx, hdr_id)
+            .set_text_color(cx, palette.text_secondary);
+    }
 
     for field_id in [
         ids!(ai_prompt_field),
@@ -752,7 +807,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         live_id!(opt_energy_1),
         live_id!(opt_energy_2),
     ];
-    let text_idle = srgb(0xb8b8c4);
+    let text_idle = palette.text_secondary;
     for lid in opt_ids {
         let seg = ui.view(cx, &[lid]);
         tint_with_border(

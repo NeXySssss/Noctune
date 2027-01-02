@@ -67,9 +67,13 @@ impl NoctuneApp {
         let card_r = self.lg_card_radius(12.0);
         let rta_r = self.lg_card_cover_radius(8.0);
         let fader_h = self.s(250.0);
+        let scale_col_w = self.s(44.0);
         let scale_col = div()
+            .w(px(scale_col_w))
+            .flex_shrink_0()
             .h(px(fader_h))
             .pr_2()
+            .whitespace_nowrap()
             .flex()
             .flex_col()
             .justify_between()
@@ -349,10 +353,10 @@ impl NoctuneApp {
                             .child(bar_slider(
                                 "seq_preamp_sl",
                                 preamp_norm,
-                                18.0,
+                                self.s(18.0),
                                 theme::white(),
                                 theme::bg_chip(),
-                                Some(240.0),
+                                Some(self.s(240.0)),
                                 cx.listener(|this, &ratio: &f32, _, cx| {
                                     this.confirm_reset_eq = false;
                                     let next_db = (((ratio * 18.0 - 12.0) * 10.0).round() / 10.0)
@@ -421,16 +425,24 @@ impl NoctuneApp {
                     .when(self.ui.settings.modules.visualizer, |d| {
                         d.child(
                             div()
-                                .relative()
-                                .w_full()
-                                .h(px(54.))
-                                .rounded(px(rta_r))
-                                .bg(theme::bg_recessed())
-                                .overflow_hidden()
-                                .child(crate::visualizer::render_eq_rta(
-                                    &self.visualizer_state,
-                                    theme::accent_gold(),
-                                )),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().w(px(scale_col_w)).flex_shrink_0())
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h(self.spx(54.))
+                                        .rounded(px(rta_r))
+                                        .bg(theme::bg_recessed())
+                                        .overflow_hidden()
+                                        .child(crate::visualizer::render_eq_rta(
+                                            &self.visualizer_state,
+                                            theme::accent_gold(),
+                                        )),
+                                ),
                         )
                     })
                     .child(

@@ -2745,7 +2745,7 @@ impl Window {
             platform_window.set_app_id(&app_id);
         }
 
-        platform_window.map_window().unwrap();
+        platform_window.map_window()?;
 
         Ok(Window {
             handle,
@@ -4547,6 +4547,9 @@ impl Window {
     }
 
     fn draw_roots(&mut self, cx: &mut App) {
+        let Some(root) = self.root.as_ref().cloned() else {
+            return;
+        };
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
@@ -4579,7 +4582,7 @@ impl Window {
         let scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = Instant::now();
-        let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
+        let mut root_element = root.into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
         #[cfg(feature = "profiler")]
         let prepaint_start = Instant::now();

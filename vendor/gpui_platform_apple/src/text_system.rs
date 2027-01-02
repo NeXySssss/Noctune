@@ -458,40 +458,69 @@ impl AppleTextSystemState {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
+        if glyph_bounds.size.width.0 <= 0 || glyph_bounds.size.height.0 <= 0 {
             anyhow::bail!("glyph bounds are empty");
         } else {
             // Add an extra pixel when the subpixel variant isn't zero to make room for anti-aliasing.
             let mut bitmap_size = glyph_bounds.size;
             if params.subpixel_variant.x > 0 {
-                bitmap_size.width += DevicePixels(1);
+                bitmap_size.width = DevicePixels(
+                    bitmap_size
+                        .width
+                        .0
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("glyph bitmap width overflow"))?,
+                );
             }
             if params.subpixel_variant.y > 0 {
-                bitmap_size.height += DevicePixels(1);
+                bitmap_size.height = DevicePixels(
+                    bitmap_size
+                        .height
+                        .0
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow!("glyph bitmap height overflow"))?,
+                );
             }
             let bitmap_size = bitmap_size;
+            let width = usize::try_from(bitmap_size.width.0)
+                .ok()
+                .filter(|&w| w > 0)
+                .ok_or_else(|| anyhow!("invalid glyph bitmap width"))?;
+            let height = usize::try_from(bitmap_size.height.0)
+                .ok()
+                .filter(|&h| h > 0)
+                .ok_or_else(|| anyhow!("invalid glyph bitmap height"))?;
 
             let mut bytes;
             let cx;
             if params.is_emoji {
-                bytes = vec![0; bitmap_size.width.0 as usize * 4 * bitmap_size.height.0 as usize];
+                let bytes_per_row = width
+                    .checked_mul(4)
+                    .ok_or_else(|| anyhow!("glyph bitmap row size overflow"))?;
+                let byte_len = bytes_per_row
+                    .checked_mul(height)
+                    .ok_or_else(|| anyhow!("glyph bitmap byte size overflow"))?;
+                bytes = vec![0; byte_len];
                 cx = CGContext::create_bitmap_context(
                     Some(bytes.as_mut_ptr() as *mut _),
-                    bitmap_size.width.0 as usize,
-                    bitmap_size.height.0 as usize,
+                    width,
+                    height,
                     8,
-                    bitmap_size.width.0 as usize * 4,
+                    bytes_per_row,
                     &CGColorSpace::create_device_rgb(),
                     kCGImageAlphaPremultipliedLast,
                 );
             } else {
-                bytes = vec![0; bitmap_size.width.0 as usize * bitmap_size.height.0 as usize];
+                let byte_len = width
+                    .checked_mul(height)
+                    .ok_or_else(|| anyhow!("glyph bitmap byte size overflow"))?;
+                bytes = vec![0; byte_len];
                 cx = CGContext::create_bitmap_context(
                     Some(bytes.as_mut_ptr() as *mut _),
-                    bitmap_size.width.0 as usize,
-                    bitmap_size.height.0 as usize,
+                    width,
+                    height,
                     8,
-                    bitmap_size.width.0 as usize,
+                    width,
                     &CGColorSpace::create_device_gray(),
                     kCGImageAlphaOnly,
                 );
@@ -570,6 +599,8 @@ impl AppleTextSystemState {
         let mut max_ascent = 0.0f32;
         let mut max_descent = 0.0f32;
 
+        let mut has_dropped_codepoints = false;
+
         {
             let mut text = text;
             // CoreText merges adjacent runs that end up in equal fonts, including runs of
@@ -588,6 +619,9 @@ impl AppleTextSystemState {
                 let utf16_end = string.char_len();
 
                 let length = utf16_end - utf16_start;
+                if usize::try_from(length).ok() != Some(text_run.encode_utf16().count()) {
+                    has_dropped_codepoints = true;
+                }
                 let cf_range = CFRange::init(utf16_start, length);
                 let font = &self.fonts[run.font_id.0];
 
@@ -614,9 +648,15 @@ impl AppleTextSystemState {
             }
         }
         if let Some(first_run) = font_runs.first() {
+            let key = (first_run.font_id, font_size);
+            if !self.tab_paragraph_styles.contains_key(&key)
+                && self.tab_paragraph_styles.len() >= MAX_SIZED_FONTS
+            {
+                self.tab_paragraph_styles.clear();
+            }
             let paragraph_style = self
                 .tab_paragraph_styles
-                .entry((first_run.font_id, font_size))
+                .entry(key)
                 .or_insert_with(|| {
                     let mut space = CFMutableAttributedString::new();
                     space.replace_str(&CFString::new(" "), CFRange::init(0, 0));
@@ -664,6 +704,24 @@ impl AppleTextSystemState {
         let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
         let glyph_runs = line.glyph_runs();
         let mut runs = <Vec<ShapedRun>>::with_capacity(glyph_runs.len() as usize);
+        let retained_mapping = if has_dropped_codepoints {
+            unsafe extern "C" {
+                fn CFAttributedStringGetString(
+                    astr: core_foundation::attributed_string::CFAttributedStringRef,
+                ) -> core_foundation::string::CFStringRef;
+            }
+            // SAFETY: `string` is a live CFMutableAttributedString; Core Foundation's Get rule
+            // returns a borrowed CFStringRef valid for the lifetime of `string`.
+            let raw = unsafe { CFAttributedStringGetString(string.as_concrete_TypeRef()) };
+            if raw.is_null() {
+                None
+            } else {
+                let retained = unsafe { CFString::wrap_under_get_rule(raw) }.to_string();
+                Some(map_retained_utf16_to_utf8(text, &retained))
+            }
+        } else {
+            None
+        };
         let mut ix_converter = StringIndexConverter::new(text);
         for run in glyph_runs.into_iter() {
             let attributes = run.attributes().unwrap();
@@ -693,16 +751,26 @@ impl AppleTextSystemState {
                 .zip(run.positions().iter())
                 .zip(run.string_indices().iter())
             {
-                let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap();
-                if ix_converter.utf16_ix > glyph_utf16_ix {
-                    // We cannot reuse current index converter, as it can only seek forward. Restart the search.
-                    ix_converter = StringIndexConverter::new(text);
-                }
-                ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                let glyph_utf16_ix = usize::try_from(glyph_utf16_ix).unwrap_or(0);
+                let index = if let Some((mapping, ret_utf16_len)) = &retained_mapping {
+                    if glyph_utf16_ix >= *ret_utf16_len {
+                        text.len()
+                    } else {
+                        let pos = mapping.partition_point(|&(u16_ix, _)| u16_ix <= glyph_utf16_ix);
+                        if pos > 0 { mapping[pos - 1].1 } else { 0 }
+                    }
+                } else {
+                    if ix_converter.utf16_ix > glyph_utf16_ix {
+                        // We cannot reuse current index converter, as it can only seek forward. Restart the search.
+                        ix_converter = StringIndexConverter::new(text);
+                    }
+                    ix_converter.advance_to_utf16_ix(glyph_utf16_ix);
+                    ix_converter.utf8_ix
+                };
                 glyphs.push(ShapedGlyph {
                     id: GlyphId(glyph_id as u32),
                     position: point(position.x as f32, position.y as f32).map(px),
-                    index: ix_converter.utf8_ix,
+                    index,
                     is_emoji: self.is_emoji(font_id),
                 });
             }
@@ -717,6 +785,21 @@ impl AppleTextSystemState {
             len: text.len(),
         }
     }
+}
+
+fn map_retained_utf16_to_utf8(original: &str, retained: &str) -> (Vec<(usize, usize)>, usize) {
+    let mut mapping = Vec::new();
+    let mut orig_chars = original.char_indices();
+    let mut ret_utf16 = 0usize;
+    for rc in retained.chars() {
+        let mut lookahead = orig_chars.clone();
+        if let Some((oi, _)) = lookahead.by_ref().find(|&(_, oc)| oc == rc) {
+            mapping.push((ret_utf16, oi));
+            orig_chars = lookahead;
+        }
+        ret_utf16 += rc.len_utf16();
+    }
+    (mapping, ret_utf16)
 }
 
 #[derive(Debug, Clone)]
@@ -829,7 +912,7 @@ fn fontkit_style(style: FontStyle) -> FontkitStyle {
 // This is the same version as `core_text` has without `expect` calls.
 mod lenient_font_attributes {
     use core_foundation::{
-        base::{CFRetain, CFType, TCFType},
+        base::{CFType, TCFType},
         string::{CFString, CFStringRef},
     };
     use core_text::font_descriptor::{
@@ -851,17 +934,7 @@ mod lenient_font_attributes {
             }
 
             let value = CFType::wrap_under_create_rule(value);
-            assert!(value.instance_of::<CFString>());
-            let s = wrap_under_get_rule(value.as_CFTypeRef() as CFStringRef);
-            Some(s.to_string())
-        }
-    }
-
-    unsafe fn wrap_under_get_rule(reference: CFStringRef) -> CFString {
-        unsafe {
-            assert!(!reference.is_null(), "Attempted to create a NULL object.");
-            let reference = CFRetain(reference as *const ::std::os::raw::c_void) as CFStringRef;
-            TCFType::wrap_under_create_rule(reference)
+            value.downcast::<CFString>().map(|s| s.to_string())
         }
     }
 }

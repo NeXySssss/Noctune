@@ -1,6 +1,5 @@
 //! Themed bar charts for 24-hour listening stats and 32-band EQ response + preamp centerline.
 
-use crate::runtime;
 use crate::state::render_snapshot;
 use crate::theme::srgba;
 use makepad_widgets::*;
@@ -57,15 +56,22 @@ pub struct HourChart {
 
 pub fn eq_centerline_y(rect: Rect, db: f32) -> f64 {
     let half_h = (rect.size.y * 0.5 - 2.0).max(1.0);
-    let norm = (db.clamp(-12.0, 12.0) as f64) / 12.0;
+    let safe_db = if db.is_finite() {
+        db.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    };
+    let norm = f64::from(safe_db) / 12.0;
     rect.pos.y + rect.size.y * 0.5 - norm * half_h
 }
 
 pub fn eq_bar_geometry(rect: Rect, band: usize, gain_db: f32, preamp_db: f32) -> Rect {
     let pitch = rect.size.x / 32.0;
-    let effective = (gain_db + preamp_db).clamp(-12.0, 12.0);
+    let safe_gain = if gain_db.is_finite() { gain_db } else { 0.0 };
+    let safe_preamp = if preamp_db.is_finite() { preamp_db } else { 0.0 };
+    let effective = (f64::from(safe_gain) + f64::from(safe_preamp)).clamp(-12.0, 12.0);
     let half_h = (rect.size.y * 0.5 - 2.0).max(1.0);
-    let height = f64::from(effective) / 12.0 * half_h;
+    let height = effective / 12.0 * half_h;
     Rect {
         pos: dvec2(
             rect.pos.x + (band as f64 + 0.1) * pitch,
@@ -94,24 +100,20 @@ impl Widget for HourChart {
     fn handle_event(&mut self, _cx: &mut Cx, _event: &Event, _scope: &mut Scope) {}
 
     fn draw_walk(&mut self, cx: &mut Cx2d, _scope: &mut Scope, walk: Walk) -> DrawStep {
-        let (palette, counts, snap_eq, eq_group) = {
+        let (palette, counts, eq_group, eq) = {
             let snap = render_snapshot().read();
             (
                 snap.palette,
                 snap.hourly_counts,
-                snap.eq_settings.clone(),
                 snap.eq_group,
+                self.equalizer.then(|| snap.eq_settings.clone()),
             )
         };
 
         cx.begin_turtle(walk, self.layout);
         let rect = cx.turtle().rect();
         if rect.size.x > 0.0 && rect.size.y > 0.0 {
-            if self.equalizer {
-                let eq = runtime::get_core()
-                    .map(|core| core.state.read().settings.eq.clone())
-                    .unwrap_or(snap_eq);
-
+            if let Some(eq) = eq {
                 // 0 dB hairline
                 let zero_y = eq_centerline_y(rect, 0.0);
                 self.draw_bg.color = palette.hairline_hi;
@@ -124,8 +126,13 @@ impl Widget for HourChart {
                 );
 
                 // Preamp reference line when non-zero
-                if eq.preamp_db.abs() > 0.05 {
-                    let pre_y = eq_centerline_y(rect, eq.preamp_db);
+                let safe_preamp = if eq.preamp_db.is_finite() {
+                    eq.preamp_db
+                } else {
+                    0.0
+                };
+                if safe_preamp.abs() > 0.05 {
+                    let pre_y = eq_centerline_y(rect, safe_preamp);
                     self.draw_bg.color = Vec4f {
                         w: 0.45,
                         ..palette.mint
@@ -256,5 +263,27 @@ mod tests {
         assert!(eq_centerline_y(zero_rect, 0.0).is_finite());
         let eq_zero = eq_bar_geometry(zero_rect, 0, 0.0, 0.0);
         assert!(eq_zero.pos.x.is_finite() && eq_zero.size.y.is_finite());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let y = eq_centerline_y(normal_rect, bad);
+            assert!(y.is_finite(), "eq_centerline_y produced non-finite for {bad}");
+            assert!((y - 34.0).abs() < 1e-6, "expected 0 dB fallback for {bad}, got {y}");
+
+            let bar = eq_bar_geometry(normal_rect, 0, bad, 0.0);
+            assert!(
+                bar.pos.x.is_finite()
+                    && bar.pos.y.is_finite()
+                    && bar.size.x.is_finite()
+                    && bar.size.y.is_finite(),
+                "eq_bar_geometry produced non-finite for gain={bad}"
+            );
+            let bar_pre = eq_bar_geometry(normal_rect, 0, 0.0, bad);
+            assert!(
+                bar_pre.pos.y.is_finite() && bar_pre.size.y.is_finite(),
+                "eq_bar_geometry produced non-finite for preamp={bad}"
+            );
+        }
+        let overflow_bar = eq_bar_geometry(normal_rect, 0, f32::MAX, f32::MAX);
+        assert!(overflow_bar.pos.y.is_finite() && overflow_bar.size.y.is_finite());
     }
 }

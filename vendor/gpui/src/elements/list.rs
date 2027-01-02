@@ -849,11 +849,14 @@ impl StateInner {
         height: Pixels,
         scroll_top: &ListOffset,
     ) -> Range<usize> {
+        let count = items.summary().count;
+        let start = scroll_top.item_ix.min(count);
         let mut cursor = items.cursor::<ListItemSummary>(());
-        cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+        cursor.seek(&Count(start), Bias::Right);
         let start_y = cursor.start().height + scroll_top.offset_in_item;
         cursor.seek_forward(&Height(start_y + height), Bias::Left);
-        scroll_top.item_ix..cursor.start().count + 1
+        let end = cursor.start().count.saturating_add(1).min(count).max(start);
+        start..end
     }
 
     fn scroll(
@@ -888,21 +891,21 @@ impl StateInner {
             self.follow_state.stop_following();
         }
 
-        if let Some(handler) = self.scroll_handler.as_mut() {
-            let visible_range = Self::visible_range(&self.items, height, scroll_top);
-            handler(
-                &ListScrollEvent {
-                    visible_range,
-                    count: self.items.summary().count,
-                    is_scrolled: self.scroll_anchor.is_some(),
-                    is_following_tail: matches!(
-                        self.follow_state,
-                        FollowState::Tail { is_following: true }
-                    ),
-                },
-                window,
-                cx,
-            );
+        if self.scroll_handler.is_some() {
+            let new_scroll_offset = self.logical_scroll_top();
+            let visible_range = Self::visible_range(&self.items, height, &new_scroll_offset);
+            let event = ListScrollEvent {
+                visible_range,
+                count: self.items.summary().count,
+                is_scrolled: self.scroll_anchor.is_some(),
+                is_following_tail: matches!(
+                    self.follow_state,
+                    FollowState::Tail { is_following: true }
+                ),
+            };
+            if let Some(handler) = self.scroll_handler.as_mut() {
+                handler(&event, window, cx);
+            }
         }
 
         cx.notify(current_view);

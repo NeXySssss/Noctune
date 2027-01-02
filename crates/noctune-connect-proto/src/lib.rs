@@ -22,7 +22,6 @@ pub const SEEN_CMD_MAX_ENTRIES: usize = 4096;
 pub const QUEUE_WINDOW_BEFORE: usize = 10;
 pub const QUEUE_WINDOW_AFTER: usize = 30;
 pub const PAIRING_TTL_SECS: u64 = 180;
-pub const MAX_DEVICES_PER_ROOM: usize = 16;
 
 pub const DOMAIN_ROOM_ASSIGNMENT: &[u8] = b"noctune-connect:v2:room-assignment";
 pub const DOMAIN_DEVICE_CERT: &[u8] = b"noctune-connect:v2:device-cert";
@@ -30,7 +29,6 @@ pub const DOMAIN_AUTH_CHALLENGE: &[u8] = b"noctune-connect:v2:auth-challenge";
 pub const DOMAIN_TRANSFER_PROOF: &[u8] = b"noctune-connect:v2:transfer-proof";
 pub const DOMAIN_REVOKE_DEVICE: &[u8] = b"noctune-connect:v2:revoke-device";
 pub const DOMAIN_ROOM_MANIFEST: &[u8] = b"noctune-connect:v2:room-manifest";
-pub const DOMAIN_RECOVERY_PROOF: &[u8] = b"noctune-connect:v2:recovery-proof";
 pub const DOMAIN_RECOVERY_CLAIM: &[u8] = b"noctune-connect:v2:recovery-claim";
 pub const DOMAIN_REGISTER_DEVICE: &[u8] = b"noctune-connect:v2:register-device";
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -133,8 +134,40 @@ pub const MAX_CONNECT_UNCENSOR_URL_BYTES: usize = 2048;
 pub const MAX_CONNECT_UNCENSOR_OVERRIDES: usize = 64;
 pub const MAX_CONNECT_UNCENSOR_ID_BYTES: usize = 128;
 
+fn deserialize_finite_f32<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = f32::deserialize(deserializer)?;
+    if !val.is_finite() {
+        return Err(serde::de::Error::custom("expected finite f32 value"));
+    }
+    Ok(val)
+}
+
+fn is_disallowed_remote_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_remote_ip(IpAddr::V4(v4));
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Returns `true` if `raw` is a syntactically safe remote `http://` or `https://` URL
-/// suitable for syncing over Noctune Connect (strictly rejects `file://` and local paths).
+/// suitable for syncing over Noctune Connect (strictly rejects `file://`, local paths,
+/// malformed hosts, and link-local/metadata/unspecified/multicast/broadcast IP literals).
 pub fn is_valid_remote_uncensor_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_CONNECT_UNCENSOR_URL_BYTES {
@@ -156,7 +189,30 @@ pub fn is_valid_remote_uncensor_url(raw: &str) -> bool {
         return false;
     }
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    !(host_port.is_empty() || host_port.starts_with(':'))
+    if host_port.is_empty() || host_port.starts_with(':') {
+        return false;
+    }
+    let host = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        let Some(end) = rest_v6.find(']') else {
+            return false;
+        };
+        let after = &rest_v6[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        &rest_v6[..end]
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && is_disallowed_remote_ip(ip)
+    {
+        return false;
+    }
+    true
 }
 
 /// Returns `true` if `raw` is a bounded catalog track identifier (never a filesystem path).
@@ -231,6 +287,7 @@ pub enum RemotePlaybackCmd {
     NextTrack,
     PrevTrack,
     SetVolume {
+        #[serde(deserialize_with = "deserialize_finite_f32")]
         volume: f32,
     },
     SetMuted {
@@ -283,10 +340,12 @@ pub enum RemotePlaybackCmd {
         enabled: bool,
         style: String,
         set_mode: String,
+        #[serde(deserialize_with = "deserialize_finite_f32")]
         transition_secs: f32,
         beatmatch: bool,
     },
     SetSpeedPitch {
+        #[serde(deserialize_with = "deserialize_finite_f32")]
         speed_pitch: f32,
     },
     TriggerDjMix,
@@ -327,8 +386,10 @@ pub enum E2ePayload {
         smart_shuffle: bool,
         repeat: RepeatModeWire,
         dj_enabled: bool,
+        #[serde(deserialize_with = "deserialize_finite_f32")]
         volume: f32,
         muted: bool,
+        #[serde(deserialize_with = "deserialize_finite_f32")]
         speed_pitch: f32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uncensor: Option<ConnectUncensorPolicy>,
@@ -693,6 +754,39 @@ mod tests {
             frame.len() < MAX_FRAME_BYTES,
             "500-track windowed PlayTrackList frame {} bytes must fit under MAX_FRAME_BYTES",
             frame.len()
+        );
+    }
+
+    #[test]
+    fn remote_uncensor_url_rejects_metadata_and_malformed_ips() {
+        assert!(is_valid_remote_uncensor_url("https://example.com/list.json"));
+        assert!(is_valid_remote_uncensor_url("http://127.0.0.1:8080/local.json"));
+        assert!(!is_valid_remote_uncensor_url("http://169.254.169.254/latest/meta-data"));
+        assert!(!is_valid_remote_uncensor_url("http://[::ffff:169.254.169.254]/meta"));
+        assert!(!is_valid_remote_uncensor_url("http://0.0.0.0/list.json"));
+        assert!(!is_valid_remote_uncensor_url("http://[::]/list.json"));
+        assert!(!is_valid_remote_uncensor_url("http://[fe80::1]/list.json"));
+        assert!(!is_valid_remote_uncensor_url("http://[::1/list.json"));
+        assert!(!is_valid_remote_uncensor_url("http://[]/list.json"));
+    }
+
+    #[test]
+    fn e2e_f32_fields_reject_non_finite_json_numbers() {
+        assert!(serde_json::from_str::<RemotePlaybackCmd>(r#"{"cmd":"set_volume","volume":1e40}"#).is_err());
+        assert!(
+            serde_json::from_str::<RemotePlaybackCmd>(
+                r#"{"cmd":"set_speed_pitch","speed_pitch":-1e40}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RemotePlaybackCmd>(
+                r#"{"cmd":"set_dj","enabled":true,"style":"smooth","set_mode":"auto","transition_secs":1e40,"beatmatch":true}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RemotePlaybackCmd>(r#"{"cmd":"set_volume","volume":0.5}"#).is_ok()
         );
     }
 }

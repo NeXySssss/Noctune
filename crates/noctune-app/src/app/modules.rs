@@ -12,63 +12,125 @@ use std::path::PathBuf;
 use noctune_cache::{LayoutMode, ModulesConfig};
 use noctune_core::{CombineMode, JamRole, JamTransport};
 
-type ModRow = (ModulesTab, &'static str, &'static str, Icon, &'static str, &'static str, bool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModuleKey {
+    SpeedPitch,
+    AbLoop,
+    SleepTimer,
+    Uncensor,
+    PowerBar,
+    DebugHud,
+    Visualizer,
+    PipLyrics,
+    LyricsPlus,
+    CatJam,
+    ListeningStats,
+    Tagify,
+    QueueTime,
+    DjInfoCredits,
+    PlaylistTools,
+    Bookmarks,
+    Trashbin,
+    Jam,
+    DynamicLights,
+    Backup,
+}
+
+impl ModuleKey {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpeedPitch => "speed_pitch",
+            Self::AbLoop => "ab_loop",
+            Self::SleepTimer => "sleep_timer",
+            Self::Uncensor => "uncensor",
+            Self::PowerBar => "power_bar",
+            Self::DebugHud => "debug_hud",
+            Self::Visualizer => "visualizer",
+            Self::PipLyrics => "pip_lyrics",
+            Self::LyricsPlus => "lyrics_plus",
+            Self::CatJam => "cat_jam",
+            Self::ListeningStats => "listening_stats",
+            Self::Tagify => "tagify",
+            Self::QueueTime => "queue_time",
+            Self::DjInfoCredits => "dj_info_credits",
+            Self::PlaylistTools => "playlist_tools",
+            Self::Bookmarks => "bookmarks",
+            Self::Trashbin => "trashbin",
+            Self::Jam => "jam",
+            Self::DynamicLights => "dynamic_lights",
+            Self::Backup => "backup",
+        }
+    }
+}
+
+type ModRow = (ModulesTab, ModuleKey, &'static str, Icon, &'static str, &'static str, bool);
 type ClickFn = Box<dyn Fn(&ClickEvent, &mut Window, &mut gpui::App)>;
 
 const MODULES: &[ModRow] = &[
-    (ModulesTab::Audio, "speed_pitch", "mod_sw_speed_pitch", Icon::Sliders,
+    (ModulesTab::Audio, ModuleKey::SpeedPitch, "mod_sw_speed_pitch", Icon::Sliders,
      "Скорость и тон (Speed & Pitch)", "Ресемплинг в реальном времени для Slowed / Nightcore и сдвига тональности", true),
-    (ModulesTab::Audio, "ab_loop", "mod_sw_ab_loop", Icon::Repeat,
+    (ModulesTab::Audio, ModuleKey::AbLoop, "mod_sw_ab_loop", Icon::Repeat,
      "A–B петля", "Зацикливание выбранного фрагмента трека между точками A и B", true),
-    (ModulesTab::Audio, "sleep_timer", "mod_sw_sleep_timer", Icon::History,
+    (ModulesTab::Audio, ModuleKey::SleepTimer, "mod_sw_sleep_timer", Icon::History,
      "Таймер сна", "Плавное затухание громкости и автоматическая пауза по таймеру", true),
-    (ModulesTab::Audio, "uncensor", "mod_sw_uncensor", Icon::Note,
+    (ModulesTab::Audio, ModuleKey::Uncensor, "mod_sw_uncensor", Icon::Note,
      "Оригинальные и Explicit версии", "Оригинальные версии без цензуры, удалённые треки/альбомы, тексты (F_ckCensor) и локальные файлы", true),
-    (ModulesTab::Visual, "power_bar", "mod_sw_power_bar", Icon::Search,
+    (ModulesTab::Visual, ModuleKey::PowerBar, "mod_sw_power_bar", Icon::Search,
      "Power Bar (Ctrl+K)", "Мгновенный поиск треков, плейлистов, страниц и команд с клавиатуры", true),
-    (ModulesTab::Visual, "debug_hud", "mod_sw_debug_hud", Icon::ChartBar,
+    (ModulesTab::Visual, ModuleKey::DebugHud, "mod_sw_debug_hud", Icon::ChartBar,
      "Режим отладки (Debug · F8)", "Показывает FPS, время кадра и нагрузку. F8 скрывает и возвращает панель", false),
-    (ModulesTab::Visual, "visualizer", "mod_sw_visualizer", Icon::Visualizer,
+    (ModulesTab::Visual, ModuleKey::Visualizer, "mod_sw_visualizer", Icon::Visualizer,
      "Аудио-визуализатор", "32-полосный спектр в реальном времени", true),
-    (ModulesTab::Visual, "pip_lyrics", "mod_sw_pip_lyrics", Icon::Lyrics,
+    (ModulesTab::Visual, ModuleKey::PipLyrics, "mod_sw_pip_lyrics", Icon::Lyrics,
      "PiP мини-окно текста", "Отдельное компактное окно поверх других окон с караоке-текстом", true),
-    (ModulesTab::Visual, "lyrics_plus", "mod_sw_lyrics_plus", Icon::Lyrics,
+    (ModulesTab::Visual, ModuleKey::LyricsPlus, "mod_sw_lyrics_plus", Icon::Lyrics,
      "Текст+ и перевод", "Построчный перевод текста песни рядом с оригиналом", true),
-    (ModulesTab::Visual, "cat_jam", "mod_sw_cat_jam", Icon::Note,
+    (ModulesTab::Visual, ModuleKey::CatJam, "mod_sw_cat_jam", Icon::Note,
      "Cat Jam (Бит-индикатор)", "Синхронизированный с BPM трека анимированный бит-индикатор", false),
-    (ModulesTab::Library, "listening_stats", "mod_sw_listening_stats", Icon::ChartBar,
+    (ModulesTab::Library, ModuleKey::ListeningStats, "mod_sw_listening_stats", Icon::ChartBar,
      "Статистика прослушиваний", "Локальная история на устройстве: топ треков, артистов и активность по часам", true),
-    (ModulesTab::Library, "tagify", "mod_sw_tagify", Icon::Star,
+    (ModulesTab::Library, ModuleKey::Tagify, "mod_sw_tagify", Icon::Star,
      "Теги и рейтинг ★ (Tagify)", "Пользовательские теги и оценка 1–5 ★ с фильтрацией в коллекции", false),
-    (ModulesTab::Library, "queue_time", "mod_sw_queue_time", Icon::Queue,
+    (ModulesTab::Library, ModuleKey::QueueTime, "mod_sw_queue_time", Icon::Queue,
      "Оставшееся время очереди", "Оставшаяся длительность и расчётное время окончания во вкладке «Очередь»", false),
-    (ModulesTab::Library, "dj_info_credits", "mod_sw_dj_info_credits", Icon::Artist,
+    (ModulesTab::Library, ModuleKey::DjInfoCredits, "mod_sw_dj_info_credits", Icon::Artist,
      "DJ-инфо и авторы трека", "Авторы и продюсеры трека, тональность и BPM", false),
-    (ModulesTab::Library, "playlist_tools", "mod_sw_playlist_tools", Icon::Playlist,
+    (ModulesTab::Library, ModuleKey::PlaylistTools, "mod_sw_playlist_tools", Icon::Playlist,
      "Инструменты плейлистов и комбинатор", "Удаление дубликатов на странице плейлиста и объединение любых двух плейлистов", true),
-    (ModulesTab::Library, "bookmarks", "mod_sw_bookmarks", Icon::Bookmark,
+    (ModulesTab::Library, ModuleKey::Bookmarks, "mod_sw_bookmarks", Icon::Bookmark,
      "Закладки таймкодов", "Сохранение точных моментов внутри треков с переходом в один клик", true),
-    (ModulesTab::Library, "trashbin", "mod_sw_trashbin", Icon::Dislike,
+    (ModulesTab::Library, ModuleKey::Trashbin, "mod_sw_trashbin", Icon::Dislike,
      "Чёрный список (Trashbin)", "Автоматический пропуск заблокированных артистов и треков", true),
-    (ModulesTab::Sync, "jam", "mod_sw_jam", Icon::Link,
+    (ModulesTab::Sync, ModuleKey::Jam, "mod_sw_jam", Icon::Link,
      "Noctune Jam (Совместная комната)", "Комната по коду (через интернет) или в локальной сети", true),
-    (ModulesTab::Sync, "dynamic_lights", "mod_sw_dynamic_lights", Icon::StarFilled,
+    (ModulesTab::Sync, ModuleKey::DynamicLights, "mod_sw_dynamic_lights", Icon::StarFilled,
      "Динамическая подсветка (WLED / Home Assistant)", "Цвет обложки текущего трека на LED-ленты и светильники", true),
-    (ModulesTab::Sync, "backup", "", Icon::Offline,
+    (ModulesTab::Sync, ModuleKey::Backup, "", Icon::Offline,
      "Резервная копия (Backup)", "Сохранение и перенос настроек, модулей, папок, тегов и оценок", true),
 ];
 
-fn mod_flag<'a>(m: &'a mut ModulesConfig, k: &str) -> Option<&'a mut bool> {
+fn mod_flag(m: &mut ModulesConfig, k: ModuleKey) -> Option<&mut bool> {
     Some(match k {
-        "debug_hud" => &mut m.debug_hud,
-        "speed_pitch" => &mut m.speed_pitch, "ab_loop" => &mut m.ab_loop, "sleep_timer" => &mut m.sleep_timer,
-        "uncensor" => &mut m.prefer_original_tracks, "power_bar" => &mut m.power_bar, "visualizer" => &mut m.visualizer,
-        "pip_lyrics" => &mut m.pip_lyrics, "lyrics_plus" => &mut m.lyrics_plus, "cat_jam" => &mut m.cat_jam,
-        "listening_stats" => &mut m.listening_stats, "tagify" => &mut m.tagify, "queue_time" => &mut m.queue_time,
-        "dj_info_credits" => &mut m.dj_info_credits, "playlist_tools" => &mut m.playlist_tools,
-        "bookmarks" => &mut m.bookmarks_enabled, "trashbin" => &mut m.trashbin,
-        "jam" => &mut m.jam_enabled, "dynamic_lights" => &mut m.dynamic_lights,
-        _ => return None,
+        ModuleKey::DebugHud => &mut m.debug_hud,
+        ModuleKey::SpeedPitch => &mut m.speed_pitch,
+        ModuleKey::AbLoop => &mut m.ab_loop,
+        ModuleKey::SleepTimer => &mut m.sleep_timer,
+        ModuleKey::Uncensor => &mut m.prefer_original_tracks,
+        ModuleKey::PowerBar => &mut m.power_bar,
+        ModuleKey::Visualizer => &mut m.visualizer,
+        ModuleKey::PipLyrics => &mut m.pip_lyrics,
+        ModuleKey::LyricsPlus => &mut m.lyrics_plus,
+        ModuleKey::CatJam => &mut m.cat_jam,
+        ModuleKey::ListeningStats => &mut m.listening_stats,
+        ModuleKey::Tagify => &mut m.tagify,
+        ModuleKey::QueueTime => &mut m.queue_time,
+        ModuleKey::DjInfoCredits => &mut m.dj_info_credits,
+        ModuleKey::PlaylistTools => &mut m.playlist_tools,
+        ModuleKey::Bookmarks => &mut m.bookmarks_enabled,
+        ModuleKey::Trashbin => &mut m.trashbin,
+        ModuleKey::Jam => &mut m.jam_enabled,
+        ModuleKey::DynamicLights => &mut m.dynamic_lights,
+        ModuleKey::Backup => return None,
     })
 }
 
@@ -120,17 +182,28 @@ pub(super) fn active_modules_count(m: &ModulesConfig) -> (usize, usize) {
     (active, total)
 }
 
-fn is_mod_on(m: &ModulesConfig, k: &str) -> bool {
+fn is_mod_on(m: &ModulesConfig, k: ModuleKey) -> bool {
     match k {
-        "debug_hud" => m.debug_hud,
-        "speed_pitch" => m.speed_pitch, "ab_loop" => m.ab_loop, "sleep_timer" => m.sleep_timer,
-        "uncensor" => m.prefer_original_tracks, "power_bar" => m.power_bar, "visualizer" => m.visualizer,
-        "pip_lyrics" => m.pip_lyrics, "lyrics_plus" => m.lyrics_plus, "cat_jam" => m.cat_jam,
-        "listening_stats" => m.listening_stats, "tagify" => m.tagify, "queue_time" => m.queue_time,
-        "dj_info_credits" => m.dj_info_credits, "playlist_tools" => m.playlist_tools,
-        "bookmarks" => m.bookmarks_enabled, "trashbin" => m.trashbin,
-        "jam" => m.jam_enabled, "dynamic_lights" => m.dynamic_lights,
-        _ => true,
+        ModuleKey::DebugHud => m.debug_hud,
+        ModuleKey::SpeedPitch => m.speed_pitch,
+        ModuleKey::AbLoop => m.ab_loop,
+        ModuleKey::SleepTimer => m.sleep_timer,
+        ModuleKey::Uncensor => m.prefer_original_tracks,
+        ModuleKey::PowerBar => m.power_bar,
+        ModuleKey::Visualizer => m.visualizer,
+        ModuleKey::PipLyrics => m.pip_lyrics,
+        ModuleKey::LyricsPlus => m.lyrics_plus,
+        ModuleKey::CatJam => m.cat_jam,
+        ModuleKey::ListeningStats => m.listening_stats,
+        ModuleKey::Tagify => m.tagify,
+        ModuleKey::QueueTime => m.queue_time,
+        ModuleKey::DjInfoCredits => m.dj_info_credits,
+        ModuleKey::PlaylistTools => m.playlist_tools,
+        ModuleKey::Bookmarks => m.bookmarks_enabled,
+        ModuleKey::Trashbin => m.trashbin,
+        ModuleKey::Jam => m.jam_enabled,
+        ModuleKey::DynamicLights => m.dynamic_lights,
+        ModuleKey::Backup => true,
     }
 }
 
@@ -167,11 +240,19 @@ fn fmt_cd(secs: i64) -> String {
     if h > 0 { format!("{h}:{m:02}:{r:02}") } else { format!("{m}:{r:02}") }
 }
 pub(super) fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(r) = raw.trim().strip_prefix("~/")
-        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            return PathBuf::from(h).join(r);
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(h);
         }
-    PathBuf::from(raw.trim())
+    } else if let Some(r) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(h).join(r);
+    }
+    PathBuf::from(trimmed)
 }
 type CombinePair = (Option<(u64, u64)>, Option<(u64, u64)>);
 
@@ -352,9 +433,14 @@ impl NoctuneApp {
     fn combine_pair(&self) -> CombinePair {
         let pls = &self.ui.playlists;
         let has = |k: (u64, u64)| pls.iter().any(|p| p.owner_uid() == k.0 && p.kind == k.1);
-        let a = self.combine_pl_a.filter(|&k| has(k)).or_else(|| pls.first().map(|p| (p.owner_uid(), p.kind)));
-        let b = self.combine_pl_b.filter(|&k| has(k))
-            .or_else(|| pls.get(1).or_else(|| pls.first()).map(|p| (p.owner_uid(), p.kind)));
+        let a = self
+            .combine_pl_a
+            .filter(|&k| has(k))
+            .or_else(|| pls.first().map(|p| (p.owner_uid(), p.kind)));
+        let b = self
+            .combine_pl_b
+            .filter(|&k| has(k))
+            .or_else(|| pls.iter().map(|p| (p.owner_uid(), p.kind)).find(|&k| Some(k) != a));
         (a, b)
     }
 
@@ -370,20 +456,20 @@ impl NoctuneApp {
         cx.notify();
     }
 
-    fn toggle_module_switch(&mut self, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_module_switch(&mut self, key: ModuleKey, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_mod(key, cx);
-        if key == "debug_hud" && self.ui.settings.modules.debug_hud != self.debug_hud.is_some() {
-            self.toggle_debug_hud(window, cx);
+        if key == ModuleKey::DebugHud && self.ui.settings.modules.debug_hud != self.debug_hud.is_some() {
+            self.toggle_debug_hud_synced(window, cx);
         }
     }
 
-    fn toggle_mod(&mut self, k: &'static str, cx: &mut Context<Self>) {
+    fn toggle_mod(&mut self, k: ModuleKey, cx: &mut Context<Self>) {
         let Some(f) = mod_flag(&mut self.ui.settings.modules, k) else { return; };
         let next = !*f;
         *f = next;
         // "uncensor" maps to `ModulesConfig::prefer_original_tracks`: use `set_uncensor_enabled`
         // for full parity with mobile (manifest reload on enable, immediate revert on disable).
-        if k == "uncensor" {
+        if k == ModuleKey::Uncensor {
             self.core.set_uncensor_enabled(next);
         } else {
             self.core.mutate_modules(move |c| {
@@ -393,61 +479,61 @@ impl NoctuneApp {
         if next {
             let configurable = MODULES.iter().find(|s| s.1 == k).is_some_and(|s| s.6);
             if configurable {
-                self.expanded_module = Some(k);
+                self.expanded_module = Some(k.as_str());
             } else {
                 match k {
-                    "tagify" => {
+                    ModuleKey::Tagify => {
                         self.show_toast("Теги и ★ появились в меню ⋯ треков и в Лайках");
                     }
-                    "dj_info_credits" => {
+                    ModuleKey::DjInfoCredits => {
                         self.show_toast("Кредиты и темп появились в Правой панели → Трек");
                     }
-                    "queue_time" => {
+                    ModuleKey::QueueTime => {
                         self.show_toast("Таймер длительности очереди появился в Правой панели → Очередь");
                     }
-                    "cat_jam" => {
+                    ModuleKey::CatJam => {
                         self.show_toast("Кот-диджей появился в плеере");
                     }
                     _ => {}
                 }
             }
-            if k == "visualizer" {
+            if k == ModuleKey::Visualizer {
                 self.visualizer_dock_open = true;
             }
         } else {
             match k {
-                "speed_pitch" => self.set_sp(1.0, 0.0, cx),
-                "visualizer" => self.visualizer_dock_open = false,
-                "dj_info_credits" => {
+                ModuleKey::SpeedPitch => self.set_sp(1.0, 0.0, cx),
+                ModuleKey::Visualizer => self.visualizer_dock_open = false,
+                ModuleKey::DjInfoCredits => {
                     self.track_credits_id = None;
                     self.track_credits.clear();
                     self.track_credits_loading = false;
                 }
-                "lyrics_plus" => {
+                ModuleKey::LyricsPlus => {
                     self.lyrics_translate_enabled = false;
                     self.lyrics_translations_track_id = None;
                     self.lyrics_translations.clear();
                     self.lyrics_translating = false;
                 }
-                "listening_stats" => {
+                ModuleKey::ListeningStats => {
                     self.stats_report = None;
                     self.stats_resolved_tracks.clear();
                     self.stats_loading = false;
                 }
-                "tagify" => {
+                ModuleKey::Tagify => {
                     self.track_tag_filter = None;
                 }
-                "sleep_timer" => {
+                ModuleKey::SleepTimer => {
                     self.core.set_sleep_timer_mins(None);
                     self.ui.sleep_timer_end_ts = None;
                     self.ui.sleep_after_current = false;
                 }
-                "ab_loop" => {
+                ModuleKey::AbLoop => {
                     self.core.clear_ab_loop();
                     self.ui.ab_loop_a = None;
                     self.ui.ab_loop_b = None;
                 }
-                "pip_lyrics" => {
+                ModuleKey::PipLyrics => {
                     if let Some(handle) = self.pip_window.take() {
                         if let Ok(mut guard) = self.pip_snapshot.write() {
                             guard.closed = true;
@@ -455,7 +541,7 @@ impl NoctuneApp {
                         let _ = handle.update(cx, |_, window, _| window.remove_window());
                     }
                 }
-                "jam" => {
+                ModuleKey::Jam => {
                     self.core.stop_jam();
                 }
                 _ => {}
@@ -498,6 +584,7 @@ impl NoctuneApp {
                     Ok(p) => {
                         this.module_backup_path_input = p.display().to_string();
                         this.confirm_import_backup = false;
+                        this.show_toast(format!("Бэкап сохранён: {}", p.display()));
                     }
                     Err(e) => this.show_toast(format!("Ошибка экспорта: {e}")),
                 }
@@ -570,12 +657,26 @@ impl NoctuneApp {
                             this.right_tab = RightTab::NowPlaying;
                         }
                         this.visualizer_dock_open = viz_enabled;
+                        this.sidebar_collapsed = settings.desktop_sidebar_collapsed;
+                        this.pending_debug_hud_sync = Some(m.debug_hud);
+
+                        let sync_cfg = this.core.cloud_sync_config();
+                        this.sync_backend = sync_cfg.backend;
+                        this.sync_auto = sync_cfg.auto_sync;
+                        this.sync_profile = sync_cfg.sync_profile;
+                        this.sync_yt_auth = sync_cfg.sync_yt_auth;
+                        this.sync_webdav_url = sync_cfg.webdav_url;
+                        this.sync_webdav_user = sync_cfg.webdav_username;
+                        this.sync_webdav_pass = sync_cfg.webdav_password;
+                        this.sync_webdav_dir = sync_cfg.webdav_remote_dir;
+                        this.sync_nostr_key = sync_cfg.nostr_sync_key;
 
                         this.ui.settings = settings;
                         this.ui.track_tags = track_tags;
                         this.ui.track_ratings = track_ratings;
 
                         this.refresh_holiday_event();
+                        this.show_toast("Бэкап импортирован — настройки применены");
                         this.set_stream_widget_enabled(stream_enabled, cx);
 
                         if reload_uncensor {
@@ -645,15 +746,18 @@ impl NoctuneApp {
     ) -> gpui::Div {
         let ModInputSpec { id, label, field, val, ph, secret } = spec;
         let foc = self.active_field == field;
-        let disp = if val.is_empty() {
-            if foc { format!("{ph}|") } else { ph.into() }
-        } else if foc {
-            format!("{val}|")
-        } else if secret {
-            let n = val.chars().count();
-            if n > 8 { format!("••••••••••••{}", val.chars().skip(n - 4).collect::<String>()) } else { "••••••••".into() }
+        let selected_all = foc && self.input_select_all && !val.is_empty();
+        let shown = if secret && !val.is_empty() {
+            super::mask_secret_value(val, !foc)
         } else {
-            val.into()
+            val.to_string()
+        };
+        let disp = if val.is_empty() {
+            if foc { format!("| {ph}") } else { ph.into() }
+        } else if foc {
+            format!("{shown}|")
+        } else {
+            shown
         };
         let bc = if foc { theme::with_alpha(theme::accent_gold(), 0.55) } else { theme::hairline() };
         let tc = if val.is_empty() { theme::text_muted() } else { theme::white() };
@@ -677,37 +781,58 @@ impl NoctuneApp {
             .hover(|s| s.bg(rgba(0xffffff1a))).cursor_pointer().flex_shrink_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(on_clr)
-            .child(icon(Icon::Close, 11.0, theme::text_muted()));
+            .child(icon(Icon::Close, self.s(11.0), theme::text_muted()));
 
         let mut wrap = col(4.).flex_1().min_w(self.spx(180.)).max_w_full();
         if !label.is_empty() {
             wrap = wrap.child(lbl(label, theme::text_secondary(), FontWeight::MEDIUM));
         }
+        let text_el = div()
+            .when(!foc, |d| d.w_full().truncate())
+            .when(foc, |d| d.flex_shrink_0().mr_auto())
+            .whitespace_nowrap()
+            .text_xs()
+            .when(selected_all, |d| {
+                d.px_1()
+                    .rounded(px(3.))
+                    .bg(theme::with_alpha(theme::accent_gold(), 0.28))
+            })
+            .text_color(tc)
+            .child(disp);
         let box_el = row(8.).id(id).w_full().min_h(self.spx(32.)).py_1().px_3().rounded(px(7.))
             .bg(theme::bg_input()).border_1().border_color(bc).cursor_text()
             .on_mouse_down(MouseButton::Left, on_foc)
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(tc).child(disp))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .when(foc && !val.is_empty(), |d| d.justify_end())
+                    .child(text_el),
+            )
             .when(!val.is_empty(), |d| d.child(clr_btn));
         wrap.child(box_el)
     }
 
-    fn summary(&self, key: &'static str) -> String {
+    fn summary(&self, key: ModuleKey) -> String {
         let m = &self.ui.settings.modules;
         let sp = if self.ui.playback_speed > 0.1 { self.ui.playback_speed } else { 1.0 };
         let pt = self.ui.pitch_semitones;
         match key {
-            "speed_pitch" if m.speed_pitch || (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05 => {
+            ModuleKey::SpeedPitch if m.speed_pitch || (sp - 1.0).abs() > 0.01 || pt.abs() > 0.05 => {
                 let p = if pt.abs() < 0.05 { "0 пт".into() } else { format!("{pt:+.0} пт") };
                 format!("{sp:.2}× · {p}")
             }
-            "ab_loop" => match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
+            ModuleKey::AbLoop => match (self.ui.ab_loop_a, self.ui.ab_loop_b) {
                 (Some(_), Some(_)) => "A–B активна".into(),
                 (Some(a), None) => format!("A: {}", theme::format_mmss(a)),
                 _ => String::new(),
             },
-            "sleep_timer" if self.ui.sleep_after_current => "После трека".into(),
-            "sleep_timer" => self.ui.sleep_timer_end_ts.map(|e| fmt_cd((e - chrono::Utc::now().timestamp()).max(0))).unwrap_or_default(),
-            "uncensor" => {
+            ModuleKey::SleepTimer if self.ui.sleep_after_current => "После трека".into(),
+            ModuleKey::SleepTimer => self.ui.sleep_timer_end_ts.map(|e| fmt_cd((e - chrono::Utc::now().timestamp()).max(0))).unwrap_or_default(),
+            ModuleKey::Uncensor => {
                 let man_n = m.effective_uncensor_manifest_urls().len();
                 self.ui.current_track_uncensor_badge.clone()
                     .or_else(|| {
@@ -723,21 +848,21 @@ impl NoctuneApp {
                     .or_else(|| (!m.local_audio_overrides.is_empty()).then(|| format!("{} подмен", m.local_audio_overrides.len())))
                     .unwrap_or_default()
             }
-            "power_bar" if m.power_bar => "Ctrl+K".into(),
-            "visualizer" if m.visualizer => match m.visualizer_style.as_str() {
+            ModuleKey::PowerBar if m.power_bar => "Ctrl+K".into(),
+            ModuleKey::Visualizer if m.visualizer => match m.visualizer_style.as_str() {
                 "wave" => "Волна", "radial" => "Кольцо", _ => "Спектр",
             }.into(),
-            "pip_lyrics" if self.pip_window.is_some() => "Открыто".into(),
-            "lyrics_plus" if m.lyrics_plus => m.lyrics_translate_lang.to_uppercase(),
-            "tagify" if !self.ui.track_tags.is_empty() || !self.ui.track_ratings.is_empty() => {
+            ModuleKey::PipLyrics if self.pip_window.is_some() => "Открыто".into(),
+            ModuleKey::LyricsPlus if m.lyrics_plus => m.lyrics_translate_lang.to_uppercase(),
+            ModuleKey::Tagify if !self.ui.track_tags.is_empty() || !self.ui.track_ratings.is_empty() => {
                 format!("{} тег. · {} ★", self.ui.track_tags.len(), self.ui.track_ratings.len())
             }
-            "playlist_tools" if !self.ui.playlists.is_empty() => format!("{} плейл.", self.ui.playlists.len()),
-            "bookmarks" if !m.bookmarks.is_empty() => format!("{} закл.", m.bookmarks.len()),
-            "trashbin" if !m.blocked_artists.is_empty() || !m.blocked_tracks.is_empty() => {
+            ModuleKey::PlaylistTools if !self.ui.playlists.is_empty() => format!("{} плейл.", self.ui.playlists.len()),
+            ModuleKey::Bookmarks if !m.bookmarks.is_empty() => format!("{} закл.", m.bookmarks.len()),
+            ModuleKey::Trashbin if !m.blocked_artists.is_empty() || !m.blocked_tracks.is_empty() => {
                 format!("{} скрыто", m.blocked_artists.len() + m.blocked_tracks.len())
             }
-            "jam" => match self.ui.jam.role {
+            ModuleKey::Jam => match self.ui.jam.role {
                 JamRole::Host => match self.ui.jam.transport {
                     JamTransport::HybridP2p | JamTransport::HybridNostr => {
                         format!("{} · {}", self.ui.jam.room_code, self.ui.jam.peer_count)
@@ -752,7 +877,7 @@ impl NoctuneApp {
                 },
                 JamRole::Off => String::new(),
             },
-            "dynamic_lights" if m.dynamic_lights && (!m.wled_url.trim().is_empty() || !m.ha_url.trim().is_empty()) => {
+            ModuleKey::DynamicLights if m.dynamic_lights && (!m.wled_url.trim().is_empty() || !m.ha_url.trim().is_empty()) => {
                 "Подключено".into()
             }
             _ => String::new(),
@@ -761,12 +886,13 @@ impl NoctuneApp {
 
     fn module_row(&self, spec: &ModRow, first: bool, last: bool, wide: bool, cx: &mut Context<Self>) -> gpui::Div {
         let &(_, key, sw_id, ic, title, sub, cfg) = spec;
+        let key_str = key.as_str();
         let on = is_mod_on(&self.ui.settings.modules, key);
-        let open = cfg && self.expanded_module == Some(key);
+        let open = cfg && self.expanded_module == Some(key_str);
         let sum = self.summary(key);
         let ic_col = if on { theme::accent_gold() } else { theme::text_muted() };
 
-        let display_sub = if key == "uncensor" && self.is_youtube_only() {
+        let display_sub = if key == ModuleKey::Uncensor && self.is_youtube_only() {
             "Локальные аудиофайлы для подмены отдельных треков"
         } else {
             sub
@@ -775,16 +901,16 @@ impl NoctuneApp {
         let text = col(2.).flex_1().min_w_0()
             .child(div().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(theme::white()).child(title))
             .child(div().truncate().text_xs().text_color(theme::text_secondary()).child(display_sub));
-        let mut left = row(12.).id(SharedString::from(format!("mod_row_{key}"))).flex_1().min_w_0()
-            .child(icon(ic, 16.0, ic_col)).child(text);
+        let mut left = row(12.).id(SharedString::from(format!("mod_row_{key_str}"))).flex_1().min_w_0()
+            .child(icon(ic, self.s(16.0), ic_col)).child(text);
         if cfg {
             let clk = cx.listener(move |t, _, _, cx| {
-                t.expanded_module = (t.expanded_module != Some(key)).then_some(key);
+                t.expanded_module = (t.expanded_module != Some(key_str)).then_some(key_str);
                 t.confirm_import_backup = false;
                 cx.notify();
             });
             left = left.cursor_pointer().on_click(clk);
-        } else if key == "debug_hud" {
+        } else if key == ModuleKey::DebugHud {
             left = left.cursor_pointer().on_click(cx.listener(move |t, _, window, cx| {
                 t.toggle_module_switch(key, window, cx);
             }));
@@ -805,23 +931,23 @@ impl NoctuneApp {
         if cfg {
             let (cl, cc) = if open { ("Свернуть", theme::accent_gold()) } else { ("Настроить", theme::text_muted()) };
             let clk = cx.listener(move |t, _, _, cx| {
-                t.expanded_module = (t.expanded_module != Some(key)).then_some(key);
+                t.expanded_module = (t.expanded_module != Some(key_str)).then_some(key_str);
                 t.confirm_import_backup = false;
                 cx.notify();
             });
             let c_el = lbl(cl, cc, FontWeight::MEDIUM).hover(|s| s.text_color(theme::white()));
             right = right.child(
-                div().id(SharedString::from(format!("mod_cfg_{key}"))).min_h(self.spx(26.)).py_1().px_2p5().rounded(px(6.))
+                div().id(SharedString::from(format!("mod_cfg_{key_str}"))).min_h(self.spx(26.)).py_1().px_2p5().rounded(px(6.))
                     .hover(|s| s.bg(theme::bg_chip())).cursor_pointer().flex().items_center().on_click(clk).child(c_el),
             );
         }
         if !sw_id.is_empty() {
             let clk = cx.listener(move |t, _, window, cx| t.toggle_module_switch(key, window, cx));
             right = right.child(
-                div().id(SharedString::from(format!("mod_tog_{key}"))).cursor_pointer().on_click(clk)
+                div().id(SharedString::from(format!("mod_tog_{key_str}"))).cursor_pointer().on_click(clk)
                     .child(compact_toggle(sw_id, on)),
             );
-        } else if key == "backup" {
+        } else if key == ModuleKey::Backup {
             let clk = cx.listener(|t, _, _, cx| t.export_backup(cx));
             right = right.child(self.chip("mod_bak_quick_export", "Экспорт", None, clk));
         }
@@ -852,20 +978,20 @@ impl NoctuneApp {
         r
     }
 
-    fn render_drawer(&self, key: &'static str, wide: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
+    fn render_drawer(&self, key: ModuleKey, wide: bool, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let simp = |d: &'static str, id: &'static str, bl: &'static str, ic: Icon, cb: ClickFn| {
             drawer().child(btw().child(sec_t(d)).child(self.chip(id, bl, Some(ic), cb)))
         };
         match key {
-            "speed_pitch" => Some(self.drawer_speed_pitch(cx)),
-            "ab_loop" => Some(self.drawer_ab_loop(cx)),
-            "sleep_timer" => Some(self.drawer_sleep_timer(cx)),
-            "uncensor" => Some(self.drawer_uncensor(cx)),
-            "power_bar" => Some(simp("Быстрый поиск треков, плейлистов и команд по Ctrl+K", "mod_open_powerbar", "Открыть Ctrl+K", Icon::Search, Box::new(cx.listener(|t, _, w, cx| {
+            ModuleKey::SpeedPitch => Some(self.drawer_speed_pitch(cx)),
+            ModuleKey::AbLoop => Some(self.drawer_ab_loop(cx)),
+            ModuleKey::SleepTimer => Some(self.drawer_sleep_timer(cx)),
+            ModuleKey::Uncensor => Some(self.drawer_uncensor(cx)),
+            ModuleKey::PowerBar => Some(simp("Быстрый поиск треков, плейлистов и команд по Ctrl+K", "mod_open_powerbar", "Открыть Ctrl+K", Icon::Search, Box::new(cx.listener(|t, _, w, cx| {
                 t.open_power_bar_from_modules(w, cx);
             })))),
-            "visualizer" => Some(self.drawer_visualizer(cx)),
-            "pip_lyrics" => Some(simp(
+            ModuleKey::Visualizer => Some(self.drawer_visualizer(cx)),
+            ModuleKey::PipLyrics => Some(simp(
                 if self.pip_window.is_some() { "Мини-окно текста сейчас открыто" } else { "Мини-окно скрыто" },
                 "mod_pip_toggle",
                 "Открыть / скрыть окно",
@@ -878,15 +1004,15 @@ impl NoctuneApp {
                     t.toggle_pip_lyrics(cx);
                 })),
             )),
-            "lyrics_plus" => Some(self.drawer_seg("Язык перевода", &[("mod_lyr_ru", "ru", "RU"), ("mod_lyr_en", "en", "EN"), ("mod_lyr_uk", "uk", "UK"), ("mod_lyr_de", "de", "DE"), ("mod_lyr_es", "es", "ES")], &self.ui.settings.modules.lyrics_translate_lang, |c, v| c.lyrics_translate_lang = v.into(), cx)),
-            "listening_stats" => Some(simp("Топ треков, артистов и активность по часам из локальной истории", "mod_open_stats", "Открыть статистику", Icon::ChartBar, Box::new(cx.listener(|t, _, _, cx| t.navigate(Page::Stats, cx))))),
-            "playlist_tools" => Some(self.drawer_playlist_tools(wide, cx)),
-            "bookmarks" => Some(self.drawer_bookmarks(cx)),
-            "trashbin" => Some(self.drawer_trashbin(cx)),
-            "jam" => Some(self.drawer_jam(cx)),
-            "dynamic_lights" => Some(self.drawer_dynamic_lights(wide, cx)),
-            "backup" => Some(self.drawer_backup(cx)),
-            _ => None,
+            ModuleKey::LyricsPlus => Some(self.drawer_seg("Язык перевода", &[("mod_lyr_ru", "ru", "RU"), ("mod_lyr_en", "en", "EN"), ("mod_lyr_uk", "uk", "UK"), ("mod_lyr_de", "de", "DE"), ("mod_lyr_es", "es", "ES")], &self.ui.settings.modules.lyrics_translate_lang, |c, v| c.lyrics_translate_lang = v.into(), cx)),
+            ModuleKey::ListeningStats => Some(simp("Топ треков, артистов и активность по часам из локальной истории", "mod_open_stats", "Открыть статистику", Icon::ChartBar, Box::new(cx.listener(|t, _, _, cx| t.navigate(Page::Stats, cx))))),
+            ModuleKey::PlaylistTools => Some(self.drawer_playlist_tools(wide, cx)),
+            ModuleKey::Bookmarks => Some(self.drawer_bookmarks(cx)),
+            ModuleKey::Trashbin => Some(self.drawer_trashbin(cx)),
+            ModuleKey::Jam => Some(self.drawer_jam(cx)),
+            ModuleKey::DynamicLights => Some(self.drawer_dynamic_lights(wide, cx)),
+            ModuleKey::Backup => Some(self.drawer_backup(cx)),
+            ModuleKey::DebugHud | ModuleKey::CatJam | ModuleKey::Tagify | ModuleKey::QueueTime | ModuleKey::DjInfoCredits => None,
         }
     }
 
@@ -922,7 +1048,7 @@ impl NoctuneApp {
             Icon::Visualizer,
             cx.listener(|t, _, _, cx| {
                 if !t.ui.settings.modules.visualizer {
-                    t.toggle_mod("visualizer", cx);
+                    t.toggle_mod(ModuleKey::Visualizer, cx);
                 } else {
                     t.visualizer_dock_open = !t.visualizer_dock_open;
                     cx.notify();
@@ -933,7 +1059,7 @@ impl NoctuneApp {
             .child(
                 div()
                     .w_full()
-                    .h(px(76.))
+                    .h(self.spx(80.))
                     .px_3()
                     .py_1p5()
                     .rounded(px(8.))
@@ -945,7 +1071,7 @@ impl NoctuneApp {
                         &style,
                         theme::accent_gold(),
                         theme::accent_secondary(),
-                        64.0,
+                        self.s(64.0),
                         true,
                     )),
             )
@@ -1244,22 +1370,16 @@ impl NoctuneApp {
                     .find(|p| p.url == url)
                     .map(|p| p.name.to_string())
                     .unwrap_or_else(|| truncate(url, 48));
-                let status_str = match self
+                let (status_str, is_err) = match self
                     .ui
                     .uncensor_manifest_statuses
                     .iter()
                     .find(|(u, _, _)| u == url)
                 {
-                    Some((_, _, Some(err))) => format!("ошибка: {}", truncate(err, 42)),
-                    Some((_, cnt, None)) => format!("{cnt} тр."),
-                    None => "загрузка…".to_string(),
+                    Some((_, _, Some(err))) => (format!("ошибка: {}", truncate(err, 42)), true),
+                    Some((_, cnt, None)) => (format!("{cnt} тр."), false),
+                    None => ("загрузка…".to_string(), false),
                 };
-                let is_err = self
-                    .ui
-                    .uncensor_manifest_statuses
-                    .iter()
-                    .find(|(u, _, _)| u == url)
-                    .is_some_and(|(_, _, e)| e.is_some());
                 let del_cb = cx.listener(move |t, _, _, cx| {
                     let mut next = t.ui.settings.modules.effective_uncensor_manifest_urls();
                     next.retain(|u| u != &u_del);
@@ -1288,6 +1408,13 @@ impl NoctuneApp {
             self.ui.uncensor_manifest_lyrics_count,
         );
         let reload_cb = cx.listener(|t, _, _, cx| {
+            if !t.ui.settings.modules.prefer_original_tracks {
+                t.ui.settings.modules.prefer_original_tracks = true;
+                t.core.mutate_modules(|c| c.prefer_original_tracks = true);
+                t.show_toast("Модуль «Оригиналы» включён — обновляю листы подмен…");
+            } else {
+                t.show_toast("Обновляю листы подмен…");
+            }
             let c = t.core.clone();
             t.rt.spawn(async move { c.reload_uncensor_manifests(true).await });
             cx.notify();
@@ -1403,10 +1530,24 @@ impl NoctuneApp {
             let cb = cx.listener(move |t, _, _, cx| { t.combine_mode = mode; cx.notify(); });
             ms = ms.child(self.seg(id, l, self.combine_mode == mode, cb));
         }
+        let distinct_pair = matches!((sel_a, sel_b), (Some(a), Some(b)) if a != b);
         let pick = if self.ui.playlists.is_empty() {
             mut_t("Плейлисты ещё не загружены.")
+        } else if self.ui.playlists.len() < 2 {
+            col(6.)
+                .w_full()
+                .child(pair(wide, self.combine_picker(true, sel_a, cx), self.combine_picker(false, sel_b, cx)))
+                .child(mut_t("Для комбинатора нужно минимум два разных плейлиста."))
         } else {
-            pair(wide, self.combine_picker(true, sel_a, cx), self.combine_picker(false, sel_b, cx))
+            let base = pair(wide, self.combine_picker(true, sel_a, cx), self.combine_picker(false, sel_b, cx));
+            if distinct_pair {
+                base
+            } else {
+                col(6.)
+                    .w_full()
+                    .child(base)
+                    .child(mut_t("Выбери два разных плейлиста — сейчас A и B совпадают."))
+            }
         };
         let tin = self.inp(
             ModInputSpec {
@@ -1422,9 +1563,13 @@ impl NoctuneApp {
         );
         let play_cb = cx.listener(|t, _, _, cx| {
             let (Some((oa, ka)), Some((ob, kb))) = t.combine_pair() else {
-                t.show_toast("Выбери два плейлиста для комбинатора");
+                t.show_toast("Для комбинатора нужно минимум два разных плейлиста");
                 return cx.notify();
             };
+            if (oa, ka) == (ob, kb) {
+                t.show_toast("Выбери два разных плейлиста — A и B совпадают");
+                return cx.notify();
+            }
             let (mode, c) = (t.combine_mode, t.core.clone());
             t.show_toast("Собираю плейлисты в очередь…");
             t.rt.spawn(async move { c.combine_playlists(oa, ka, ob, kb, mode, None).await });
@@ -1432,9 +1577,13 @@ impl NoctuneApp {
         });
         let save_cb = cx.listener(|t, _, _, cx| {
             let (Some((oa, ka)), Some((ob, kb))) = t.combine_pair() else {
-                t.show_toast("Выбери два плейлиста для комбинатора");
+                t.show_toast("Для комбинатора нужно минимум два разных плейлиста");
                 return cx.notify();
             };
+            if (oa, ka) == (ob, kb) {
+                t.show_toast("Выбери два разных плейлиста — A и B совпадают");
+                return cx.notify();
+            }
             let custom = t.combine_title_input.trim().to_string();
             let save_title = if !custom.is_empty() {
                 custom
@@ -1507,7 +1656,7 @@ impl NoctuneApp {
             });
             let del = self.dng(SharedString::from(format!("mod_bm_del_{i}")), "Удалить", Icon::Trash, del_cb);
             let ts = lbl(theme::format_mmss(bm.position_secs), theme::accent_gold(), FontWeight::SEMIBOLD);
-            let left = row(8.).flex_1().min_w_0().child(icon(Icon::Play, 11.5, theme::accent_gold())).child(ts).child(trunc_w(title));
+            let left = row(8.).flex_1().min_w_0().child(icon(Icon::Play, self.s(11.5), theme::accent_gold())).child(ts).child(trunc_w(title));
             list = list.child(
                 card_row(SharedString::from(format!("mod_bm_go_{i}")), left, del)
                     .hover(|s| s.bg(theme::bg_row_hover())).cursor_pointer().on_click(jmp_cb),
@@ -1982,8 +2131,8 @@ impl NoctuneApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_uncensor_catalog_stats, format_uncensor_summary, is_mod_on, mod_flag,
-        should_reload_uncensor_on_backup,
+        expand_tilde, format_uncensor_catalog_stats, format_uncensor_summary, is_mod_on,
+        mod_flag, should_reload_uncensor_on_backup, ModuleKey,
     };
     use noctune_cache::ModulesConfig;
 
@@ -2010,19 +2159,54 @@ mod tests {
     #[test]
     fn debug_overlay_is_opt_in() {
         let mut cfg = ModulesConfig::default();
-        assert!(!is_mod_on(&cfg, "debug_hud"));
-        *mod_flag(&mut cfg, "debug_hud").unwrap() = true;
-        assert!(is_mod_on(&cfg, "debug_hud"));
+        assert!(!is_mod_on(&cfg, ModuleKey::DebugHud));
+        *mod_flag(&mut cfg, ModuleKey::DebugHud).unwrap() = true;
+        assert!(is_mod_on(&cfg, ModuleKey::DebugHud));
     }
 
     #[test]
     fn uncensor_key_maps_to_prefer_original_tracks() {
         let mut cfg = ModulesConfig::default();
-        assert!(!is_mod_on(&cfg, "uncensor"));
-        let flag = mod_flag(&mut cfg, "uncensor").expect("uncensor key must map to flag");
+        assert!(!is_mod_on(&cfg, ModuleKey::Uncensor));
+        let flag = mod_flag(&mut cfg, ModuleKey::Uncensor).expect("uncensor key must map to flag");
         *flag = true;
         assert!(cfg.prefer_original_tracks);
-        assert!(is_mod_on(&cfg, "uncensor"));
+        assert!(is_mod_on(&cfg, ModuleKey::Uncensor));
+    }
+
+    #[test]
+    fn expand_tilde_handles_bare_posix_and_windows_separators() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+            return;
+        };
+        let home_path = std::path::PathBuf::from(home);
+        assert_eq!(expand_tilde("~"), home_path);
+        assert_eq!(expand_tilde("  ~  "), home_path);
+        assert_eq!(expand_tilde("~/backup.json"), home_path.join("backup.json"));
+        assert_eq!(expand_tilde("~\\backup.json"), home_path.join("backup.json"));
+        assert_eq!(
+            expand_tilde("/abs/path/backup.json"),
+            std::path::PathBuf::from("/abs/path/backup.json")
+        );
+    }
+
+    #[test]
+    fn secret_masking_never_exposes_plaintext_when_focused() {
+        let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secret-tail";
+        let focused_masked = super::super::mask_secret_value(token, false);
+        assert!(!focused_masked.contains("eyJ"));
+        assert!(!focused_masked.contains("tail"));
+        assert!(focused_masked.chars().all(|c| c == '•'));
+
+        let unfocused_masked = super::super::mask_secret_value(token, true);
+        assert!(!unfocused_masked.contains("eyJ"));
+        assert!(unfocused_masked.ends_with("tail"));
+
+        let short_secret = "1234567890";
+        assert_eq!(
+            super::super::mask_secret_value(short_secret, true),
+            "••••••••••"
+        );
     }
 
     #[test]

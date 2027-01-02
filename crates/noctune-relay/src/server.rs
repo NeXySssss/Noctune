@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::header::{CONNECTION, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE};
 use hyper::server::conn::http1;
@@ -33,7 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -42,6 +43,13 @@ use uuid::Uuid;
 
 const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
 const RESOLVE_CACHE_MAX_ENTRIES: usize = 2048;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(75);
+const ACCEPT_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_CONCURRENT_REJECT_TASKS: usize = 64;
+const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const HTTP_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const ACCEPT_LOOP_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const WS_ERROR_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct RelayState {
@@ -181,6 +189,11 @@ async fn run_accept_loop(
     state: Arc<RelayState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let reject_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REJECT_TASKS));
+    let mut conn_tasks = JoinSet::new();
+    let mut last_accept_err_log: Option<Instant> = None;
+    let mut suppressed_accept_errs: u64 = 0;
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -188,9 +201,35 @@ async fn run_accept_loop(
                     break;
                 }
             }
+            _ = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accepted = listener.accept() => {
-                let Ok((stream, peer_addr)) = accepted else {
-                    continue;
+                let (stream, peer_addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let now = Instant::now();
+                        let should_log = last_accept_err_log
+                            .is_none_or(|last| now.duration_since(last) >= ACCEPT_ERROR_LOG_INTERVAL);
+                        if should_log {
+                            tracing::warn!(
+                                error = %err,
+                                suppressed = suppressed_accept_errs,
+                                "TCP accept error; backing off"
+                            );
+                            last_accept_err_log = Some(now);
+                            suppressed_accept_errs = 0;
+                        } else {
+                            suppressed_accept_errs = suppressed_accept_errs.saturating_add(1);
+                        }
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                        }
+                        continue;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
                 let peer_ip = peer_addr.ip().to_canonical();
@@ -201,17 +240,31 @@ async fn run_accept_loop(
                     state.ip_limits.try_acquire_conn(peer_ip)
                 };
                 let Some(conn_guard) = conn_guard else {
-                    tokio::spawn(reject_too_many_conns(stream));
+                    if let Ok(permit) = Arc::clone(&reject_sem).try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            reject_too_many_conns(stream).await;
+                        });
+                    } else {
+                        drop(stream);
+                    }
                     continue;
                 };
                 let conn_guard = Arc::new(conn_guard);
                 let state_cloned = Arc::clone(&state);
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     serve_tcp_connection(stream, peer_ip, is_trusted_proxy, conn_guard, state_cloned).await;
                 });
             }
         }
     }
+
+    drop(listener);
+    let _ = tokio::time::timeout(ACCEPT_LOOP_DRAIN_TIMEOUT, async {
+        while conn_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    conn_tasks.abort_all();
 }
 
 async fn reject_too_many_conns(mut stream: TcpStream) {
@@ -221,8 +274,11 @@ async fn reject_too_many_conns(mut stream: TcpStream) {
         body.len(),
         body
     );
-    let _ = stream.write_all(resp.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(REJECT_WRITE_TIMEOUT, async {
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
 }
 
 async fn serve_tcp_connection(
@@ -232,6 +288,7 @@ async fn serve_tcp_connection(
     conn_guard: Arc<IpConnGuard>,
     state: Arc<RelayState>,
 ) {
+    let mut shutdown_rx = state.shutdown_rx.clone();
     let io = TokioIo::new(stream);
     let service = service_fn(move |req: Request<Incoming>| {
         let state_inner = Arc::clone(&state);
@@ -243,12 +300,33 @@ async fn serve_tcp_connection(
         }
     });
 
-    let _ = http1::Builder::new()
+    let conn = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
         .serve_connection(io, service)
-        .with_upgrades()
-        .await;
+        .with_upgrades();
+    let mut conn = std::pin::pin!(conn);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(HTTP_SHUTDOWN_GRACE, &mut conn).await;
+            break;
+        }
+        tokio::select! {
+            res = &mut conn => {
+                let _ = res;
+                break;
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = tokio::time::timeout(HTTP_SHUTDOWN_GRACE, &mut conn).await;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Extract the effective client IP for rate-limiting and per-IP connection accounting.
@@ -424,10 +502,16 @@ async fn handle_pair(
     let limited = Limited::new(req.into_body(), MAX_HTTP_PAIR_BODY_BYTES);
     let collected = match tokio::time::timeout(HTTP_BODY_READ_TIMEOUT, limited.collect()).await {
         Ok(Ok(c)) => c,
-        Ok(Err(_)) => {
+        Ok(Err(err)) => {
+            if err.is::<LengthLimitError>() {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": "payload_too_large" }),
+                );
+            }
             return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({ "error": "payload_too_large" }),
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "body_read_error" }),
             );
         }
         Err(_) => {
@@ -557,44 +641,87 @@ where
     let Ok(challenge_json) = serde_json::to_string(&challenge) else {
         return;
     };
-    if ws_sink
-        .send(Message::Text(challenge_json.into()))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(
+            PRE_AUTH_TIMEOUT,
+            ws_sink.send(Message::Text(challenge_json.into())),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
         return;
+    }
+
+    enum PreAuthOutcome {
+        Message(Box<WireMessage>),
+        InvalidFrame(&'static str),
+        FrameTooLarge,
+        Closed,
     }
 
     let auth_res = tokio::time::timeout(PRE_AUTH_TIMEOUT, async {
         while let Some(frame_res) = ws_stream.next().await {
             let Ok(frame) = frame_res else {
-                return None;
+                return PreAuthOutcome::Closed;
             };
             match frame {
                 Message::Text(txt) => {
                     if txt.len() > MAX_FRAME_BYTES {
-                        return None;
+                        return PreAuthOutcome::FrameTooLarge;
                     }
-                    return serde_json::from_str::<WireMessage>(&txt).ok();
+                    return match serde_json::from_str::<WireMessage>(&txt) {
+                        Ok(msg) => PreAuthOutcome::Message(Box::new(msg)),
+                        Err(_) => PreAuthOutcome::InvalidFrame("invalid JSON in AuthResponse"),
+                    };
                 }
                 Message::Binary(bin) => {
                     if bin.len() > MAX_FRAME_BYTES {
-                        return None;
+                        return PreAuthOutcome::FrameTooLarge;
                     }
-                    return serde_json::from_slice::<WireMessage>(&bin).ok();
+                    return match serde_json::from_slice::<WireMessage>(&bin) {
+                        Ok(msg) => PreAuthOutcome::Message(Box::new(msg)),
+                        Err(_) => PreAuthOutcome::InvalidFrame("invalid JSON in AuthResponse"),
+                    };
                 }
                 Message::Ping(payload) => {
                     let _ = ws_sink.send(Message::Pong(payload)).await;
                 }
                 Message::Pong(_) => {}
-                Message::Close(_) | Message::Frame(_) => return None,
+                Message::Close(_) | Message::Frame(_) => return PreAuthOutcome::Closed,
             }
         }
-        None
+        PreAuthOutcome::Closed
     })
     .await;
 
-    let Ok(Some(WireMessage::AuthResponse {
+    let first_msg = match auth_res {
+        Ok(PreAuthOutcome::Message(msg)) => *msg,
+        Ok(PreAuthOutcome::InvalidFrame(detail)) => {
+            let _ = send_auth_error(&mut ws_sink, "invalid_frame", detail).await;
+            return;
+        }
+        Ok(PreAuthOutcome::FrameTooLarge) => {
+            let _ = send_auth_error(
+                &mut ws_sink,
+                "frame_too_large",
+                "AuthResponse exceeded maximum frame size",
+            )
+            .await;
+            return;
+        }
+        Ok(PreAuthOutcome::Closed) => return,
+        Err(_) => {
+            let _ = send_auth_error(
+                &mut ws_sink,
+                "auth_timeout",
+                "valid AuthResponse required within 5s",
+            )
+            .await;
+            return;
+        }
+    };
+
+    let WireMessage::AuthResponse {
         room_id,
         device_pk,
         device_name,
@@ -603,9 +730,14 @@ where
         capabilities,
         last_playback_epoch,
         sig,
-    })) = auth_res
+    } = first_msg
     else {
-        let _ = send_auth_error(&mut ws_sink, "auth_timeout", "valid AuthResponse required within 5s").await;
+        let _ = send_auth_error(
+            &mut ws_sink,
+            "unexpected_message",
+            "expected AuthResponse as first frame",
+        )
+        .await;
         return;
     };
 
@@ -710,7 +842,9 @@ async fn run_ws_read_loop<S>(
     S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
-    let mut device_rl = DeviceRateLimiter::new();
+    let mut critical_rl = DeviceRateLimiter::new();
+    let mut realtime_rl = DeviceRateLimiter::new();
+    let mut bulk_rl = DeviceRateLimiter::new();
     let mut last_activity = tokio::time::Instant::now();
 
     loop {
@@ -753,6 +887,7 @@ async fn run_ws_read_loop<S>(
                                 writer.send_pong(arc);
                             }
                         }
+                        writer.send_ws_pong(payload.clone());
                         continue;
                     }
                     Message::Pong(_) => continue,
@@ -765,14 +900,19 @@ async fn run_ws_read_loop<S>(
                     break;
                 }
 
-                if !device_rl.allow(frame_len) {
-                    tracing::debug!(device = %device_pk, frame_len, "device rate limit exceeded; dropping frame");
-                    continue;
-                }
-
                 let Ok(msg) = serde_json::from_slice::<WireMessage>(raw_bytes) else {
                     continue;
                 };
+
+                let allowed = match &msg {
+                    WireMessage::BulkTransfer(_) => bulk_rl.allow(frame_len),
+                    WireMessage::StateRealtime(_) => realtime_rl.allow(frame_len),
+                    _ => critical_rl.allow(frame_len),
+                };
+                if !allowed {
+                    tracing::debug!(device = %device_pk, frame_len, "device lane rate limit exceeded; dropping frame");
+                    continue;
+                }
 
                 if let WireMessage::Ping { client_ms } = msg {
                     let pong = WireMessage::Pong {
@@ -811,10 +951,13 @@ where
         code: code.to_string(),
         message: message.to_string(),
     };
-    if let Ok(json) = serde_json::to_string(&err_msg) {
-        let _ = ws_sink.send(Message::Text(json.into())).await;
-    }
-    let _ = ws_sink.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(WS_ERROR_SEND_TIMEOUT, async {
+        if let Ok(json) = serde_json::to_string(&err_msg) {
+            let _ = ws_sink.send(Message::Text(json.into())).await;
+        }
+        let _ = ws_sink.send(Message::Close(None)).await;
+    })
+    .await;
     Ok(())
 }
 
@@ -916,10 +1059,27 @@ mod tests {
                 .expect("timed out waiting for expected WireMessage")
                 .expect("ws stream ended")
                 .expect("ws error");
-            if let Message::Text(txt) = next {
-                let parsed: WireMessage = serde_json::from_str(&txt).unwrap();
-                if pred(&parsed) {
-                    return parsed;
+            match next {
+                Message::Text(txt) => {
+                    if let Ok(parsed) = serde_json::from_str::<WireMessage>(&txt)
+                        && pred(&parsed)
+                    {
+                        return parsed;
+                    }
+                }
+                Message::Binary(bin) => {
+                    if let Ok(parsed) = serde_json::from_slice::<WireMessage>(&bin)
+                        && pred(&parsed)
+                    {
+                        return parsed;
+                    }
+                }
+                Message::Ping(p) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                }
+                Message::Pong(_) => {}
+                Message::Close(_) | Message::Frame(_) => {
+                    panic!("ws closed while waiting for expected WireMessage");
                 }
             }
         }

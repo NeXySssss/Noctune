@@ -121,6 +121,15 @@ fn spawn_notify_drainer(mut rx: mpsc::UnboundedReceiver<CoreNotification>) -> to
 
 impl SpeakerDaemon {
     pub async fn start(opts: SpeakerDaemonOptions) -> Result<Self> {
+        if opts.isolated_dir.is_none()
+            && let Some(ref data_dir) = opts.config.data_dir
+        {
+            std::fs::create_dir_all(data_dir)
+                .with_context(|| format!("failed creating data_dir {}", data_dir.display()))?;
+            noctune_api::set_auth_root(data_dir.clone());
+            noctune_cache::set_storage_root(data_dir.clone());
+        }
+
         let resolved_paths = SpeakerPaths::resolve(
             opts.isolated_dir
                 .as_deref()
@@ -140,6 +149,29 @@ impl SpeakerDaemon {
                 secrets,
                 coordinator_pk_override: opts.coordinator_pk_override,
                 persist_to_disk: false,
+            })
+        } else if opts.config.data_dir.is_some() {
+            let mut cfg = ConnectConfig::load_from_path(&resolved_paths.connect_config_json);
+            let (secrets, _) =
+                load_or_init_connect_secrets_at(&resolved_paths.connect_secrets_json, None)?;
+            if let Some(id) = secrets.device_id() {
+                cfg.device_id = id;
+            }
+            apply_run_overrides_to_connect_config(&mut cfg, &opts.config)?;
+            let persist_to_disk =
+                noctune_cache::connect_config_path() == resolved_paths.connect_config_json;
+            if !persist_to_disk {
+                tracing::warn!(
+                    storage_root = %noctune_cache::connect_config_path().display(),
+                    config_data_dir = %resolved_paths.connect_config_json.display(),
+                    "Process storage root differs from config.data_dir; disabling Connect disk persistence to avoid cross-directory writes"
+                );
+            }
+            Some(PlayerCoreConnectOverride {
+                config: cfg,
+                secrets,
+                coordinator_pk_override: opts.coordinator_pk_override,
+                persist_to_disk,
             })
         } else if opts.config.name.is_some()
             || opts.config.relay_mode.is_some()
@@ -205,6 +237,24 @@ impl SpeakerDaemon {
                 tracing::info!(
                     "Running in YouTube Music-only mode; skipping Yandex Music authentication"
                 );
+            } else if opts.config.data_dir.is_some()
+                && noctune_api::auth::auth_config_path() != resolved_paths.auth_json
+            {
+                let active_auth_path = noctune_api::auth::auth_config_path();
+                if !opts.allow_unauthenticated {
+                    notify_drain_task.abort();
+                    core.shutdown_gracefully().await;
+                    bail!(
+                        "Process auth root ({}) differs from config.data_dir ({}); call set_auth_root before starting SpeakerDaemon",
+                        active_auth_path.display(),
+                        resolved_paths.auth_json.display()
+                    );
+                }
+                tracing::warn!(
+                    auth_root = %active_auth_path.display(),
+                    config_auth_path = %resolved_paths.auth_json.display(),
+                    "Skipping saved Yandex Music auth restore because process auth root differs from config.data_dir"
+                );
             } else {
                 match core.try_restore_saved_auth().await {
                     Ok(Some(status)) => {
@@ -254,8 +304,16 @@ impl SpeakerDaemon {
     }
 
     pub fn poll_idle_release(&self, tracker: &mut IdleReleaseTracker) -> bool {
-        let locally_active = is_core_locally_active(&self.core);
+        if self.idle_release_secs == 0 {
+            tracker.idle_since = None;
+            return false;
+        }
         let output_open = self.core.is_audio_output_open();
+        if !output_open {
+            tracker.idle_since = None;
+            return false;
+        }
+        let locally_active = is_core_locally_active(&self.core);
         if tracker.poll(locally_active, output_open, Instant::now()) {
             let released = self.core.release_audio_output_if_idle();
             if released {
@@ -273,6 +331,12 @@ impl SpeakerDaemon {
     where
         F: Future<Output = ()>,
     {
+        if self.idle_release_secs == 0 {
+            shutdown.await;
+            self.shutdown().await;
+            return Ok(());
+        }
+
         let mut tracker = IdleReleaseTracker::new(self.idle_release_secs);
         let mut interval = tokio::time::interval(IDLE_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

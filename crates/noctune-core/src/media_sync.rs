@@ -22,6 +22,34 @@ use noctune_os_media::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+fn mpris_push_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+type BgHydrationEntry = (std::sync::Weak<parking_lot::RwLock<crate::PlayerUiState>>, u64);
+
+fn bg_hydration_gens() -> &'static parking_lot::Mutex<HashMap<usize, BgHydrationEntry>> {
+    static MAP: std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, BgHydrationEntry>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+struct PendingUncensorRollback {
+    state_weak: std::sync::Weak<parking_lot::RwLock<crate::PlayerUiState>>,
+    transfer_id: u64,
+    prev_policy: Option<noctune_connect_proto::ConnectUncensorPolicy>,
+    prev_manifest: Option<Arc<crate::uncensor::ReplacementManifest>>,
+    prev_manifest_urls: Vec<String>,
+}
+
+fn pending_uncensor_rollbacks(
+) -> &'static parking_lot::Mutex<HashMap<usize, PendingUncensorRollback>> {
+    static MAP: std::sync::OnceLock<parking_lot::Mutex<HashMap<usize, PendingUncensorRollback>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LiveActivitySyncState {
     snap: LiveActivitySnapshot,
@@ -142,9 +170,13 @@ pub(crate) fn should_push_live_activity(
         return true;
     }
     if next.is_playing {
-        let rate = next.playback_speed.clamp(0.25, 4.0);
-        let expected = p.elapsed_secs + prev.pushed_at.elapsed().as_secs_f64() * rate;
-        let _ = now;
+        let rate = if next.playback_speed.is_finite() {
+            next.playback_speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let expected =
+            p.elapsed_secs + now.saturating_duration_since(prev.pushed_at).as_secs_f64() * rate;
         (next.elapsed_secs - expected).abs() > 1.5
     } else {
         (next.elapsed_secs - p.elapsed_secs).abs() > 0.5
@@ -155,6 +187,10 @@ pub(crate) fn should_push_live_activity(
 pub(super) struct MprisFingerprint {
     status_code: u8,
     track_id: String,
+    title: String,
+    artists: Vec<String>,
+    album: String,
+    duration_bits: u64,
     speed_bits: u32,
     volume_bits: u32,
     shuffle: bool,
@@ -235,18 +271,25 @@ impl PlayerCore {
                         st.is_buffering = buffering;
                         any_changed = true;
                     }
-                    if clock.rate > 0.0 && (st.playback_speed - clock.rate).abs() > 1e-3 {
-                        st.playback_speed = clock.rate;
-                        any_changed = true;
+                    if clock.rate.is_finite() && clock.rate > 0.0 {
+                        let clamped_rate = clock.rate.clamp(0.5, 2.0);
+                        if (st.playback_speed - clamped_rate).abs() > 1e-3 {
+                            st.playback_speed = clamped_rate;
+                            any_changed = true;
+                        }
                     }
                 }
                 (any_changed, st.is_playing || st.is_buffering)
             };
-            if sync_mpris || changed {
-                self.push_mpris_now().await;
-            }
+            let synced_live_activity = if sync_mpris || changed {
+                self.push_mpris_now_inner().await
+            } else {
+                false
+            };
             let manifest_pending = self.retry_remote_manifest_if_needed();
-            self.sync_live_activity();
+            if !synced_live_activity {
+                self.sync_live_activity();
+            }
             return active || manifest_pending;
         }
 
@@ -466,7 +509,7 @@ impl PlayerCore {
         // Sleep Timer countdown + smooth 10-second fade-out
         if sleep_mod_on && let Some(end_ts) = sleep_end {
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let remaining_secs = (end_ts * 1000 - now_ms) as f64 / 1000.0;
+            let remaining_secs = end_ts.saturating_mul(1000).saturating_sub(now_ms) as f64 / 1000.0;
             if remaining_secs <= 0.0 {
                 let restore_vol = self
                     .sleep_fade_orig_vol
@@ -476,10 +519,25 @@ impl PlayerCore {
                 self.state.write().sleep_timer_end_ts = None;
                 self.pause();
                 tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                self.audio.send(AudioCommand::SetVolume(restore_vol));
+                let is_muted = self.state.read().muted;
+                let target_vol = if is_muted {
+                    0.0
+                } else if restore_vol.is_finite() {
+                    restore_vol.clamp(0.0, 1.0)
+                } else if user_vol.is_finite() {
+                    user_vol.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.audio.send(AudioCommand::SetVolume(target_vol));
                 self.emit(CoreNotification::Toast(
                     "Таймер сна: воспроизведение остановлено".into(),
                 ));
+                let synced_la = self.push_mpris_now_inner().await;
+                if !synced_la {
+                    self.sync_live_activity();
+                }
+                return false;
             } else if remaining_secs <= 10.0 {
                 let base_vol = {
                     let mut orig = self.sleep_fade_orig_vol.write();
@@ -495,9 +553,11 @@ impl PlayerCore {
                         }
                     }
                 };
-                let factor = (remaining_secs / 10.0).clamp(0.0, 1.0) as f32;
-                self.audio
-                    .send(AudioCommand::SetVolume((base_vol * factor).clamp(0.0, 1.0)));
+                if !self.state.read().muted && base_vol.is_finite() {
+                    let factor = (remaining_secs / 10.0).clamp(0.0, 1.0) as f32;
+                    self.audio
+                        .send(AudioCommand::SetVolume((base_vol * factor).clamp(0.0, 1.0)));
+                }
             }
         }
 
@@ -720,8 +780,31 @@ impl PlayerCore {
             }
             let repeat = self.state.read().repeat;
             if repeat == RepeatMode::Track {
-                self.play_current_index(true).await;
-                self.sync_mobile_browse_tree();
+                if snap.last_finished_was_error {
+                    let has_next = {
+                        let st = self.state.read();
+                        st.queue_index + 1 < st.queue.len()
+                    };
+                    if has_next {
+                        self.emit(CoreNotification::Toast(
+                            "Не удалось восстановить трек — перехожу к следующему".into(),
+                        ));
+                        self.next_track().await;
+                    } else {
+                        self.pause();
+                        self.emit(CoreNotification::Toast(
+                            "Не удалось восстановить трек — воспроизведение остановлено".into(),
+                        ));
+                        let synced_la = self.push_mpris_now_inner().await;
+                        if !synced_la {
+                            self.sync_live_activity();
+                        }
+                        return false;
+                    }
+                } else {
+                    self.play_current_index(true).await;
+                    self.sync_mobile_browse_tree();
+                }
             } else {
                 self.next_track().await;
             }
@@ -907,6 +990,11 @@ impl PlayerCore {
     }
 
     pub async fn push_mpris_now(&self) {
+        let _ = self.push_mpris_now_inner().await;
+    }
+
+    async fn push_mpris_now_inner(&self) -> bool {
+        let _serial = mpris_push_lock().lock().await;
         let (mpris, discord_presence, _mob_snap) = {
             let st = self.state.read();
             let status = if st.current_track.is_none() {
@@ -942,38 +1030,21 @@ impl PlayerCore {
                 | ((st.settings.discord_show_cover as u8) << 2)
                 | ((st.settings.discord_show_time as u8) << 3)
                 | ((show_paused as u8) << 4);
-            let position_bucket = if playing {
-                st.position_secs.max(0.0) as i64
+            let safe_pos = if st.position_secs.is_finite() {
+                st.position_secs.max(0.0)
             } else {
-                (st.position_secs.max(0.0) * 100.0) as i64
+                0.0
             };
-            let media_origin = st.current_playback_origin.to_media_origin();
-            let fp = MprisFingerprint {
-                status_code,
-                track_id: cur_track_id.to_string(),
-                speed_bits: st.playback_speed.to_bits(),
-                volume_bits: (if st.muted { 0.0 } else { st.volume }).to_bits(),
-                shuffle: st.shuffle,
-                repeat: st.repeat,
-                is_liked,
-                is_disliked,
-                can_next: !st.queue.is_empty(),
-                can_prev: !st.queue.is_empty(),
-                dj_active: st.dj_enabled,
-                wave_active: st.wave_active,
-                cover_path: st.current_cover_path.clone(),
-                position_bucket,
-                discord_flags,
-                origin: st.current_playback_origin,
+            let safe_dur = if st.duration_secs.is_finite() {
+                st.duration_secs.max(0.0)
+            } else {
+                0.0
             };
-            {
-                let mut prev = self.last_mpris_fp.lock();
-                if prev.as_ref() == Some(&fp) {
-                    return;
-                }
-                *prev = Some(fp);
-            }
-
+            let position_bucket = if playing {
+                safe_pos as i64
+            } else {
+                (safe_pos * 100.0) as i64
+            };
             let (track_id, title, artists, album, track_url, art_url, http_cover) =
                 match &st.current_track {
                     Some(t) => {
@@ -1008,6 +1079,37 @@ impl PlayerCore {
                         String::new(),
                     ),
                 };
+            let media_origin = st.current_playback_origin.to_media_origin();
+            let fp = MprisFingerprint {
+                status_code,
+                track_id: cur_track_id.to_string(),
+                title: title.clone(),
+                artists: artists.clone(),
+                album: album.clone(),
+                duration_bits: safe_dur.to_bits(),
+                speed_bits: st.playback_speed.to_bits(),
+                volume_bits: (if st.muted { 0.0 } else { st.volume }).to_bits(),
+                shuffle: st.shuffle,
+                repeat: st.repeat,
+                is_liked,
+                is_disliked,
+                can_next: !st.queue.is_empty(),
+                can_prev: !st.queue.is_empty(),
+                dj_active: st.dj_enabled,
+                wave_active: st.wave_active,
+                cover_path: st.current_cover_path.clone(),
+                position_bucket,
+                discord_flags,
+                origin: st.current_playback_origin,
+            };
+            {
+                let mut prev = self.last_mpris_fp.lock();
+                if prev.as_ref() == Some(&fp) {
+                    return false;
+                }
+                *prev = Some(fp);
+            }
+
             let dp = if st.settings.discord_rpc_enabled && (playing || show_paused) {
                 DiscordPresence {
                     track_id: track_id.clone(),
@@ -1016,8 +1118,8 @@ impl PlayerCore {
                     album: album.clone(),
                     cover_url: if st.settings.discord_show_cover { http_cover } else { String::new() },
                     track_url: track_url.clone(),
-                    position_secs: st.position_secs,
-                    duration_secs: st.duration_secs,
+                    position_secs: safe_pos,
+                    duration_secs: safe_dur,
                     is_playing: playing,
                     show_time: st.settings.discord_show_time,
                     origin: media_origin,
@@ -1040,8 +1142,8 @@ impl PlayerCore {
                     artist: artists.join(", "),
                     album: album.clone(),
                     art_url: art_url.clone(),
-                    position_ms: (st.position_secs * 1000.0) as i64,
-                    duration_ms: (st.duration_secs * 1000.0) as i64,
+                    position_ms: (safe_pos * 1000.0) as i64,
+                    duration_ms: (safe_dur * 1000.0) as i64,
                     speed: st.playback_speed,
                     is_liked,
                     is_disliked,
@@ -1060,8 +1162,8 @@ impl PlayerCore {
                 album,
                 track_url,
                 art_url,
-                duration_us: (st.duration_secs * 1_000_000.0) as i64,
-                position_us: (st.position_secs * 1_000_000.0) as i64,
+                duration_us: (safe_dur * 1_000_000.0) as i64,
+                position_us: (safe_pos * 1_000_000.0) as i64,
                 volume: if st.muted { 0.0 } else { st.volume as f64 },
                 playback_speed: st.playback_speed as f64,
                 shuffle: st.shuffle,
@@ -1084,7 +1186,9 @@ impl PlayerCore {
             mobile_bridge::notify_playback_service_if_alive();
         }
         self.os_media.update(mpris).await;
+        drop(_serial);
         self.sync_live_activity();
+        true
     }
 
     pub fn cache_live_lyrics(&self, lyr: noctune_api::TrackLyrics) {
@@ -1557,10 +1661,7 @@ impl PlayerCore {
             }
             MobileCommand::PlayMediaId(id) => {
                 if id == "play:wave:default" {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
                     self.resume_mobile_wave().await;
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(rest) = id.strip_prefix("play:wave:preset:") {
                     if let Ok(idx) = rest.parse::<usize>() {
                         let preset = self.state.read().settings.wave_presets.get(idx).cloned();
@@ -1598,20 +1699,7 @@ impl PlayerCore {
                     if let (Some(owner_s), Some(kind_s)) = (parts.next(), parts.next())
                         && let (Ok(owner), Ok(kind)) = (owner_s.parse::<u64>(), kind_s.parse::<u64>())
                     {
-                        if owner == 0 {
-                            self.play_playlist_by_id(0, kind).await;
-                        } else if let Some(client) = self.client()
-                            && let Ok(pl) = client.get_playlist(owner, kind).await
-                        {
-                            let tracks: Vec<Track> = pl
-                                .tracks
-                                .into_iter()
-                                .filter_map(|item| item.track)
-                                .collect();
-                            if !tracks.is_empty() {
-                                self.play_queue(tracks, 0, false).await;
-                            }
-                        }
+                        self.play_playlist_by_id(owner, kind).await;
                     }
                 } else if let Some(rest) = id.strip_prefix("play:queue:") {
                     if let Ok(idx) = rest.parse::<usize>() {
@@ -1634,10 +1722,7 @@ impl PlayerCore {
             MobileCommand::SearchAndPlay(query) => {
                 let q = query.trim().to_string();
                 if q.is_empty() {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
                     self.resume_mobile_wave().await;
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    self.start_wave(vec!["user:onyourwave".into()], "Моя волна".into()).await;
                 } else if let Some(client) = self.client() {
                     if let Ok(res) = client.search(&q, "track", 0).await
                         && let Some(tr_res) = res.tracks
@@ -2209,29 +2294,46 @@ impl PlayerCore {
             let mut resolved_all: Vec<Track> = Vec::new();
 
             if !yt_ids.is_empty() {
-                let mut newly_fetched_yt = Vec::new();
-                for yt_id in &yt_ids {
-                    if let Some(cached) = me.cache.get_track(yt_id)
+                let mut uncached_yt = Vec::new();
+                for yt_id in yt_ids {
+                    if let Some(cached) = me.cache.get_track(&yt_id)
                         && !cached.is_placeholder()
                     {
                         resolved_all.push(cached);
-                        continue;
-                    }
-                    if me.is_youtube_enabled()
-                        && let Some(vid) = yt_id.strip_prefix(noctune_api::YT_ID_PREFIX)
-                        && let Ok(Some(meta)) = me.yt.client_arc().get_track_meta(vid).await
-                    {
-                        let tr = crate::ytmusic::yt_track_to_model(&meta);
-                        newly_fetched_yt.push(tr.clone());
-                        resolved_all.push(tr);
+                        me.hydrated_inflight.write().remove(&yt_id);
+                    } else if me.is_youtube_enabled() {
+                        uncached_yt.push(yt_id);
+                    } else {
+                        me.hydrated_inflight.write().remove(&yt_id);
                     }
                 }
-                if !newly_fetched_yt.is_empty() {
-                    let _ = me.cache.upsert_tracks(&newly_fetched_yt);
-                }
-                let mut inf = me.hydrated_inflight.write();
-                for id in &yt_ids {
-                    inf.remove(id);
+                if !uncached_yt.is_empty() {
+                    use futures_util::StreamExt;
+                    let fetched: Vec<Track> = futures_util::stream::iter(uncached_yt)
+                        .map(|yt_id| {
+                            let me = me.clone();
+                            async move {
+                                let out = if me.is_youtube_enabled()
+                                    && let Some(vid) = yt_id.strip_prefix(noctune_api::YT_ID_PREFIX)
+                                    && let Ok(Some(meta)) =
+                                        me.yt.client_arc().get_track_meta(vid).await
+                                {
+                                    Some(crate::ytmusic::yt_track_to_model(&meta))
+                                } else {
+                                    None
+                                };
+                                me.hydrated_inflight.write().remove(&yt_id);
+                                out
+                            }
+                        })
+                        .buffer_unordered(4)
+                        .filter_map(|opt| async move { opt })
+                        .collect()
+                        .await;
+                    if !fetched.is_empty() {
+                        let _ = me.cache.upsert_tracks(&fetched);
+                        resolved_all.extend(fetched);
+                    }
                 }
             }
 
@@ -2262,6 +2364,7 @@ impl PlayerCore {
                     .collect();
                 let mut changed = false;
                 let mut cur_hydrated = false;
+                let mut cur_cover_url: Option<String> = None;
                 {
                     let mut st = me.state.write();
                     for qtr in &mut st.queue {
@@ -2272,15 +2375,39 @@ impl PlayerCore {
                             changed = true;
                         }
                     }
-                    if let Some(ref mut cur) = st.current_track
+                    let hydrated_cur = if let Some(ref mut cur) = st.current_track
                         && cur.is_placeholder()
                         && let Some(full) = by_id.get(&cur.id)
                     {
                         *cur = full.clone();
-                        st.duration_secs = cur.duration_secs();
+                        Some((cur.duration_secs(), cur.cover_url(300)))
+                    } else {
+                        None
+                    };
+                    if let Some((dur, cov_url)) = hydrated_cur {
+                        st.duration_secs = dur;
+                        st.current_cover_path = cov_url
+                            .as_ref()
+                            .and_then(|u| me.cover_map.read().get(u).cloned());
+                        cur_cover_url = cov_url;
                         changed = true;
                         cur_hydrated = true;
                     }
+                }
+                {
+                    let mut unshuf = me.unshuffled_queue.write();
+                    if let Some(ref mut list) = *unshuf {
+                        for qtr in list.iter_mut() {
+                            if qtr.is_placeholder()
+                                && let Some(full) = by_id.get(&qtr.id)
+                            {
+                                *qtr = full.clone();
+                            }
+                        }
+                    }
+                }
+                if let Some(url) = cur_cover_url {
+                    me.request_cover(url);
                 }
                 if changed {
                     if cur_hydrated && me.playback_target().is_local() {
@@ -2293,13 +2420,48 @@ impl PlayerCore {
         });
     }
 
+    fn next_bg_hydration_gen(&self) -> u64 {
+        static NEXT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let next_gen = NEXT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let key = Arc::as_ptr(&self.state) as usize;
+        let mut map = bg_hydration_gens().lock();
+        map.retain(|_, (weak, _)| weak.strong_count() > 0);
+        map.insert(key, (Arc::downgrade(&self.state), next_gen));
+        next_gen
+    }
+
+    fn is_current_bg_hydration_gen(&self, expected_gen: u64) -> bool {
+        let key = Arc::as_ptr(&self.state) as usize;
+        let map = bg_hydration_gens().lock();
+        map.get(&key).is_some_and(|(weak, cur_gen)| {
+            *cur_gen == expected_gen
+                && weak
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, &self.state))
+        })
+    }
+
     pub(crate) fn spawn_background_offwindow_hydration(self: &Arc<Self>) {
+        if !self.playback_target().is_remote() {
+            return;
+        }
+        let my_gen = self.next_bg_hydration_gen();
+        let expected_rev = self.remote_manifest.read().as_ref().map(|m| m.queue_rev);
         let me = self.clone();
         self.rt_handle.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let len = me.state.read().queue.len();
             let mut start = 0usize;
-            while start < len {
+            loop {
+                if !me.playback_target().is_remote()
+                    || !me.is_current_bg_hydration_gen(my_gen)
+                    || me.remote_manifest.read().as_ref().map(|m| m.queue_rev) != expected_rev
+                {
+                    return;
+                }
+                let len = me.state.read().queue.len();
+                if start >= len {
+                    return;
+                }
                 let end = (start + 100).min(len);
                 me.hydrate_queue_range(start..end);
                 start = end;
@@ -2381,7 +2543,7 @@ impl PlayerCore {
                     self.reset_remote_manifest_sync();
                 }
                 let current_gk = self.connect.current_group_key();
-                if current_gk.is_some() && self.yt.group_key() != current_gk {
+                if self.yt.group_key() != current_gk {
                     self.yt.set_group_key(current_gk);
                     if self.is_youtube_enabled() {
                         let me = self.clone();
@@ -2413,7 +2575,7 @@ impl PlayerCore {
                 presence: _,
             } => {
                 let current_gk = self.connect.current_group_key();
-                if current_gk.is_some() && self.yt.group_key() != current_gk {
+                if self.yt.group_key() != current_gk {
                     self.yt.set_group_key(current_gk);
                 }
                 let snap = self.connect.snapshot();
@@ -2498,6 +2660,8 @@ impl PlayerCore {
                 if prep.as_ref().is_some_and(|p| p.transfer_id == transfer_id) {
                     *prep = None;
                 }
+                drop(prep);
+                self.rollback_transfer_uncensor(transfer_id);
             }
             ConnectEngineEvent::RemoteStateUpdated(view) => {
                 self.apply_remote_state_view(&view);
@@ -2523,8 +2687,8 @@ impl PlayerCore {
                         ClockState::Playing | ClockState::DjTransition { .. }
                     );
                     st.is_buffering = matches!(clock.state, ClockState::Buffering);
-                    if clock.rate > 0.0 {
-                        st.playback_speed = clock.rate;
+                    if clock.rate.is_finite() && clock.rate > 0.0 {
+                        st.playback_speed = clock.rate.clamp(0.5, 2.0);
                     }
                 }
                 self.tick_wake.notify_one();
@@ -2676,6 +2840,95 @@ impl PlayerCore {
         self.notify_connect_background_pause_check();
     }
 
+    fn record_pending_uncensor_rollback(&self, transfer_id: u64) {
+        let key = Arc::as_ptr(&self.state) as usize;
+        let mut map = pending_uncensor_rollbacks().lock();
+        map.retain(|_, entry| entry.state_weak.strong_count() > 0);
+        if let Some(existing) = map.get_mut(&key)
+            && existing
+                .state_weak
+                .upgrade()
+                .is_some_and(|arc| Arc::ptr_eq(&arc, &self.state))
+        {
+            existing.transfer_id = transfer_id;
+            return;
+        }
+        let prev_policy = self.inherited_uncensor_policy.read().clone();
+        let prev_manifest = self.uncensor_manifest.read().clone();
+        let prev_manifest_urls = self.loaded_uncensor_manifest_urls.read().clone();
+        map.insert(
+            key,
+            PendingUncensorRollback {
+                state_weak: Arc::downgrade(&self.state),
+                transfer_id,
+                prev_policy,
+                prev_manifest,
+                prev_manifest_urls,
+            },
+        );
+    }
+
+    fn has_pending_uncensor_rollback(&self, transfer_id: u64) -> bool {
+        let key = Arc::as_ptr(&self.state) as usize;
+        let map = pending_uncensor_rollbacks().lock();
+        map.get(&key).is_some_and(|entry| {
+            entry.transfer_id == transfer_id
+                && entry
+                    .state_weak
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, &self.state))
+        })
+    }
+
+    fn discard_pending_uncensor_rollback(&self, transfer_id: u64) {
+        let key = Arc::as_ptr(&self.state) as usize;
+        let mut map = pending_uncensor_rollbacks().lock();
+        let matches = map.get(&key).is_some_and(|entry| {
+            entry.transfer_id == transfer_id
+                && entry
+                    .state_weak
+                    .upgrade()
+                    .is_some_and(|arc| Arc::ptr_eq(&arc, &self.state))
+        });
+        if matches {
+            map.remove(&key);
+        }
+    }
+
+    fn rollback_transfer_uncensor(&self, transfer_id: u64) {
+        let entry = {
+            let key = Arc::as_ptr(&self.state) as usize;
+            let mut map = pending_uncensor_rollbacks().lock();
+            let matches = map.get(&key).is_some_and(|e| {
+                e.transfer_id == transfer_id
+                    && e.state_weak
+                        .upgrade()
+                        .is_some_and(|arc| Arc::ptr_eq(&arc, &self.state))
+            });
+            if matches { map.remove(&key) } else { None }
+        };
+        let Some(snap) = entry else {
+            return;
+        };
+        self.uncensor_manifest_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        *self.inherited_uncensor_policy.write() = snap.prev_policy;
+        *self.uncensor_manifest.write() = snap.prev_manifest;
+        *self.loaded_uncensor_manifest_urls.write() = snap.prev_manifest_urls;
+        {
+            let mut c = self.uncensor_cache.write();
+            c.clear();
+            c.shrink_to_fit();
+        }
+        self.clear_preload_sync();
+        if !self.effective_uncensor_enabled() || self.effective_uncensor_manifest_urls().is_empty()
+        {
+            let mut st = self.state.write();
+            crate::modules::clear_uncensor_ui_state(&mut st);
+        }
+        self.emit(CoreNotification::LibraryUpdated);
+    }
+
     pub(crate) async fn prepare_transfer_playback(
         self: &Arc<Self>,
         transfer_id: u64,
@@ -2688,8 +2941,16 @@ impl PlayerCore {
             return;
         }
 
-        if let Some(policy) = state.as_ref().and_then(|s| s.uncensor.clone()) {
+        let mut recorded_rollback = false;
+        if let Some(policy) = state.as_ref().and_then(|s| s.uncensor.clone())
+            && self.uncensor_mode == crate::UncensorInheritanceMode::Inherit
+        {
+            self.record_pending_uncensor_rollback(transfer_id);
+            recorded_rollback = true;
             let _ = self.apply_inherited_uncensor_policy(policy, true).await;
+            if !self.has_pending_uncensor_rollback(transfer_id) {
+                return;
+            }
         }
 
         let target_track = state
@@ -2706,6 +2967,9 @@ impl PlayerCore {
 
         match self.resolve_track_request(&track, false).await {
             Ok((req, badge, uncensor_badge)) => {
+                if recorded_rollback && !self.has_pending_uncensor_rollback(transfer_id) {
+                    return;
+                }
                 *self.prepared_transfer.write() = Some(PreparedTransfer {
                     transfer_id,
                     track,
@@ -2718,6 +2982,7 @@ impl PlayerCore {
             }
             Err(err) => {
                 *self.prepared_transfer.write() = None;
+                self.rollback_transfer_uncensor(transfer_id);
                 self.connect
                     .abort_transfer_prepare(transfer_id, format!("track_resolve_failed: {err}"));
             }
@@ -2791,11 +3056,12 @@ impl PlayerCore {
             .map(|ms| ms as f64 / 1000.0);
 
         if let Some(prep) = prep {
-            let mut should_play = true;
-            if let Some(ref view) = prep.state {
-                should_play = !matches!(view.clock.state, ClockState::Paused);
-                self.apply_transfer_metadata_preserve_local_settings(view);
-            }
+            self.discard_pending_uncensor_rollback(transfer_id);
+            let should_play = prep
+                .state
+                .as_ref()
+                .map(|view| !matches!(view.clock.state, ClockState::Paused))
+                .unwrap_or(true);
             let pos = target_pos_secs.unwrap_or_else(|| {
                 prep.state
                     .as_ref()
@@ -2813,17 +3079,33 @@ impl PlayerCore {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
             let mut req = prep.req;
-            let dur = prep.track.duration_secs();
-            let clamped_pos = if dur > 1.0 {
-                pos.clamp(0.0, (dur - 0.5).max(0.0))
+            let raw_dur = prep.track.duration_secs();
+            let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+                raw_dur
             } else {
-                pos.max(0.0)
+                0.0
+            };
+            let safe_pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+            let clamped_pos = if dur > 1.0 {
+                safe_pos.clamp(0.0, (dur - 0.5).max(0.0))
+            } else {
+                safe_pos
             };
             req.start_playing = should_play;
             req.start_position_secs = clamped_pos;
 
             let audio_load_gen = self.audio.prepare_track_switch();
+            if self
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != my_load_gen
             {
+                return;
+            }
+            if let Some(ref view) = prep.state {
+                self.apply_transfer_metadata_preserve_local_settings(view);
+            }
+            let (effective_speed, pitch_semitones, dj_cfg) = {
                 let mut st = self.state.write();
                 if self
                     .load_generation
@@ -2844,24 +3126,49 @@ impl PlayerCore {
                     if st.queue[found_idx].is_placeholder() {
                         st.queue[found_idx] = prep.track.clone();
                     }
-                } else if st.queue.is_empty() {
+                } else {
                     st.set_queue_with_fresh_ids(vec![prep.track.clone()]);
                     st.queue_index = 0;
                     st.queue_revision = st.queue_revision.wrapping_add(1);
                 }
+                let resolved_origin = crate::playback::infer_playback_origin(
+                    &prep.track,
+                    &prep.badge,
+                    prep.uncensor_badge.as_deref(),
+                );
                 st.current_track = Some(prep.track.clone());
+                st.current_playback_origin = resolved_origin;
                 st.duration_secs = dur;
                 st.position_secs = clamped_pos;
                 st.is_playing = should_play;
                 st.is_buffering = should_play;
                 st.quality_badge = prep.badge;
                 st.current_track_uncensor_badge = prep.uncensor_badge;
+                st.ab_loop_a = None;
+                st.ab_loop_b = None;
                 st.last_error = None;
                 st.current_cover_path = prep
                     .track
                     .cover_url(300)
                     .and_then(|u| self.cover_map.read().get(&u).cloned());
-            }
+                let spd = if st.playback_speed.is_finite() && st.playback_speed > 0.0 {
+                    st.playback_speed.clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                let dj_cfg = noctune_audio::DjConfig {
+                    enabled: st.dj_enabled,
+                    style: st.dj_style,
+                    set_mode: st.dj_set_mode,
+                    transition_secs: if st.dj_transition_secs.is_finite() {
+                        st.dj_transition_secs.clamp(4.0, 16.0)
+                    } else {
+                        8.0
+                    },
+                    beatmatch: st.dj_beatmatch,
+                };
+                (spd, st.pitch_semitones, dj_cfg)
+            };
 
             if let Some(cover_url) = prep.track.cover_url(300) {
                 self.request_cover(cover_url);
@@ -2871,6 +3178,11 @@ impl PlayerCore {
             if !self.audio.load_track_for_switch(req, audio_load_gen) {
                 return;
             }
+            self.audio.send(AudioCommand::SetSpeedPitch {
+                speed: effective_speed,
+                pitch_semitones,
+            });
+            self.audio.send(AudioCommand::SetDjConfig(dj_cfg));
             self.current_track_gen
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.kill_neural_worker();
@@ -2879,18 +3191,10 @@ impl PlayerCore {
             *self.next_track_req.write() = None;
             if should_play {
                 let target_ms = (clamped_pos * 1000.0).round().max(0.0) as u64;
-                let base_speed = {
-                    let s = self.state.read().playback_speed;
-                    if s.is_finite() && s > 0.0 {
-                        s.clamp(0.5, 2.0)
-                    } else {
-                        1.0
-                    }
-                };
                 *self.clock_sync_target.write() = Some(PlaybackClock::new(
                     target_ms,
                     self.connect.now_server_ms(),
-                    base_speed,
+                    effective_speed,
                     ClockState::Playing,
                 ));
                 noctune_os_media::mobile_bridge::request_playback_service_start();
@@ -2910,6 +3214,7 @@ impl PlayerCore {
             return;
         }
 
+        self.discard_pending_uncensor_rollback(transfer_id);
         let has_track = self.state.read().current_track.is_some();
         if has_track {
             let pos = target_pos_secs.unwrap_or_else(|| self.state.read().position_secs);
@@ -3036,15 +3341,17 @@ impl PlayerCore {
                 );
                 st.is_buffering = matches!(view.clock.state, ClockState::Buffering);
             }
-            st.playback_speed = if view.speed_pitch.is_finite() && view.speed_pitch > 0.0 {
-                view.speed_pitch.clamp(0.5, 2.0)
-            } else {
-                1.0
-            };
-            st.shuffle = view.shuffle;
-            st.smart_shuffle = view.smart_shuffle;
-            st.repeat = wire_to_repeat(view.repeat);
-            st.dj_enabled = view.dj_enabled;
+            if !stale_rev && !stale_transport {
+                st.playback_speed = if view.speed_pitch.is_finite() && view.speed_pitch > 0.0 {
+                    view.speed_pitch.clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                st.shuffle = view.shuffle;
+                st.smart_shuffle = view.smart_shuffle;
+                st.repeat = wire_to_repeat(view.repeat);
+                st.dj_enabled = view.dj_enabled;
+            }
             if !stale_vol {
                 st.connect.active_device_volume = view.volume.clamp(0.0, 1.0);
                 st.connect.active_device_muted = view.muted;
@@ -3111,13 +3418,28 @@ impl PlayerCore {
         self: &Arc<Self>,
         manifest: QueueManifest,
         pending: crate::PendingRemotePlayManifest,
+        expected_load_gen: u64,
     ) {
         let len = manifest.items.len();
-        if len == 0 {
+        if len == 0
+            || !self.playback_target().is_local()
+            || self
+                .load_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != expected_load_gen
+        {
             return;
         }
         {
             let mut st = self.state.write();
+            if !self.playback_target().is_local()
+                || self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_load_gen
+            {
+                return;
+            }
             let mut cached_by_id: HashMap<String, Track> = HashMap::new();
             for tr in &st.queue {
                 if !tr.is_placeholder() {
@@ -3191,12 +3513,25 @@ impl PlayerCore {
                 _ => None,
             };
             self.inject_smart_shuffle_tracks(hint).await;
+            if !self.playback_target().is_local()
+                || self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_load_gen
+            {
+                return;
+            }
         }
         if pending.dj_mix {
-            let me = self.clone();
-            self.rt_handle.spawn(async move {
-                me.sort_queue_for_dj_mix().await;
-            });
+            self.sort_queue_for_dj_mix().await;
+            if !self.playback_target().is_local()
+                || self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_load_gen
+            {
+                return;
+            }
         }
         self.publish_connect_queue_manifest();
         if self.is_headless_speaker || cfg!(feature = "lite") {
@@ -3216,9 +3551,13 @@ impl PlayerCore {
     fn apply_remote_queue_manifest(self: &Arc<Self>, manifest: QueueManifest) {
         if self.playback_target().is_local() {
             if let Some(pending) = self.pending_remote_play_manifest.write().take() {
+                let expected_load_gen = self
+                    .load_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
                 let me = self.clone();
                 self.rt_handle.spawn(async move {
-                    me.apply_pending_remote_play_manifest(manifest, pending).await;
+                    me.apply_pending_remote_play_manifest(manifest, pending, expected_load_gen)
+                        .await;
                 });
             }
             return;
@@ -3738,9 +4077,33 @@ impl PlayerCore {
                 if dj_mix {
                     self.play_queue_dj_mix_local(converted, eff_start).await;
                 } else if smart_shuffle {
-                    self.play_queue_smart_shuffle_local(converted, None).await;
+                    if !converted.is_empty() {
+                        {
+                            let mut st = self.state.write();
+                            st.shuffle = true;
+                            st.smart_shuffle = true;
+                            st.ai_injected_ids.clear();
+                            st.settings.shuffle = true;
+                            st.settings.smart_shuffle = true;
+                            self.save_settings_if_persistent(&st.settings);
+                        }
+                        self.play_queue_opts_local(converted, eff_start, false, false)
+                            .await;
+                        self.inject_smart_shuffle_tracks(None).await;
+                    }
                 } else if shuffle {
-                    self.play_queue_shuffled_local(converted).await;
+                    if !converted.is_empty() {
+                        {
+                            let mut st = self.state.write();
+                            st.shuffle = true;
+                            st.smart_shuffle = false;
+                            st.settings.shuffle = true;
+                            st.settings.smart_shuffle = false;
+                            self.save_settings_if_persistent(&st.settings);
+                        }
+                        self.play_queue_opts_local(converted, eff_start, false, false)
+                            .await;
+                    }
                 } else {
                     self.play_queue_opts_local(converted, eff_start, keep_rotor, false)
                         .await;

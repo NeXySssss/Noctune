@@ -213,7 +213,7 @@ pub(crate) fn handle_actions(
         runtime::spawn(async move {
             core.sort_queue_for_dj_mix().await;
         });
-        return Vec::new();
+        return vec![UiAction::ShowToast("Подбираем порядок треков…".into())];
     }
     if tap!(btn_dj_style) {
         use DjTransitionStyle::*;
@@ -258,7 +258,7 @@ pub(crate) fn handle_actions(
                     ChoiceEntry::new(
                         ChoiceValue::DjDuration(seconds),
                         format!("{seconds} с"),
-                        f32::from(seconds) == current,
+                        (f32::from(seconds) - current).abs() < 0.5,
                     )
                 })
                 .collect(),

@@ -144,10 +144,13 @@ impl Pass {
 /// Schedule only lenses independent of every earlier, still pending lens.
 /// A later write must not change an earlier read, even when the earlier
 /// lens could not fit this pass. A pass never copies more than separate draws.
+///
+/// Plans at most `WINDOW` lenses per call because `Pass::mask` is a `u32`;
+/// callers with more lenses must chunk by `WINDOW`.
 pub fn plan(viewport: [u32; 2], lenses: impl Iterator<Item = Lens>) -> impl Iterator<Item = Pass> {
     let mut inputs = [Footprint::default(); WINDOW];
     let mut len = 0;
-    for lens in lenses {
+    for lens in lenses.take(WINDOW) {
         inputs[len] = lens.footprint(viewport);
         len += 1;
     }
@@ -162,7 +165,11 @@ pub fn plan(viewport: [u32; 2], lenses: impl Iterator<Item = Lens>) -> impl Iter
             }
         }
     }
-    let mut pending = ((1_u64 << len) - 1) as u32;
+    let mut pending = if len == WINDOW {
+        u32::MAX
+    } else {
+        (1_u32 << len) - 1
+    };
     std::iter::from_fn(move || {
         if pending == 0 {
             return None;
@@ -419,5 +426,63 @@ mod tests {
             assert!(area(pass.copy) <= cost);
         }
         assert_eq!(drawn, u32::MAX);
+    }
+
+    #[test]
+    fn over_window_does_not_panic_and_caps_at_window() {
+        let viewport = [3840, 2160];
+        let inputs = (0..WINDOW + 8)
+            .map(|i| circle((i % 4) as f32 * 640. + 16.5, (i / 4) as f32 * 176. + 32.25));
+        let mut drawn = 0;
+        let mut count = 0;
+        for pass in plan(viewport, inputs) {
+            assert_eq!(pass.mask & drawn, 0);
+            drawn |= pass.mask;
+            count += pass.indices().count();
+        }
+        assert_eq!(count, WINDOW);
+        assert_eq!(drawn, u32::MAX);
+    }
+
+    #[test]
+    fn inward_padding_falls_back_when_bend_exceeds_min_dimension() {
+        let within = circle(500., 300.);
+        assert!(within.inward_padding().is_some());
+
+        let exact = Lens {
+            bend: 96.,
+            ..within
+        };
+        assert!(exact.inward_padding().is_some());
+
+        let over_bend = Lens {
+            bend: 96.5,
+            ..within
+        };
+        assert!(over_bend.inward_padding().is_none());
+
+        let wide_over_height = Lens {
+            bounds: [500., 300., 200., 60.],
+            radius: 30.,
+            bend: 61.,
+            ..within
+        };
+        assert!(wide_over_height.inward_padding().is_none());
+
+        let nan_width = Lens {
+            bounds: [500., 300., f32::NAN, 96.],
+            ..within
+        };
+        assert!(nan_width.inward_padding().is_none());
+
+        let viewport = [1920, 1080];
+        let expected = region(
+            viewport,
+            over_bend.bounds,
+            over_bend.scale,
+            over_bend.bend,
+            over_bend.frost,
+        );
+        assert_eq!(over_bend.footprint(viewport).copy, expected);
     }
 }

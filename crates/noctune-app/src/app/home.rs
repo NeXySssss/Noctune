@@ -336,8 +336,12 @@ impl NoctuneApp {
                         .size(self.spx(34.))
                         .rounded_full()
                         .bg(theme::accent_gold())
+                        .hover(|s| s.bg(theme::accent_gold_hover()))
+                        .active(|s| s.opacity(0.8))
+                        .shadow(soft_card_shadow())
                         .opacity(0.0)
                         .group_hover("qt_likes", |s| s.opacity(1.0))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -450,6 +454,8 @@ impl NoctuneApp {
             for _ in 1..cols_per_row {
                 if let Some(el) = iter.next() {
                     row = row.child(el);
+                } else {
+                    row = row.child(div().flex_1().min_w_0());
                 }
             }
             quick_grid = quick_grid.child(row);
@@ -952,6 +958,7 @@ impl NoctuneApp {
                                     this.wave_label_acc()
                                 ));
                                 this.core.start_artist_wave_by_name(art_name.clone());
+                                cx.notify();
                             }
                         }))
                         .child(
@@ -1362,8 +1369,12 @@ impl NoctuneApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.new_releases_filter = flt;
-                                if let Some(sc) = this.home_shelf_scrolls.get_mut(bi) {
-                                    sc.reset();
+                                for (idx, blk) in this.landing_blocks.iter().enumerate() {
+                                    if matches!(blk, HomeBlock::Albums { .. })
+                                        && let Some(sc) = this.home_shelf_scrolls.get_mut(idx)
+                                    {
+                                        sc.reset();
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -1387,8 +1398,12 @@ impl NoctuneApp {
                     .text_color(theme::text_secondary())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.new_releases_expanded = !this.new_releases_expanded;
-                        if let Some(sc) = this.home_shelf_scrolls.get_mut(bi) {
-                            sc.reset();
+                        for (idx, blk) in this.landing_blocks.iter().enumerate() {
+                            if matches!(blk, HomeBlock::Albums { .. })
+                                && let Some(sc) = this.home_shelf_scrolls.get_mut(idx)
+                            {
+                                sc.reset();
+                            }
                         }
                         cx.notify();
                     }))
@@ -1578,9 +1593,10 @@ impl NoctuneApp {
                 } else {
                     let mut left_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
                     let mut right_col = div().flex_1().min_w_0().flex().flex_col().gap_1();
+                    let split = tracks.len().div_ceil(2);
                     for (i, tr) in tracks.iter().enumerate() {
                         let row_el = self.render_compact_home_track(bi, tr, i, src, cx);
-                        if i < 6 {
+                        if i < split {
                             left_col = left_col.child(row_el);
                         } else {
                             right_col = right_col.child(row_el);
@@ -1952,6 +1968,7 @@ impl NoctuneApp {
                     .flex_shrink_0()
                     .p_1p5()
                     .rounded_full()
+                    .cursor_pointer()
                     .hover(|s| s.bg(theme::bg_row_hover()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
@@ -2170,6 +2187,8 @@ impl NoctuneApp {
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.page_anim = 0.0;
+                            this.center_scroll.reset();
                             this.search_tab = SearchTab::Artists;
                             this.submit_search(cx);
                         }))
@@ -2179,15 +2198,18 @@ impl NoctuneApp {
             col = col.child(div().flex().flex_col().gap_3().child(hdr).child(grid));
         }
 
-        if !unified.tracks.is_empty() {
+        let active_tracks: Vec<_> = unified
+            .tracks
+            .iter()
+            .filter_map(|group| group.active_track().map(|track| (group, track)))
+            .collect();
+
+        if !active_tracks.is_empty() {
             any_results = true;
             let active_id = self.ui.current_track.as_ref().map(|t| t.id.as_str());
             let mut list = div().flex().flex_col().gap_1();
 
-            for (i, group) in unified.tracks.iter().take(track_limit).enumerate() {
-                let Some(track) = group.active_track() else {
-                    continue;
-                };
+            for (i, &(group, track)) in active_tracks.iter().take(track_limit).enumerate() {
                 let is_cur = active_id == Some(track.id.as_str());
                 let is_yt_selected =
                     matches!(group.selected_source, CoreTrackSource::YouTube { .. });
@@ -2436,6 +2458,7 @@ impl NoctuneApp {
                             .flex_shrink_0()
                             .p_1p5()
                             .rounded_full()
+                            .cursor_pointer()
                             .hover(|s| s.bg(theme::bg_chip()))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -2517,7 +2540,7 @@ impl NoctuneApp {
                             d.child(self.render_source_pill("YM + YT", false, false))
                         }),
                 );
-            if self.search_tab == SearchTab::All && unified.tracks.len() > track_limit {
+            if self.search_tab == SearchTab::All && active_tracks.len() > track_limit {
                 hdr = hdr.child(
                     div()
                         .id("us_more_tracks")
@@ -2530,13 +2553,54 @@ impl NoctuneApp {
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.page_anim = 0.0;
+                            this.center_scroll.reset();
                             this.search_tab = SearchTab::Tracks;
                             this.submit_search(cx);
                         }))
-                        .child(format!("Все ({}) ›", unified.tracks.len())),
+                        .child(format!("Все ({}) ›", active_tracks.len())),
                 );
             }
             col = col.child(div().flex().flex_col().gap_2().child(hdr).child(list));
+            if self.search_tab == SearchTab::Tracks
+                && !self.search_exhausted
+                && let Some(tb) = self
+                    .search_result
+                    .as_ref()
+                    .and_then(|sr| sr.tracks.as_ref())
+                && tb.has_more(self.search_page)
+            {
+                let loaded = active_tracks.len();
+                let total = tb.total as usize;
+                col = col.child(
+                    div().pt_1().flex().child(
+                        div()
+                            .id("us_search_load_more_btn")
+                            .px_4()
+                            .h(self.spx(34.))
+                            .rounded_full()
+                            .bg(theme::bg_chip())
+                            .hover(|s| s.bg(theme::bg_chip_hover()))
+                            .active(|s| s.opacity(0.78))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::white())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_search(cx);
+                            }))
+                            .child(if self.search_loading_more {
+                                "Загружаю ещё...".to_string()
+                            } else if total > loaded {
+                                format!("Загрузить ещё ({loaded} из {total})")
+                            } else {
+                                format!("Загрузить ещё ({loaded})")
+                            }),
+                    ),
+                );
+            }
         }
 
         if show_other_sections && !unified.albums.is_empty() {
@@ -2653,6 +2717,8 @@ impl NoctuneApp {
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.page_anim = 0.0;
+                            this.center_scroll.reset();
                             this.search_tab = SearchTab::Albums;
                             this.submit_search(cx);
                         }))
@@ -2755,6 +2821,8 @@ impl NoctuneApp {
                         .text_xs()
                         .text_color(theme::text_secondary())
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.page_anim = 0.0;
+                            this.center_scroll.reset();
                             this.search_tab = SearchTab::Playlists;
                             this.submit_search(cx);
                         }))

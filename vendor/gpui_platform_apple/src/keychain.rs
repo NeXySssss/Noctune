@@ -27,6 +27,31 @@ pub enum KeychainError {
     InvalidResponse(&'static str),
 }
 
+fn build_query(
+    server: &CFString,
+    account: Option<&CFString>,
+) -> CFRetained<CFDictionary<CFString, CFType>> {
+    // SAFETY: Reading immutable constants exported by the Security framework.
+    let (class_key, server_key, account_key, internet_password) = unsafe {
+        (
+            kSecClass,
+            kSecAttrServer,
+            kSecAttrAccount,
+            kSecClassInternetPassword,
+        )
+    };
+    match account {
+        Some(account) => CFDictionary::<CFString, CFType>::from_slices(
+            &[class_key, server_key, account_key],
+            &[internet_password, server, account],
+        ),
+        None => CFDictionary::<CFString, CFType>::from_slices(
+            &[class_key, server_key],
+            &[internet_password, server],
+        ),
+    }
+}
+
 pub fn write_credentials(
     server: &str,
     account: &str,
@@ -36,23 +61,9 @@ pub fn write_credentials(
     let account = CFString::from_str(account);
     let password = CFData::from_bytes(password);
     // SAFETY: Reading immutable constants exported by the Security framework.
-    let (class_key, server_key, account_key, data_key, internet_password) = unsafe {
-        (
-            kSecClass,
-            kSecAttrServer,
-            kSecAttrAccount,
-            kSecValueData,
-            kSecClassInternetPassword,
-        )
-    };
-    let query = CFDictionary::<CFString, CFType>::from_slices(
-        &[class_key, server_key],
-        &[internet_password, &server],
-    );
-    let attributes = CFDictionary::<CFString, CFType>::from_slices(
-        &[account_key, data_key],
-        &[&account, &password],
-    );
+    let data_key = unsafe { kSecValueData };
+    let query = build_query(&server, Some(&account));
+    let attributes = CFDictionary::<CFString, CFType>::from_slices(&[data_key], &[&password]);
     let mut operation = KeychainOperation::Update;
     // SAFETY: Both dictionaries map Security attribute keys to CF values.
     let mut status = unsafe { SecItemUpdate(query.as_opaque(), attributes.as_opaque()) };
@@ -99,13 +110,34 @@ fn add_credentials(server: &CFString, account: &CFString, password: &CFData) -> 
 }
 
 /// Reads credentials by server, returning `None` when no item exists.
+///
+/// When multiple accounts exist for the same server, prefer
+/// [`read_credentials_for_account`].
 pub fn read_credentials(server: &str) -> Result<Option<(String, Vec<u8>)>, KeychainError> {
+    read_credentials_inner(server, None)
+}
+
+/// Reads credentials for a specific server and account, returning `None` when
+/// no matching item exists.
+pub fn read_credentials_for_account(
+    server: &str,
+    account: &str,
+) -> Result<Option<(String, Vec<u8>)>, KeychainError> {
+    read_credentials_inner(server, Some(account))
+}
+
+fn read_credentials_inner(
+    server: &str,
+    account: Option<&str>,
+) -> Result<Option<(String, Vec<u8>)>, KeychainError> {
     let server = CFString::from_str(server);
+    let account = account.map(CFString::from_str);
     // SAFETY: Reading immutable constants exported by Core Foundation and Security.
     let (
         true_value,
         class_key,
         server_key,
+        account_key,
         return_attributes_key,
         return_data_key,
         internet_password,
@@ -114,6 +146,7 @@ pub fn read_credentials(server: &str) -> Result<Option<(String, Vec<u8>)>, Keych
             kCFBooleanTrue,
             kSecClass,
             kSecAttrServer,
+            kSecAttrAccount,
             kSecReturnAttributes,
             kSecReturnData,
             kSecClassInternetPassword,
@@ -122,15 +155,27 @@ pub fn read_credentials(server: &str) -> Result<Option<(String, Vec<u8>)>, Keych
     let true_value = true_value.ok_or(KeychainError::InvalidResponse(
         "Core Foundation true value unavailable",
     ))?;
-    let query = CFDictionary::<CFString, CFType>::from_slices(
-        &[
-            class_key,
-            server_key,
-            return_attributes_key,
-            return_data_key,
-        ],
-        &[internet_password, &server, true_value, true_value],
-    );
+    let query = match account.as_deref() {
+        Some(account) => CFDictionary::<CFString, CFType>::from_slices(
+            &[
+                class_key,
+                server_key,
+                account_key,
+                return_attributes_key,
+                return_data_key,
+            ],
+            &[internet_password, &server, account, true_value, true_value],
+        ),
+        None => CFDictionary::<CFString, CFType>::from_slices(
+            &[
+                class_key,
+                server_key,
+                return_attributes_key,
+                return_data_key,
+            ],
+            &[internet_password, &server, true_value, true_value],
+        ),
+    };
     let mut result = ptr::null();
     // SAFETY: The query maps Security attribute keys to CF values, and `result`
     // is a valid out-pointer.
@@ -165,15 +210,24 @@ pub fn read_credentials(server: &str) -> Result<Option<(String, Vec<u8>)>, Keych
     Ok(Some((account.to_string(), password.to_vec())))
 }
 
+/// Deletes credentials matching `server`.
+///
+/// This matches by server only and can affect multiple accounts when more than
+/// one item shares `server`. Prefer [`delete_credentials_for_account`] when
+/// managing multiple accounts per server.
 pub fn delete_credentials(server: &str) -> Result<(), KeychainError> {
+    delete_credentials_inner(server, None)
+}
+
+/// Deletes credentials for a specific server and account.
+pub fn delete_credentials_for_account(server: &str, account: &str) -> Result<(), KeychainError> {
+    delete_credentials_inner(server, Some(account))
+}
+
+fn delete_credentials_inner(server: &str, account: Option<&str>) -> Result<(), KeychainError> {
     let server = CFString::from_str(server);
-    // SAFETY: Reading immutable constants exported by the Security framework.
-    let (class_key, server_key, internet_password) =
-        unsafe { (kSecClass, kSecAttrServer, kSecClassInternetPassword) };
-    let query = CFDictionary::<CFString, CFType>::from_slices(
-        &[class_key, server_key],
-        &[internet_password, &server],
-    );
+    let account = account.map(CFString::from_str);
+    let query = build_query(&server, account.as_deref());
     // SAFETY: The query maps Security attribute keys to CF values.
     let status = unsafe { SecItemDelete(query.as_opaque()) };
     check_status(KeychainOperation::Delete, status)

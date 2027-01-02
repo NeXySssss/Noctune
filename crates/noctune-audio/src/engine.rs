@@ -16,11 +16,12 @@ use ringbuf::traits::{Observer, Producer, Split};
 use ringbuf::HeapRb;
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{Fft, FixedSync, Resampler};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
-use symphonia::core::audio::{AudioSpec, GenericAudioBufferRef};
+use symphonia::core::audio::{AudioSpec, Channels, GenericAudioBufferRef, Position};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
@@ -369,6 +370,8 @@ pub struct AudioEngine {
     has_active_track: Arc<AtomicBool>,
     latest_load_gen: Arc<AtomicU64>,
     active_stream_stalled: Arc<AtomicBool>,
+    pending_play_intent: Arc<AtomicU8>,
+    replacement_prod: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
     sink_state: Mutex<SinkState>,
     output_device: Option<String>,
     headless: bool,
@@ -430,24 +433,29 @@ fn build_telemetry_snapshot(
     shared: &OutputShared,
     active_stream_stalled: &AtomicBool,
 ) -> AudioTelemetry {
-    let mut snap = telemetry.lock().clone();
-    let has_active = has_active_track.load(Ordering::Acquire);
-    if !has_active {
-        snap.track_id = None;
-        snap.position_secs = 0.0;
-    } else {
-        let pending = pending_seek_frames.load(Ordering::Acquire);
-        if pending != NO_PENDING_SEEK {
-            snap.position_secs = pending as f64 / OUTPUT_SAMPLE_RATE as f64;
+    let (mut snap, has_active) = {
+        let tel = telemetry.lock();
+        let mut s = tel.clone();
+        let active = has_active_track.load(Ordering::Acquire);
+        if !active {
+            s.track_id = None;
+            s.position_secs = 0.0;
         } else {
-            let total_frames = read_consistent_frames(pos_seq, base_pos_frames, &shared.played_frames);
-            snap.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+            let pending = pending_seek_frames.load(Ordering::Acquire);
+            if pending != NO_PENDING_SEEK {
+                s.position_secs = pending as f64 / OUTPUT_SAMPLE_RATE as f64;
+            } else {
+                let total_frames =
+                    read_consistent_frames(pos_seq, base_pos_frames, &shared.played_frames);
+                s.position_secs = total_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+            }
         }
-    }
+        s.is_playing = shared.playing.load(Ordering::Acquire);
+        (s, active)
+    };
     if snap.duration_secs > 0.0 && snap.position_secs > snap.duration_secs {
         snap.position_secs = snap.duration_secs;
     }
-    snap.is_playing = shared.playing.load(Ordering::Acquire);
     if has_active && snap.is_playing && active_stream_stalled.load(Ordering::Acquire) {
         snap.is_buffering = true;
     }
@@ -455,6 +463,9 @@ fn build_telemetry_snapshot(
 }
 
 const NO_PENDING_SEEK: u64 = u64::MAX;
+const PLAY_INTENT_NONE: u8 = 0;
+const PLAY_INTENT_PAUSE: u8 = 1;
+const PLAY_INTENT_PLAY: u8 = 2;
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
@@ -506,6 +517,8 @@ impl AudioEngine {
         let has_active_track = Arc::new(AtomicBool::new(false));
         let latest_load_gen = Arc::new(AtomicU64::new(0));
         let active_stream_stalled = Arc::new(AtomicBool::new(false));
+        let pending_play_intent = Arc::new(AtomicU8::new(PLAY_INTENT_NONE));
+        let replacement_prod = Arc::new(Mutex::new(None));
 
         let dec_shared = shared.clone();
         let dec_telemetry = telemetry.clone();
@@ -518,11 +531,21 @@ impl AudioEngine {
             latest_load_gen: latest_load_gen.clone(),
             active_stream_stalled: active_stream_stalled.clone(),
         };
+        let dec_play_intent = pending_play_intent.clone();
+        let dec_replacement_prod = replacement_prod.clone();
 
         std::thread::Builder::new()
             .name("noctune-decoder".into())
             .spawn(move || {
-                decoder_loop(cmd_rx, prod, dec_shared, dec_telemetry, dec_clock);
+                decoder_loop_with_recovery(
+                    cmd_rx,
+                    prod,
+                    dec_shared,
+                    dec_telemetry,
+                    dec_clock,
+                    Some(dec_play_intent),
+                    Some(dec_replacement_prod),
+                );
             })
             .context("Failed to spawn audio decoder thread")?;
 
@@ -537,6 +560,8 @@ impl AudioEngine {
             has_active_track,
             latest_load_gen,
             active_stream_stalled,
+            pending_play_intent,
+            replacement_prod,
             sink_state: Mutex::new(sink_state),
             output_device: opts.output_device,
             headless: opts.headless,
@@ -553,35 +578,46 @@ impl AudioEngine {
         (self.output_device.clone(), self.headless)
     }
 
+    fn recreate_consumer_locked(&self, state: &mut SinkState) -> ringbuf::HeapCons<f32> {
+        let (new_prod, new_cons) = HeapRb::<f32>::new(RINGBUF_SAMPLES).split();
+        *self.replacement_prod.lock() = Some(new_prod);
+        self.shared.flush_requested.store(false, Ordering::Release);
+        self.shared.skip_stale_samples.store(0, Ordering::Release);
+        *state = SinkState::Unavailable;
+        new_cons
+    }
+
     fn ensure_output_open_locked(&self, state: &mut SinkState) -> Result<()> {
         if matches!(state, SinkState::Open(_)) {
             return Ok(());
         }
         let prev = std::mem::replace(state, SinkState::Unavailable);
-        match prev {
+        let cons = match prev {
             SinkState::Open(handle) => {
+                *state = SinkState::Open(handle);
+                return Ok(());
+            }
+            SinkState::Released(cons) => cons,
+            SinkState::Unavailable => {
+                tracing::warn!("Audio output consumer unavailable; recreating ring buffer");
+                self.recreate_consumer_locked(state)
+            }
+        };
+        let (output_device, headless) = self.effective_sink_target();
+        match try_start_audio_sink_with_options(
+            cons,
+            self.shared.clone(),
+            output_device.as_deref(),
+            headless,
+        ) {
+            Ok(handle) => {
                 *state = SinkState::Open(handle);
                 Ok(())
             }
-            SinkState::Released(cons) => {
-                let (output_device, headless) = self.effective_sink_target();
-                match try_start_audio_sink_with_options(
-                    cons,
-                    self.shared.clone(),
-                    output_device.as_deref(),
-                    headless,
-                ) {
-                    Ok(handle) => {
-                        *state = SinkState::Open(handle);
-                        Ok(())
-                    }
-                    Err((err, returned_cons)) => {
-                        *state = SinkState::Released(returned_cons);
-                        Err(err)
-                    }
-                }
+            Err((err, returned_cons)) => {
+                *state = SinkState::Released(returned_cons);
+                Err(err)
             }
-            SinkState::Unavailable => Err(anyhow::anyhow!("Audio output consumer unavailable")),
         }
     }
 
@@ -599,9 +635,13 @@ impl AudioEngine {
         self.shared.wake_sink();
         self.telemetry.lock().is_playing = false;
         let prev = std::mem::replace(&mut *state, SinkState::Unavailable);
-        if let SinkState::Open(handle) = prev
-            && let Some(cons) = handle.stop_and_take_consumer()
-        {
+        if let SinkState::Open(handle) = prev {
+            let cons = handle.stop_and_take_consumer().unwrap_or_else(|| {
+                tracing::warn!(
+                    "Audio sink teardown did not return ringbuf consumer; recreating ring buffer"
+                );
+                self.recreate_consumer_locked(&mut state)
+            });
             *state = SinkState::Released(cons);
             drop(state);
             crate::trim_process_heap();
@@ -622,9 +662,13 @@ impl AudioEngine {
             }
         }
         let prev = std::mem::replace(&mut *state, SinkState::Unavailable);
-        if let SinkState::Open(handle) = prev
-            && let Some(cons) = handle.stop_and_take_consumer()
-        {
+        if let SinkState::Open(handle) = prev {
+            let cons = handle.stop_and_take_consumer().unwrap_or_else(|| {
+                tracing::warn!(
+                    "Idle audio sink teardown did not return ringbuf consumer; recreating ring buffer"
+                );
+                self.recreate_consumer_locked(&mut state)
+            });
             *state = SinkState::Released(cons);
             drop(state);
             crate::trim_process_heap();
@@ -649,21 +693,39 @@ impl AudioEngine {
                             "Failed to reopen audio output for SetPlaying(true): {err:#}"
                         );
                         let mut tel = self.telemetry.lock();
+                        self.pending_play_intent
+                            .store(PLAY_INTENT_PAUSE, Ordering::Release);
                         tel.is_playing = false;
                         tel.last_error = Some(err.to_string());
                         self.shared.playing.store(false, Ordering::Release);
+                        self.shared.keep_session_alive.store(false, Ordering::Release);
                         return;
                     }
+                    let mut tel = self.telemetry.lock();
                     self.shared.stopped.store(false, Ordering::Release);
                     self.shared.keep_session_alive.store(true, Ordering::Release);
-                    self.shared.playing.store(true, Ordering::Release);
+                    if self.has_active_track.load(Ordering::Acquire) {
+                        self.pending_play_intent
+                            .store(PLAY_INTENT_NONE, Ordering::Release);
+                        self.shared.playing.store(true, Ordering::Release);
+                        tel.is_playing = true;
+                    } else {
+                        self.pending_play_intent
+                            .store(PLAY_INTENT_PLAY, Ordering::Release);
+                        self.shared.playing.store(false, Ordering::Release);
+                        tel.is_playing = false;
+                    }
+                    drop(tel);
                     self.shared.wake_sink();
-                    self.telemetry.lock().is_playing = true;
                 } else {
+                    let mut tel = self.telemetry.lock();
+                    self.pending_play_intent
+                        .store(PLAY_INTENT_PAUSE, Ordering::Release);
                     self.shared.keep_session_alive.store(false, Ordering::Release);
                     self.shared.playing.store(false, Ordering::Release);
+                    tel.is_playing = false;
+                    drop(tel);
                     self.shared.wake_sink();
-                    self.telemetry.lock().is_playing = false;
                 }
             }
             AudioCommand::LoadTrack(req) => {
@@ -680,15 +742,22 @@ impl AudioEngine {
                         tel.is_playing = false;
                         tel.last_error = Some(err.to_string());
                         self.shared.playing.store(false, Ordering::Release);
+                        if self.latest_load_gen.load(Ordering::Acquire) == load_gen {
+                            self.shared.keep_session_alive.store(false, Ordering::Release);
+                        }
                         return;
                     }
                     let mut tel = self.telemetry.lock();
                     if self.latest_load_gen.load(Ordering::Acquire) != load_gen {
                         return;
                     }
+                    let effective_start =
+                        self.pending_play_intent.load(Ordering::Acquire) != PLAY_INTENT_PAUSE;
                     self.shared.stopped.store(false, Ordering::Release);
-                    self.shared.keep_session_alive.store(true, Ordering::Release);
-                    tel.is_buffering = true;
+                    self.shared
+                        .keep_session_alive
+                        .store(effective_start, Ordering::Release);
+                    tel.is_buffering = effective_start;
                     drop(tel);
                     self.shared.wake_sink();
                 } else {
@@ -696,9 +765,13 @@ impl AudioEngine {
                     if self.latest_load_gen.load(Ordering::Acquire) != load_gen {
                         return;
                     }
+                    let effective_start =
+                        self.pending_play_intent.load(Ordering::Acquire) == PLAY_INTENT_PLAY;
                     self.shared.stopped.store(false, Ordering::Release);
-                    self.shared.keep_session_alive.store(false, Ordering::Release);
-                    tel.is_buffering = false;
+                    self.shared
+                        .keep_session_alive
+                        .store(effective_start, Ordering::Release);
+                    tel.is_buffering = effective_start;
                 }
                 let _ = self.cmd_tx.send(DecoderCommand { cmd, load_gen });
                 return;
@@ -707,8 +780,9 @@ impl AudioEngine {
                 if !self.has_active_track.load(Ordering::Acquire) {
                     return;
                 }
+                let safe_secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
                 let target_frames =
-                    (secs.max(0.0) * OUTPUT_SAMPLE_RATE as f64).round() as u64;
+                    (safe_secs * OUTPUT_SAMPLE_RATE as f64).round() as u64;
                 self.pending_seek_seq.fetch_add(1, Ordering::AcqRel);
                 self.pending_seek_frames
                     .store(target_frames.min(NO_PENDING_SEEK - 1), Ordering::Release);
@@ -717,6 +791,8 @@ impl AudioEngine {
                 {
                     let mut tel = self.telemetry.lock();
                     self.latest_load_gen.fetch_add(1, Ordering::AcqRel);
+                    self.pending_play_intent
+                        .store(PLAY_INTENT_NONE, Ordering::Release);
                     self.has_active_track.store(false, Ordering::Release);
                     self.active_stream_stalled.store(false, Ordering::Release);
                     self.pending_seek_frames
@@ -762,6 +838,8 @@ impl AudioEngine {
     /// Returns the newly assigned load generation for pairing with [`Self::load_track_for_switch`].
     pub fn prepare_track_switch(&self) -> u64 {
         self.active_stream_stalled.store(false, Ordering::Release);
+        self.pending_play_intent
+            .store(PLAY_INTENT_NONE, Ordering::Release);
         self.shared.keep_session_alive.store(true, Ordering::Release);
         self.shared.wake_sink();
         clear_track_switch_state(
@@ -790,15 +868,22 @@ impl AudioEngine {
                 tel.is_playing = false;
                 tel.last_error = Some(err.to_string());
                 self.shared.playing.store(false, Ordering::Release);
+                if self.latest_load_gen.load(Ordering::Acquire) == expected_gen {
+                    self.shared.keep_session_alive.store(false, Ordering::Release);
+                }
                 return false;
             }
             let mut tel = self.telemetry.lock();
             if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
+            let effective_start =
+                self.pending_play_intent.load(Ordering::Acquire) != PLAY_INTENT_PAUSE;
             self.shared.stopped.store(false, Ordering::Release);
-            self.shared.keep_session_alive.store(true, Ordering::Release);
-            tel.is_buffering = true;
+            self.shared
+                .keep_session_alive
+                .store(effective_start, Ordering::Release);
+            tel.is_buffering = effective_start;
             drop(tel);
             self.shared.wake_sink();
         } else {
@@ -806,9 +891,13 @@ impl AudioEngine {
             if self.latest_load_gen.load(Ordering::Acquire) != expected_gen {
                 return false;
             }
+            let effective_start =
+                self.pending_play_intent.load(Ordering::Acquire) == PLAY_INTENT_PLAY;
             self.shared.stopped.store(false, Ordering::Release);
-            self.shared.keep_session_alive.store(false, Ordering::Release);
-            tel.is_buffering = false;
+            self.shared
+                .keep_session_alive
+                .store(effective_start, Ordering::Release);
+            tel.is_buffering = effective_start;
         }
         let _ = self.cmd_tx.send(DecoderCommand {
             cmd: AudioCommand::LoadTrack(req),
@@ -896,22 +985,32 @@ fn read_consistent_frames(
     base_pos_frames: &AtomicU64,
     played_frames: &AtomicU64,
 ) -> u64 {
-    for _ in 0..8 {
+    let mut spins = 0u32;
+    loop {
         let s1 = seq.load(Ordering::Acquire);
         if s1 & 1 == 1 {
-            std::hint::spin_loop();
+            if spins < 8 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
             continue;
         }
         let base = base_pos_frames.load(Ordering::Acquire);
         let played = played_frames.load(Ordering::Acquire);
-        let s2 = seq.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let s2 = seq.load(Ordering::Relaxed);
         if s1 == s2 {
             return base.saturating_add(played);
         }
+        if spins < 8 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
-    base_pos_frames
-        .load(Ordering::Relaxed)
-        .saturating_add(played_frames.load(Ordering::Relaxed))
 }
 
 #[inline]
@@ -933,9 +1032,10 @@ fn commit_gapless_seqlock(
     base_pos_frames: &AtomicU64,
     played_frames: &AtomicU64,
     handoff_at_played: u64,
+    new_base_frames: u64,
 ) {
     seq.fetch_add(1, Ordering::AcqRel);
-    base_pos_frames.store(0, Ordering::Release);
+    base_pos_frames.store(new_base_frames, Ordering::Release);
     let mut cur = played_frames.load(Ordering::Acquire);
     while let Err(actual) = played_frames.compare_exchange_weak(
         cur,
@@ -1038,6 +1138,7 @@ struct ActiveDecoder {
     resamp_trim_delay: usize,
     resamp_in_l: Vec<f32>,
     resamp_in_r: Vec<f32>,
+    resamp_in_pos: usize,
     resamp_scratch: [Vec<f32>; 2],
     resamp_out_scratch: [Vec<f32>; 2],
     pending_out: Vec<f32>,
@@ -1047,6 +1148,7 @@ struct ActiveDecoder {
 }
 
 impl ActiveDecoder {
+    #[cfg(test)]
     fn open(req: PlayTrackRequest) -> Result<Self> {
         Self::open_with_stall_and_cancel(req, None, None)
     }
@@ -1117,6 +1219,7 @@ impl ActiveDecoder {
             resamp_trim_delay,
             resamp_in_l: Vec::with_capacity(4096),
             resamp_in_r: Vec::with_capacity(4096),
+            resamp_in_pos: 0,
             resamp_scratch: [Vec::with_capacity(1024), Vec::with_capacity(1024)],
             resamp_out_scratch: [vec![0.0; resamp_out_cap], vec![0.0; resamp_out_cap]],
             pending_out: Vec::with_capacity(8192),
@@ -1147,6 +1250,7 @@ impl ActiveDecoder {
         self.src_rate = rate;
         self.resamp_in_l.clear();
         self.resamp_in_r.clear();
+        self.resamp_in_pos = 0;
         if self.src_rate != OUTPUT_SAMPLE_RATE {
             let rs = Fft::<f32>::new(
                 self.src_rate as usize,
@@ -1178,23 +1282,39 @@ impl ActiveDecoder {
         let skip_samples = skip_src_frames.saturating_mul(channels).min(samples.len());
         let trimmed = &samples[skip_samples..];
 
+        let mut weights_buf = [(0.0f32, 0.0f32); 32];
+        let weights_len = if channels > 2 {
+            build_downmix_weights(spec.channels(), channels, &mut weights_buf)
+        } else {
+            0
+        };
+        let weights = &weights_buf[..weights_len];
+
         self.pending_out.clear();
         self.pending_offset = 0;
 
         if let Some(ref mut rs) = self.resampler {
             for frame in trimmed.chunks_exact(channels) {
-                let l = frame[0];
-                let r = if channels >= 2 { frame[1] } else { l };
+                let (l, r) = if channels == 1 {
+                    (frame[0], frame[0])
+                } else if channels == 2 {
+                    (frame[0], frame[1])
+                } else {
+                    downmix_frame_to_stereo(frame, weights)
+                };
                 self.resamp_in_l.push(l);
                 self.resamp_in_r.push(r);
             }
             let needed = rs.input_frames_next();
             let out_cap = rs.output_frames_max();
-            while self.resamp_in_l.len() >= needed {
+            while self.resamp_in_l.len().saturating_sub(self.resamp_in_pos) >= needed {
+                let start = self.resamp_in_pos;
+                let end = start + needed;
                 self.resamp_scratch[0].clear();
                 self.resamp_scratch[1].clear();
-                self.resamp_scratch[0].extend(self.resamp_in_l.drain(..needed));
-                self.resamp_scratch[1].extend(self.resamp_in_r.drain(..needed));
+                self.resamp_scratch[0].extend_from_slice(&self.resamp_in_l[start..end]);
+                self.resamp_scratch[1].extend_from_slice(&self.resamp_in_r[start..end]);
+                self.resamp_in_pos = end;
                 let in_buf = SequentialSliceOfVecs::new(&self.resamp_scratch, 2, needed)?;
                 let mut out_buf =
                     SequentialSliceOfVecs::new_mut(&mut self.resamp_out_scratch, 2, out_cap)?;
@@ -1208,12 +1328,26 @@ impl ActiveDecoder {
                     self.pending_out.push(self.resamp_out_scratch[1][i]);
                 }
             }
+            if self.resamp_in_pos >= self.resamp_in_l.len() {
+                self.resamp_in_l.clear();
+                self.resamp_in_r.clear();
+                self.resamp_in_pos = 0;
+            } else if self.resamp_in_pos >= 4096 {
+                self.resamp_in_l.drain(..self.resamp_in_pos);
+                self.resamp_in_r.drain(..self.resamp_in_pos);
+                self.resamp_in_pos = 0;
+            }
         } else {
             let n_frames = trimmed.len() / channels;
             self.pending_out.reserve(n_frames * 2);
             for frame in trimmed.chunks_exact(channels) {
-                let l = frame[0];
-                let r = if channels >= 2 { frame[1] } else { l };
+                let (l, r) = if channels == 1 {
+                    (frame[0], frame[0])
+                } else if channels == 2 {
+                    (frame[0], frame[1])
+                } else {
+                    downmix_frame_to_stereo(frame, weights)
+                };
                 self.pending_out.push(l);
                 self.pending_out.push(r);
             }
@@ -1240,6 +1374,7 @@ impl ActiveDecoder {
         }
         self.resamp_in_l.clear();
         self.resamp_in_r.clear();
+        self.resamp_in_pos = 0;
         self.pending_out.clear();
         self.pending_offset = 0;
         self.eof = false;
@@ -1252,7 +1387,8 @@ impl ActiveDecoder {
         // (up to several seconds earlier on coarse FLAC seektables or VBR MP3). Decode & trim
         // pre-roll packets up to `required_ts` so audio clock, Jam sync, and lyrics stay exact!
         if seeked.required_ts > seeked.actual_ts && (required_secs - actual_secs) <= 15.0 {
-            for _ in 0..600 {
+            let mut preroll_decoded_secs = 0.0f64;
+            for _ in 0..4096 {
                 let packet = match self.format.next_packet() {
                     Ok(Some(p)) => p,
                     Ok(None) => {
@@ -1278,6 +1414,7 @@ impl ActiveDecoder {
                 let pkt_dur = packet.dur;
                 let time_base = self.time_base;
                 let src_rate = self.src_rate;
+                let mut exceeded_preroll = false;
                 let decoded_info = {
                     let decoded = match self.decoder.decode(&packet) {
                         Ok(d) => d,
@@ -1287,15 +1424,13 @@ impl ActiveDecoder {
                     let pkt_rate = decoded.spec().rate().max(1);
                     let pkt_frames = decoded.frames();
                     let pkt_secs = ts_to_secs_raw(time_base, src_rate, pkt_ts);
+                    let pkt_dur_secs = pkt_frames as f64 / f64::from(pkt_rate);
                     let pkt_end_ts = if !pkt_dur.is_zero() {
                         pkt_ts.saturating_add(pkt_dur)
+                    } else if pkt_secs + pkt_dur_secs > required_secs {
+                        seeked.required_ts.saturating_add(SymphoniaDuration::new(1))
                     } else {
-                        let dur_secs = pkt_frames as f64 / f64::from(pkt_rate);
-                        if pkt_secs + dur_secs > required_secs {
-                            seeked.required_ts.saturating_add(SymphoniaDuration::new(1))
-                        } else {
-                            pkt_ts
-                        }
+                        pkt_ts
                     };
                     if pkt_ts >= seeked.required_ts {
                         copy_into_sample_buf(&mut self.sample_spec, &mut self.sample_buf, decoded);
@@ -1312,12 +1447,19 @@ impl ActiveDecoder {
                         ))
                     } else {
                         landed_secs = ts_to_secs_raw(time_base, src_rate, pkt_end_ts);
+                        preroll_decoded_secs += pkt_dur_secs;
+                        if preroll_decoded_secs > 20.0 {
+                            exceeded_preroll = true;
+                        }
                         None
                     }
                 };
                 if let Some((skip_frames, exact_secs)) = decoded_info {
                     self.emit_sample_buf(skip_frames)?;
                     landed_secs = exact_secs;
+                    break;
+                }
+                if exceeded_preroll {
                     break;
                 }
             }
@@ -1334,7 +1476,7 @@ impl ActiveDecoder {
         let Some(ref mut rs) = self.resampler else {
             return false;
         };
-        let remaining = self.resamp_in_l.len();
+        let remaining = self.resamp_in_l.len().saturating_sub(self.resamp_in_pos);
         let delay_out = rs.output_delay();
         let expected_tail = ((remaining as f64 * f64::from(OUTPUT_SAMPLE_RATE))
             / f64::from(self.src_rate.max(1)))
@@ -1356,8 +1498,11 @@ impl ActiveDecoder {
             self.resamp_scratch[0].clear();
             self.resamp_scratch[1].clear();
             if first_block {
-                self.resamp_scratch[0].append(&mut self.resamp_in_l);
-                self.resamp_scratch[1].append(&mut self.resamp_in_r);
+                self.resamp_scratch[0].extend_from_slice(&self.resamp_in_l[self.resamp_in_pos..]);
+                self.resamp_scratch[1].extend_from_slice(&self.resamp_in_r[self.resamp_in_pos..]);
+                self.resamp_in_l.clear();
+                self.resamp_in_r.clear();
+                self.resamp_in_pos = 0;
                 first_block = false;
             }
             self.resamp_scratch[0].resize(needed, 0.0);
@@ -1447,6 +1592,100 @@ fn ts_to_secs_raw(time_base: Option<TimeBase>, src_rate: u32, ts: Timestamp) -> 
     }
 }
 
+fn build_downmix_weights(channels: &Channels, ch_count: usize, buf: &mut [(f32, f32); 32]) -> usize {
+    let n = ch_count.min(32);
+    let mut sum_l = 0.0f32;
+    let mut sum_r = 0.0f32;
+    let frac = std::f32::consts::FRAC_1_SQRT_2;
+
+    if let Channels::Positioned(positions) = channels {
+        let bits = positions.bits();
+        let mut idx = 0usize;
+        for bit in 0..64u32 {
+            let mask = 1u64 << bit;
+            if bits & mask == 0 {
+                continue;
+            }
+            if idx >= n {
+                break;
+            }
+            let pos = Position::from_bits_truncate(mask);
+            let (wl, wr) = if pos == Position::FRONT_LEFT {
+                (1.0, 0.0)
+            } else if pos == Position::FRONT_RIGHT {
+                (0.0, 1.0)
+            } else if pos == Position::LFE1 || pos == Position::LFE2 {
+                (0.0, 0.0)
+            } else if pos == Position::FRONT_LEFT_CENTER {
+                (0.85, 0.15)
+            } else if pos == Position::FRONT_RIGHT_CENTER {
+                (0.15, 0.85)
+            } else if pos == Position::REAR_LEFT
+                || pos == Position::SIDE_LEFT
+                || pos == Position::TOP_FRONT_LEFT
+                || pos == Position::TOP_REAR_LEFT
+                || pos == Position::TOP_SIDE_LEFT
+                || pos == Position::BOTTOM_FRONT_LEFT
+                || pos == Position::FRONT_LEFT_WIDE
+            {
+                (frac, 0.0)
+            } else if pos == Position::REAR_RIGHT
+                || pos == Position::SIDE_RIGHT
+                || pos == Position::TOP_FRONT_RIGHT
+                || pos == Position::TOP_REAR_RIGHT
+                || pos == Position::TOP_SIDE_RIGHT
+                || pos == Position::BOTTOM_FRONT_RIGHT
+                || pos == Position::FRONT_RIGHT_WIDE
+            {
+                (0.0, frac)
+            } else {
+                (frac, frac)
+            };
+            buf[idx] = (wl, wr);
+            sum_l += wl;
+            sum_r += wr;
+            idx += 1;
+        }
+        for w in &mut buf[idx..n] {
+            *w = (0.0, 0.0);
+        }
+    } else {
+        for (idx, w) in buf.iter_mut().take(n).enumerate() {
+            let (wl, wr) = match idx {
+                0 => (1.0, 0.0),
+                1 => (0.0, 1.0),
+                2 => (frac, frac),
+                3 if n >= 6 => (0.0, 0.0),
+                3 => (0.5, 0.5),
+                i if i.is_multiple_of(2) => (frac, 0.0),
+                _ => (0.0, frac),
+            };
+            *w = (wl, wr);
+            sum_l += wl;
+            sum_r += wr;
+        }
+    }
+
+    let norm = sum_l.max(sum_r).max(1.0);
+    let inv = 1.0 / norm;
+    for w in &mut buf[..n] {
+        w.0 *= inv;
+        w.1 *= inv;
+    }
+    n
+}
+
+#[inline]
+fn downmix_frame_to_stereo(frame: &[f32], weights: &[(f32, f32)]) -> (f32, f32) {
+    let mut l = 0.0f32;
+    let mut r = 0.0f32;
+    for (&s, &(wl, wr)) in frame.iter().zip(weights.iter()) {
+        l += s * wl;
+        r += s * wr;
+    }
+    (l, r)
+}
+
 fn copy_into_sample_buf(
     spec_slot: &mut Option<AudioSpec>,
     buf: &mut Vec<f32>,
@@ -1500,6 +1739,7 @@ fn request_ring_flush(
 
 struct PendingGaplessSwitch {
     handoff_at_played: u64,
+    handoff_base_frames: u64,
     next_id: String,
     next_dur: f64,
     next_q: Option<String>,
@@ -1515,7 +1755,13 @@ fn commit_pending_gapless(
     pushed_source_frames: &mut u64,
     telemetry: &Mutex<AudioTelemetry>,
 ) {
-    commit_gapless_seqlock(pos_seq, base_pos_frames, played_frames, pg.handoff_at_played);
+    commit_gapless_seqlock(
+        pos_seq,
+        base_pos_frames,
+        played_frames,
+        pg.handoff_at_played,
+        pg.handoff_base_frames,
+    );
     *pushed_source_frames = pushed_source_frames.saturating_sub(pg.handoff_at_played);
     let mut t = telemetry.lock();
     t.track_id = Some(pg.next_id.clone());
@@ -1523,12 +1769,17 @@ fn commit_pending_gapless(
     t.duration_secs = pg.next_dur;
     t.gapless_switched_track_id = Some(pg.next_id);
     t.finished_counter = t.finished_counter.wrapping_add(1);
+    t.dj_mixing = false;
+    t.dj_mix_progress = 0.0;
+    t.dj_active_fx.clear();
+    t.dj_next_track_id = None;
     t.current_bpm = pg.cur_bpm;
     t.current_camelot = pg.cur_cam;
     t.next_bpm = None;
     t.next_camelot = None;
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn commit_opened_load_track(
     load_gen: u64,
@@ -1544,6 +1795,41 @@ fn commit_opened_load_track(
     flush_ring: &mut bool,
     pushed_source_frames: &mut u64,
     active: &mut Option<ActiveDecoder>,
+) -> bool {
+    commit_opened_load_track_with_intent(
+        load_gen,
+        req,
+        opened,
+        latest_load_gen,
+        has_active_track,
+        pos_seq,
+        base_pos_frames,
+        prod,
+        shared,
+        telemetry,
+        flush_ring,
+        pushed_source_frames,
+        active,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_opened_load_track_with_intent(
+    load_gen: u64,
+    req: &PlayTrackRequest,
+    opened: Result<ActiveDecoder>,
+    latest_load_gen: &AtomicU64,
+    has_active_track: &AtomicBool,
+    pos_seq: &AtomicU64,
+    base_pos_frames: &AtomicU64,
+    prod: &ringbuf::HeapProd<f32>,
+    shared: &OutputShared,
+    telemetry: &Mutex<AudioTelemetry>,
+    flush_ring: &mut bool,
+    pushed_source_frames: &mut u64,
+    active: &mut Option<ActiveDecoder>,
+    pending_play_intent: Option<&AtomicU8>,
 ) -> bool {
     if latest_load_gen.load(Ordering::Acquire) != load_gen {
         return false;
@@ -1574,11 +1860,19 @@ fn commit_opened_load_track(
                 .map(|a| a.camelot.clone())
                 .filter(|s| !s.is_empty());
             let stream_quality = dec.stream_quality.clone();
-            {
+            let effective_playing = {
                 let mut t = telemetry.lock();
                 if latest_load_gen.load(Ordering::Acquire) != load_gen {
                     return false;
                 }
+                let intent = pending_play_intent
+                    .map(|a| a.swap(PLAY_INTENT_NONE, Ordering::AcqRel))
+                    .unwrap_or(PLAY_INTENT_NONE);
+                let play = match intent {
+                    PLAY_INTENT_PAUSE => false,
+                    PLAY_INTENT_PLAY => true,
+                    _ => req.start_playing,
+                };
                 *pushed_source_frames = 0;
                 has_active_track.store(true, Ordering::Release);
                 *active = Some(dec);
@@ -1586,14 +1880,16 @@ fn commit_opened_load_track(
                 t.stream_quality = stream_quality;
                 t.duration_secs = req.duration_ms as f64 / 1000.0;
                 t.is_buffering = false;
-                t.is_playing = req.start_playing;
+                t.is_playing = play;
                 t.current_bpm = cur_bpm;
                 t.current_camelot = cur_cam;
                 t.next_bpm = None;
                 t.next_camelot = None;
-                shared.playing.store(req.start_playing, Ordering::Release);
-            }
-            if req.start_playing {
+                shared.playing.store(play, Ordering::Release);
+                shared.keep_session_alive.store(play, Ordering::Release);
+                play
+            };
+            if effective_playing {
                 shared.wake_sink();
             }
             true
@@ -1602,6 +1898,9 @@ fn commit_opened_load_track(
             let mut t = telemetry.lock();
             if latest_load_gen.load(Ordering::Acquire) != load_gen {
                 return false;
+            }
+            if let Some(intent) = pending_play_intent {
+                intent.store(PLAY_INTENT_NONE, Ordering::Release);
             }
             tracing::error!("Failed to open audio stream for {}: {e:#}", req.track_id);
             *active = None;
@@ -1617,18 +1916,34 @@ fn commit_opened_load_track(
                 && matches!(t.last_error_http_status, Some(403 | 410))
             {
                 t.expired_yt_open = Some(req.track_id.clone());
+            } else {
+                shared.keep_session_alive.store(false, Ordering::Release);
             }
+            shared.playing.store(false, Ordering::Release);
             false
         }
     }
 }
 
+#[cfg(test)]
 fn decoder_loop(
+    cmd_rx: Receiver<DecoderCommand>,
+    prod: ringbuf::HeapProd<f32>,
+    shared: Arc<OutputShared>,
+    telemetry: Arc<Mutex<AudioTelemetry>>,
+    clock: DecoderClock,
+) {
+    decoder_loop_with_recovery(cmd_rx, prod, shared, telemetry, clock, None, None);
+}
+
+fn decoder_loop_with_recovery(
     cmd_rx: Receiver<DecoderCommand>,
     mut prod: ringbuf::HeapProd<f32>,
     shared: Arc<OutputShared>,
     telemetry: Arc<Mutex<AudioTelemetry>>,
     clock: DecoderClock,
+    pending_play_intent: Option<Arc<AtomicU8>>,
+    replacement_prod: Option<Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>>,
 ) {
     let DecoderClock {
         base_pos_frames,
@@ -1644,8 +1959,8 @@ fn decoder_loop(
     let mut preloaded: Option<ActiveDecoder> = None;
     let mut pending_gapless: Option<PendingGaplessSwitch> = None;
     let mut pushed_source_frames: u64 = 0;
-    let mut preload_gen: u64 = 0;
-    let mut preload_inflight_id: Option<String> = None;
+    let preload_gen = Arc::new(AtomicU64::new(0));
+    let mut preload_inflight: Option<(String, TrackMediaInput)> = None;
     let (preload_tx, preload_rx) = mpsc::channel::<(u64, Option<ActiveDecoder>)>();
     let mut pending_neural: Option<PreRenderedTransition> = None;
     let mut active_neural: Option<ActiveNeuralPlayback> = None;
@@ -1653,20 +1968,59 @@ fn decoder_loop(
     let mut crossfade_secs = 0.0f32;
     let mut dj_cfg = DjConfig::default();
     let mut dj_proc: Option<DjTransitionProcessor> = None;
+    let mut dj_b_start_frame: u64 = 0;
     let mut manual_mix_now = false;
     let mut mix_counter = 0u64;
     let mut mix_out_buf: Vec<f32> = Vec::with_capacity(8192);
+    let mut mix_out_offset: usize = 0;
     let mut scaled_buf: Vec<f32> = Vec::with_capacity(8192);
     let mut speed_pitch = SpeedPitchProcessor::new();
     let mut flush_ring = false;
-    let mut pending_cmd: Option<DecoderCommand> = None;
+    let mut pending_cmds: VecDeque<DecoderCommand> = VecDeque::new();
 
     loop {
+        // Install a recreated ringbuf producer if sink teardown failed to return the old consumer.
+        if let Some(ref slot) = replacement_prod
+            && let Some(new_prod) = slot.lock().take()
+        {
+            prod = new_prod;
+            flush_ring = false;
+            shared.flush_requested.store(false, Ordering::Release);
+            shared.skip_stale_samples.store(0, Ordering::Release);
+            speed_pitch.reset();
+            mix_out_buf.clear();
+            mix_out_offset = 0;
+            if let Some(pg) = pending_gapless.take() {
+                commit_pending_gapless(
+                    pg,
+                    &pos_seq,
+                    &base_pos_frames,
+                    &shared.played_frames,
+                    &mut pushed_source_frames,
+                    &telemetry,
+                );
+            }
+            if let Some(ref mut dec) = active {
+                let cur_frames =
+                    read_consistent_frames(&pos_seq, &base_pos_frames, &shared.played_frames);
+                let cur_secs = cur_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
+                if let Ok(frame_pos) = dec.seek(cur_secs) {
+                    reset_position_seqlock(
+                        &pos_seq,
+                        &base_pos_frames,
+                        &shared.played_frames,
+                        frame_pos,
+                    );
+                }
+                pushed_source_frames = 0;
+            }
+        }
+
         // Commit a queued gapless track switch the exact moment the audio sink finishes
         // draining the outgoing track's tail from the ringbuf (eliminating the ~1.4s clock jump!).
         if let Some(ref pg) = pending_gapless
             && (shared.played_frames.load(Ordering::Acquire) >= pg.handoff_at_played
-                || prod.occupied_len() == 0)
+                || (prod.occupied_len() == 0 && mix_out_offset >= mix_out_buf.len()))
             && let Some(pg) = pending_gapless.take()
         {
             commit_pending_gapless(
@@ -1681,8 +2035,8 @@ fn decoder_loop(
 
         // Harvest any background-opened next track without blocking decoding!
         while let Ok((req_gen, dec_opt)) = preload_rx.try_recv() {
-            if req_gen == preload_gen {
-                preload_inflight_id = None;
+            if req_gen == preload_gen.load(Ordering::Acquire) {
+                preload_inflight = None;
                 if let Some(dec) = dec_opt
                     && dj_proc.is_none()
                     && active_neural.is_none()
@@ -1709,7 +2063,7 @@ fn decoder_loop(
 
         // Drain all pending commands first (non-blocking; parking happens below when idle/paused)
         loop {
-            let cmd = if let Some(c) = pending_cmd.take() {
+            let cmd = if let Some(c) = pending_cmds.pop_front() {
                 Ok(c)
             } else {
                 cmd_rx.try_recv()
@@ -1721,6 +2075,7 @@ fn decoder_loop(
                     ..
                 })
                 | Err(TryRecvError::Disconnected) => {
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
                     shared.stopped.store(true, Ordering::Release);
                     shared.playing.store(false, Ordering::Release);
                     shared.wake_sink();
@@ -1735,13 +2090,19 @@ fn decoder_loop(
                         if latest_load_gen.load(Ordering::Acquire) != load_gen {
                             false
                         } else {
+                            let intent = pending_play_intent
+                                .as_ref()
+                                .map(|a| a.load(Ordering::Acquire))
+                                .unwrap_or(PLAY_INTENT_NONE);
+                            let buffering = matches!(intent, PLAY_INTENT_PLAY)
+                                || (req.start_playing && intent != PLAY_INTENT_PAUSE);
                             shared.stopped.store(false, Ordering::Release);
                             shared.playing.store(false, Ordering::Release);
                             has_active_track.store(false, Ordering::Release);
                             t.track_id = Some(req.track_id.clone());
                             t.stream_quality = None;
                             t.duration_secs = req.duration_ms as f64 / 1000.0;
-                            t.is_buffering = req.start_playing;
+                            t.is_buffering = buffering;
                             t.expired_yt_open = None;
                             t.last_error = None;
                             t.last_error_http_status = None;
@@ -1767,10 +2128,13 @@ fn decoder_loop(
                     }
                     active = None;
                     dj_proc = None;
+                    dj_b_start_frame = 0;
                     active_neural = None;
                     pending_neural = None;
                     pending_gapless = None;
                     manual_mix_now = false;
+                    mix_out_buf.clear();
+                    mix_out_offset = 0;
                     speed_pitch.reset();
                     // If this exact track was already preloaded for gapless, grab it instantly!
                     // If `noctune-preload` is currently halfway through opening this exact track,
@@ -1778,22 +2142,45 @@ fn decoder_loop(
                     let opened = if let Some(mut d) = preloaded.take_if(|p| {
                         p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
                     }) {
-                        preload_gen = preload_gen.wrapping_add(1);
-                        preload_inflight_id = None;
+                        preload_gen.fetch_add(1, Ordering::AcqRel);
+                        preload_inflight = None;
                         if d.req.dj_analysis.is_none() {
                             d.req.dj_analysis = req.dj_analysis.clone();
                         }
                         Ok(d)
-                    } else if preload_inflight_id.as_deref() == Some(req.track_id.as_str()) {
+                    } else if preload_inflight.as_ref().is_some_and(|(id, media)| {
+                        id == &req.track_id && media.same_source(&req.media)
+                    }) {
+                        let expected_preload_gen = preload_gen.load(Ordering::Acquire);
                         let mut adopted = None;
                         loop {
                             if latest_load_gen.load(Ordering::Acquire) != load_gen {
                                 break;
                             }
+                            loop {
+                                match cmd_rx.try_recv() {
+                                    Ok(DecoderCommand {
+                                        cmd: AudioCommand::Shutdown,
+                                        ..
+                                    })
+                                    | Err(TryRecvError::Disconnected) => {
+                                        preload_gen.fetch_add(1, Ordering::AcqRel);
+                                        shared.stopped.store(true, Ordering::Release);
+                                        shared.playing.store(false, Ordering::Release);
+                                        shared.wake_sink();
+                                        return;
+                                    }
+                                    Ok(c) => pending_cmds.push_back(c),
+                                    Err(TryRecvError::Empty) => break,
+                                }
+                            }
+                            if latest_load_gen.load(Ordering::Acquire) != load_gen {
+                                break;
+                            }
                             match preload_rx.recv_timeout(Duration::from_millis(25)) {
                                 Ok((req_gen, dec_opt)) => {
-                                    if req_gen == preload_gen {
-                                        preload_inflight_id = None;
+                                    if req_gen == expected_preload_gen {
+                                        preload_inflight = None;
                                         if let Some(mut d) = dec_opt
                                             && d.req.track_id == req.track_id
                                             && d.req.media.same_source(&req.media)
@@ -1808,12 +2195,12 @@ fn decoder_loop(
                                 }
                                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                    preload_inflight_id = None;
+                                    preload_inflight = None;
                                     break;
                                 }
                             }
                         }
-                        preload_gen = preload_gen.wrapping_add(1);
+                        preload_gen.fetch_add(1, Ordering::AcqRel);
                         if latest_load_gen.load(Ordering::Acquire) != load_gen {
                             continue;
                         }
@@ -1830,8 +2217,8 @@ fn decoder_loop(
                             )
                         }
                     } else {
-                        preload_gen = preload_gen.wrapping_add(1);
-                        preload_inflight_id = None;
+                        preload_gen.fetch_add(1, Ordering::AcqRel);
+                        preload_inflight = None;
                         preloaded = None;
                         active_stream_stalled.store(false, Ordering::Release);
                         let cancel = OpenCancelToken::new(latest_load_gen.clone(), load_gen);
@@ -1842,7 +2229,7 @@ fn decoder_loop(
                         )
                     };
 
-                    commit_opened_load_track(
+                    commit_opened_load_track_with_intent(
                         load_gen,
                         &req,
                         opened,
@@ -1856,14 +2243,15 @@ fn decoder_loop(
                         &mut flush_ring,
                         &mut pushed_source_frames,
                         &mut active,
+                        pending_play_intent.as_deref(),
                     );
                 }
                 Ok(DecoderCommand {
                     cmd: AudioCommand::ClearPreload,
                     ..
                 }) => {
-                    preload_gen = preload_gen.wrapping_add(1);
-                    preload_inflight_id = None;
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
+                    preload_inflight = None;
                     if dj_proc.is_none() && active_neural.is_none() {
                         preloaded = None;
                         pending_neural = None;
@@ -1876,11 +2264,12 @@ fn decoder_loop(
                     cmd: AudioCommand::PreloadNext(req),
                     ..
                 }) => {
-                    let already_ready = preloaded
-                        .as_ref()
-                        .map(|p| p.req.track_id == req.track_id)
-                        .unwrap_or(false);
-                    let already_inflight = preload_inflight_id.as_deref() == Some(req.track_id.as_str());
+                    let already_ready = preloaded.as_ref().is_some_and(|p| {
+                        p.req.track_id == req.track_id && p.req.media.same_source(&req.media)
+                    });
+                    let already_inflight = preload_inflight.as_ref().is_some_and(|(id, media)| {
+                        id == &req.track_id && media.same_source(&req.media)
+                    });
                     if dj_proc.is_none()
                         && active_neural.is_none()
                         && !already_ready
@@ -1894,22 +2283,32 @@ fn decoder_loop(
                         {
                             pending_neural = None;
                         }
-                        preload_gen = preload_gen.wrapping_add(1);
-                        let my_gen = preload_gen;
-                        preload_inflight_id = Some(req.track_id.clone());
+                        let my_gen = preload_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                        preload_inflight = Some((req.track_id.clone(), req.media.clone()));
                         let tx = preload_tx.clone();
+                        let cancel = OpenCancelToken::new(preload_gen.clone(), my_gen);
                         // Open stream + Symphonia probe off the decoder thread so playback NEVER stutters!
-                        let _ = std::thread::Builder::new()
+                        let spawn_res = std::thread::Builder::new()
                             .name("noctune-preload".into())
-                            .spawn(move || match ActiveDecoder::open(req) {
-                                Ok(dec) => {
-                                    let _ = tx.send((my_gen, Some(dec)));
-                                }
-                                Err(e) => {
-                                    tracing::warn!("Gapless preload skipped: {e:#}");
-                                    let _ = tx.send((my_gen, None));
+                            .spawn(move || {
+                                match ActiveDecoder::open_with_stall_and_cancel(
+                                    req,
+                                    None,
+                                    Some(&cancel),
+                                ) {
+                                    Ok(dec) => {
+                                        let _ = tx.send((my_gen, Some(dec)));
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("Gapless preload skipped: {e:#}");
+                                        let _ = tx.send((my_gen, None));
+                                    }
                                 }
                             });
+                        if let Err(e) = spawn_res {
+                            tracing::warn!("Failed to spawn preload thread: {e}");
+                            preload_inflight = None;
+                        }
                     }
                 }
                 Ok(DecoderCommand {
@@ -1957,6 +2356,7 @@ fn decoder_loop(
                     dj_cfg = cfg;
                     if !dj_cfg.enabled && (dj_proc.is_some() || active_neural.is_some()) {
                         dj_proc = None;
+                        dj_b_start_frame = 0;
                         active_neural = None;
                         pending_neural = None;
                         manual_mix_now = false;
@@ -1964,6 +2364,7 @@ fn decoder_loop(
                         t.dj_mixing = false;
                         t.dj_mix_progress = 0.0;
                         t.dj_active_fx.clear();
+                        t.dj_next_track_id = None;
                     }
                 }
                 Ok(DecoderCommand {
@@ -1983,8 +2384,23 @@ fn decoder_loop(
                     ..
                 }) => {
                     let seq_before = pending_seek_seq.load(Ordering::Acquire);
-                    dj_proc = None;
-                    active_neural = None;
+                    let safe_secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+                    let had_dj = dj_proc.take().is_some() || active_neural.take().is_some();
+                    dj_b_start_frame = 0;
+                    if had_dj {
+                        manual_mix_now = false;
+                        let mut t = telemetry.lock();
+                        t.dj_mixing = false;
+                        t.dj_mix_progress = 0.0;
+                        t.dj_active_fx.clear();
+                        t.dj_next_track_id = None;
+                    }
+                    if pending_neural
+                        .as_ref()
+                        .is_some_and(|tr| safe_secs >= tr.trigger_at_secs - 0.25)
+                    {
+                        pending_neural = None;
+                    }
                     if let Some(pg) = pending_gapless.take() {
                         commit_pending_gapless(
                             pg,
@@ -1995,17 +2411,27 @@ fn decoder_loop(
                             &telemetry,
                         );
                     }
+                    mix_out_buf.clear();
+                    mix_out_offset = 0;
                     speed_pitch.reset();
                     if let Some(ref mut dec) = active {
-                        match dec.seek(secs) {
+                        match dec.seek(safe_secs) {
                             Ok(frame_pos) => {
                                 request_ring_flush(&prod, &shared, &mut flush_ring);
                                 reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, frame_pos);
                                 pushed_source_frames = 0;
+                                let landed_secs = frame_pos as f64 / OUTPUT_SAMPLE_RATE as f64;
+                                if pending_neural
+                                    .as_ref()
+                                    .is_some_and(|tr| landed_secs >= tr.trigger_at_secs - 0.25)
+                                {
+                                    pending_neural = None;
+                                }
                                 let mut t = telemetry.lock();
                                 t.dj_mixing = false;
                                 t.dj_mix_progress = 0.0;
                                 t.dj_active_fx.clear();
+                                t.dj_next_track_id = None;
                             }
                             Err(e) => tracing::warn!("Seek failed: {e:#}"),
                         }
@@ -2022,9 +2448,10 @@ fn decoder_loop(
                     shared.playing.store(false, Ordering::Release);
                     request_ring_flush(&prod, &shared, &mut flush_ring);
                     shared.wake_sink();
-                    preload_gen = preload_gen.wrapping_add(1);
-                    preload_inflight_id = None;
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
+                    preload_inflight = None;
                     dj_proc = None;
+                    dj_b_start_frame = 0;
                     active_neural = None;
                     pending_neural = None;
                     pending_gapless = None;
@@ -2032,6 +2459,8 @@ fn decoder_loop(
                     preloaded = None;
                     has_active_track.store(false, Ordering::Release);
                     pending_seek_frames.store(NO_PENDING_SEEK, Ordering::Release);
+                    mix_out_buf.clear();
+                    mix_out_offset = 0;
                     speed_pitch.reset();
                     reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, 0);
                     pushed_source_frames = 0;
@@ -2050,6 +2479,11 @@ fn decoder_loop(
                     t.dj_mixing = false;
                     t.dj_mix_progress = 0.0;
                     t.dj_active_fx.clear();
+                    t.dj_next_track_id = None;
+                    t.current_bpm = None;
+                    t.current_camelot = None;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
                 }
                 Ok(DecoderCommand {
                     cmd: AudioCommand::SetNormalization(en),
@@ -2087,6 +2521,8 @@ fn decoder_loop(
                             );
                             let cur_secs = cur_frames as f64 / OUTPUT_SAMPLE_RATE as f64;
                             if let Ok(frame_pos) = dec.seek(cur_secs) {
+                                mix_out_buf.clear();
+                                mix_out_offset = 0;
                                 request_ring_flush(&prod, &shared, &mut flush_ring);
                                 reset_position_seqlock(
                                     &pos_seq,
@@ -2121,16 +2557,23 @@ fn decoder_loop(
         }
 
         // Park at 0 Hz when idle or paused with ringbuf full / at EOF (zero 4ms/25ms spin!).
+        if active.is_none() && shared.playing.load(Ordering::Acquire) {
+            shared.playing.store(false, Ordering::Release);
+            telemetry.lock().is_playing = false;
+        }
         let is_playing = shared.playing.load(Ordering::Acquire);
         let ring_full = prod.vacant_len() < 2048;
         let at_eof = active.as_ref().is_some_and(|d| d.eof);
+        let has_pending_mix = mix_out_offset < mix_out_buf.len();
         let should_park = active.is_none()
             || (!is_playing
                 && !flush_ring
                 && !manual_mix_now
-                && (ring_full || (at_eof && !speed_pitch.has_pending())));
+                && (ring_full || (at_eof && !speed_pitch.has_pending() && !has_pending_mix)));
         if should_park {
             if active.is_none() {
+                mix_out_buf.clear();
+                mix_out_offset = 0;
                 if mix_out_buf.capacity() > 65536 {
                     mix_out_buf = Vec::with_capacity(8192);
                 }
@@ -2140,11 +2583,12 @@ fn decoder_loop(
                 #[cfg(feature = "lite")]
                 crate::trim_process_heap();
             }
-            if preload_inflight_id.is_some() {
+            if preload_inflight.is_some() {
                 match cmd_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(c) => pending_cmd = Some(c),
+                    Ok(c) => pending_cmds.push_back(c),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        preload_gen.fetch_add(1, Ordering::AcqRel);
                         shared.playing.store(false, Ordering::Release);
                         shared.wake_sink();
                         return;
@@ -2152,8 +2596,9 @@ fn decoder_loop(
                 }
             } else {
                 match cmd_rx.recv() {
-                    Ok(c) => pending_cmd = Some(c),
+                    Ok(c) => pending_cmds.push_back(c),
                     Err(_) => {
+                        preload_gen.fetch_add(1, Ordering::AcqRel);
                         shared.playing.store(false, Ordering::Release);
                         shared.wake_sink();
                         return;
@@ -2186,6 +2631,21 @@ fn decoder_loop(
             flush_ring = false;
         }
 
+        // Drain any residual DJ/Neural mixed output non-blockingly so commands stay responsive
+        // and pausing never drops unpushed blended frames.
+        if mix_out_offset < mix_out_buf.len()
+            && !flush_pending_mix_out(
+                &mut prod,
+                &mut mix_out_buf,
+                &mut mix_out_offset,
+                &mut scaled_buf,
+                &mut speed_pitch,
+            )
+        {
+            std::thread::sleep(Duration::from_millis(3));
+            continue;
+        }
+
         let Some(dec) = active.as_mut() else {
             continue;
         };
@@ -2196,6 +2656,7 @@ fn decoder_loop(
                 |(tr, next_dec)| {
                     tr.from_track_id == dec.req.track_id
                         && tr.to_track_id == next_dec.req.track_id
+                        && dec.req.track_id != next_dec.req.track_id
                         && !tr.pcm_48k.is_empty()
                         && (dec.decoded_secs() >= tr.trigger_at_secs
                             || (manual_mix_now && (dec.decoded_secs() - tr.trigger_at_secs).abs() <= 3.0))
@@ -2307,6 +2768,7 @@ fn decoder_loop(
                 let waiting_for_armed_neural = pending_neural.as_ref().is_some_and(|tr| {
                     tr.from_track_id == dec.req.track_id
                         && tr.to_track_id == next_dec.req.track_id
+                        && tr.from_track_id != tr.to_track_id
                         && !tr.pcm_48k.is_empty()
                 });
 
@@ -2318,16 +2780,32 @@ fn decoder_loop(
                     let trigger_secs = if dj_cfg.enabled {
                         match dj_cfg.set_mode {
                             DjSetMode::Party => {
-                                if let Some(ref a) = dec.req.dj_analysis {
-                                    a.mid_exit_secs.clamp(28.0, (dur_a - 8.0).max(28.0))
+                                let max_trigger = (dur_a - 4.0).max(6.0);
+                                if dur_a < 36.0 {
+                                    let fallback = (dur_a * 0.45).clamp(6.0, max_trigger);
+                                    if let Some(ref a) = dec.req.dj_analysis
+                                        && a.mid_exit_secs.is_finite()
+                                    {
+                                        a.mid_exit_secs.clamp(6.0, max_trigger)
+                                    } else {
+                                        fallback
+                                    }
+                                } else if let Some(ref a) = dec.req.dj_analysis
+                                    && a.mid_exit_secs.is_finite()
+                                {
+                                    let hi = (dur_a - 8.0).max(28.0);
+                                    a.mid_exit_secs.clamp(28.0, hi)
                                 } else {
                                     (dur_a * 0.45).clamp(36.0, 62.0).min((dur_a - 8.0).max(20.0))
                                 }
                             }
                             DjSetMode::FullTrack => {
-                                if let Some(ref a) = dec.req.dj_analysis {
-                                    a.outro_cue_secs
-                                        .clamp((dur_a - t_secs as f64 - 6.0).max(8.0), dur_a - 3.5)
+                                if let Some(ref a) = dec.req.dj_analysis
+                                    && a.outro_cue_secs.is_finite()
+                                {
+                                    let lo = (dur_a - t_secs as f64 - 6.0).max(8.0);
+                                    let hi = (dur_a - 3.5).max(lo);
+                                    a.outro_cue_secs.clamp(lo, hi)
                                 } else {
                                     (dur_a - t_secs as f64).max(dur_a * 0.5)
                                 }
@@ -2374,9 +2852,15 @@ fn decoder_loop(
                     // Always cue Deck B cleanly to its intro_cue_secs (leading silence skip only, never mid-lyric!)
                     if use_dj
                         && let Some(ref b) = next_dec.req.dj_analysis
-                            && b.intro_cue_secs > 0.15 && b.intro_cue_secs < 6.0 {
-                                let _ = next_dec.seek(b.intro_cue_secs);
-                            }
+                        && b.intro_cue_secs > 0.15
+                        && b.intro_cue_secs < 6.0
+                    {
+                        let _ = next_dec.seek(b.intro_cue_secs);
+                    }
+                    let unconsumed_b =
+                        (next_dec.pending_out.len().saturating_sub(next_dec.pending_offset) / 2)
+                            as u64;
+                    dj_b_start_frame = next_dec.decoded_frames.saturating_sub(unconsumed_b);
 
                     let fx_name = proc.fx_label.to_string();
                     let next_tid = next_dec.req.track_id.clone();
@@ -2442,6 +2926,7 @@ fn decoder_loop(
                 let search_samples = search_frames * 2;
 
                 let mut raw_b_window = Vec::with_capacity(search_samples);
+                let mut next_dec_err: Option<anyhow::Error> = None;
                 while raw_b_window.len() < search_samples && !next_dec.eof {
                     if next_dec.pending_offset < next_dec.pending_out.len() {
                         let avail = next_dec.pending_out.len() - next_dec.pending_offset;
@@ -2451,11 +2936,32 @@ fn decoder_loop(
                                 [next_dec.pending_offset..next_dec.pending_offset + take],
                         );
                         next_dec.pending_offset += take;
-                    } else if next_dec.decode_next_packet().unwrap_or(false) {
-                        continue;
                     } else {
-                        break;
+                        match next_dec.decode_next_packet() {
+                            Ok(true) => continue,
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::error!(
+                                    "Deck B decode error during Neural DJ exit for {}: {e:#}",
+                                    next_dec.req.track_id
+                                );
+                                next_dec_err = Some(e);
+                                break;
+                            }
+                        }
                     }
+                }
+                if let Some(err) = next_dec_err {
+                    let mut t = telemetry.lock();
+                    t.dj_mixing = false;
+                    t.dj_mix_progress = 0.0;
+                    t.dj_active_fx.clear();
+                    t.dj_next_track_id = None;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
+                    t.last_error = Some(format!("Ошибка декодирования: {err:#}"));
+                    t.last_error_http_status = extract_http_fatal_status(&err);
+                    continue;
                 }
 
                 let mut scaled_b_window = Vec::with_capacity(raw_b_window.len());
@@ -2497,7 +3003,14 @@ fn decoder_loop(
                     mix_out_buf.push(tail_slice[idx_t] * w_a + bl * w_b);
                     mix_out_buf.push(tail_slice[idx_t + 1] * w_a + br * w_b);
                 }
-                push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch, &shared.playing);
+                mix_out_offset = 0;
+                let _ = flush_pending_mix_out(
+                    &mut prod,
+                    &mut mix_out_buf,
+                    &mut mix_out_offset,
+                    &mut scaled_buf,
+                    &mut speed_pitch,
+                );
 
                 // Put the EXACT unscaled remaining frames of `raw_b_window` right after `matched_lag + tail_frames`
                 // back at the front of `next_dec.pending_out` so Deck B continues without missing ONE sample!
@@ -2513,12 +3026,19 @@ fn decoder_loop(
 
                 let next_id = next_dec.req.track_id.clone();
                 let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
-                let buffered_frames =
-                    ((prod.occupied_len() / 2) as f64 * speed_pitch.speed() as f64) as u64;
-                let cur_deck_b_pos = next_dec
+                let speed = speed_pitch.speed() as f64;
+                let unpushed_mix_frames =
+                    ((mix_out_buf.len().saturating_sub(mix_out_offset) / 2) as f64 * speed) as u64;
+                let buffered_frames = (((prod.occupied_len() / 2) as f64 * speed) as u64)
+                    .saturating_add(unpushed_mix_frames);
+                let unconsumed_b_frames =
+                    (next_dec.pending_out.len().saturating_sub(next_dec.pending_offset) / 2) as u64;
+                let next_emitted_frames = next_dec
                     .decoded_frames
-                    .saturating_sub(((next_dec.pending_out.len() - next_dec.pending_offset) / 2) as u64)
-                    .saturating_sub(buffered_frames);
+                    .saturating_sub(unconsumed_b_frames);
+                let blended_b_frames = b_avail_frames
+                    .saturating_sub(matched_lag)
+                    .min(tail_frames) as u64;
                 let cur_bpm = next_dec
                     .req
                     .dj_analysis
@@ -2531,31 +3051,65 @@ fn decoder_loop(
                     .as_ref()
                     .map(|a| a.camelot.clone())
                     .filter(|s| !s.is_empty());
-
-                reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
-                pushed_source_frames = buffered_frames;
                 let next_q = next_dec.stream_quality.clone();
                 active = Some(next_dec);
 
-                let mut t = telemetry.lock();
-                t.track_id = Some(next_id.clone());
-                t.stream_quality = next_q;
-                t.duration_secs = next_dur;
-                t.gapless_switched_track_id = Some(next_id);
-                t.finished_counter = t.finished_counter.wrapping_add(1);
-                t.dj_mixing = false;
-                t.dj_mix_progress = 0.0;
-                t.dj_active_fx.clear();
-                t.dj_next_track_id = None;
-                t.current_bpm = cur_bpm;
-                t.current_camelot = cur_cam;
-                t.next_bpm = None;
-                t.next_camelot = None;
+                if blended_b_frames >= buffered_frames {
+                    let cur_deck_b_pos = next_emitted_frames.saturating_sub(buffered_frames);
+                    reset_position_seqlock(
+                        &pos_seq,
+                        &base_pos_frames,
+                        &shared.played_frames,
+                        cur_deck_b_pos,
+                    );
+                    pushed_source_frames = buffered_frames;
+                    let mut t = telemetry.lock();
+                    t.track_id = Some(next_id.clone());
+                    t.stream_quality = next_q;
+                    t.duration_secs = next_dur;
+                    t.gapless_switched_track_id = Some(next_id);
+                    t.finished_counter = t.finished_counter.wrapping_add(1);
+                    t.dj_mixing = false;
+                    t.dj_mix_progress = 0.0;
+                    t.dj_active_fx.clear();
+                    t.dj_next_track_id = None;
+                    t.current_bpm = cur_bpm;
+                    t.current_camelot = cur_cam;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
+                } else {
+                    if let Some(prev_pg) = pending_gapless.take() {
+                        commit_pending_gapless(
+                            prev_pg,
+                            &pos_seq,
+                            &base_pos_frames,
+                            &shared.played_frames,
+                            &mut pushed_source_frames,
+                            &telemetry,
+                        );
+                    }
+                    let cur_played = shared.played_frames.load(Ordering::Acquire);
+                    let delay_frames = buffered_frames - blended_b_frames;
+                    let handoff_at_played = cur_played.saturating_add(delay_frames);
+                    let handoff_base_frames = next_emitted_frames.saturating_sub(blended_b_frames);
+                    pushed_source_frames = cur_played.saturating_add(buffered_frames);
+                    pending_gapless = Some(PendingGaplessSwitch {
+                        handoff_at_played,
+                        handoff_base_frames,
+                        next_id,
+                        next_dur,
+                        next_q,
+                        cur_bpm,
+                        cur_cam,
+                    });
+                    telemetry.lock().dj_mix_progress = 1.0;
+                }
             } else {
                 let mut t = telemetry.lock();
                 t.dj_mixing = false;
                 t.dj_mix_progress = 0.0;
                 t.dj_active_fx.clear();
+                t.dj_next_track_id = None;
             }
             continue;
         }
@@ -2563,6 +3117,8 @@ fn decoder_loop(
         // ── Dual-Deck Active DSP Fallback Transition Mixing Path ──
         if let Some(ref mut proc) = dj_proc {
             let mut promote_next = false;
+            let mut abort_broken_next = false;
+            let mut broken_next_err: Option<anyhow::Error> = None;
 
             if let Some(ref mut next_dec) = preloaded {
                 // Keep Deck B fed ahead of Deck A
@@ -2576,39 +3132,90 @@ fn decoder_loop(
                                 proc.push_deck_b(&next_dec.pending_out[next_dec.pending_offset..]);
                                 next_dec.pending_offset = next_dec.pending_out.len();
                             }
-                            Ok(false) | Err(_) => break,
+                            Ok(false) => break,
+                            Err(e) => {
+                                tracing::error!(
+                                    "Deck B decode error during DJ transition for {}: {e:#}",
+                                    next_dec.req.track_id
+                                );
+                                abort_broken_next = true;
+                                broken_next_err = Some(e);
+                                break;
+                            }
                         }
                     }
                 }
 
-                // Ensure Deck A has samples to mix
-                if dec.pending_offset >= dec.pending_out.len() && !dec.eof {
-                    let _ = dec.decode_next_packet();
-                }
+                if !abort_broken_next {
+                    // Ensure Deck A has samples to mix
+                    if dec.pending_offset >= dec.pending_out.len()
+                        && !dec.eof
+                        && let Err(e) = dec.decode_next_packet()
+                    {
+                        tracing::error!(
+                            "Deck A decode error during DJ transition for {}: {e:#}",
+                            dec.req.track_id
+                        );
+                        promote_next = true;
+                    }
 
-                if dec.pending_offset < dec.pending_out.len() && proc.deck_b_available_frames() > 0 {
-                    mix_out_buf.clear();
-                    let consumed_frames =
-                        proc.mix_frames(&dec.pending_out[dec.pending_offset..], &mut mix_out_buf);
-                    dec.pending_offset += consumed_frames * 2;
-                    push_all_pcm(&mut prod, &mix_out_buf, &mut scaled_buf, &mut speed_pitch, &shared.playing);
-                    telemetry.lock().dj_mix_progress = proc.progress();
-                } else {
-                    promote_next = true;
-                }
+                    if !promote_next
+                        && dec.pending_offset < dec.pending_out.len()
+                        && proc.deck_b_available_frames() > 0
+                    {
+                        mix_out_buf.clear();
+                        let consumed_frames =
+                            proc.mix_frames(&dec.pending_out[dec.pending_offset..], &mut mix_out_buf);
+                        dec.pending_offset += consumed_frames * 2;
+                        mix_out_offset = 0;
+                        let _ = flush_pending_mix_out(
+                            &mut prod,
+                            &mut mix_out_buf,
+                            &mut mix_out_offset,
+                            &mut scaled_buf,
+                            &mut speed_pitch,
+                        );
+                        telemetry.lock().dj_mix_progress = proc.progress();
+                    } else {
+                        promote_next = true;
+                    }
 
-                if proc.is_done() || dec.eof {
-                    promote_next = true;
+                    if proc.is_done() || dec.eof {
+                        promote_next = true;
+                    }
                 }
             } else {
                 // Preloaded disappeared unexpectedly
                 dj_proc = None;
+                dj_b_start_frame = 0;
                 let mut t = telemetry.lock();
                 t.dj_mixing = false;
                 t.dj_mix_progress = 0.0;
+                t.dj_active_fx.clear();
+                t.dj_next_track_id = None;
+            }
+
+            if abort_broken_next {
+                dj_proc = None;
+                dj_b_start_frame = 0;
+                preloaded = None;
+                let mut t = telemetry.lock();
+                t.dj_mixing = false;
+                t.dj_mix_progress = 0.0;
+                t.dj_active_fx.clear();
+                t.dj_next_track_id = None;
+                t.next_bpm = None;
+                t.next_camelot = None;
+                if let Some(err) = broken_next_err {
+                    t.last_error = Some(format!("Ошибка декодирования: {err:#}"));
+                    t.last_error_http_status = extract_http_fatal_status(&err);
+                }
+                continue;
             }
 
             if promote_next {
+                let b_start_frame = dj_b_start_frame;
+                dj_b_start_frame = 0;
                 let leftover_b = dj_proc
                     .take()
                     .map(|mut p| p.drain_remaining_deck_b())
@@ -2624,12 +3231,22 @@ fn decoder_loop(
                     }
                     let next_id = next_dec.req.track_id.clone();
                     let next_dur = next_dec.req.duration_ms as f64 / 1000.0;
-                    let buffered_frames =
-                        ((prod.occupied_len() / 2) as f64 * speed_pitch.speed() as f64) as u64;
-                    let cur_deck_b_pos = next_dec
+                    let speed = speed_pitch.speed() as f64;
+                    let unpushed_mix_frames =
+                        ((mix_out_buf.len().saturating_sub(mix_out_offset) / 2) as f64 * speed)
+                            as u64;
+                    let buffered_frames = (((prod.occupied_len() / 2) as f64 * speed) as u64)
+                        .saturating_add(unpushed_mix_frames);
+                    let unconsumed_b_frames = (next_dec
+                        .pending_out
+                        .len()
+                        .saturating_sub(next_dec.pending_offset)
+                        / 2) as u64;
+                    let next_emitted_frames = next_dec
                         .decoded_frames
-                        .saturating_sub((next_dec.pending_out.len() / 2) as u64)
-                        .saturating_sub(buffered_frames);
+                        .saturating_sub(unconsumed_b_frames);
+                    let emitted_since_b_start =
+                        next_emitted_frames.saturating_sub(b_start_frame);
                     let cur_bpm = next_dec
                         .req
                         .dj_analysis
@@ -2642,26 +3259,58 @@ fn decoder_loop(
                         .as_ref()
                         .map(|a| a.camelot.clone())
                         .filter(|s| !s.is_empty());
-
-                    reset_position_seqlock(&pos_seq, &base_pos_frames, &shared.played_frames, cur_deck_b_pos);
-                pushed_source_frames = buffered_frames;
                     let next_q = next_dec.stream_quality.clone();
                     active = Some(next_dec);
 
-                    let mut t = telemetry.lock();
-                    t.track_id = Some(next_id.clone());
-                    t.stream_quality = next_q;
-                    t.duration_secs = next_dur;
-                    t.gapless_switched_track_id = Some(next_id);
-                    t.finished_counter = t.finished_counter.wrapping_add(1);
-                    t.dj_mixing = false;
-                    t.dj_mix_progress = 0.0;
-                    t.dj_active_fx.clear();
-                    t.dj_next_track_id = None;
-                    t.current_bpm = cur_bpm;
-                    t.current_camelot = cur_cam;
-                    t.next_bpm = None;
-                    t.next_camelot = None;
+                    if emitted_since_b_start >= buffered_frames {
+                        let cur_deck_b_pos = next_emitted_frames.saturating_sub(buffered_frames);
+                        reset_position_seqlock(
+                            &pos_seq,
+                            &base_pos_frames,
+                            &shared.played_frames,
+                            cur_deck_b_pos,
+                        );
+                        pushed_source_frames = buffered_frames;
+                        let mut t = telemetry.lock();
+                        t.track_id = Some(next_id.clone());
+                        t.stream_quality = next_q;
+                        t.duration_secs = next_dur;
+                        t.gapless_switched_track_id = Some(next_id);
+                        t.finished_counter = t.finished_counter.wrapping_add(1);
+                        t.dj_mixing = false;
+                        t.dj_mix_progress = 0.0;
+                        t.dj_active_fx.clear();
+                        t.dj_next_track_id = None;
+                        t.current_bpm = cur_bpm;
+                        t.current_camelot = cur_cam;
+                        t.next_bpm = None;
+                        t.next_camelot = None;
+                    } else {
+                        if let Some(prev_pg) = pending_gapless.take() {
+                            commit_pending_gapless(
+                                prev_pg,
+                                &pos_seq,
+                                &base_pos_frames,
+                                &shared.played_frames,
+                                &mut pushed_source_frames,
+                                &telemetry,
+                            );
+                        }
+                        let cur_played = shared.played_frames.load(Ordering::Acquire);
+                        let delay_frames = buffered_frames - emitted_since_b_start;
+                        let handoff_at_played = cur_played.saturating_add(delay_frames);
+                        pushed_source_frames = cur_played.saturating_add(buffered_frames);
+                        pending_gapless = Some(PendingGaplessSwitch {
+                            handoff_at_played,
+                            handoff_base_frames: b_start_frame,
+                            next_id,
+                            next_dur,
+                            next_q,
+                            cur_bpm,
+                            cur_cam,
+                        });
+                        telemetry.lock().dj_mix_progress = 1.0;
+                    }
                 }
             }
             continue;
@@ -2746,6 +3395,7 @@ fn decoder_loop(
                     active = Some(next_dec);
                     pending_gapless = Some(PendingGaplessSwitch {
                         handoff_at_played,
+                        handoff_base_frames: 0,
                         next_id,
                         next_dur,
                         next_q,
@@ -2769,10 +3419,13 @@ fn decoder_loop(
                     }
                     active = None;
                     preloaded = None;
+                    pending_gapless = None;
                     active_neural = None;
                     pending_neural = None;
                     dj_proc = None;
-                    preload_inflight_id = None;
+                    dj_b_start_frame = 0;
+                    preload_gen.fetch_add(1, Ordering::AcqRel);
+                    preload_inflight = None;
                     has_active_track.store(false, Ordering::Release);
                     active_stream_stalled.store(false, Ordering::Release);
                     shared.stopped.store(true, Ordering::Release);
@@ -2785,6 +3438,15 @@ fn decoder_loop(
                     t.track_id = None;
                     t.stream_quality = None;
                     t.is_playing = false;
+                    t.is_buffering = false;
+                    t.dj_mixing = false;
+                    t.dj_mix_progress = 0.0;
+                    t.dj_active_fx.clear();
+                    t.dj_next_track_id = None;
+                    t.current_bpm = None;
+                    t.current_camelot = None;
+                    t.next_bpm = None;
+                    t.next_camelot = None;
                     t.last_error_http_status = None;
                     t.last_finished_was_error = false;
                     t.finished_counter = t.finished_counter.wrapping_add(1);
@@ -2794,10 +3456,16 @@ fn decoder_loop(
                 tracing::error!("Audio decode error: {e:#}");
                 active = None;
                 preloaded = None;
+                pending_gapless = None;
                 active_neural = None;
                 pending_neural = None;
                 dj_proc = None;
-                preload_inflight_id = None;
+                dj_b_start_frame = 0;
+                mix_out_buf.clear();
+                mix_out_offset = 0;
+                speed_pitch.reset();
+                preload_gen.fetch_add(1, Ordering::AcqRel);
+                preload_inflight = None;
                 has_active_track.store(false, Ordering::Release);
                 active_stream_stalled.store(false, Ordering::Release);
                 shared.stopped.store(true, Ordering::Release);
@@ -2809,6 +3477,15 @@ fn decoder_loop(
                 t.track_id = None;
                 t.stream_quality = None;
                 t.is_playing = false;
+                t.is_buffering = false;
+                t.dj_mixing = false;
+                t.dj_mix_progress = 0.0;
+                t.dj_active_fx.clear();
+                t.dj_next_track_id = None;
+                t.current_bpm = None;
+                t.current_camelot = None;
+                t.next_bpm = None;
+                t.next_camelot = None;
                 t.last_error = Some(format!("Ошибка воспроизведения: {e:#}"));
                 t.last_error_http_status = extract_http_fatal_status(&e);
                 t.last_finished_was_error = true;
@@ -2853,26 +3530,41 @@ fn push_pcm_chunk(
     n
 }
 
-fn push_all_pcm(
+/// Push as much of `mix_out_buf[mix_out_offset..]` (and any pending `speed_pitch` output)
+/// into `prod` as currently fits without blocking or dropping frames.
+/// Returns `true` when both `mix_out_buf` and `speed_pitch` are fully drained.
+fn flush_pending_mix_out(
     prod: &mut ringbuf::HeapProd<f32>,
-    slice: &[f32],
+    mix_out_buf: &mut Vec<f32>,
+    mix_out_offset: &mut usize,
     scaled_buf: &mut Vec<f32>,
     speed_pitch: &mut SpeedPitchProcessor,
-    playing: &AtomicBool,
-) {
-    let mut off = 0;
-    while off < slice.len() || speed_pitch.has_pending() {
-        if !playing.load(Ordering::Acquire) {
-            break;
-        }
-        let consumed = push_pcm_chunk(prod, &slice[off..], 1.0, scaled_buf, speed_pitch);
-        off += consumed;
-        if (off < slice.len() || speed_pitch.has_pending())
-            && (consumed == 0 || speed_pitch.has_pending())
-        {
-            std::thread::sleep(Duration::from_millis(2));
+) -> bool {
+    if speed_pitch.has_pending() {
+        speed_pitch.drain_to_ringbuf(prod);
+        if speed_pitch.has_pending() {
+            return false;
         }
     }
+    while *mix_out_offset < mix_out_buf.len() {
+        let consumed = push_pcm_chunk(
+            prod,
+            &mix_out_buf[*mix_out_offset..],
+            1.0,
+            scaled_buf,
+            speed_pitch,
+        );
+        *mix_out_offset += consumed;
+        if speed_pitch.has_pending() {
+            speed_pitch.drain_to_ringbuf(prod);
+        }
+        if consumed == 0 || speed_pitch.has_pending() {
+            return false;
+        }
+    }
+    mix_out_buf.clear();
+    *mix_out_offset = 0;
+    true
 }
 
 fn push_scaled(

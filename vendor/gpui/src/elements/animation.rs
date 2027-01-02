@@ -430,6 +430,14 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 animation_ix: 0,
                 wake: None,
             });
+            if self.animations.is_empty() {
+                let mut element = self
+                    .element
+                    .take()
+                    .expect("should only be called once")
+                    .into_any_element();
+                return ((element.request_layout(window, cx), element), state);
+            }
             let (animation_ix, delta, done, next_step) = if cx.reduce_motion() {
                 let animation_ix = self.animations.len() - 1;
                 let delta = if self.animations[animation_ix].oneshot {
@@ -442,36 +450,74 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 // The chain can be shorter than on the render that handed off to this index.
                 state.animation_ix = state.animation_ix.min(self.animations.len() - 1);
                 let animation_ix = state.animation_ix;
-                let duration = self.animations[animation_ix].duration;
+                let animation = &self.animations[animation_ix];
+                let duration = animation.duration;
 
-                let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now - cx.synced_animation_epoch;
-                    // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
-                    Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
-                } else {
-                    now - state.start
-                };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-                let mut finished = delta > 1.0;
-                let mut next_step = None;
-                if let Some(steps) = self.animations[animation_ix].steps
-                    && !duration.is_zero()
-                {
-                    // Steps rarely start on a whole nanosecond, so count them in integers.
-                    let (elapsed, duration) = (elapsed.as_nanos(), duration.as_nanos());
-                    let steps = steps.get() as u128;
-                    let step = elapsed * steps / duration;
-                    delta = (step % steps) as f32 / steps as f32;
-                    finished = self.animations[animation_ix].oneshot && step >= steps;
-                    if !finished {
-                        let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-                        next_step = Some(now + Duration::from_nanos(starts_in as u64));
+                let (delta, done, next_step) = if duration.is_zero() {
+                    if animation.oneshot {
+                        let done = if animation_ix >= self.animations.len() - 1 {
+                            true
+                        } else {
+                            state.start = now;
+                            state.animation_ix += 1;
+                            state.wake = None;
+                            false
+                        };
+                        (1.0, done, None)
+                    } else {
+                        (0.0, true, None)
                     }
-                }
+                } else {
+                    let duration_nanos = duration.as_nanos();
+                    let raw_elapsed = if animation.synced {
+                        now.saturating_duration_since(cx.synced_animation_epoch)
+                    } else {
+                        now.saturating_duration_since(state.start)
+                    };
+                    // Reduce modulo the duration before float conversion, which loses sub-second precision at scale.
+                    let elapsed_nanos = if animation.synced || !animation.oneshot {
+                        raw_elapsed.as_nanos() % duration_nanos
+                    } else {
+                        raw_elapsed.as_nanos()
+                    };
+                    let mut delta = if !animation.oneshot || elapsed_nanos <= duration_nanos {
+                        (elapsed_nanos as f64 / duration_nanos as f64) as f32
+                    } else {
+                        1.0
+                    };
+                    let mut finished = animation.oneshot && elapsed_nanos > duration_nanos;
+                    let mut next_step = None;
+                    if let Some(steps) = animation.steps {
+                        // Steps rarely start on a whole nanosecond, so count them in integers.
+                        let steps = steps.get() as u128;
+                        let step = if elapsed_nanos >= duration_nanos {
+                            steps
+                        } else {
+                            match elapsed_nanos.checked_mul(steps) {
+                                Some(product) => product / duration_nanos,
+                                None => ((elapsed_nanos as f64 / duration_nanos as f64)
+                                    * steps as f64) as u128,
+                            }
+                        };
+                        delta = (step % steps) as f32 / steps as f32;
+                        finished = animation.oneshot && step >= steps;
+                        if !finished {
+                            let starts_in = (step + 1)
+                                .checked_mul(duration_nanos)
+                                .map(|num| num.div_ceil(steps))
+                                .unwrap_or_else(|| {
+                                    (((step + 1) as f64 / steps as f64) * duration_nanos as f64)
+                                        .ceil() as u128
+                                })
+                                .saturating_sub(elapsed_nanos);
+                            next_step = Some(
+                                now + Duration::from_nanos(starts_in.min(u64::MAX as u128) as u64),
+                            );
+                        }
+                    }
 
-                let mut done = false;
-                if finished {
-                    if self.animations[animation_ix].oneshot {
+                    let mut done = false;
+                    if finished {
                         if animation_ix >= self.animations.len() - 1 {
                             done = true;
                         } else {
@@ -480,10 +526,9 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                             state.wake = None;
                         }
                         delta = 1.0;
-                    } else {
-                        delta %= 1.0;
                     }
-                }
+                    (delta, done, next_step)
+                };
                 (animation_ix, delta, done, next_step)
             };
             let delta = (self.animations[animation_ix].easing)(delta);

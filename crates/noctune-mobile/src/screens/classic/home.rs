@@ -147,7 +147,7 @@ script_mod! {
                             height: 54
                             View{
                                 width: Fill height: Fit flow: Right spacing: 12 align: Align{y: 0.5}
-                                ClassicIconPlayWhite{ width: 18 height: 18 }
+                                resume_play_ico := ClassicIconPlayWhite{ width: 18 height: 18 }
                                 View{
                                     width: Fill height: Fit flow: Down spacing: 3
                                     resume_title := Label{
@@ -445,6 +445,14 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(wave_sub_lbl)).set_text(cx, &wave_sub);
     ui.label(cx, ids!(wave_sub_lbl))
         .set_visible(cx, show_wave_sub);
+    ui.label(cx, ids!(btn_wave_tune.content.label)).set_text(
+        cx,
+        if provider_mode.uses_yandex() {
+            "Настроить волну · На двоих"
+        } else {
+            "Настроить волну"
+        },
+    );
 
     let likes_sub = if core.is_some() {
         plural_ru(liked_count, "трек", "трека", "треков")
@@ -529,6 +537,11 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         ui.widget(cx, ids!(wave_resume)),
         resume_bg,
         palette.border_subtle,
+    );
+    crate::widgets::primitives::set_vector_tint(
+        cx,
+        ui.widget(cx, ids!(resume_play_ico)),
+        palette.text_primary,
     );
     ui.label(cx, ids!(resume_title))
         .set_text_color(cx, palette.text_primary);

@@ -224,20 +224,55 @@ impl Default for ThemePalette {
 impl ThemePalette {
     pub fn classic(accent_id: &str, bg_id: &str) -> Self {
         let mut palette = Self::resolve(accent_id, bg_id);
-        let accent = ACCENT_PRESETS.iter().find(|p| p.id == palette.accent_id)
+        let base_accent = ACCENT_PRESETS
+            .iter()
+            .find(|p| p.id == palette.accent_id)
             .map_or(palette.accent_hex, |p| p.primary_hex);
-        let card = BG_PRESETS.iter().find(|p| p.id == palette.bg_id)
-            .map_or(palette.bg_outer_hex, |p| p.card_hex);
-        palette.accent_hex = accent;
-        palette.accent_primary = srgb(accent);
-        palette.on_accent_hex = contrast_ink(accent);
-        palette.on_accent = srgb(palette.on_accent_hex);
+        let (card, hover) = BG_PRESETS
+            .iter()
+            .find(|p| p.id == palette.bg_id)
+            .map_or(
+                (vec4_to_rgb_hex(palette.bg_card), vec4_to_rgb_hex(palette.bg_hover)),
+                |p| (p.card_hex, p.hover_hex),
+            );
+
+        // Keep base Classic literal `srgb(0x...)` assignments first for
+        // `scripts/check-mobile-ui.rs`'s static contrast parser, then lift
+        // non-monolith tokens via `ensure_contrast_aa` against `hover`.
         palette.border_subtle = srgb(mix_hex(card, 0xffffff, 0.12));
         palette.text_primary = srgb(0xf5f5f7);
         palette.text_secondary = srgb(0xc3bfca);
         palette.text_muted = srgb(0x8e8e9a);
         palette.danger_bg = srgb(0x52282e);
         palette.danger_fg = srgb(0xffdada);
+
+        let accent_hex = if palette.bg_id == "monolith" {
+            base_accent
+        } else {
+            let lifted_primary = ensure_contrast_aa(0xf5f5f7, hover, 4.6);
+            let lifted_secondary = ensure_contrast_aa(0xc3bfca, hover, 4.6);
+            let lifted_muted = ensure_contrast_aa(0x8e8e9a, hover, 4.6);
+            let lifted_danger_fg = ensure_contrast_aa(0xffdada, hover, 4.6);
+            if lifted_primary != 0xf5f5f7 {
+                palette.text_primary = srgb(lifted_primary);
+            }
+            if lifted_secondary != 0xc3bfca {
+                palette.text_secondary = srgb(lifted_secondary);
+            }
+            if lifted_muted != 0x8e8e9a {
+                palette.text_muted = srgb(lifted_muted);
+            }
+            if lifted_danger_fg != 0xffdada {
+                palette.danger_fg = srgb(lifted_danger_fg);
+            }
+            ensure_contrast_aa(base_accent, hover, 4.6)
+        };
+
+        palette.accent_hex = accent_hex;
+        palette.accent_primary = srgb(accent_hex);
+        palette.accent_surface = srgb(mix_hex(card, accent_hex, 0.22));
+        palette.on_accent_hex = contrast_ink(accent_hex);
+        palette.on_accent = srgb(palette.on_accent_hex);
         palette
     }
 
@@ -803,6 +838,93 @@ mod tests {
                     clear_icon_ratio >= 3.0,
                     "LG clear scrim white icon ratio {clear_icon_ratio:.2} < 3.0"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn classic_palette_meets_wcag_aa_and_syncs_accent_surface() {
+        let mono = ThemePalette::classic("amber", "monolith");
+        assert!(!mono.is_liquid_glass);
+        assert_eq!(vec4_to_rgb(mono.text_primary), 0xf5f5f7);
+        assert_eq!(vec4_to_rgb(mono.text_secondary), 0xc3bfca);
+        assert_eq!(vec4_to_rgb(mono.text_muted), 0x8e8e9a);
+        assert_eq!(vec4_to_rgb(mono.danger_bg), 0x52282e);
+        assert_eq!(vec4_to_rgb(mono.danger_fg), 0xffdada);
+        assert_eq!(mono.accent_hex, 0xff6b2c);
+        assert_eq!(vec4_to_rgb(mono.accent_primary), 0xff6b2c);
+
+        for accent in ACCENT_PRESETS {
+            for bg in BG_PRESETS {
+                let p = ThemePalette::classic(accent.id, bg.id);
+                assert!(!p.is_liquid_glass);
+                assert_eq!(vec4_to_rgb(p.accent_primary), p.accent_hex);
+                assert_eq!(
+                    vec4_to_rgb(p.accent_surface),
+                    mix_hex(bg.card_hex, p.accent_hex, 0.22),
+                    "classic {}/{} accent_surface out of sync with accent_primary",
+                    accent.id,
+                    bg.id
+                );
+
+                let on_accent_ratio = wcag_contrast_ratio(p.on_accent_hex, p.accent_hex);
+                assert!(
+                    on_accent_ratio >= 4.5,
+                    "classic {}/{} on_accent ratio {on_accent_ratio:.2} < 4.5",
+                    accent.id,
+                    bg.id
+                );
+                let alt_ink = if p.on_accent_hex == 0xffffff {
+                    0x08080a
+                } else {
+                    0xffffff
+                };
+                assert!(
+                    on_accent_ratio >= wcag_contrast_ratio(alt_ink, p.accent_hex),
+                    "classic {}/{} on_accent ink is suboptimal",
+                    accent.id,
+                    bg.id
+                );
+
+                let danger_ratio =
+                    wcag_contrast_ratio(vec4_to_rgb(p.danger_fg), vec4_to_rgb(p.danger_bg));
+                assert!(
+                    danger_ratio >= 4.5,
+                    "classic {}/{} danger_fg on danger_bg ratio {danger_ratio:.2} < 4.5",
+                    accent.id,
+                    bg.id
+                );
+
+                let surfaces = if bg.id == "monolith" {
+                    vec![bg.outer_hex, bg.card_hex]
+                } else {
+                    vec![bg.outer_hex, bg.card_hex, bg.hover_hex]
+                };
+                for surface in surfaces {
+                    for (name, color) in [
+                        ("text_primary", p.text_primary),
+                        ("text_secondary", p.text_secondary),
+                        ("text_muted", p.text_muted),
+                        ("danger_fg", p.danger_fg),
+                    ] {
+                        let ratio = wcag_contrast_ratio(vec4_to_rgb(color), surface);
+                        assert!(
+                            ratio >= 4.5,
+                            "classic {}/{} {name} on {surface:#08x} ratio {ratio:.2} < 4.5",
+                            accent.id,
+                            bg.id
+                        );
+                    }
+                    if bg.id != "monolith" {
+                        let accent_ratio = wcag_contrast_ratio(p.accent_hex, surface);
+                        assert!(
+                            accent_ratio >= 4.5,
+                            "classic {}/{} accent_primary on {surface:#08x} ratio {accent_ratio:.2} < 4.5",
+                            accent.id,
+                            bg.id
+                        );
+                    }
+                }
             }
         }
     }

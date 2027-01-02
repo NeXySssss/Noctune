@@ -285,6 +285,7 @@ pub struct YtMusicClient {
     endpoints: YtEndpointConfig,
     auth: RwLock<Option<YtCookieAuth>>,
     visitor_data: RwLock<Option<String>>,
+    visitor_fetch_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for YtMusicClient {
@@ -308,6 +309,7 @@ impl YtMusicClient {
             endpoints,
             auth: RwLock::new(None),
             visitor_data: RwLock::new(None),
+            visitor_fetch_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -332,6 +334,11 @@ impl YtMusicClient {
     }
 
     pub async fn ensure_visitor_data(&self) -> Option<String> {
+        if let Some(existing) = self.visitor_data.read().clone() {
+            return Some(existing);
+        }
+
+        let _guard = self.visitor_fetch_lock.lock().await;
         if let Some(existing) = self.visitor_data.read().clone() {
             return Some(existing);
         }
@@ -410,13 +417,22 @@ impl YtMusicClient {
             None => self.ensure_visitor_data().await,
         };
 
-        let client_ctx = json!({
-            "clientName": InnerTubeClientKind::WebRemix.client_name(),
-            "clientVersion": self.endpoints.client_version,
-            "hl": self.endpoints.hl,
-            "gl": self.endpoints.gl,
-            "visitorData": vd.as_deref().unwrap_or(""),
-        });
+        let mut client_ctx = serde_json::Map::new();
+        client_ctx.insert(
+            "clientName".to_string(),
+            json!(InnerTubeClientKind::WebRemix.client_name()),
+        );
+        client_ctx.insert(
+            "clientVersion".to_string(),
+            json!(self.endpoints.client_version),
+        );
+        client_ctx.insert("hl".to_string(), json!(self.endpoints.hl));
+        client_ctx.insert("gl".to_string(), json!(self.endpoints.gl));
+        if let Some(ref v) = vd
+            && !v.trim().is_empty()
+        {
+            client_ctx.insert("visitorData".to_string(), json!(v));
+        }
 
         if let Some(obj) = payload.as_object_mut() {
             obj.insert(
@@ -587,19 +603,23 @@ impl YtMusicClient {
             }
         };
 
+        let mut any_ok = false;
         if let Ok(ref r) = songs_res {
+            any_ok = true;
             push_tracks(r.tracks.clone(), false);
         }
         if let Ok(r) = videos_res {
+            any_ok = true;
             push_tracks(r.videos, true);
             push_tracks(r.tracks, true);
         }
         if let Ok(r) = variants_res {
+            any_ok = true;
             push_tracks(r.tracks, false);
             push_tracks(r.videos, true);
         }
 
-        if out.is_empty() {
+        if out.is_empty() && !any_ok {
             // Propagate error only if all three failed
             songs_res?;
         }
@@ -676,9 +696,19 @@ impl YtMusicClient {
                 break;
             }
             pages += 1;
-            let cont_val = self
+            let cont_val = match self
                 .post_innertube("browse", json!({ "continuation": cont_token }), None)
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        "Playlist continuation page {pages} failed for {playlist_id}: {err}"
+                    );
+                    next_cont = Some(cont_token);
+                    break;
+                }
+            };
             let (more_tracks, following_cont) = parse_playlist_continuation(&cont_val);
             let mut added = 0usize;
             for t in more_tracks {
@@ -1096,13 +1126,18 @@ fn extract_visitor_data_from_html(html: &str) -> Option<String> {
         r#""visitorData":""#,
         r#"\"VISITOR_DATA\":\""#,
     ] {
-        if let Some(pos) = html.find(needle) {
-            let rest = &html[pos + needle.len()..];
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = html[search_from..].find(needle) {
+            let after_needle = search_from + rel_pos + needle.len();
+            let rest = &html[after_needle..];
             if let Some(end) = rest.find('"') {
                 let candidate = rest[..end].trim_end_matches('\\');
-                if !candidate.is_empty() && candidate.len() >= 8 {
+                if !candidate.trim().is_empty() && candidate.len() >= 8 {
                     return Some(candidate.to_string());
                 }
+                search_from = after_needle + end;
+            } else {
+                break;
             }
         }
     }
@@ -1206,6 +1241,7 @@ fn is_ignored_metadata_token(lower: &str) -> bool {
             | "single"
             | "сингл"
             | "ep"
+            | "мини-альбом"
             | "playlist"
             | "плейлист"
             | "подкаст"
@@ -1316,6 +1352,15 @@ fn parse_duration_text(text: &str) -> Option<u64> {
     }
 }
 
+fn is_views_or_plays_token(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && (trimmed.contains("view")
+            || trimmed.contains("просм")
+            || trimmed.contains("прослуш")
+            || trimmed.ends_with(" plays"))
+}
+
 fn has_explicit_badge(item: &Value) -> bool {
     let check_arr = |arr: &[Value]| {
         arr.iter().any(|b| {
@@ -1378,12 +1423,7 @@ fn extract_artists_and_album_from_runs(runs: &[Value]) -> (Vec<YtArtistRef>, Opt
             continue;
         }
         let lower = text.to_lowercase();
-        if lower.contains("view")
-            || lower.contains("просм")
-            || lower.contains("прослуш")
-            || (lower.ends_with(" plays")
-                && lower.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        {
+        if is_views_or_plays_token(&lower) {
             views_text = Some(text.to_string());
             continue;
         }
@@ -1680,17 +1720,17 @@ fn parse_two_row_playlist(item: &Value) -> Option<YtPlaylist> {
     })
 }
 
-fn collect_shelves(val: &Value, out: &mut Vec<Value>) {
+fn collect_shelves<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     match val {
         Value::Object(map) => {
             if let Some(shelf) = map.get("musicShelfRenderer") {
-                out.push(shelf.clone());
+                out.push(shelf);
             }
             if let Some(shelf) = map.get("musicPlaylistShelfRenderer") {
-                out.push(shelf.clone());
+                out.push(shelf);
             }
             if let Some(carousel) = map.get("musicCarouselShelfRenderer") {
-                out.push(carousel.clone());
+                out.push(carousel);
             }
             for child in map.values() {
                 collect_shelves(child, out);
@@ -1705,20 +1745,20 @@ fn collect_shelves(val: &Value, out: &mut Vec<Value>) {
     }
 }
 
-fn collect_home_shelves(val: &Value, out: &mut Vec<Value>) {
+fn collect_home_shelves<'a>(val: &'a Value, out: &mut Vec<&'a Value>) {
     match val {
         Value::Object(map) => {
             if let Some(shelf) = map.get("musicShelfRenderer") {
-                out.push(shelf.clone());
+                out.push(shelf);
             }
             if let Some(shelf) = map.get("musicPlaylistShelfRenderer") {
-                out.push(shelf.clone());
+                out.push(shelf);
             }
             if let Some(carousel) = map.get("musicCarouselShelfRenderer") {
-                out.push(carousel.clone());
+                out.push(carousel);
             }
             if let Some(grid) = map.get("gridRenderer") {
-                out.push(grid.clone());
+                out.push(grid);
             }
             for child in map.values() {
                 collect_home_shelves(child, out);
@@ -2588,12 +2628,17 @@ fn parse_playlist_continuation(val: &Value) -> (Vec<YtTrack>, Option<String>) {
         }
     }
 
-    if let Some(shelf_cont) = val.pointer("/continuationContents/musicPlaylistShelfContinuation") {
-        if let Some(entries) = shelf_cont.get("contents").and_then(Value::as_array) {
-            process_entries(entries, &mut tracks, &mut seen, &mut continuation);
-        }
-        if continuation.is_none() {
-            continuation = extract_continuation_token(shelf_cont);
+    for ptr in [
+        "/continuationContents/musicPlaylistShelfContinuation",
+        "/continuationContents/musicShelfContinuation",
+    ] {
+        if let Some(shelf_cont) = val.pointer(ptr) {
+            if let Some(entries) = shelf_cont.get("contents").and_then(Value::as_array) {
+                process_entries(entries, &mut tracks, &mut seen, &mut continuation);
+            }
+            if continuation.is_none() {
+                continuation = extract_continuation_token(shelf_cont);
+            }
         }
     }
 
@@ -2843,9 +2888,7 @@ fn parse_two_row_track(item: &Value) -> Option<YtTrack> {
             if is_ignored_metadata_token(&lower)
                 || parse_duration_text(seg).is_some()
                 || seg.parse::<i32>().is_ok()
-                || lower.contains("view")
-                || lower.contains("просм")
-                || lower.contains("прослуш")
+                || is_views_or_plays_token(&lower)
             {
                 continue;
             }
@@ -3104,7 +3147,7 @@ pub fn parse_home_shelves(val: &Value) -> Vec<YtHomeShelf> {
     let mut out = Vec::new();
 
     for shelf in raw_shelves {
-        let title = shelf_header_title(&shelf);
+        let title = shelf_header_title(shelf);
         let Some(contents) = shelf
             .get("contents")
             .or_else(|| shelf.get("items"))
@@ -3383,6 +3426,18 @@ fn extract_string_or_runs(val: &Value) -> Option<String> {
         })
 }
 
+fn extract_lyric_line(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.trim().to_string());
+    }
+    if val.get("simpleText").and_then(Value::as_str).is_some()
+        || val.get("runs").and_then(Value::as_array).is_some()
+    {
+        return Some(join_runs_text(val));
+    }
+    None
+}
+
 pub fn parse_lyrics_response(val: &Value) -> Option<YtLyrics> {
     let mut plain_text = String::new();
     let mut source: Option<String> = None;
@@ -3406,8 +3461,8 @@ pub fn parse_lyrics_response(val: &Value) -> Option<YtLyrics> {
                         for entry in entries {
                             let line = entry
                                 .get("lyricLine")
-                                .and_then(extract_string_or_runs)
-                                .or_else(|| entry.get("text").and_then(extract_string_or_runs));
+                                .and_then(extract_lyric_line)
+                                .or_else(|| entry.get("text").and_then(extract_lyric_line));
                             let start_ms = entry
                                 .pointer("/cueRange/startTimeMilliseconds")
                                 .or_else(|| entry.get("startTimeMilliseconds"))
@@ -3455,16 +3510,16 @@ pub fn parse_lyrics_response(val: &Value) -> Option<YtLyrics> {
 
     walk(val, &mut plain_text, &mut source, &mut timed_lines);
 
+    if plain_text.trim().is_empty() && timed_lines.iter().all(|(_, line)| line.trim().is_empty()) {
+        return None;
+    }
+
     if plain_text.trim().is_empty() && !timed_lines.is_empty() {
         plain_text = timed_lines
             .iter()
             .map(|(_, line)| line.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-    }
-
-    if plain_text.trim().is_empty() && timed_lines.is_empty() {
-        return None;
     }
 
     Some(YtLyrics {

@@ -73,11 +73,34 @@ impl NoctuneApp {
                 .offline_tracks
                 .iter()
                 .map(|(t, _)| t)
+                // Offline view has no Tagify toolbar or #tag filter placeholder (see library.rs).
                 .filter(|t| self.matches_track_filter(t, &self.offline_filter, false))
                 .cloned()
                 .collect(),
             _ => self.tracks_for_source(source),
         }
+    }
+
+    fn track_at_or_by_id<'a>(
+        iter: impl Iterator<Item = &'a Track>,
+        idx: usize,
+        track_id: &str,
+    ) -> Option<Track> {
+        let mut fallback = None;
+        for (i, t) in iter.enumerate() {
+            if t.id == track_id {
+                if i == idx {
+                    return Some(t.clone());
+                }
+                if fallback.is_none() {
+                    fallback = Some(t);
+                }
+            }
+            if i >= idx && fallback.is_some() {
+                return fallback.cloned();
+            }
+        }
+        fallback.cloned()
     }
 
     fn track_from_source_or_id(
@@ -86,14 +109,46 @@ impl NoctuneApp {
         idx: usize,
         track_id: &str,
     ) -> Option<Track> {
-        if let Some(t) = self.track_at_source(source, idx)
-            && t.id == track_id
-        {
-            return Some(t);
+        match source {
+            TrackSource::LikedFiltered => Self::track_at_or_by_id(
+                self.ui
+                    .liked_tracks
+                    .iter()
+                    .filter(|t| self.matches_track_filter(t, &self.likes_filter, true)),
+                idx,
+                track_id,
+            ),
+            TrackSource::Playlist => {
+                let p = self.playlist_detail.as_ref()?;
+                Self::track_at_or_by_id(
+                    p.tracks
+                        .iter()
+                        .filter_map(|e| e.track.as_ref())
+                        .filter(|t| self.matches_track_filter(t, &self.playlist_filter, true)),
+                    idx,
+                    track_id,
+                )
+            }
+            TrackSource::Offline => Self::track_at_or_by_id(
+                self.ui
+                    .offline_tracks
+                    .iter()
+                    .map(|(t, _)| t)
+                    .filter(|t| self.matches_track_filter(t, &self.offline_filter, false)),
+                idx,
+                track_id,
+            ),
+            _ => {
+                if let Some(t) = self.track_at_source(source, idx)
+                    && t.id == track_id
+                {
+                    return Some(t);
+                }
+                self.filtered_tracks_for_source(source)
+                    .into_iter()
+                    .find(|t| t.id == track_id)
+            }
         }
-        self.filtered_tracks_for_source(source)
-            .into_iter()
-            .find(|t| t.id == track_id)
     }
 
     pub(super) fn has_active_track_view_transform(&self) -> bool {
@@ -855,7 +910,12 @@ impl NoctuneApp {
                     source,
                     TrackSource::LikedFiltered | TrackSource::Playlist | TrackSource::Offline
                 ) {
-                    this.play_transformed_source(source, orig_idx, false, cx);
+                    // Use the filtered (pre-transform) list so `orig_idx` stays in the same index space.
+                    let tracks = this.filtered_tracks_for_source(source);
+                    if !tracks.is_empty() {
+                        let clamped = orig_idx.min(tracks.len().saturating_sub(1));
+                        this.play_list(tracks, clamped, cx);
+                    }
                 } else {
                     this.play_source(source, orig_idx, false, cx);
                 }
@@ -1145,6 +1205,7 @@ impl NoctuneApp {
             let empty_msg = if (source == TrackSource::LikedFiltered
                 && !self.likes_filter.trim().is_empty())
                 || (source == TrackSource::Playlist && !self.playlist_filter.trim().is_empty())
+                || (source == TrackSource::Offline && !self.offline_filter.trim().is_empty())
             {
                 "Ничего не найдено по фильтру"
             } else {

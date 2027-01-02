@@ -8,10 +8,13 @@ use anyhow::{Result, anyhow};
 use crypto::{RoomCrypto, generate_room_code, looks_like_ws_target, normalize_room_code};
 use nostr::{DEFAULT_NOSTR_RELAYS, NostrEnvelope, NostrMesh, compact_sync_for_nostr};
 #[cfg(feature = "jam-p2p")]
-use p2p::{P2pFrame, bind_guest_endpoint, bind_host_endpoint, dial_host, format_p2p_status, read_frame, write_frame};
+use p2p::{
+    P2pFrame, bind_guest_endpoint, bind_host_endpoint, compute_p2p_auth_token, dial_host,
+    format_p2p_status, read_frame, verify_p2p_auth_token, write_frame,
+};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -21,10 +24,25 @@ use noctune_api::Track;
 pub(crate) const BROADCAST_CAPACITY: usize = 128;
 const NOSTR_SYNC_DEBOUNCE_MS: u64 = 220;
 const NOSTR_PEER_TTL_SECS: u64 = 45;
+const MESH_SHUTDOWN_FLUSH_MS: u64 = 80;
 #[cfg(feature = "jam-p2p")]
 const P2P_DIAL_TIMEOUT_SECS: u64 = 12;
 #[cfg(feature = "jam-p2p")]
 const P2P_ONLINE_WAIT_SECS: u64 = 6;
+#[cfg(feature = "jam-p2p")]
+const P2P_IO_TIMEOUT_SECS: u64 = 5;
+#[cfg(feature = "jam-p2p")]
+const P2P_RETRY_BASE_SECS: u64 = 5;
+#[cfg(feature = "jam-p2p")]
+const P2P_RETRY_MAX_SECS: u64 = 60;
+
+struct MeshShutdownGuard(watch::Sender<bool>);
+
+impl Drop for MeshShutdownGuard {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JamRole {
@@ -124,16 +142,26 @@ impl HostStateSnapshot {
                 // Keep synthetic test fixtures (`sent_at_ms == 0`) deterministic while advancing
                 // every live playing host snapshot by monotonic elapsed time!
                 let (next_pos, next_sent_at) = if *is_playing && *sent_at_ms > 0 {
-                    let mut advanced = position_secs + self.captured_at.elapsed().as_secs_f64();
+                    let base = if position_secs.is_finite() {
+                        *position_secs
+                    } else {
+                        0.0
+                    };
+                    let mut advanced = base + self.captured_at.elapsed().as_secs_f64();
                     if let Some(tr) = track {
                         let dur = tr.duration_secs();
-                        if dur > 0.5 {
+                        if dur.is_finite() && dur > 0.5 {
                             advanced = advanced.clamp(0.0, dur);
                         }
                     }
-                    (advanced, chrono::Utc::now().timestamp_millis())
+                    (advanced.max(0.0), chrono::Utc::now().timestamp_millis())
                 } else if *sent_at_ms > 0 {
-                    (*position_secs, chrono::Utc::now().timestamp_millis())
+                    let base = if position_secs.is_finite() {
+                        position_secs.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    (base, chrono::Utc::now().timestamp_millis())
                 } else {
                     (*position_secs, 0)
                 };
@@ -157,14 +185,17 @@ pub(crate) fn compensate_sync_position(
     is_playing: bool,
     sent_at_ms: i64,
 ) -> f64 {
+    if !position_secs.is_finite() {
+        return 0.0;
+    }
     if !is_playing || sent_at_ms <= 0 {
-        return position_secs;
+        return position_secs.max(0.0);
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
     // Host now always stamps a fresh `sent_at_ms` right before transmitting; cap transit
     // compensation at 2.5s so wall-clock skew between devices cannot throw position off.
-    let delta_secs = ((now_ms - sent_at_ms) as f64 / 1000.0).clamp(0.0, 2.5);
-    position_secs + delta_secs
+    let delta_secs = (now_ms.saturating_sub(sent_at_ms) as f64 / 1000.0).clamp(0.0, 2.5);
+    (position_secs + delta_secs).max(0.0)
 }
 
 pub struct JamController {
@@ -246,6 +277,7 @@ impl JamController {
 
         let (bcast_tx, bcast_rx) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
         let (shut_tx, shut_rx) = watch::channel(false);
+        let (mesh_shut_tx, mesh_shut_rx) = watch::channel(false);
 
         *self.latest_host_state.write() = Some(HostStateSnapshot::new(initial_state));
         *self.outgoing_tx.write() = Some(bcast_tx.clone());
@@ -256,7 +288,7 @@ impl JamController {
 
         let host_id = uuid::Uuid::new_v4().to_string();
         let (mesh, nostr_rx, relay_count_rx) =
-            NostrMesh::spawn(rt, crypto, host_id.clone(), relays, shut_rx.clone());
+            NostrMesh::spawn(rt, crypto, host_id.clone(), relays, mesh_shut_rx);
         let mesh = Arc::new(mesh);
 
         #[cfg(feature = "jam-p2p")]
@@ -275,11 +307,13 @@ impl JamController {
         {
             let p2p_ctx = HybridHostP2pCtx {
                 my_session,
+                room_code: canonical_code.clone(),
                 use_n0,
                 shut_rx: shut_rx.clone(),
                 bcast_tx: bcast_tx.clone(),
                 latest_host_state: self.latest_host_state.clone(),
                 session_id: self.session_id.clone(),
+                next_conn_id: Arc::new(AtomicU64::new(0)),
                 iroh_addr: iroh_addr.clone(),
                 iroh_ready_tx,
                 peer_event_tx: peer_event_tx.clone(),
@@ -311,6 +345,7 @@ impl JamController {
             peers,
             peer_event_rx,
             shut_rx,
+            _mesh_shut_guard: MeshShutdownGuard(mesh_shut_tx),
         };
         rt.spawn(async move {
             run_hybrid_host_coordinator(coord_ctx).await;
@@ -327,12 +362,16 @@ impl JamController {
         initial_state: JamWireMessage,
         event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
     ) -> Result<JamSnapshot> {
+        // Bind before tearing down the existing Jam session so bind failures keep it alive.
+        let (std_listener, actual_port) = lan::bind_lan_listener(port)?;
         let my_session = self.reset_session(false);
-        let handles = lan::spawn_lan_host(
+        let handles = lan::spawn_lan_host_with_listener(
             rt,
+            std_listener,
+            actual_port,
             lan::LanHostSetup {
                 my_session,
-                port,
+                port: actual_port,
                 initial_state,
                 event_tx: event_tx.clone(),
                 snapshot: self.snapshot.clone(),
@@ -408,6 +447,7 @@ impl JamController {
 
         let (bcast_tx, outgoing_rx) = broadcast::channel::<JamWireMessage>(BROADCAST_CAPACITY);
         let (shut_tx, shut_rx) = watch::channel(false);
+        let (mesh_shut_tx, mesh_shut_rx) = watch::channel(false);
 
         *self.outgoing_tx.write() = Some(bcast_tx.clone());
         *self.shutdown_tx.write() = Some(shut_tx);
@@ -417,7 +457,7 @@ impl JamController {
 
         let guest_id = uuid::Uuid::new_v4().to_string();
         let (mesh, nostr_rx, relay_count_rx) =
-            NostrMesh::spawn(rt, crypto, guest_id.clone(), relays, shut_rx.clone());
+            NostrMesh::spawn(rt, crypto, guest_id.clone(), relays, mesh_shut_rx.clone());
 
         let ctx = HybridGuestCtx {
             my_session,
@@ -433,6 +473,8 @@ impl JamController {
             session_id: self.session_id.clone(),
             event_tx,
             shut_rx,
+            mesh_shut_rx,
+            _mesh_shut_guard: MeshShutdownGuard(mesh_shut_tx),
             rt: rt.clone(),
         };
         rt.spawn(async move {
@@ -498,24 +540,39 @@ impl JamController {
 // ─────────────────────────── Hybrid Host internals ───────────────────────────
 
 struct HostPeerEntry {
-    via_p2p: bool,
+    p2p_conns: HashSet<u64>,
     last_seen: Instant,
+}
+
+impl HostPeerEntry {
+    fn new_nostr() -> Self {
+        Self {
+            p2p_conns: HashSet::new(),
+            last_seen: Instant::now(),
+        }
+    }
+
+    fn is_p2p(&self) -> bool {
+        !self.p2p_conns.is_empty()
+    }
 }
 
 #[cfg_attr(not(feature = "jam-p2p"), allow(dead_code))]
 enum HostPeerEvent {
-    P2pConnected(String),
-    P2pDisconnected(String),
+    P2pConnected { peer_id: String, conn_id: u64 },
+    P2pDisconnected { peer_id: String, conn_id: u64 },
 }
 
 #[cfg(feature = "jam-p2p")]
 struct HybridHostP2pCtx {
     my_session: u64,
+    room_code: String,
     use_n0: bool,
     shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
     latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
     session_id: Arc<AtomicU64>,
+    next_conn_id: Arc<AtomicU64>,
     #[cfg(feature = "jam-p2p")]
     iroh_addr: Arc<RwLock<Option<iroh::EndpointAddr>>>,
     #[cfg(not(feature = "jam-p2p"))]
@@ -564,8 +621,11 @@ async fn run_hybrid_host_p2p(mut ctx: HybridHostP2pCtx) {
                 let Some(inc) = incoming else {
                     break;
                 };
+                let conn_id = ctx.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
                 let peer_ctx = HostP2pConnCtx {
                     my_session: ctx.my_session,
+                    conn_id,
+                    room_code: ctx.room_code.clone(),
                     shut_rx: ctx.shut_rx.clone(),
                     bcast_tx: ctx.bcast_tx.clone(),
                     latest_host_state: ctx.latest_host_state.clone(),
@@ -587,6 +647,8 @@ async fn run_hybrid_host_p2p(mut ctx: HybridHostP2pCtx) {
 #[cfg(feature = "jam-p2p")]
 struct HostP2pConnCtx {
     my_session: u64,
+    conn_id: u64,
+    room_code: String,
     shut_rx: watch::Receiver<bool>,
     bcast_tx: broadcast::Sender<JamWireMessage>,
     latest_host_state: Arc<RwLock<Option<HostStateSnapshot>>>,
@@ -609,30 +671,64 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
         }
     };
 
+    let accept_bi_fut = tokio::time::timeout(
+        Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+        conn.accept_bi(),
+    );
     let (mut send, mut recv) = tokio::select! {
         biased;
         _ = ctx.shut_rx.changed() => {
             conn.close(0u32.into(), b"shutdown");
             return;
         }
-        res = conn.accept_bi() => match res {
-            Ok(pair) => pair,
-            Err(err) => {
+        res = accept_bi_fut => match res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
                 tracing::debug!("Jam iroh accept_bi failed: {err}");
+                conn.close(0u32.into(), b"accept-bi-failed");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!("Jam iroh accept_bi timed out");
+                conn.close(0u32.into(), b"accept-bi-timeout");
                 return;
             }
         }
     };
 
-    let peer_id = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await {
-        Ok(Ok(Some(P2pFrame::GuestHello { peer_id }))) if !peer_id.is_empty() => peer_id,
-        _ => conn.remote_id().to_string(),
+    let hello_fut = tokio::time::timeout(Duration::from_secs(P2P_IO_TIMEOUT_SECS), read_frame(&mut recv));
+    let hello_res = tokio::select! {
+        biased;
+        _ = ctx.shut_rx.changed() => {
+            conn.close(0u32.into(), b"shutdown");
+            return;
+        }
+        res = hello_fut => res,
     };
 
+    let peer_id = match hello_res {
+        Ok(Ok(Some(P2pFrame::GuestHello {
+            peer_id,
+            auth_token,
+        }))) if !peer_id.is_empty()
+            && peer_id.len() <= 128
+            && verify_p2p_auth_token(&ctx.room_code, &peer_id, &auth_token) =>
+        {
+            peer_id
+        }
+        _ => {
+            tracing::debug!("Jam iroh rejecting unauthenticated or malformed GuestHello");
+            conn.close(1u32.into(), b"unauthorized");
+            return;
+        }
+    };
+
+    let conn_id = ctx.conn_id;
     let mut bcast_rx = ctx.bcast_tx.subscribe();
-    let _ = ctx
-        .peer_event_tx
-        .send(HostPeerEvent::P2pConnected(peer_id.clone()));
+    let _ = ctx.peer_event_tx.send(HostPeerEvent::P2pConnected {
+        peer_id: peer_id.clone(),
+        conn_id,
+    });
 
     let initial = ctx
         .latest_host_state
@@ -640,13 +736,19 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
         .as_ref()
         .map(HostStateSnapshot::fresh_message);
     if let Some(state_msg) = initial
-        && write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg)))
-            .await
-            .is_err()
+        && !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+                write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg))),
+            )
+            .await,
+            Ok(Ok(()))
+        )
     {
-        let _ = ctx
-            .peer_event_tx
-            .send(HostPeerEvent::P2pDisconnected(peer_id));
+        let _ = ctx.peer_event_tx.send(HostPeerEvent::P2pDisconnected {
+            peer_id,
+            conn_id,
+        });
         return;
     }
 
@@ -663,7 +765,14 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
             bcast = bcast_rx.recv() => {
                 match bcast {
                     Ok(wire) => {
-                        if write_frame(&mut send, &P2pFrame::Wire(Box::new(wire))).await.is_err() {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+                                write_frame(&mut send, &P2pFrame::Wire(Box::new(wire))),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
@@ -674,9 +783,14 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
                             .as_ref()
                             .map(HostStateSnapshot::fresh_message);
                         if let Some(state_msg) = latest
-                            && write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg)))
-                                .await
-                                .is_err()
+                            && !matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+                                    write_frame(&mut send, &P2pFrame::Wire(Box::new(state_msg))),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
                         {
                             break;
                         }
@@ -700,9 +814,10 @@ async fn handle_host_p2p_connection(inc: iroh::endpoint::Incoming, mut ctx: Host
         }
     }
 
-    let _ = ctx
-        .peer_event_tx
-        .send(HostPeerEvent::P2pDisconnected(peer_id));
+    let _ = ctx.peer_event_tx.send(HostPeerEvent::P2pDisconnected {
+        peer_id,
+        conn_id,
+    });
 }
 
 struct HybridHostCoordCtx {
@@ -725,6 +840,7 @@ struct HybridHostCoordCtx {
     peers: Arc<Mutex<HashMap<String, HostPeerEntry>>>,
     peer_event_rx: mpsc::UnboundedReceiver<HostPeerEvent>,
     shut_rx: watch::Receiver<bool>,
+    _mesh_shut_guard: MeshShutdownGuard,
 }
 
 async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
@@ -744,8 +860,8 @@ async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
                     ctx.mesh.publish(&NostrEnvelope::HostClosed {
                         sender_id: ctx.host_id.clone(),
                     });
-                    // Give relay workers a brief beat to flush HostClosed.
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    // Relay workers stay alive on their separate mesh_shut_rx until flush finishes.
+                    tokio::time::sleep(Duration::from_millis(MESH_SHUTDOWN_FLUSH_MS)).await;
                     break;
                 }
             }
@@ -770,11 +886,20 @@ async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
                 let count = {
                     let mut map = ctx.peers.lock();
                     match pe {
-                        HostPeerEvent::P2pConnected(pid) => {
-                            map.insert(pid, HostPeerEntry { via_p2p: true, last_seen: Instant::now() });
+                        HostPeerEvent::P2pConnected { peer_id, conn_id } => {
+                            let entry = map
+                                .entry(peer_id)
+                                .or_insert_with(HostPeerEntry::new_nostr);
+                            entry.p2p_conns.insert(conn_id);
+                            entry.last_seen = Instant::now();
                         }
-                        HostPeerEvent::P2pDisconnected(pid) => {
-                            map.remove(&pid);
+                        HostPeerEvent::P2pDisconnected { peer_id, conn_id } => {
+                            if let Some(entry) = map.get_mut(&peer_id) {
+                                entry.p2p_conns.remove(&conn_id);
+                                if entry.p2p_conns.is_empty() {
+                                    map.remove(&peer_id);
+                                }
+                            }
                         }
                     }
                     map.len()
@@ -803,12 +928,16 @@ async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
                 }
             }
             _ = debounce_tick.tick() => {
-                if let Some(state_msg) = pending_nostr_state.take() {
+                if pending_nostr_state.is_some() {
                     let has_nostr_only_peers = {
                         let map = ctx.peers.lock();
-                        map.is_empty() || map.values().any(|p| !p.via_p2p)
+                        map.is_empty() || map.values().any(|p| !p.is_p2p())
                     };
-                    if has_nostr_only_peers && ctx.mesh.connected_relays() > 0 {
+                    if !has_nostr_only_peers {
+                        pending_nostr_state = None;
+                    } else if ctx.mesh.connected_relays() > 0
+                        && let Some(state_msg) = pending_nostr_state.take()
+                    {
                         ctx.mesh.publish(&NostrEnvelope::HostState {
                             sender_id: ctx.host_id.clone(),
                             state: compact_sync_for_nostr(&state_msg),
@@ -825,7 +954,7 @@ async fn run_hybrid_host_coordinator(mut ctx: HybridHostCoordCtx) {
                     let mut map = ctx.peers.lock();
                     let before = map.len();
                     map.retain(|_, entry| {
-                        entry.via_p2p || now.duration_since(entry.last_seen).as_secs() < NOSTR_PEER_TTL_SECS
+                        entry.is_p2p() || now.duration_since(entry.last_seen).as_secs() < NOSTR_PEER_TTL_SECS
                     });
                     (map.len() != before, map.len())
                 };
@@ -849,10 +978,7 @@ fn handle_host_nostr_envelope(ctx: &HybridHostCoordCtx, env: NostrEnvelope) {
                 let mut map = ctx.peers.lock();
                 map.entry(sender_id)
                     .and_modify(|e| e.last_seen = Instant::now())
-                    .or_insert(HostPeerEntry {
-                        via_p2p: false,
-                        last_seen: Instant::now(),
-                    });
+                    .or_insert_with(HostPeerEntry::new_nostr);
                 map.len()
             };
             update_host_snapshot(ctx, ctx.mesh.connected_relays());
@@ -869,10 +995,7 @@ fn handle_host_nostr_envelope(ctx: &HybridHostCoordCtx, env: NostrEnvelope) {
                 let existed = map.contains_key(&sender_id);
                 map.entry(sender_id)
                     .and_modify(|e| e.last_seen = Instant::now())
-                    .or_insert(HostPeerEntry {
-                        via_p2p: false,
-                        last_seen: Instant::now(),
-                    });
+                    .or_insert_with(HostPeerEntry::new_nostr);
                 (!existed, map.len())
             };
             if is_new {
@@ -888,7 +1011,7 @@ fn handle_host_nostr_envelope(ctx: &HybridHostCoordCtx, env: NostrEnvelope) {
         NostrEnvelope::GuestBye { sender_id } => {
             let (removed, count) = {
                 let mut map = ctx.peers.lock();
-                let should_remove = map.get(&sender_id).is_some_and(|e| !e.via_p2p);
+                let should_remove = map.get(&sender_id).is_some_and(|e| !e.is_p2p());
                 if should_remove {
                     map.remove(&sender_id);
                 }
@@ -908,10 +1031,7 @@ fn handle_host_nostr_envelope(ctx: &HybridHostCoordCtx, env: NostrEnvelope) {
                 let mut map = ctx.peers.lock();
                 map.entry(sender_id)
                     .and_modify(|e| e.last_seen = Instant::now())
-                    .or_insert(HostPeerEntry {
-                        via_p2p: false,
-                        last_seen: Instant::now(),
-                    });
+                    .or_insert_with(HostPeerEntry::new_nostr);
             }
             if ctx.session_id.load(Ordering::SeqCst) == ctx.my_session {
                 let _ = ctx.event_tx.send(JamIncomingEvent::GuestAddedTrack(track));
@@ -944,7 +1064,7 @@ fn update_host_snapshot(ctx: &HybridHostCoordCtx, relays: usize) {
     }
     let (peer_count, p2p_peers) = {
         let map = ctx.peers.lock();
-        let p2p = map.values().filter(|e| e.via_p2p).count();
+        let p2p = map.values().filter(|e| e.is_p2p()).count();
         (map.len(), p2p)
     };
     let (transport, status) = if p2p_peers > 0 {
@@ -995,6 +1115,9 @@ struct HybridGuestCtx {
     session_id: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<JamIncomingEvent>,
     shut_rx: watch::Receiver<bool>,
+    #[cfg_attr(not(feature = "jam-p2p"), allow(dead_code))]
+    mesh_shut_rx: watch::Receiver<bool>,
+    _mesh_shut_guard: MeshShutdownGuard,
     rt: tokio::runtime::Handle,
 }
 
@@ -1003,12 +1126,18 @@ enum GuestP2pSignal {
     Connected(String),
     PathUpdated(String),
     Disconnected,
+    #[cfg(feature = "jam-p2p")]
+    AttemptFailed(iroh::EndpointId),
 }
 
 async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
     let p2p_active = Arc::new(AtomicBool::new(false));
     #[cfg(feature = "jam-p2p")]
     let mut p2p_attempted_id: Option<iroh::EndpointId> = None;
+    #[cfg(feature = "jam-p2p")]
+    let mut p2p_retry_after: Option<(iroh::EndpointId, Instant)> = None;
+    #[cfg(feature = "jam-p2p")]
+    let mut p2p_fail_count: u32 = 0;
     let mut host_seen = false;
     #[cfg_attr(not(feature = "jam-p2p"), allow(unused_variables))]
     let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<GuestP2pSignal>();
@@ -1026,7 +1155,8 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                     ctx.mesh.publish(&NostrEnvelope::GuestBye {
                         sender_id: ctx.guest_id.clone(),
                     });
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    // Relay workers stay alive on their separate mesh_shut_rx until flush finishes.
+                    tokio::time::sleep(Duration::from_millis(MESH_SHUTDOWN_FLUSH_MS)).await;
                     break;
                 }
             }
@@ -1077,6 +1207,11 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                 match sig {
                     GuestP2pSignal::Connected(status) | GuestP2pSignal::PathUpdated(status) => {
                         host_seen = true;
+                        #[cfg(feature = "jam-p2p")]
+                        {
+                            p2p_fail_count = 0;
+                            p2p_retry_after = None;
+                        }
                         if ctx.session_id.load(Ordering::SeqCst) == ctx.my_session {
                             let updated = {
                                 let mut st = ctx.snapshot.write();
@@ -1093,7 +1228,9 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                     GuestP2pSignal::Disconnected => {
                         #[cfg(feature = "jam-p2p")]
                         {
-                            p2p_attempted_id = None;
+                            if let Some(id) = p2p_attempted_id.take() {
+                                p2p_retry_after = Some((id, Instant::now() + Duration::from_secs(2)));
+                            }
                         }
                         update_guest_nostr_snapshot(&ctx, ctx.mesh.connected_relays(), host_seen);
                         if ctx.mesh.connected_relays() > 0 {
@@ -1101,6 +1238,19 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                                 sender_id: ctx.guest_id.clone(),
                             });
                         }
+                    }
+                    #[cfg(feature = "jam-p2p")]
+                    GuestP2pSignal::AttemptFailed(failed_id) => {
+                        if p2p_attempted_id == Some(failed_id) {
+                            p2p_attempted_id = None;
+                        }
+                        let shift = p2p_fail_count.min(4);
+                        let delay_secs = P2P_RETRY_BASE_SECS
+                            .saturating_mul(1u64 << shift)
+                            .min(P2P_RETRY_MAX_SECS);
+                        p2p_fail_count = p2p_fail_count.saturating_add(1);
+                        p2p_retry_after =
+                            Some((failed_id, Instant::now() + Duration::from_secs(delay_secs)));
                     }
                 }
             }
@@ -1126,31 +1276,40 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                         if !p2p_active.load(Ordering::SeqCst) {
                             update_guest_nostr_snapshot(&ctx, ctx.mesh.connected_relays(), true);
                             if let Some(st_msg) = state {
-                                emit_wire_to_guest(&ctx.event_tx, st_msg);
+                                emit_wire_to_guest(
+                                    &ctx.event_tx,
+                                    &ctx.session_id,
+                                    ctx.my_session,
+                                    st_msg,
+                                );
                             }
                         }
                         #[cfg(feature = "jam-p2p")]
-                        if let Some(addr) = iroh_addr
-                            && !p2p_active.load(Ordering::SeqCst)
-                            && p2p_attempted_id != Some(addr.id)
-                        {
-                            p2p_attempted_id = Some(addr.id);
-                            let upgrade_ctx = GuestP2pUpgradeCtx {
-                                my_session: ctx.my_session,
-                                guest_id: ctx.guest_id.clone(),
-                                use_n0: ctx.use_n0,
-                                addr,
-                                p2p_active: p2p_active.clone(),
-                                p2p_sig_tx: p2p_sig_tx.clone(),
-                                bcast_rx: ctx.bcast_tx.subscribe(),
-                                snapshot: ctx.snapshot.clone(),
-                                session_id: ctx.session_id.clone(),
-                                event_tx: ctx.event_tx.clone(),
-                                shut_rx: ctx.shut_rx.clone(),
-                            };
-                            ctx.rt.spawn(async move {
-                                run_guest_p2p_upgrade(upgrade_ctx).await;
-                            });
+                        if let Some(addr) = iroh_addr {
+                            let in_flight = p2p_attempted_id == Some(addr.id);
+                            let cooling_down = p2p_retry_after
+                                .as_ref()
+                                .is_some_and(|(id, until)| *id == addr.id && Instant::now() < *until);
+                            if !p2p_active.load(Ordering::SeqCst) && !in_flight && !cooling_down {
+                                p2p_attempted_id = Some(addr.id);
+                                let upgrade_ctx = GuestP2pUpgradeCtx {
+                                    my_session: ctx.my_session,
+                                    guest_id: ctx.guest_id.clone(),
+                                    room_code: ctx.room_code.clone(),
+                                    use_n0: ctx.use_n0,
+                                    addr,
+                                    p2p_active: p2p_active.clone(),
+                                    p2p_sig_tx: p2p_sig_tx.clone(),
+                                    bcast_rx: ctx.bcast_tx.subscribe(),
+                                    snapshot: ctx.snapshot.clone(),
+                                    session_id: ctx.session_id.clone(),
+                                    event_tx: ctx.event_tx.clone(),
+                                    shut_rx: ctx.mesh_shut_rx.clone(),
+                                };
+                                ctx.rt.spawn(async move {
+                                    run_guest_p2p_upgrade(upgrade_ctx).await;
+                                });
+                            }
                         }
                         #[cfg(not(feature = "jam-p2p"))]
                         let _ = iroh_addr;
@@ -1159,7 +1318,12 @@ async fn run_hybrid_guest(mut ctx: HybridGuestCtx) {
                         host_seen = true;
                         if !p2p_active.load(Ordering::SeqCst) {
                             update_guest_nostr_snapshot(&ctx, ctx.mesh.connected_relays(), true);
-                            emit_wire_to_guest(&ctx.event_tx, state);
+                            emit_wire_to_guest(
+                                &ctx.event_tx,
+                                &ctx.session_id,
+                                ctx.my_session,
+                                state,
+                            );
                         }
                     }
                     NostrEnvelope::HostPeers { count, .. } => {
@@ -1235,6 +1399,7 @@ fn update_guest_nostr_snapshot(ctx: &HybridGuestCtx, relays: usize, host_seen: b
 struct GuestP2pUpgradeCtx {
     my_session: u64,
     guest_id: String,
+    room_code: String,
     use_n0: bool,
     addr: iroh::EndpointAddr,
     p2p_active: Arc<AtomicBool>,
@@ -1248,10 +1413,14 @@ struct GuestP2pUpgradeCtx {
 
 #[cfg(feature = "jam-p2p")]
 async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
+    let target_id = ctx.addr.id;
     let ep = match bind_guest_endpoint(ctx.use_n0).await {
         Ok(ep) => ep,
         Err(err) => {
             tracing::debug!("Jam guest iroh bind failed (staying on Nostr): {err}");
+            if !*ctx.shut_rx.borrow() {
+                let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+            }
             return;
         }
     };
@@ -1271,37 +1440,69 @@ async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
             Ok(Err(err)) => {
                 tracing::debug!("Jam guest iroh dial failed (staying on Nostr): {err}");
                 ep.close().await;
+                if !*ctx.shut_rx.borrow() {
+                    let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+                }
                 return;
             }
             Err(_) => {
                 tracing::debug!("Jam guest iroh dial timed out (staying on Nostr)");
                 ep.close().await;
+                if !*ctx.shut_rx.borrow() {
+                    let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+                }
                 return;
             }
         }
     };
 
-    let (mut send, mut recv) = match conn.open_bi().await {
-        Ok(pair) => pair,
-        Err(err) => {
+    let (mut send, mut recv) = match tokio::time::timeout(
+        Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+        conn.open_bi(),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
             tracing::debug!("Jam guest iroh open_bi failed: {err}");
             conn.close(0u32.into(), b"open-bi-failed");
             ep.close().await;
+            if !*ctx.shut_rx.borrow() {
+                let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+            }
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("Jam guest iroh open_bi timed out");
+            conn.close(0u32.into(), b"open-bi-timeout");
+            ep.close().await;
+            if !*ctx.shut_rx.borrow() {
+                let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+            }
             return;
         }
     };
 
-    if write_frame(
-        &mut send,
-        &P2pFrame::GuestHello {
-            peer_id: ctx.guest_id.clone(),
-        },
-    )
-    .await
-    .is_err()
-    {
+    let auth_token = compute_p2p_auth_token(&ctx.room_code, &ctx.guest_id);
+    if !matches!(
+        tokio::time::timeout(
+            Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+            write_frame(
+                &mut send,
+                &P2pFrame::GuestHello {
+                    peer_id: ctx.guest_id.clone(),
+                    auth_token,
+                },
+            ),
+        )
+        .await,
+        Ok(Ok(()))
+    ) {
         conn.close(0u32.into(), b"hello-failed");
         ep.close().await;
+        if !*ctx.shut_rx.borrow() {
+            let _ = ctx.p2p_sig_tx.send(GuestP2pSignal::AttemptFailed(target_id));
+        }
         return;
     }
 
@@ -1334,7 +1535,14 @@ async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
             }
             outgoing = ctx.bcast_rx.recv() => {
                 if let Ok(wire @ JamWireMessage::AddTrack { .. }) = outgoing
-                    && write_frame(&mut send, &P2pFrame::Wire(Box::new(wire))).await.is_err()
+                    && !matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+                            write_frame(&mut send, &P2pFrame::Wire(Box::new(wire))),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    )
                 {
                     break;
                 }
@@ -1352,7 +1560,12 @@ async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
                                 let _ = ctx.event_tx.send(JamIncomingEvent::SnapshotChanged(updated));
                             }
                         }
-                        other => emit_wire_to_guest(&ctx.event_tx, other),
+                        other => emit_wire_to_guest(
+                            &ctx.event_tx,
+                            &ctx.session_id,
+                            ctx.my_session,
+                            other,
+                        ),
                     },
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => break,
@@ -1368,7 +1581,15 @@ async fn run_guest_p2p_upgrade(mut ctx: GuestP2pUpgradeCtx) {
     }
 }
 
-fn emit_wire_to_guest(event_tx: &mpsc::UnboundedSender<JamIncomingEvent>, wire: JamWireMessage) {
+fn emit_wire_to_guest(
+    event_tx: &mpsc::UnboundedSender<JamIncomingEvent>,
+    session_id: &AtomicU64,
+    my_session: u64,
+    wire: JamWireMessage,
+) {
+    if session_id.load(Ordering::SeqCst) != my_session {
+        return;
+    }
     if let JamWireMessage::SyncState {
         track,
         position_secs,

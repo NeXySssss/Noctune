@@ -6,7 +6,9 @@ pub(crate) mod classic;
 use crate::runtime;
 use crate::state::{plural_ru, render_snapshot, ChoiceEntry, ChoiceValue, MobileState, NavRoute, UiAction};
 use crate::theme::ThemePalette;
-use crate::widgets::primitives::{set_seg_active, set_switch_visual, tint, EnergyArcViz};
+use crate::widgets::primitives::{
+    apply_seg_palette, set_seg_active, set_switch_visual, tint, tint_card_surface, EnergyArcViz,
+};
 use crate::widgets::touch_pad::tapped;
 use makepad_widgets::*;
 use noctune_core::{BpmBand, EnergyArc, JamRole, PlayerCore, PlayerUiState};
@@ -334,8 +336,8 @@ script_mod! {
                         width: Fit height: 48
                         lbl := Label{
                             padding: 0 text: "Вдохновение"
-                            draw_text.color: #xf3efe8
-                            draw_text.text_style: theme.font_bold{font_size: 8.75}
+                            draw_text.color: #x9c9891
+                            draw_text.text_style: theme.font_regular{font_size: 8.75}
                         }
                         press_pad := TouchPad{ width: Fill height: Fill a11y_name: "Нейромузыка: Вдохновение" }
                     }
@@ -752,16 +754,57 @@ impl Widget for StudioBody {
     }
 }
 
+fn can_load_rotor_catalog(core: &PlayerCore) -> bool {
+    core.client().is_some() || core.is_youtube_enabled()
+}
+
+fn maybe_load_rotor_catalog(
+    studio: &mut crate::state::StudioState,
+    core: &std::sync::Arc<PlayerCore>,
+) {
+    if !studio.stations.is_empty() || studio.loading {
+        return;
+    }
+    if !can_load_rotor_catalog(core) {
+        studio.loading = false;
+        return;
+    }
+    studio.loading = true;
+    let c = core.clone();
+    runtime::spawn(async move {
+        c.load_rotor_catalog().await;
+        if !can_load_rotor_catalog(&c) {
+            let (mood_level, energy_level) = {
+                let st = c.state.read();
+                (st.settings.wave_mood_level, st.settings.wave_energy_level)
+            };
+            c.emit(noctune_core::CoreNotification::RotorCatalogLoaded {
+                stations: Vec::new(),
+                dashboard: Vec::new(),
+                last_wave: None,
+                mood_level,
+                energy_level,
+            });
+        }
+    });
+}
+
 pub(crate) fn open(state: &mut MobileState, ai: bool) {
     state.studio.ai = ai;
     state.studio.reset_drawers();
-    if state.studio.stations.is_empty() && !state.studio.loading {
-        if let Some(core) = runtime::get_core() {
-            state.studio.loading = true;
-            runtime::spawn(async move {
-                core.load_rotor_catalog().await;
-            });
+    if let Some(core) = runtime::get_core() {
+        let uses_yandex = core
+            .state
+            .read()
+            .settings
+            .effective_provider_mode()
+            .uses_yandex();
+        if !ai && !uses_yandex {
+            state.studio.genres_open = true;
         }
+        maybe_load_rotor_catalog(&mut state.studio, &core);
+    } else if !ai && !state.provider_mode.uses_yandex() {
+        state.studio.genres_open = true;
     }
 }
 
@@ -956,7 +999,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     }
 
     let clean_open = !s.ai && uses_yandex && s.clean_open;
-    let genres_open = !s.ai && (!uses_yandex || s.genres_open);
+    let genres_open = !s.ai && s.genres_open;
     let room_manage_open = !s.ai && uses_yandex && s.room_manage_open;
     let preset_open = !s.ai && uses_yandex && s.preset_open;
 
@@ -1074,10 +1117,15 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
         }
     }
 
-    let total = if s.loading {
+    let can_load_catalog = core.is_some_and(can_load_rotor_catalog);
+    let total = if s.loading && can_load_catalog {
         "Загружаем станции…".into()
     } else if count == 0 {
-        "Нет результатов. Измените запрос или повторите поиск.".into()
+        if can_load_catalog {
+            "Нет результатов. Измените запрос или повторите поиск.".into()
+        } else {
+            "Войдите в Яндекс Музыку или включите YouTube Music.".into()
+        }
     } else {
         format!(
             "{} · страница {} из {}",
@@ -1179,13 +1227,27 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(neuro_title)).set_visible(cx, uses_yandex);
     ui.view(cx, ids!(neuro_row)).set_visible(cx, uses_yandex);
     ui.view(cx, ids!(neuro_div)).set_visible(cx, uses_yandex);
-    for id in [
-        ids!(gen_focus),
-        ids!(gen_relax),
-        ids!(gen_energy),
-        ids!(gen_lucky),
+    let active_gen = if st.wave_generative_active {
+        st.wave_seeds.first().map(String::as_str)
+    } else {
+        None
+    };
+    for (id, stream) in [
+        (ids!(gen_focus), "generative:focus"),
+        (ids!(gen_relax), "generative:relax"),
+        (ids!(gen_energy), "generative:energy"),
+        (ids!(gen_lucky), "generative:lucky"),
     ] {
-        ui.view(cx, id).set_visible(cx, uses_yandex);
+        let view = ui.view(cx, id);
+        view.set_visible(cx, uses_yandex);
+        view.label(cx, ids!(lbl)).set_text_color(
+            cx,
+            if active_gen == Some(stream) {
+                palette.accent_primary
+            } else {
+                palette.text_secondary
+            },
+        );
     }
     ui.view(cx, ids!(multivibe_card))
         .set_visible(cx, uses_yandex);
@@ -1273,17 +1335,20 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     }
     tint(cx, ui.widget(cx, ids!(page_studio)), palette.bg_outer);
 
-    for (tab_id, _) in [(ids!(tab_studio_wave), false), (ids!(tab_studio_ai), true)] {
-        let chip = ui.view(cx, tab_id);
-        chip.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        chip.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            chip.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+    for tab_id in [ids!(tab_studio_wave), ids!(tab_studio_ai)] {
+        let chip = ui.widget(cx, tab_id);
+        apply_seg_palette(cx, chip.clone(), palette);
+        let (lpad, rpad) = if palette.is_liquid_glass {
+            (8.0, 8.0)
+        } else {
+            (4.0, 6.0)
+        };
+        for sub in [ids!(idle) as &[LiveId], ids!(active)] {
+            if let Some(mut v) = chip.view(cx, sub).borrow_mut() {
+                v.layout.padding.left = lpad;
+                v.layout.padding.right = rpad;
+            }
+        }
     }
 
     for hdr_id in [
@@ -1318,6 +1383,26 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         palette.hairline_hi,
     );
     for field_id in [
+        ids!(ai_prompt_field),
+        ids!(station_query_field),
+        ids!(preset_name_field),
+        ids!(room_input_field),
+    ] {
+        let mut input = ui.widget(cx, field_id).widget(cx, ids!(input));
+        script_apply_eval!(cx, input, {
+            draw_text +: {
+                color: #(palette.ivory)
+                color_hover: #(palette.ivory)
+                color_focus: #(palette.ivory)
+                color_down: #(palette.ivory)
+                color_empty: #(palette.text_muted)
+                color_empty_hover: #(palette.text_muted)
+                color_empty_focus: #(palette.text_muted)
+            }
+            draw_cursor +: { color: #(palette.accent_primary) }
+        });
+    }
+    for field_id in [
         ids!(station_query_field),
         ids!(preset_name_field),
         ids!(room_input_field),
@@ -1337,11 +1422,23 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(studio_start.content.start_lbl))
         .set_text_color(cx, palette.cta_fg);
 
-    tint(cx, ui.widget(cx, ids!(multivibe_card)), palette.bg_card);
+    for card_id in [
+        ids!(multivibe_card),
+        ids!(genres_drawer),
+        ids!(preset_drawer),
+        ids!(ai_result),
+    ] {
+        tint_card_surface(
+            cx,
+            ui.widget(cx, card_id),
+            palette,
+            palette.bg_card,
+            Vec4f::default(),
+            0.0,
+            12.0,
+        );
+    }
     tint(cx, ui.widget(cx, ids!(mv_sep)), palette.hairline);
-    tint(cx, ui.widget(cx, ids!(genres_drawer)), palette.bg_card);
-    tint(cx, ui.widget(cx, ids!(preset_drawer)), palette.bg_card);
-    tint(cx, ui.widget(cx, ids!(ai_result)), palette.bg_card);
     tint(cx, ui.widget(cx, ids!(ai_res_sep)), palette.hairline);
     tint(cx, ui.widget(cx, ids!(neuro_div)), palette.hairline);
 
@@ -1363,9 +1460,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(studio_restart.lbl))
         .set_text_color(cx, palette.text_secondary);
 
-    ui.label(cx, ids!(gen_focus.lbl))
-        .set_text_color(cx, palette.ivory);
-    for gen_id in [ids!(gen_relax), ids!(gen_energy), ids!(gen_lucky)] {
+    for gen_id in [
+        ids!(gen_focus),
+        ids!(gen_relax),
+        ids!(gen_energy),
+        ids!(gen_lucky),
+    ] {
         ui.view(cx, gen_id)
             .label(cx, ids!(lbl))
             .set_text_color(cx, palette.text_secondary);
@@ -1464,26 +1564,7 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
         live_id!(opt_energy_2),
     ];
     for lid in opt_ids {
-        let seg = ui.view(cx, &[lid]);
-        seg.label(cx, ids!(idle.lbl))
-            .set_text_color(cx, palette.text_muted);
-        seg.label(cx, ids!(active.lbl))
-            .set_text_color(cx, palette.ivory);
-        tint(
-            cx,
-            seg.widget(cx, ids!(idle.base_wrap.base_line)),
-            palette.hairline,
-        );
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.base_wrap.base_line)),
-            palette.hairline,
-        );
-        tint(
-            cx,
-            seg.widget(cx, ids!(active.indicator_wrap.indicator)),
-            palette.accent_primary,
-        );
+        apply_seg_palette(cx, ui.widget(cx, &[lid]), palette);
     }
 }
 
@@ -1522,7 +1603,8 @@ pub(crate) fn handle_actions(
         }
         return out;
     }
-    if hit!(studio_switch) {
+    // `studio_switch` lives in ClassicStudioPage (`classic/studio.rs`) and has no `classic::handle_actions`.
+    if state.interface == crate::state::MobileInterface::Classic && hit!(studio_switch) {
         let next_ai = !state.studio.ai;
         open(state, next_ai);
         sync(ui, cx, state, core.as_deref());
@@ -1587,15 +1669,10 @@ pub(crate) fn handle_actions(
 
     if hit!(btn_studio_genres) {
         state.studio.genres_open = !state.studio.genres_open;
-        let next = state.studio.genres_open;
-        if next && state.studio.stations.is_empty() && !state.studio.loading {
-            if let Some(core) = core.as_ref() {
-                state.studio.loading = true;
-                let c = core.clone();
-                runtime::spawn(async move {
-                    c.load_rotor_catalog().await;
-                });
-            }
+        if state.studio.genres_open
+            && let Some(core) = core.as_ref()
+        {
+            maybe_load_rotor_catalog(&mut state.studio, core);
         }
         sync(ui, cx, state, core.as_deref());
         out.push(UiAction::Redraw);
@@ -1752,14 +1829,8 @@ pub(crate) fn handle_actions(
             .trim()
             .to_lowercase();
         s.page = 0;
-        if s.stations.is_empty() && !s.loading {
-            if let Some(core) = core.as_ref() {
-                s.loading = true;
-                let c = core.clone();
-                runtime::spawn(async move {
-                    c.load_rotor_catalog().await;
-                });
-            }
+        if let Some(core) = core.as_ref() {
+            maybe_load_rotor_catalog(s, core);
         }
     }
     if hit!(station_reset) {
@@ -1870,28 +1941,49 @@ pub(crate) fn handle_actions(
             if !jam_enabled {
                 core.mutate_modules(|m| m.jam_enabled = true);
             }
+            let existing_host_code = (jam_role == JamRole::Host && !jam_url.is_empty())
+                .then_some(jam_url);
             if is_this_room_active {
                 if !is_playing {
                     core.play();
                 }
+                let code = existing_host_code.or_else(|| core.start_jam_host());
+                if let Some(code) = code {
+                    out.push(UiAction::CopyToClipboard(code.clone()));
+                    out.push(UiAction::ShowToast(format!(
+                        "Волна + Jam! Код {code} скопирован — отправь другу"
+                    )));
+                }
             } else {
                 let seeds = r.seeds().to_vec();
+                let seeds_check = seeds.clone();
                 let title = r.display_name();
                 let c = core.clone();
-                runtime::spawn(async move {
-                    c.start_wave(seeds, title).await;
-                });
-            }
-            let code = if jam_role == JamRole::Host && !jam_url.is_empty() {
-                Some(jam_url)
-            } else {
-                core.start_jam_host()
-            };
-            if let Some(code) = code {
-                out.push(UiAction::CopyToClipboard(code.clone()));
-                out.push(UiAction::ShowToast(format!(
-                    "Волна + Jam! Код {code} скопирован — отправь другу"
-                )));
+                if let Some(code) = existing_host_code {
+                    runtime::spawn(async move {
+                        c.start_wave(seeds, title).await;
+                    });
+                    out.push(UiAction::CopyToClipboard(code.clone()));
+                    out.push(UiAction::ShowToast(format!(
+                        "Запускаем волну… Код Jam {code} скопирован"
+                    )));
+                } else {
+                    runtime::spawn(async move {
+                        c.start_wave(seeds, title).await;
+                        let room_started = {
+                            let st = c.state.read();
+                            st.wave_active && st.wave_seeds == seeds_check
+                        };
+                        if room_started
+                            && let Some(code) = c.start_jam_host()
+                        {
+                            c.emit(noctune_core::CoreNotification::Toast(format!(
+                                "Волна + Jam! Код {code} — отправь другу"
+                            )));
+                        }
+                    });
+                    out.push(UiAction::ShowToast("Запускаем волну и Jam…".into()));
+                }
             }
             sync(ui, cx, state, Some(&core));
             out.push(UiAction::Redraw);
@@ -1965,15 +2057,27 @@ pub(crate) fn handle_actions(
                         "settingDiversity:favorite",
                         "settingDiversity:discover",
                         "settingDiversity:popular",
-                    ][s.diversity],
+                    ]
+                    .get(s.diversity)
+                    .copied()
+                    .unwrap_or(""),
                     [
                         "",
                         "settingLanguage:russian",
                         "settingLanguage:not-russian",
                         "settingLanguage:without-words",
-                    ][s.language],
-                    ["", "settingMoodEnergy:sad", "settingMoodEnergy:fun"][s.mood],
-                    ["", "settingMoodEnergy:calm", "settingMoodEnergy:active"][s.energy],
+                    ]
+                    .get(s.language)
+                    .copied()
+                    .unwrap_or(""),
+                    ["", "settingMoodEnergy:sad", "settingMoodEnergy:fun"]
+                        .get(s.mood)
+                        .copied()
+                        .unwrap_or(""),
+                    ["", "settingMoodEnergy:calm", "settingMoodEnergy:active"]
+                        .get(s.energy)
+                        .copied()
+                        .unwrap_or(""),
                 ] {
                     if !filter.is_empty() {
                         seeds.push(filter.to_owned());

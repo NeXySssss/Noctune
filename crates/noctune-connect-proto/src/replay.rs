@@ -42,8 +42,14 @@ impl ReplayGuard {
     /// Compute the restart-safe outgoing `sender_seq` seed from persisted checkpoint
     /// and wall-clock UTC milliseconds.
     pub fn seed_outgoing_seq(persisted_last_seq: u64, utc_now_ms: i64) -> u64 {
-        let time_floor = (utc_now_ms.max(0) as u64).saturating_mul(1024);
-        persisted_last_seq.saturating_add(10_000).max(time_floor).max(1)
+        const MAX_TIME_SEED_FLOOR: u64 = u64::MAX / 2;
+        let time_floor = (utc_now_ms.max(0) as u64)
+            .saturating_mul(1024)
+            .min(MAX_TIME_SEED_FLOOR);
+        persisted_last_seq
+            .saturating_add(10_000)
+            .max(time_floor)
+            .max(1)
     }
 
     /// Verify and record both `(sender_device_pk, lane) -> sender_seq` monotonicity
@@ -89,7 +95,7 @@ impl ReplayGuard {
     /// duplicates seen within the TTL window and record `cmd_id`.
     pub fn check_and_record_cmd_id(&mut self, cmd_id: [u8; 16], now_ms: i64) -> Result<()> {
         self.prune_expired_cmds(now_ms);
-        if let Some(&seen_at) = self.seen_cmd_ids.get(&cmd_id)
+        if let Some(&seen_at) = self.seen_cmd_ids.peek(&cmd_id)
             && now_ms.saturating_sub(seen_at) < SEEN_CMD_TTL_MS
         {
             return Err(ProtoError::Replay(
@@ -193,5 +199,26 @@ mod tests {
         let s1 = ReplayGuard::seed_outgoing_seq(0, 1_700_000_000_000);
         let s2 = ReplayGuard::seed_outgoing_seq(s1 + 50, 1_600_000_000_000);
         assert!(s2 > s1 + 50);
+
+        let skewed = ReplayGuard::seed_outgoing_seq(0, i64::MAX);
+        assert_eq!(skewed, u64::MAX / 2);
+        let after_skew = ReplayGuard::seed_outgoing_seq(skewed, i64::MAX);
+        assert!(after_skew > skewed);
+    }
+
+    #[test]
+    fn duplicate_cmd_check_does_not_stall_ttl_pruning() {
+        let mut guard = ReplayGuard::new();
+        let oldest = [0x01u8; 16];
+        let newer = [0x02u8; 16];
+
+        assert!(guard.check_and_record_cmd_id(oldest, 10_000).is_ok());
+        assert!(guard.check_and_record_cmd_id(newer, 100_000).is_ok());
+        // Replay `oldest` within TTL: must reject without promoting `oldest` ahead of `newer`.
+        assert!(guard.check_and_record_cmd_id(oldest, 110_000).is_err());
+        // At 130_000 ms, `oldest` (10_000) is expired while `newer` (100_000) is still active.
+        assert!(guard.check_and_record_cmd_id([0x03u8; 16], 130_000).is_ok());
+        assert!(guard.check_and_record_cmd_id(newer, 130_001).is_err());
+        assert!(guard.check_and_record_cmd_id(oldest, 130_002).is_ok());
     }
 }

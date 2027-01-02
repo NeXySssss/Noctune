@@ -50,7 +50,7 @@ PROFILE="release"
 OUT_IPA="${ROOT}/dist/Noctune-iOS.ipa"
 
 usage() {
-    sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '4,31p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -162,6 +162,11 @@ if [[ "$SIGN_MODE" == "cert" ]]; then
     PROVISION_PROFILE="$(cd "$(dirname "$PROVISION_PROFILE")" && pwd)/$(basename "$PROVISION_PROFILE")"
 fi
 
+if [[ "$DO_INSTALL" -eq 1 && "$SIM_MODE" -eq 0 && "$SIGN_MODE" != "cert" ]]; then
+    echo "ERROR: --install requires --sign <IDENTITY> --profile <PATH> for physical device installation." >&2
+    exit 1
+fi
+
 mkdir -p "$(dirname "$OUT_IPA")"
 OUT_IPA="$(cd "$(dirname "$OUT_IPA")" && pwd)/$(basename "$OUT_IPA")"
 
@@ -200,11 +205,17 @@ if [[ "$SIGN_MODE" == "cert" ]]; then
     PROFILE_PLIST="$TMP_WORK/profile.plist"
     security cms -D -i "$PROVISION_PROFILE" > "$PROFILE_PLIST"
     ENTITLEMENTS_PLIST="$TMP_WORK/entitlements.plist"
-    python3 - "$PROFILE_PLIST" "$ENTITLEMENTS_PLIST" <<'PY'
+    python3 - "$PROFILE_PLIST" "$ENTITLEMENTS_PLIST" "$APP_GROUP_ID" <<'PY'
 import plistlib, sys
 with open(sys.argv[1], "rb") as f:
     prof = plistlib.load(f)
-ent = prof.get("Entitlements", {})
+ent = dict(prof.get("Entitlements", {}))
+app_group = sys.argv[3].strip()
+if app_group:
+    groups = list(ent.get("com.apple.security.application-groups", []))
+    if app_group not in groups:
+        groups.append(app_group)
+    ent["com.apple.security.application-groups"] = groups
 with open(sys.argv[2], "wb") as f:
     plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
 PY
@@ -230,9 +241,14 @@ echo "==> Building $BIN_NAME ($TARGET_TRIPLE, $PROFILE)..."
 (
     cd "$ROOT"
     SDK_PATH="$(xcrun --sdk "$XCODE_SDK" --show-sdk-path)"
-    BINDGEN_ARGS="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_PATH}"
+    if [[ "$TARGET_TRIPLE" == "x86_64-apple-ios" ]]; then
+        BINDGEN_ARCH="x86_64"
+    else
+        BINDGEN_ARCH="arm64"
+    fi
+    BINDGEN_ARGS="--target=${BINDGEN_ARCH}-apple-ios${IOS_DEPLOYMENT_TARGET} -isysroot ${SDK_PATH}"
     if [[ "$SIM_MODE" -eq 1 ]]; then
-        BINDGEN_ARGS="--target=arm64-apple-ios${IOS_DEPLOYMENT_TARGET}-simulator -isysroot ${SDK_PATH}"
+        BINDGEN_ARGS="--target=${BINDGEN_ARCH}-apple-ios${IOS_DEPLOYMENT_TARGET}-simulator -isysroot ${SDK_PATH}"
     fi
     AWS_LC_SYS_CMAKE_BUILDER=1 \
     IPHONEOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
@@ -240,6 +256,7 @@ echo "==> Building $BIN_NAME ($TARGET_TRIPLE, $PROFILE)..."
     SDKROOT="$SDK_PATH" \
     BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios="$BINDGEN_ARGS" \
     BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim="$BINDGEN_ARGS" \
+    BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_ios="$BINDGEN_ARGS" \
     cargo "${CARGO_FLAGS[@]}"
 )
 
@@ -375,9 +392,9 @@ SDK_VERSION="$(xcrun --sdk "$XCODE_SDK" --show-sdk-version)"
 SDK_BUILD="$(xcrun --sdk "$XCODE_SDK" --show-sdk-build-version)"
 SDK_PLATFORM_VER="$(xcrun --sdk "$XCODE_SDK" --show-sdk-platform-version)"
 
-python3 - "$DST_PLIST" "$BUNDLE_ID" "$BIN_NAME" "$PLATFORM_NAME" "$XCODE_SDK" "$SDK_VERSION" "$SDK_BUILD" "$SDK_PLATFORM_VER" <<'PY'
+python3 - "$DST_PLIST" "$BUNDLE_ID" "$BIN_NAME" "$PLATFORM_NAME" "$XCODE_SDK" "$SDK_VERSION" "$SDK_BUILD" "$SDK_PLATFORM_VER" "$APP_GROUP_ID" <<'PY'
 import plistlib, sys
-plist_path, bundle_id, exe_name, platform_name, sdk_name, sdk_ver, sdk_build, plat_ver = sys.argv[1:]
+plist_path, bundle_id, exe_name, platform_name, sdk_name, sdk_ver, sdk_build, plat_ver, app_group = sys.argv[1:]
 with open(plist_path, "rb") as f:
     d = plistlib.load(f)
 d["CFBundleIdentifier"] = bundle_id
@@ -389,6 +406,9 @@ d["DTPlatformName"] = sdk_name
 d["DTPlatformVersion"] = plat_ver
 d["DTSDKName"] = f"{sdk_name}{sdk_ver}"
 d["DTSDKBuild"] = sdk_build
+app_group = app_group.strip()
+if app_group:
+    d["NoctuneAppGroupID"] = app_group
 with open(plist_path, "wb") as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_XML)
 PY
@@ -436,7 +456,18 @@ case "$SIGN_MODE" in
         ;;
     adhoc)
         echo "==> Ad-hoc signing ${APP_NAME}.app (TrollStore / jailbreak / AltStore / Sideloadly compatible)..."
-        codesign --force --deep --sign - "$APP_DIR"
+        if [[ -n "$APP_GROUP_ID" ]]; then
+            ADHOC_ENTITLEMENTS="$TMP_WORK/adhoc-entitlements.plist"
+            python3 - "$ADHOC_ENTITLEMENTS" "$APP_GROUP_ID" <<'PY'
+import plistlib, sys
+ent = {"com.apple.security.application-groups": [sys.argv[2].strip()]}
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
+PY
+            codesign --force --deep --sign - --entitlements "$ADHOC_ENTITLEMENTS" "$APP_DIR"
+        else
+            codesign --force --deep --sign - "$APP_DIR"
+        fi
         ;;
     none)
         echo "==> Leaving ${APP_NAME}.app unsigned (--no-sign)..."
@@ -462,7 +493,7 @@ echo "  Signing:   $SIGN_MODE"
 if [[ "$XCODE_MODE" -eq 1 ]]; then
     PROJ_DIR="$TARGET_DIR/NoctuneXcode"
     echo "==> Generating Xcode project: $PROJ_DIR/Noctune.xcodeproj (live_activity=$WITH_LIVE_ACTIVITY)"
-    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$SRC_BIN" "$BUNDLE_ID" "$PROFILE" "$WITH_LIVE_ACTIVITY" "$APP_GROUP_ID" <<'PY'
+    python3 - "$ROOT" "$PROJ_DIR" "$APP_DIR" "$SRC_BIN" "$BUNDLE_ID" "$PROFILE" "$WITH_LIVE_ACTIVITY" "$APP_GROUP_ID" "$BUNDLE_ID_EXPLICIT" <<'PY'
 import os, plistlib, re, shutil, sys
 from pathlib import Path
 
@@ -474,18 +505,25 @@ bundle_id = sys.argv[5]
 profile = sys.argv[6]
 with_la = sys.argv[7] == "1"
 app_group = sys.argv[8].strip()
+bundle_id_explicit = sys.argv[9] == "1"
 cfg_name = "Debug" if profile == "debug" else "Release"
 
 existing_team = None
 old_pbx = proj_dir / "Noctune.xcodeproj/project.pbxproj"
 if old_pbx.is_file():
-    m = re.search(r'DEVELOPMENT_TEAM\s*=\s*"?([A-Z0-9]+)"?\s*;', old_pbx.read_text(errors="ignore"))
+    old_pbx_text = old_pbx.read_text(errors="ignore")
+    m = re.search(r'DEVELOPMENT_TEAM\s*=\s*"?([A-Z0-9]+)"?\s*;', old_pbx_text)
     if m:
         existing_team = m.group(1)
-    m_bid = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', old_pbx.read_text(errors="ignore"))
-    if m_bid and bundle_id == "ru.nexys.noctune":
-        bid = m_bid.group(1)
-        bundle_id = bid[:-len(".LiveActivity")] if bid.endswith(".LiveActivity") else bid
+    if not bundle_id_explicit:
+        m_bid = re.search(r'PRODUCT_BUNDLE_IDENTIFIER\s*=\s*"?([^";]+)"?\s*;', old_pbx_text)
+        if m_bid:
+            bid = m_bid.group(1)
+            for suffix in (".LiveActivityHost", ".LiveActivity"):
+                if bid.endswith(suffix):
+                    bid = bid[:-len(suffix)]
+                    break
+            bundle_id = bid
 team_line = f'\t\t\t\tDEVELOPMENT_TEAM = {existing_team};\n' if existing_team else ''
 
 if proj_dir.exists():
@@ -495,6 +533,8 @@ if proj_dir.exists():
 
 with open(root / "crates/noctune-mobile/packaging/ios/Info.plist", "rb") as f:
     d = plistlib.load(f)
+current_project_version = str(d.get("CFBundleVersion", "1"))
+marketing_version = str(d.get("CFBundleShortVersionString", "1.0.0"))
 d["CFBundleIdentifier"] = "$(PRODUCT_BUNDLE_IDENTIFIER)"
 d["CFBundleExecutable"] = "$(EXECUTABLE_NAME)"
 d["CFBundleInfoDictionaryVersion"] = "6.0"
@@ -725,14 +765,14 @@ if with_la:
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 				DEFINES_MODULE = YES;
 {team_line}				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Host/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				OTHER_LDFLAGS = ("-weak_framework", "ActivityKit", "-weak_framework", "AppIntents", );
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivityHost";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -746,14 +786,14 @@ if with_la:
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 				DEFINES_MODULE = YES;
 {team_line}				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Host/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@loader_path/Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				OTHER_LDFLAGS = ("-weak_framework", "ActivityKit", "-weak_framework", "AppIntents", );
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivityHost";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -767,12 +807,12 @@ if with_la:
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 {ent_line_ext}				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 {team_line}				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Extension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				OTHER_LDFLAGS = ("-framework", "WidgetKit", "-framework", "SwiftUI", "-framework", "ActivityKit", "-weak_framework", "AppIntents", );
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivity";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -786,12 +826,12 @@ if with_la:
 			isa = XCBuildConfiguration;
 			buildSettings = {{
 {ent_line_ext}				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 {team_line}				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = LiveActivity/Extension/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.1;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				OTHER_LDFLAGS = ("-framework", "WidgetKit", "-framework", "SwiftUI", "-framework", "ActivityKit", "-weak_framework", "AppIntents", );
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}.LiveActivity";
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -944,6 +984,7 @@ pbx = f'''// !$*UTF8*$!
 /* Begin PBXShellScriptBuildPhase section */
 		AA0000060000000000000001 /* Copy Prebuilt Noctune Binary & Makepad Assets */ = {{
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
@@ -952,7 +993,6 @@ pbx = f'''// !$*UTF8*$!
 			);
 			name = "Copy Prebuilt Noctune Binary & Makepad Assets";
 			outputPaths = (
-				"$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
@@ -992,12 +1032,12 @@ pbx = f'''// !$*UTF8*$!
 			buildSettings = {{
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 {ent_line_app}				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 {team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
 				PRODUCT_NAME = Noctune;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -1009,12 +1049,12 @@ pbx = f'''// !$*UTF8*$!
 			buildSettings = {{
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 {ent_line_app}				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 58;
+				CURRENT_PROJECT_VERSION = {current_project_version};
 {team_line}				EXECUTABLE_NAME = "noctune-mobile";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Noctune/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", );
-				MARKETING_VERSION = 0.9.5;
+				MARKETING_VERSION = {marketing_version};
 				PRODUCT_BUNDLE_IDENTIFIER = "{bundle_id}";
 				PRODUCT_NAME = Noctune;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -1096,7 +1136,15 @@ fi
 
 if [[ "$DO_INSTALL" -eq 1 ]]; then
     if [[ -z "$INSTALL_DEVICE" ]]; then
-        INSTALL_DEVICE="$(xcrun devicectl list devices 2>/dev/null | awk '/connected|available/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9A-Fa-f-]{36}$/) { print $i; exit } }')"
+        INSTALL_DEVICE="$(xcrun devicectl list devices 2>/dev/null | awk '
+            /connected/ {
+                for (i=1; i<=NF; i++) if ($i ~ /^[0-9A-Fa-f-]{36}$/) { print $i; exit }
+            }
+            /available/ && !fallback {
+                for (i=1; i<=NF; i++) if ($i ~ /^[0-9A-Fa-f-]{36}$/) { fallback=$i; break }
+            }
+            END { if (fallback) print fallback }
+        ')"
     fi
     if [[ -z "$INSTALL_DEVICE" ]]; then
         echo "ERROR: No connected iOS device found via 'xcrun devicectl list devices'." >&2

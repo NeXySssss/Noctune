@@ -641,35 +641,49 @@ impl TaffyLayoutEngine {
             return layout;
         }
 
-        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
+        let mut ancestors: SmallVec<[LayoutId; 16]> = SmallVec::new();
+        let mut current = id;
+        let mut parent_origin: Option<Point<f32>> = None;
 
-        let absolute_outer_origin = match parent {
-            Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+        loop {
+            ancestors.push(current);
+            match self.taffy.parent(current.0) {
+                Some(parent_id) => {
+                    let parent_id = LayoutId::from(parent_id);
+                    if let Some(origin) = self.absolute_outer_origins.get(&parent_id).copied() {
+                        parent_origin = Some(origin);
+                        break;
+                    }
+                    current = parent_id;
+                }
+                None => break,
             }
-            None => Point::from(layout_location),
-        };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
+        }
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
-        let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
-        );
+        let mut last_bounds = Bounds::default();
+        for node_id in ancestors.into_iter().rev() {
+            let layout = self.taffy.layout(node_id.into()).expect(EXPECT_MESSAGE);
+            let absolute_outer_origin = match parent_origin {
+                Some(origin) => origin + Point::from(layout.location),
+                None => Point::from(layout.location),
+            };
+            self.absolute_outer_origins
+                .insert(node_id, absolute_outer_origin);
 
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+            let absolute_far = absolute_outer_origin + Point::from(Size::from(layout.size));
+            let snapped_bounds = Bounds::from_corners(
+                absolute_outer_origin.map(round_half_toward_zero),
+                absolute_far.map(round_half_toward_zero),
+            );
+
+            let bounds = (snapped_bounds / scale_factor).map(Pixels);
+            self.absolute_layout_bounds.insert(node_id, bounds);
+
+            parent_origin = Some(absolute_outer_origin);
+            last_bounds = bounds;
+        }
+
+        last_bounds
     }
 }
 

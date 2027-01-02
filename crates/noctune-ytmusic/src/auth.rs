@@ -73,6 +73,28 @@ fn compact_qr_cookie_header(raw: &str) -> String {
     filter_cookie_header(raw, QR_ESSENTIAL_YT_COOKIES)
 }
 
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn has_yt_auth_cookie(compact_cookie: &str) -> bool {
+    if extract_sapisid_from_cookie(compact_cookie).is_some() {
+        return true;
+    }
+    compact_cookie.split(';').any(|part| {
+        let Some((name, val)) = part.trim().split_once('=') else {
+            return false;
+        };
+        let key = name.trim();
+        let value = val.trim();
+        !value.is_empty() && QR_ESSENTIAL_YT_COOKIES.contains(&key)
+    })
+}
+
+fn is_youtube_domain(domain: &str) -> bool {
+    domain == "youtube.com" || domain.ends_with(".youtube.com")
+}
+
 fn filter_cookie_header(raw: &str, allowlist: &[&str]) -> String {
     let mut map: BTreeMap<&str, String> = BTreeMap::new();
     for part in raw.split(';') {
@@ -81,7 +103,7 @@ fn filter_cookie_header(raw: &str, allowlist: &[&str]) -> String {
         };
         let key = name.trim();
         let value = val.trim();
-        if value.is_empty() {
+        if value.is_empty() || has_ascii_control(key) || has_ascii_control(value) {
             continue;
         }
         if let Some(&canonical) = allowlist.iter().find(|&&k| k == key) {
@@ -122,10 +144,12 @@ pub fn decode_yt_auth_qr_uri(uri: &str) -> Option<String> {
     let payload = trimmed
         .strip_prefix(YT_AUTH_QR_PREFIX)
         .or_else(|| {
-            if trimmed.len() > YT_AUTH_QR_PREFIX.len()
-                && trimmed[..YT_AUTH_QR_PREFIX.len()].eq_ignore_ascii_case(YT_AUTH_QR_PREFIX)
+            let prefix_len = YT_AUTH_QR_PREFIX.len();
+            if trimmed
+                .get(..prefix_len)
+                .is_some_and(|p| p.eq_ignore_ascii_case(YT_AUTH_QR_PREFIX))
             {
-                Some(&trimmed[YT_AUTH_QR_PREFIX.len()..])
+                trimmed.get(prefix_len..)
             } else {
                 None
             }
@@ -173,18 +197,14 @@ pub fn parse_flexible_yt_auth(input: &str) -> Option<ParsedYtAuth> {
     // 2. Copy as cURL (bash / cmd / powershell)
     if (trimmed.starts_with("curl ")
         || trimmed.starts_with("curl\t")
-        || trimmed.starts_with("curl.exe "))
+        || trimmed.starts_with("curl.exe ")
+        || trimmed.starts_with("curl.exe\t"))
         && let Some(cookie) = extract_cookie_from_curl(trimmed)
     {
         let compact = compact_yt_cookie_header(&cookie);
-        let final_cookie = if extract_sapisid_from_cookie(&compact).is_some() {
-            compact
-        } else {
-            cookie
-        };
-        if !final_cookie.is_empty() {
+        if has_yt_auth_cookie(&compact) {
             return Some(ParsedYtAuth {
-                cookie_header: final_cookie,
+                cookie_header: compact,
                 oauth_token: None,
             });
         }
@@ -221,19 +241,15 @@ pub fn parse_flexible_yt_auth(input: &str) -> Option<ParsedYtAuth> {
         }
         if found_cookie.is_some() || found_bearer.is_some() {
             let cookie = found_cookie
-                .map(|c| {
-                    let compact = compact_yt_cookie_header(&c);
-                    if extract_sapisid_from_cookie(&compact).is_some() {
-                        compact
-                    } else {
-                        c
-                    }
-                })
+                .map(|c| compact_yt_cookie_header(&c))
+                .filter(|c| has_yt_auth_cookie(c))
                 .unwrap_or_default();
-            return Some(ParsedYtAuth {
-                cookie_header: cookie,
-                oauth_token: found_bearer,
-            });
+            if !cookie.is_empty() || found_bearer.is_some() {
+                return Some(ParsedYtAuth {
+                    cookie_header: cookie,
+                    oauth_token: found_bearer,
+                });
+            }
         }
     }
 
@@ -246,66 +262,108 @@ pub fn parse_flexible_yt_auth(input: &str) -> Option<ParsedYtAuth> {
     }
 
     // 6. Direct Cookie header / raw cookie pairs
-    let stripped = trimmed
-        .strip_prefix("Cookie:")
-        .or_else(|| trimmed.strip_prefix("cookie:"))
-        .unwrap_or(trimmed)
-        .trim();
+    let stripped = strip_cookie_prefix(trimmed).unwrap_or(trimmed).trim();
     if stripped.contains('=') {
         let compact = compact_yt_cookie_header(stripped);
-        let final_cookie = if extract_sapisid_from_cookie(&compact).is_some() {
-            compact
-        } else {
-            stripped.to_string()
-        };
-        return Some(ParsedYtAuth {
-            cookie_header: final_cookie,
-            oauth_token: None,
-        });
+        if has_yt_auth_cookie(&compact) {
+            return Some(ParsedYtAuth {
+                cookie_header: compact,
+                oauth_token: None,
+            });
+        }
     }
 
     None
 }
 
+fn strip_cookie_prefix(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cookie:"))
+    {
+        return trimmed.get(7..).map(str::trim);
+    }
+    None
+}
+
 fn strip_bearer_prefix(s: &str) -> Option<&str> {
     let trimmed = s.trim();
-    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        let tok = trimmed[7..].trim();
-        if !tok.is_empty() {
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+    {
+        let tok = trimmed.get(7..)?.trim();
+        if !tok.is_empty() && !has_ascii_control(tok) {
             return Some(tok);
         }
     }
     None
 }
 
-fn extract_cookie_from_curl(raw: &str) -> Option<String> {
-    // Normalize Windows cmd `^` and POSIX `\` line continuations
-    let normalized = raw
-        .replace("\\\r\n", " ")
-        .replace("\\\n", " ")
-        .replace("^\r\n", " ")
-        .replace("^\n", " ");
+fn extract_cookie_header_value(val: &str) -> Option<String> {
+    let (k, v) = val.split_once(':')?;
+    if k.trim().eq_ignore_ascii_case("cookie") {
+        let c = v.trim();
+        if !c.is_empty() {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
 
-    // Simple shell-like token scanner preserving quoted argument values
-    let tokens = shell_split_loose(&normalized);
+fn extract_cookie_from_curl(raw: &str) -> Option<String> {
+    let is_cmd = raw.starts_with("curl.exe ")
+        || raw.starts_with("curl.exe\t")
+        || raw.contains("^\r\n")
+        || raw.contains("^\n");
+
+    // Normalize Windows cmd `^` and POSIX `\` line continuations
+    let normalized = if is_cmd {
+        raw.replace("^\r\n", " ").replace("^\n", " ")
+    } else {
+        raw.replace("\\\r\n", " ").replace("\\\n", " ")
+    };
+
+    // Shell-like token scanner preserving quoted argument values (POSIX bash / ANSI-C / cmd.exe)
+    let tokens = shell_split_loose(&normalized, is_cmd);
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
-        if matches!(tok, "-H" | "--header")
-            && let Some(val) = tokens.get(i + 1)
-            && let Some((k, v)) = val.split_once(':')
-            && k.trim().eq_ignore_ascii_case("cookie")
-        {
-            let c = v.trim();
-            if !c.is_empty() {
-                return Some(c.to_string());
+        if matches!(tok, "-H" | "--header") {
+            if let Some(val) = tokens.get(i + 1)
+                && let Some(c) = extract_cookie_header_value(val)
+            {
+                return Some(c);
             }
+            i += 2;
+            continue;
         }
-        if matches!(tok, "-b" | "--cookie")
-            && let Some(val) = tokens.get(i + 1)
+        if let Some(val) = tok
+            .strip_prefix("--header=")
+            .or_else(|| tok.strip_prefix("-H"))
+            && let Some(c) = extract_cookie_header_value(val)
+        {
+            return Some(c);
+        }
+        if matches!(tok, "-b" | "--cookie") {
+            if let Some(val) = tokens.get(i + 1) {
+                let c = val.trim();
+                let compact = compact_yt_cookie_header(c);
+                if c.contains('=') && has_yt_auth_cookie(&compact) {
+                    return Some(c.to_string());
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("--cookie=")
+            .or_else(|| tok.strip_prefix("-b"))
         {
             let c = val.trim();
-            if c.contains('=') {
+            let compact = compact_yt_cookie_header(c);
+            if c.contains('=') && has_yt_auth_cookie(&compact) {
                 return Some(c.to_string());
             }
         }
@@ -314,41 +372,221 @@ fn extract_cookie_from_curl(raw: &str) -> Option<String> {
     None
 }
 
-fn shell_split_loose(s: &str) -> Vec<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteMode {
+    Single,
+    Double,
+    AnsiC,
+}
+
+fn parse_hex_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    max_digits: usize,
+) -> Option<char> {
+    let mut val: u32 = 0;
+    let mut count = 0;
+    while count < max_digits {
+        let Some(&next) = chars.peek() else {
+            break;
+        };
+        let Some(digit) = next.to_digit(16) else {
+            break;
+        };
+        chars.next();
+        val = val.saturating_mul(16).saturating_add(digit);
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        char::from_u32(val)
+    }
+}
+
+fn parse_octal_escape(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Option<char> {
+    let mut val = first.to_digit(8)?;
+    for _ in 0..2 {
+        let Some(&next) = chars.peek() else {
+            break;
+        };
+        let Some(digit) = next.to_digit(8) else {
+            break;
+        };
+        chars.next();
+        val = val.saturating_mul(8).saturating_add(digit);
+    }
+    char::from_u32(val & 0xff)
+}
+
+fn shell_split_loose(s: &str, is_cmd: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut quote: Option<QuoteMode> = None;
     let mut chars = s.chars().peekable();
     while let Some(ch) = chars.next() {
         match quote {
-            Some(q) => {
-                if ch == q {
+            Some(QuoteMode::Single) => {
+                if ch == '\'' {
                     quote = None;
-                } else if ch == '\\' && q == '"' {
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(QuoteMode::Double) => {
+                if ch == '"' {
+                    quote = None;
+                } else if is_cmd && ch == '^' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' {
+                            chars.next();
+                            quote = None;
+                        } else if next == '\\' {
+                            chars.next();
+                            if let Some(&after_slash) = chars.peek()
+                                && after_slash == '^'
+                            {
+                                let mut lookahead = chars.clone();
+                                lookahead.next();
+                                if lookahead.next() == Some('"') {
+                                    chars.next();
+                                    chars.next();
+                                    cur.push('"');
+                                    continue;
+                                }
+                            }
+                            cur.push('\\');
+                        } else {
+                            chars.next();
+                            cur.push(next);
+                        }
+                    } else {
+                        cur.push(ch);
+                    }
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            chars.next();
+                            cur.push(next);
+                        } else {
+                            cur.push('\\');
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(QuoteMode::AnsiC) => {
+                if ch == '\'' {
+                    quote = None;
+                } else if ch == '\\' {
                     if let Some(next) = chars.next() {
-                        cur.push(next);
+                        match next {
+                            'n' => cur.push('\n'),
+                            'r' => cur.push('\r'),
+                            't' => cur.push('\t'),
+                            'b' => cur.push('\x08'),
+                            'f' => cur.push('\x0c'),
+                            'v' => cur.push('\x0b'),
+                            'a' => cur.push('\x07'),
+                            'e' | 'E' => cur.push('\x1b'),
+                            '\\' => cur.push('\\'),
+                            '\'' => cur.push('\''),
+                            '"' => cur.push('"'),
+                            '?' => cur.push('?'),
+                            'x' => {
+                                if let Some(c) = parse_hex_escape(&mut chars, 2) {
+                                    cur.push(c);
+                                } else {
+                                    cur.push('\\');
+                                    cur.push('x');
+                                }
+                            }
+                            'u' => {
+                                if let Some(c) = parse_hex_escape(&mut chars, 4) {
+                                    cur.push(c);
+                                } else {
+                                    cur.push('\\');
+                                    cur.push('u');
+                                }
+                            }
+                            'U' => {
+                                if let Some(c) = parse_hex_escape(&mut chars, 8) {
+                                    cur.push(c);
+                                } else {
+                                    cur.push('\\');
+                                    cur.push('U');
+                                }
+                            }
+                            d @ '0'..='7' => {
+                                if let Some(c) = parse_octal_escape(d, &mut chars) {
+                                    cur.push(c);
+                                } else {
+                                    cur.push('\\');
+                                    cur.push(d);
+                                }
+                            }
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        }
+                    } else {
+                        cur.push('\\');
                     }
                 } else {
                     cur.push(ch);
                 }
             }
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                c if c.is_whitespace() => {
-                    if !cur.is_empty() {
-                        out.push(std::mem::take(&mut cur));
-                    }
+                '\'' => {
+                    has_token = true;
+                    quote = Some(QuoteMode::Single);
                 }
-                '^' => {
+                '"' => {
+                    has_token = true;
+                    quote = Some(QuoteMode::Double);
+                }
+                '$' if !is_cmd && chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    has_token = true;
+                    quote = Some(QuoteMode::AnsiC);
+                }
+                '\\' if !is_cmd => {
+                    has_token = true;
                     if let Some(next) = chars.next() {
                         cur.push(next);
                     }
                 }
-                _ => cur.push(ch),
+                '^' if is_cmd => {
+                    has_token = true;
+                    if let Some(next) = chars.next() {
+                        if next == '"' {
+                            quote = Some(QuoteMode::Double);
+                        } else {
+                            cur.push(next);
+                        }
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if has_token {
+                        out.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                }
+                _ => {
+                    has_token = true;
+                    cur.push(ch);
+                }
             },
         }
     }
-    if !cur.is_empty() {
+    if has_token {
         out.push(cur);
     }
     out
@@ -381,7 +619,7 @@ pub fn parse_netscape_cookies_str(raw: &str) -> String {
             continue;
         }
         let domain = cols[0].trim().to_ascii_lowercase();
-        if !domain.ends_with("youtube.com") {
+        if !is_youtube_domain(&domain) {
             continue;
         }
         if let Ok(exp) = cols[4].trim().parse::<i64>()
@@ -392,7 +630,13 @@ pub fn parse_netscape_cookies_str(raw: &str) -> String {
         }
         let name = cols[5].trim();
         let value = cols[6].trim();
-        if !name.is_empty() && !value.is_empty() {
+        if !name.is_empty()
+            && !value.is_empty()
+            && !has_ascii_control(name)
+            && !has_ascii_control(value)
+            && !name.contains(';')
+            && !value.contains(';')
+        {
             pairs.insert(name.to_string(), value.to_string());
         }
     }
@@ -792,7 +1036,8 @@ mod desktop_browser {
         {
             let now = chrono::Utc::now().timestamp();
             let query = "SELECT name, value, originAttributes FROM moz_cookies \
-                         WHERE (host LIKE '%youtube.com') AND (expiry = 0 OR expiry > ?1) \
+                         WHERE (LOWER(host) = 'youtube.com' OR LOWER(host) LIKE '%.youtube.com') \
+                           AND (expiry = 0 OR expiry > ?1) \
                          ORDER BY lastAccessed ASC";
             if let Ok(mut stmt) = conn.prepare(query)
                 && let Ok(rows) = stmt.query_map([now], |row| {
@@ -806,7 +1051,13 @@ mod desktop_browser {
                 let mut by_container: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
                 for row in rows.flatten() {
                     let (name, val, oa) = row;
-                    if !name.is_empty() && !val.is_empty() {
+                    if !name.is_empty()
+                        && !val.is_empty()
+                        && !has_ascii_control(&name)
+                        && !has_ascii_control(&val)
+                        && !name.contains(';')
+                        && !val.contains(';')
+                    {
                         by_container.entry(oa).or_default().insert(name, val);
                     }
                 }
@@ -837,22 +1088,67 @@ mod desktop_browser {
         candidates
     }
 
+    fn chromium_profile_dir_from_cookie_db(db_path: &Path) -> Option<PathBuf> {
+        let parent = db_path.parent()?;
+        if parent
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("Network"))
+        {
+            parent.parent().map(Path::to_path_buf)
+        } else {
+            Some(parent.to_path_buf())
+        }
+    }
+
+    struct TempCookieDirGuard(Option<PathBuf>);
+
+    impl Drop for TempCookieDirGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
     async fn extract_via_ytdlp_browser(
         browser: BrowserKind,
         profile_name: &str,
-        proxy_url: Option<&str>,
+        db_path: &Path,
     ) -> Option<BrowserCookieCandidate> {
         let ytdlp_browser = browser.ytdlp_name()?;
-        let tmp_dir = std::env::temp_dir().join(format!("noctune-ytdlp-ck-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmp_dir).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("noctune-ytdlp-ck-{}", uuid::Uuid::new_v4()));
+        let tmp_dir_create = tmp_dir.clone();
+        let created = tokio::task::spawn_blocking(move || -> bool {
+            if std::fs::create_dir_all(&tmp_dir_create).is_err() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &tmp_dir_create,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+            true
+        })
+        .await
+        .unwrap_or(false);
+        if !created {
+            return None;
         }
+        let mut dir_guard = TempCookieDirGuard(Some(tmp_dir.clone()));
         let out_file = tmp_dir.join("cookies.txt");
 
-        let spec = if browser == BrowserKind::Safari || profile_name.is_empty() {
+        let spec = if browser == BrowserKind::Safari {
+            ytdlp_browser.to_string()
+        } else if let Some(profile_dir) = chromium_profile_dir_from_cookie_db(db_path)
+            && let Some(dir_str) = profile_dir.to_str()
+            && !dir_str.is_empty()
+        {
+            format!("{ytdlp_browser}:{dir_str}")
+        } else if profile_name.is_empty() {
             ytdlp_browser.to_string()
         } else {
             format!("{ytdlp_browser}:{profile_name}")
@@ -860,65 +1156,94 @@ mod desktop_browser {
 
         let mut cmd = tokio::process::Command::new("yt-dlp");
         cmd.arg("--no-warnings")
-            .arg("--skip-download")
+            .arg("--ignore-errors")
+            .arg("--simulate")
             .arg("--no-playlist")
             .arg("--cookies-from-browser")
             .arg(&spec)
             .arg("--cookies")
-            .arg(&out_file);
-        if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-            cmd.arg("--proxy").arg(p);
-        }
-        // Lightweight URL so yt-dlp triggers cookie dump without downloading media
-        cmd.arg("https://music.youtube.com/");
+            .arg(&out_file)
+            // Non-network target so yt-dlp dumps local cookies immediately without contacting YouTube.
+            .arg("about:blank")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
 
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output()).await;
-        let result = std::fs::read_to_string(&out_file).ok().and_then(|raw| {
-            let compact = parse_netscape_cookies_str(&raw);
-            extract_sapisid_from_cookie(&compact)?;
-            Some(BrowserCookieCandidate {
-                browser,
-                profile_name: profile_name.to_string(),
-                cookie_header: compact,
-            })
-        });
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        result
+        if let Ok(mut child) = cmd.spawn()
+            && tokio::time::timeout(std::time::Duration::from_secs(12), child.wait())
+                .await
+                .is_err()
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+
+        let tmp_dir_cleanup = dir_guard.0.take();
+        let profile_name_owned = profile_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let result = std::fs::read_to_string(&out_file).ok().and_then(|raw| {
+                let compact = parse_netscape_cookies_str(&raw);
+                extract_sapisid_from_cookie(&compact)?;
+                Some(BrowserCookieCandidate {
+                    browser,
+                    profile_name: profile_name_owned,
+                    cookie_header: compact,
+                })
+            });
+            if let Some(dir) = tmp_dir_cleanup {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            result
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Extract candidate YouTube Music cookie sessions from the requested browser
     /// (or across all detected browsers when `kind` is `None`).
     pub async fn extract_browser_candidates(
         kind: Option<BrowserKind>,
-        proxy_url: Option<&str>,
+        _proxy_url: Option<&str>,
     ) -> Vec<BrowserCookieCandidate> {
-        let targets: Vec<BrowserKind> = match kind {
-            Some(k) => vec![k],
-            None => detect_installed_browsers()
-                .into_iter()
-                .map(|b| b.kind)
-                .collect(),
-        };
+        let discovered = tokio::task::spawn_blocking(move || {
+            let targets: Vec<BrowserKind> = match kind {
+                Some(k) => vec![k],
+                None => detect_installed_browsers()
+                    .into_iter()
+                    .map(|b| b.kind)
+                    .collect(),
+            };
 
-        let mut out = Vec::new();
-        for browser in targets {
-            if browser.is_gecko() {
-                for (profile_name, db_path) in discover_gecko_cookie_dbs(browser) {
-                    out.extend(extract_gecko_candidates_from_sqlite(
-                        &db_path,
-                        browser,
-                        &profile_name,
-                    ));
-                }
-            } else {
-                let profiles = discover_chromium_profiles(browser);
-                for (profile_name, _db_path) in profiles {
-                    if let Some(cand) =
-                        extract_via_ytdlp_browser(browser, &profile_name, proxy_url).await
-                    {
-                        out.push(cand);
+            let mut gecko_out = Vec::new();
+            let mut chromium_profiles = Vec::new();
+            for browser in targets {
+                if browser.is_gecko() {
+                    for (profile_name, db_path) in discover_gecko_cookie_dbs(browser) {
+                        gecko_out.extend(extract_gecko_candidates_from_sqlite(
+                            &db_path,
+                            browser,
+                            &profile_name,
+                        ));
+                    }
+                } else {
+                    for (profile_name, db_path) in discover_chromium_profiles(browser) {
+                        chromium_profiles.push((browser, profile_name, db_path));
                     }
                 }
+            }
+            (gecko_out, chromium_profiles)
+        })
+        .await;
+
+        let Ok((mut out, chromium_profiles)) = discovered else {
+            return Vec::new();
+        };
+
+        for (browser, profile_name, db_path) in chromium_profiles {
+            if let Some(cand) = extract_via_ytdlp_browser(browser, &profile_name, &db_path).await {
+                out.push(cand);
             }
         }
         out
@@ -1024,6 +1349,134 @@ mod tests {
         assert_eq!(cands.len(), 1);
         assert!(cands[0].cookie_header.contains("SAPISID=fresh_sapi"));
         assert!(!cands[0].cookie_header.contains("expired_sapi"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_flexible_yt_auth_rejects_arbitrary_kv_and_strips_cookie_case_insensitively() {
+        assert!(parse_flexible_yt_auth("https://music.youtube.com/watch?v=abc123").is_none());
+        assert!(parse_flexible_yt_auth("foo=bar; baz=qux").is_none());
+        assert!(parse_flexible_yt_auth("PREF=tz=UTC; VISITOR_INFO1_LIVE=xyz").is_none());
+        assert!(parse_flexible_yt_auth("curl 'https://music.youtube.com/watch?v=abc'").is_none());
+
+        let parsed = parse_flexible_yt_auth("COOKIE: SAPISID=sapi_ci; SID=sid_ci")
+            .expect("uppercase COOKIE prefix");
+        assert_eq!(parsed.cookie_header, "SAPISID=sapi_ci; SID=sid_ci");
+
+        let psid = parse_flexible_yt_auth("CoOkIe: __Secure-1PSID=psid_val")
+            .expect("mixed case cookie prefix with PSID");
+        assert_eq!(psid.cookie_header, "__Secure-1PSID=psid_val");
+    }
+
+    #[test]
+    fn curl_parser_supports_ansi_c_apostrophes_attached_flags_and_cmd_quotes() {
+        let ansi = "curl 'https://music.youtube.com/youtubei/v1/browse' -H $'cookie: SAPISID=a1; SID=s1\\x3b __Secure-3PAPISID=p3'";
+        let parsed_ansi = parse_flexible_yt_auth(ansi).expect("ansi-c curl");
+        assert!(parsed_ansi.cookie_header.contains("SAPISID=a1"));
+        assert!(parsed_ansi.cookie_header.contains("SID=s1"));
+        assert!(parsed_ansi.cookie_header.contains("__Secure-3PAPISID=p3"));
+
+        let apostrophe = "curl 'https://music.youtube.com/' -H 'user-agent: foo'\\''s bar' -H 'cookie: SAPISID=ap1; SID=ap2'";
+        let parsed_ap = parse_flexible_yt_auth(apostrophe).expect("apostrophe curl");
+        assert!(parsed_ap.cookie_header.contains("SAPISID=ap1"));
+        assert!(parsed_ap.cookie_header.contains("SID=ap2"));
+
+        let attached_h = "curl 'https://music.youtube.com/' -H'cookie: SAPISID=ah1; SID=ah2'";
+        let parsed_ah = parse_flexible_yt_auth(attached_h).expect("attached -H");
+        assert!(parsed_ah.cookie_header.contains("SAPISID=ah1"));
+
+        let attached_b = "curl 'https://music.youtube.com/' -b'SAPISID=ab1; SID=ab2'";
+        let parsed_ab = parse_flexible_yt_auth(attached_b).expect("attached -b");
+        assert!(parsed_ab.cookie_header.contains("SAPISID=ab1"));
+
+        let caret_posix = "curl 'https://music.youtube.com/' -H 'cookie: SAPISID=ab^cd; SID=s^1'";
+        let parsed_caret = parse_flexible_yt_auth(caret_posix).expect("posix caret");
+        assert!(parsed_caret.cookie_header.contains("SAPISID=ab^cd"));
+        assert!(parsed_caret.cookie_header.contains("SID=s^1"));
+
+        let cmd = "curl ^\"https://music.youtube.com/^\" ^\r\n  -H ^\"cookie: SAPISID=cmd1; SID=cmd2^\" ^";
+        let parsed_cmd = parse_flexible_yt_auth(cmd).expect("cmd curl");
+        assert!(parsed_cmd.cookie_header.contains("SAPISID=cmd1"));
+        assert!(parsed_cmd.cookie_header.contains("SID=cmd2"));
+
+        let decoy_b = "curl 'https://music.youtube.com/' -base=1 -H 'cookie: SAPISID=real1; SID=real2'";
+        let parsed_decoy = parse_flexible_yt_auth(decoy_b).expect("decoy -b flag");
+        assert!(parsed_decoy.cookie_header.contains("SAPISID=real1"));
+    }
+
+    #[test]
+    fn filter_cookie_header_rejects_control_chars_and_netscape_rejects_lookalike_domains() {
+        let injected = "SAPISID=bad\r\nX-Evil: 1; SID=good; HSID=nul\0byte; APISID=ok";
+        let filtered = compact_yt_cookie_header(injected);
+        assert!(!filtered.contains("SAPISID"));
+        assert!(!filtered.contains("HSID"));
+        assert!(filtered.contains("SID=good"));
+        assert!(filtered.contains("APISID=ok"));
+
+        let qr_bad_raw = "SAPISID=bad\r\nX-Evil: 1; SID=good";
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(qr_bad_raw.as_bytes()).expect("deflate write");
+        let compressed = enc.finish().expect("deflate finish");
+        let bad_uri = format!("{YT_AUTH_QR_PREFIX}{}", URL_SAFE_NO_PAD.encode(&compressed));
+        assert!(decode_yt_auth_qr_uri(&bad_uri).is_none());
+
+        let netscape = "\
+# Netscape HTTP Cookie File
+evil-youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tevil1
+notyoutube.com\tTRUE\t/\tTRUE\t0\tSID\tevil2
+youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\texact_ok
+music.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tsub_ok
+";
+        let parsed = parse_netscape_cookies_str(netscape);
+        assert!(parsed.contains("SAPISID=exact_ok"));
+        assert!(parsed.contains("SID=sub_ok"));
+        assert!(!parsed.contains("evil1"));
+        assert!(!parsed.contains("evil2"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn gecko_sqlite_extractor_rejects_lookalike_domains_and_control_chars() {
+        let dir =
+            std::env::temp_dir().join(format!("noctune-gecko-sec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db = dir.join("cookies.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).expect("open sqlite");
+            conn.execute_batch(
+                "CREATE TABLE moz_cookies (
+                    id INTEGER PRIMARY KEY,
+                    originAttributes TEXT NOT NULL DEFAULT '',
+                    name TEXT,
+                    value TEXT,
+                    host TEXT,
+                    expiry INTEGER,
+                    lastAccessed INTEGER
+                );",
+            )
+            .expect("create table");
+            let future = chrono::Utc::now().timestamp() + 86_400;
+            for (name, val, host) in [
+                ("SAPISID", "evil_lookalike", ".evil-youtube.com"),
+                ("SID", "evil_notyt", "notyoutube.com"),
+                ("HSID", "ctrl\r\nval", ".youtube.com"),
+                ("SAPISID", "good_exact", "youtube.com"),
+                ("SID", "good_sub", "music.youtube.com"),
+            ] {
+                conn.execute(
+                    "INSERT INTO moz_cookies (originAttributes, name, value, host, expiry, lastAccessed) VALUES ('', ?1, ?2, ?3, ?4, 100)",
+                    rusqlite::params![name, val, host, future],
+                )
+                .expect("insert cookie");
+            }
+        }
+        let cands = extract_gecko_candidates_from_sqlite(&db, BrowserKind::Firefox, "default");
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].cookie_header.contains("SAPISID=good_exact"));
+        assert!(cands[0].cookie_header.contains("SID=good_sub"));
+        assert!(!cands[0].cookie_header.contains("evil_lookalike"));
+        assert!(!cands[0].cookie_header.contains("evil_notyt"));
+        assert!(!cands[0].cookie_header.contains("ctrl"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

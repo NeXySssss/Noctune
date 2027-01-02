@@ -857,17 +857,19 @@ impl TextLayout {
 
     fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
         let mut element_state = self.0.borrow_mut();
-        let element_state = element_state
+        if let Some(element_state) = element_state
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
-            .unwrap();
-        element_state.bounds = Some(bounds);
+            .log_err()
+        {
+            element_state.bounds = Some(bounds);
+        }
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
         self.paint_lines(TextPaintPass::All, window, cx)
             .with_context(|| format!("failed to paint {text}"))
-            .unwrap();
+            .log_err();
     }
 
     /// Paints the backgrounds of the text runs without the glyphs, so that callers can paint
@@ -930,12 +932,12 @@ impl TextLayout {
     /// Get the byte index into the input of the pixel position.
     pub fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         let element_state = self.0.borrow();
-        let element_state = element_state
-            .as_ref()
-            .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
-            .expect("prepaint has not been performed");
+        let Some(element_state) = element_state.as_ref() else {
+            return Err(0);
+        };
+        let Some(bounds) = element_state.bounds else {
+            return Err(0);
+        };
 
         if position.y < bounds.top() {
             return Err(0);
@@ -964,12 +966,8 @@ impl TextLayout {
     /// Get the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize) -> Option<Point<Pixels>> {
         let element_state = self.0.borrow();
-        let element_state = element_state
-            .as_ref()
-            .expect("measurement has not been performed");
-        let bounds = element_state
-            .bounds
-            .expect("prepaint has not been performed");
+        let element_state = element_state.as_ref()?;
+        let bounds = element_state.bounds?;
         let line_height = element_state.line_height;
 
         let mut line_origin = bounds.origin;
@@ -995,9 +993,7 @@ impl TextLayout {
     /// Retrieve the layout for the line containing the given byte index.
     pub fn line_layout_for_index(&self, index: usize) -> Option<Arc<WrappedLineLayout>> {
         let element_state = self.0.borrow();
-        let element_state = element_state
-            .as_ref()
-            .expect("measurement has not been performed");
+        let element_state = element_state.as_ref()?;
         let mut line_start_ix = 0;
 
         for line in &element_state.lines {
@@ -1017,10 +1013,11 @@ impl TextLayout {
 
     /// Retrieve all line layouts in source order.
     pub fn line_layouts(&self) -> SmallVec<[Arc<WrappedLineLayout>; 1]> {
-        self.0
-            .borrow()
-            .as_ref()
-            .expect("measurement has not been performed")
+        let element_state = self.0.borrow();
+        let Some(element_state) = element_state.as_ref() else {
+            return SmallVec::new();
+        };
+        element_state
             .lines
             .iter()
             .map(|line| line.layout.clone())
@@ -1029,17 +1026,29 @@ impl TextLayout {
 
     /// The bounds of this layout.
     pub fn bounds(&self) -> Bounds<Pixels> {
-        self.0.borrow().as_ref().unwrap().bounds.unwrap()
+        self.0
+            .borrow()
+            .as_ref()
+            .and_then(|state| state.bounds)
+            .unwrap_or_default()
     }
 
     /// The line height for this layout.
     pub fn line_height(&self) -> Pixels {
-        self.0.borrow().as_ref().unwrap().line_height
+        self.0
+            .borrow()
+            .as_ref()
+            .map(|state| state.line_height)
+            .unwrap_or_default()
     }
 
     /// The UTF-8 length of the underlying text.
     pub fn len(&self) -> usize {
-        self.0.borrow().as_ref().unwrap().len
+        self.0
+            .borrow()
+            .as_ref()
+            .map(|state| state.len)
+            .unwrap_or(0)
     }
 
     /// The text for this layout.
@@ -1047,29 +1056,46 @@ impl TextLayout {
         self.0
             .borrow()
             .as_ref()
-            .unwrap()
-            .lines
-            .iter()
-            .map(|s| &s.text)
-            .join("\n")
+            .map(|state| state.lines.iter().map(|s| &s.text).join("\n"))
+            .unwrap_or_default()
     }
 
     /// The text for this layout (with soft-wraps as newlines)
     pub fn wrapped_text(&self) -> String {
         let mut accumulator = String::new();
+        let element_state = self.0.borrow();
+        let Some(element_state) = element_state.as_ref() else {
+            return accumulator;
+        };
 
-        for wrapped in self.0.borrow().as_ref().unwrap().lines.iter() {
+        for wrapped in element_state.lines.iter() {
+            let text: &str = &wrapped.text;
+            let mut break_indices: SmallVec<[usize; 8]> = wrapped
+                .layout
+                .wrap_boundaries
+                .iter()
+                .filter_map(|boundary| {
+                    let index = wrapped
+                        .layout
+                        .unwrapped_layout
+                        .runs
+                        .get(boundary.run_ix)?
+                        .glyphs
+                        .get(boundary.glyph_ix)?
+                        .index;
+                    (index <= text.len() && text.is_char_boundary(index)).then_some(index)
+                })
+                .collect();
+            break_indices.sort_unstable();
+            break_indices.dedup();
+
             let mut seen = 0;
-            for boundary in wrapped.layout.wrap_boundaries.iter() {
-                let index = wrapped.layout.unwrapped_layout.runs[boundary.run_ix].glyphs
-                    [boundary.glyph_ix]
-                    .index;
-
-                accumulator.push_str(&wrapped.text[seen..index]);
+            for index in break_indices {
+                accumulator.push_str(&text[seen..index]);
                 accumulator.push('\n');
                 seen = index;
             }
-            accumulator.push_str(&wrapped.text[seen..]);
+            accumulator.push_str(&text[seen..]);
             accumulator.push('\n');
         }
         // Remove trailing newline

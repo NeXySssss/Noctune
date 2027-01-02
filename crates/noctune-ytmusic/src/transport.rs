@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use reqwest::{Client, Method, Response};
 use serde::{Deserialize, Serialize};
@@ -19,13 +20,15 @@ pub const MIN_PROBE_TIMEOUT_MS: u64 = 500;
 pub const MAX_PROBE_TIMEOUT_MS: u64 = 600;
 pub const UNREACHABLE_PEER_TTL: Duration = Duration::from_secs(30);
 const DEFAULT_CONNECTIVITY_CHECK_URL: &str = "https://music.youtube.com/generate_204";
+const YT_GATEWAY_ERROR_HEADER: &str = "x-noctune-gateway-error";
 
 /// Normalize and validate a YouTube proxy URL.
 ///
 /// - Automatically upgrades `socks5://` to `socks5h://` so DNS resolution stays remote.
 /// - Accepts `socks5h://`, `http://`, `https://`, or bare `host:port` / `user:pass@host:port`
 ///   (defaulting bare endpoints to `socks5h://`).
-/// - Rejects whitespace, control characters, missing host/port, and unsupported schemes.
+/// - Rejects whitespace, control characters, missing host, port 0, missing port for SOCKS5,
+///   and unsupported schemes.
 pub fn normalize_yt_proxy_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -74,6 +77,11 @@ pub fn normalize_yt_proxy_url(raw: &str) -> Result<String> {
         ));
     }
 
+    if parsed.port() == Some(0) {
+        return Err(YtMusicError::InvalidProxyUrl(
+            "proxy URL port must be non-zero".to_string(),
+        ));
+    }
     if parsed.scheme() == "socks5h" && parsed.port().is_none() {
         return Err(YtMusicError::InvalidProxyUrl(
             "SOCKS5 proxy URL must specify a port".to_string(),
@@ -274,11 +282,16 @@ impl YtGatewayRouter {
             };
             state.normalized_proxy = normalized_proxy;
         }
+        if proxy_changed || peers_changed {
+            state.network_generation = state.network_generation.saturating_add(1);
+        }
         if peers_changed {
             self.unreachable_peers.lock().clear();
         }
         state.config = config;
-        refresh_status_locked(&mut state);
+        if proxy_changed || peers_changed {
+            refresh_status_locked(&mut state);
+        }
         Ok(())
     }
 
@@ -286,18 +299,20 @@ impl YtGatewayRouter {
         let mut state = self.state.write();
         if state.config.lan_peers != peers {
             state.config.lan_peers = peers;
+            state.network_generation = state.network_generation.saturating_add(1);
             self.unreachable_peers.lock().clear();
+            refresh_status_locked(&mut state);
         }
-        refresh_status_locked(&mut state);
     }
 
     pub fn set_group_key(&self, group_key: Option<[u8; 32]>) {
         let mut state = self.state.write();
         if state.group_key != group_key {
             state.group_key = group_key;
+            state.network_generation = state.network_generation.saturating_add(1);
             self.unreachable_peers.lock().clear();
+            refresh_status_locked(&mut state);
         }
-        refresh_status_locked(&mut state);
     }
 
     pub fn bump_network_generation(&self) {
@@ -307,6 +322,8 @@ impl YtGatewayRouter {
     }
 
     pub fn clear_unreachable_cache(&self) {
+        let mut state = self.state.write();
+        state.network_generation = state.network_generation.saturating_add(1);
         self.unreachable_peers.lock().clear();
     }
 
@@ -329,11 +346,82 @@ impl YtGatewayRouter {
         self.state.read().normalized_proxy.clone()
     }
 
+    fn mark_peer_unreachable(&self, expected_gen: u64, dev_id: String, addr: String) {
+        let state = self.state.read();
+        if state.network_generation == expected_gen {
+            self.unreachable_peers
+                .lock()
+                .insert((dev_id, addr), Instant::now());
+        }
+    }
+
+    fn mark_peers_unreachable(&self, expected_gen: u64, peers: Vec<(String, String)>) {
+        if peers.is_empty() {
+            return;
+        }
+        let state = self.state.read();
+        if state.network_generation == expected_gen {
+            let now = Instant::now();
+            let mut cache = self.unreachable_peers.lock();
+            for pair in peers {
+                cache.insert(pair, now);
+            }
+        }
+    }
+
+    fn update_status_if_gen_matches(
+        &self,
+        expected_gen: u64,
+        new_status: &YtTransportStatus,
+        preserve_unavailable: bool,
+    ) {
+        let should_write = {
+            let state = self.state.read();
+            if state.network_generation != expected_gen {
+                return;
+            }
+            if preserve_unavailable
+                && matches!(state.last_status, YtTransportStatus::Unavailable { .. })
+            {
+                false
+            } else {
+                state.last_status != *new_status
+            }
+        };
+        if should_write {
+            let mut state = self.state.write();
+            if state.network_generation == expected_gen
+                && !(preserve_unavailable
+                    && matches!(state.last_status, YtTransportStatus::Unavailable { .. }))
+                && state.last_status != *new_status
+            {
+                state.last_status = new_status.clone();
+            }
+        }
+    }
+
     pub async fn select_transport(&self) -> Result<(YtTransportStatus, Option<SelectedLanPeer>)> {
-        let (normalized_proxy, use_lan_gateway, group_key, mut peers, probe_timeout) = {
+        let (status, lan_peer, _client, _gen) = self.select_transport_with_client().await?;
+        Ok((status, lan_peer))
+    }
+
+    async fn select_transport_with_client(
+        &self,
+    ) -> Result<(YtTransportStatus, Option<SelectedLanPeer>, Client, u64)> {
+        let (
+            network_generation,
+            normalized_proxy,
+            proxied_client,
+            use_lan_gateway,
+            group_key,
+            mut peers,
+            probe_timeout,
+        ) = {
             let state = self.state.read();
             (
+                state.network_generation,
                 state.normalized_proxy.clone(),
+                state.proxied_client.as_ref().map(|(_, c)| c.clone()),
                 state.config.use_lan_gateway,
                 state.group_key,
                 state.config.lan_peers.clone(),
@@ -344,8 +432,13 @@ impl YtGatewayRouter {
         // Priority 1: Local configured proxy
         if normalized_proxy.is_some() {
             let st = status_for_proxy(normalized_proxy.as_deref());
-            self.state.write().last_status = st.clone();
-            return Ok((st, None));
+            let Some(client) = proxied_client else {
+                return Err(YtMusicError::TransportUnavailable(
+                    "configured proxy client unavailable".to_string(),
+                ));
+            };
+            self.update_status_if_gen_matches(network_generation, &st, true);
+            return Ok((st, None, client, network_generation));
         }
 
         // Priority 2: Healthy Connect LAN gateway (Speaker strictly before Desktop)
@@ -358,61 +451,109 @@ impl YtGatewayRouter {
                     .then_with(|| a.device_id.cmp(&b.device_id))
             });
 
+            struct ProbeCandidate {
+                device_id: String,
+                device_name: String,
+                addr: String,
+                sock_addr: SocketAddr,
+            }
+
             let now = Instant::now();
+            let mut candidates: Vec<ProbeCandidate> = Vec::new();
+            let mut failed_peers: Vec<(String, String)> = Vec::new();
             {
                 let mut cache = self.unreachable_peers.lock();
                 cache.retain(|_, ts| now.duration_since(*ts) < UNREACHABLE_PEER_TTL);
-            }
 
-            for peer in peers.into_iter().filter(|p| p.healthy && !p.lan_addrs.is_empty()) {
-                for addr in &peer.lan_addrs {
-                    let key_pair = (peer.device_id.clone(), addr.clone());
-                    let is_cached_unreachable = {
-                        let cache = self.unreachable_peers.lock();
-                        cache
-                            .get(&key_pair)
-                            .is_some_and(|ts| now.duration_since(*ts) < UNREACHABLE_PEER_TTL)
-                    };
-                    if is_cached_unreachable {
-                        continue;
-                    }
-
-                    let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
-                        self.unreachable_peers.lock().insert(key_pair, Instant::now());
-                        continue;
-                    };
-
-                    let probe = tokio::time::timeout(probe_timeout, TcpStream::connect(sock_addr)).await;
-                    match probe {
-                        Ok(Ok(stream)) => {
-                            drop(stream);
-                            let st = YtTransportStatus::LanGateway {
-                                device_id: peer.device_id.clone(),
-                                device_name: peer.device_name.clone(),
-                            };
-                            self.state.write().last_status = st.clone();
-                            return Ok((
-                                st,
-                                Some(SelectedLanPeer {
-                                    device_id: peer.device_id,
-                                    device_name: peer.device_name,
-                                    addr: addr.clone(),
-                                    bearer_token: token,
-                                }),
-                            ));
+                for peer in peers
+                    .into_iter()
+                    .filter(|p| p.healthy && !p.lan_addrs.is_empty())
+                {
+                    for addr in peer.lan_addrs {
+                        let key_pair = (peer.device_id.clone(), addr.clone());
+                        if cache.contains_key(&key_pair) {
+                            continue;
                         }
-                        Ok(Err(_)) | Err(_) => {
-                            self.unreachable_peers.lock().insert(key_pair, Instant::now());
+                        let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
+                            failed_peers.push(key_pair);
+                            continue;
+                        };
+                        if sock_addr.port() == 0
+                            || matches!(sock_addr, SocketAddr::V6(v6) if v6.scope_id() != 0)
+                        {
+                            failed_peers.push(key_pair);
+                            continue;
                         }
+                        candidates.push(ProbeCandidate {
+                            device_id: peer.device_id.clone(),
+                            device_name: peer.device_name.clone(),
+                            addr,
+                            sock_addr,
+                        });
                     }
                 }
+            }
+
+            let mut best_idx: Option<usize> = None;
+            if !candidates.is_empty() {
+                let mut probes = FuturesUnordered::new();
+                for (idx, cand) in candidates.iter().enumerate() {
+                    let sock_addr = cand.sock_addr;
+                    probes.push(async move {
+                        let ok = matches!(
+                            tokio::time::timeout(probe_timeout, TcpStream::connect(sock_addr)).await,
+                            Ok(Ok(_stream))
+                        );
+                        (idx, ok)
+                    });
+                }
+
+                let mut done = vec![false; candidates.len()];
+                while let Some((idx, ok)) = probes.next().await {
+                    if let Some(slot) = done.get_mut(idx) {
+                        *slot = true;
+                    }
+                    if ok {
+                        best_idx = Some(best_idx.map_or(idx, |b| b.min(idx)));
+                    } else if let Some(cand) = candidates.get(idx) {
+                        failed_peers.push((cand.device_id.clone(), cand.addr.clone()));
+                    }
+                    if let Some(best) = best_idx
+                        && done.iter().take(best).all(|&d| d)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            self.mark_peers_unreachable(network_generation, failed_peers);
+
+            if let Some(best) = best_idx
+                && let Some(winner) = candidates.get(best)
+            {
+                let st = YtTransportStatus::LanGateway {
+                    device_id: winner.device_id.clone(),
+                    device_name: winner.device_name.clone(),
+                };
+                self.update_status_if_gen_matches(network_generation, &st, true);
+                return Ok((
+                    st,
+                    Some(SelectedLanPeer {
+                        device_id: winner.device_id.clone(),
+                        device_name: winner.device_name.clone(),
+                        addr: winner.addr.clone(),
+                        bearer_token: token,
+                    }),
+                    self.direct_client.clone(),
+                    network_generation,
+                ));
             }
         }
 
         // Priority 3: Direct
         let st = YtTransportStatus::Direct;
-        self.state.write().last_status = st.clone();
-        Ok((st, None))
+        self.update_status_if_gen_matches(network_generation, &st, true);
+        Ok((st, None, self.direct_client.clone(), network_generation))
     }
 
     pub async fn route_request(
@@ -420,14 +561,26 @@ impl YtGatewayRouter {
         target_url: &str,
         headers: &[(String, String)],
     ) -> Result<RoutedHttpRequest> {
-        let (status, lan_peer) = self.select_transport().await?;
-        self.build_routed_request(status, lan_peer, target_url, headers)
+        let (routed, _gen) = self.route_request_with_gen(target_url, headers).await?;
+        Ok(routed)
+    }
+
+    async fn route_request_with_gen(
+        &self,
+        target_url: &str,
+        headers: &[(String, String)],
+    ) -> Result<(RoutedHttpRequest, u64)> {
+        let (status, lan_peer, client, network_generation) =
+            self.select_transport_with_client().await?;
+        let routed = self.build_routed_request(status, lan_peer, client, target_url, headers)?;
+        Ok((routed, network_generation))
     }
 
     fn build_routed_request(
         &self,
         status: YtTransportStatus,
         lan_peer: Option<SelectedLanPeer>,
+        http_client: Client,
         target_url: &str,
         headers: &[(String, String)],
     ) -> Result<RoutedHttpRequest> {
@@ -435,6 +588,12 @@ impl YtGatewayRouter {
             let encoded_target: String =
                 url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect();
             let gateway_url = format!("http://{}/yt/proxy?url={encoded_target}", peer.addr);
+            if let Err(err) = Url::parse(&gateway_url) {
+                return Err(YtMusicError::TransportUnavailable(format!(
+                    "invalid LAN gateway URL for '{}': {err}",
+                    peer.addr
+                )));
+            }
 
             let mut out_headers: Vec<(String, String)> = Vec::with_capacity(4);
             out_headers.push((
@@ -461,7 +620,7 @@ impl YtGatewayRouter {
             }
 
             return Ok(RoutedHttpRequest {
-                http_client: self.direct_client.clone(),
+                http_client,
                 request_url: gateway_url,
                 headers: out_headers,
                 via_lan_gateway: true,
@@ -470,17 +629,8 @@ impl YtGatewayRouter {
             });
         }
 
-        let client = {
-            let state = self.state.read();
-            if let Some((_, ref proxied)) = state.proxied_client {
-                proxied.clone()
-            } else {
-                self.direct_client.clone()
-            }
-        };
-
         Ok(RoutedHttpRequest {
-            http_client: client,
+            http_client,
             request_url: target_url.to_string(),
             headers: headers.to_vec(),
             via_lan_gateway: false,
@@ -507,7 +657,7 @@ impl YtGatewayRouter {
         let mut last_err: Option<YtMusicError> = None;
 
         for _attempt in 0..max_attempts {
-            let routed = self.route_request(target_url, headers).await?;
+            let (routed, req_gen) = self.route_request_with_gen(target_url, headers).await?;
             let mut rb = routed
                 .http_client
                 .request(method.clone(), &routed.request_url);
@@ -521,18 +671,18 @@ impl YtGatewayRouter {
             match rb.send().await {
                 Ok(resp) => {
                     if routed.via_lan_gateway
-                        && (resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                            || resp.status().is_server_error())
+                        && is_gateway_error_response(&resp)
                         && let Some((dev_id, addr)) = routed.lan_peer_used
                     {
-                        self.unreachable_peers
-                            .lock()
-                            .insert((dev_id, addr), Instant::now());
+                        self.mark_peer_unreachable(req_gen, dev_id, addr);
                         last_err = Some(YtMusicError::TransportUnavailable(format!(
                             "LAN gateway returned HTTP {}",
                             resp.status().as_u16()
                         )));
                         continue;
+                    }
+                    if resp.status().as_u16() < 500 {
+                        self.update_status_if_gen_matches(req_gen, &routed.status, false);
                     }
                     return Ok(resp);
                 }
@@ -540,11 +690,18 @@ impl YtGatewayRouter {
                     if routed.via_lan_gateway
                         && let Some((dev_id, addr)) = routed.lan_peer_used
                     {
-                        self.unreachable_peers
-                            .lock()
-                            .insert((dev_id, addr), Instant::now());
+                        self.mark_peer_unreachable(req_gen, dev_id, addr);
                         last_err = Some(YtMusicError::Http(err));
                         continue;
+                    }
+                    if err.is_connect() || err.is_timeout() {
+                        self.update_status_if_gen_matches(
+                            req_gen,
+                            &YtTransportStatus::Unavailable {
+                                reason: err.to_string(),
+                            },
+                            false,
+                        );
                     }
                     return Err(YtMusicError::Http(err));
                 }
@@ -595,15 +752,17 @@ impl YtGatewayRouter {
         };
 
         let mut last_reason = "all YT transports failed".to_string();
+        let mut last_gen: Option<u64> = None;
 
         for _attempt in 0..max_attempts {
-            let routed = match self.route_request(&check_url, &[]).await {
+            let (routed, req_gen) = match self.route_request_with_gen(&check_url, &[]).await {
                 Ok(r) => r,
                 Err(e) => {
                     last_reason = e.to_string();
                     break;
                 }
             };
+            last_gen = Some(req_gen);
 
             let mut rb = routed
                 .http_client
@@ -616,20 +775,17 @@ impl YtGatewayRouter {
             match rb.send().await {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
-                    let gateway_failed = routed.via_lan_gateway
-                        && (resp.status() == reqwest::StatusCode::UNAUTHORIZED
-                            || resp.status().is_server_error());
+                    let gateway_failed =
+                        routed.via_lan_gateway && is_gateway_error_response(&resp);
                     if gateway_failed {
                         if let Some((dev_id, addr)) = routed.lan_peer_used {
-                            self.unreachable_peers
-                                .lock()
-                                .insert((dev_id, addr), Instant::now());
+                            self.mark_peer_unreachable(req_gen, dev_id, addr);
                         }
                         last_reason = format!("LAN gateway HTTP {code}");
                         continue;
                     }
                     if code < 500 {
-                        self.state.write().last_status = routed.status.clone();
+                        self.update_status_if_gen_matches(req_gen, &routed.status, false);
                         return routed.status;
                     }
                     last_reason = format!("HTTP {code}");
@@ -639,9 +795,7 @@ impl YtGatewayRouter {
                     if routed.via_lan_gateway
                         && let Some((dev_id, addr)) = routed.lan_peer_used
                     {
-                        self.unreachable_peers
-                            .lock()
-                            .insert((dev_id, addr), Instant::now());
+                        self.mark_peer_unreachable(req_gen, dev_id, addr);
                         last_reason = e.to_string();
                         continue;
                     }
@@ -654,13 +808,44 @@ impl YtGatewayRouter {
         let st = YtTransportStatus::Unavailable {
             reason: last_reason,
         };
-        self.state.write().last_status = st.clone();
+        if let Some(g) = last_gen {
+            self.update_status_if_gen_matches(g, &st, false);
+        } else {
+            self.state.write().last_status = st.clone();
+        }
         st
     }
 }
 
 pub fn make_arc_router(config: YtTransportConfig) -> Result<Arc<YtGatewayRouter>> {
     Ok(Arc::new(YtGatewayRouter::new(config)?))
+}
+
+fn is_gateway_error_response(resp: &Response) -> bool {
+    if let Some(val) = resp.headers().get(YT_GATEWAY_ERROR_HEADER) {
+        return val
+            .to_str()
+            .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false"))
+            .unwrap_or(true);
+    }
+    let status = resp.status();
+    if status == reqwest::StatusCode::BAD_GATEWAY {
+        return true;
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        // Upstream YouTube Music 401 responses carry JSON/HTML content types;
+        // gateway auth rejections are plain text (or untyped in tests) until
+        // YtLanGatewayServer emits X-Noctune-Gateway-Error.
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        return !content_type.contains("application/json")
+            && !content_type.contains("text/html");
+    }
+    false
 }
 
 fn normalize_optional_proxy(raw: Option<&str>) -> Result<Option<String>> {

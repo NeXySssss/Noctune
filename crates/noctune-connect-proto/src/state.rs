@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{PubKey32, RoomId, Sig64, room_assignment_digest, schnorr_verify_digest};
+use crate::url::normalize_relay_http_url;
 use crate::{ProtoError, Result};
 
 /// Three-component session version supporting NRN relay handoff, playback epochs,
@@ -27,11 +28,7 @@ impl RoomAssignment {
     /// Verify `coordinator_sig` under `expected_coordinator_pk` (if provided) or
     /// `self.relay_pk` (in Private/TOFU mode).
     pub fn verify(&self, expected_coordinator_pk: Option<PubKey32>) -> Result<()> {
-        if self.relay_url.trim().is_empty() {
-            return Err(ProtoError::Validation(
-                "RoomAssignment relay_url is empty".to_string(),
-            ));
-        }
+        normalize_relay_http_url(&self.relay_url)?;
         let signer_pk = expected_coordinator_pk.unwrap_or(self.relay_pk);
         let digest = room_assignment_digest(
             self.room_id,
@@ -102,5 +99,27 @@ mod tests {
         )
         .unwrap();
         assert!(tofu_assignment.verify(None).is_ok());
+
+        for bad_url in [
+            "",
+            "ftp://relay.example.com/v1/ws",
+            "https://relay.example.com?token=1",
+            "https://:8080",
+            "javascript:alert(1)",
+        ] {
+            let bad_assignment = sign_room_assignment_with_key(
+                &relay_sk,
+                room.room_id(),
+                bad_url.to_string(),
+                relay_pk,
+                1,
+                2_000_000,
+            )
+            .unwrap();
+            assert!(
+                bad_assignment.verify(None).is_err(),
+                "expected relay_url {bad_url:?} to be rejected"
+            );
+        }
     }
 }

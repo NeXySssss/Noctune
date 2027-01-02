@@ -19,34 +19,6 @@ pub(super) fn classic_base_controls_width(vol_w: f32, gap_px: f32) -> f32 {
     CLASSIC_BASE_BUTTON_COUNT * 28.0 + CLASSIC_BASE_BUTTON_COUNT * gap_px + vol_w
 }
 
-/// Compute screen coordinates `(left_x, top_y)` for `ConnectPopover`, opening upward when
-/// triggered from the bottom half of the window (e.g. Classic `player_bar`) and clamping safely
-/// inside the visible viewport across all 3 layout modes.
-#[cfg(test)]
-pub(super) fn compute_connect_popover_bounds(
-    click_x: f32,
-    click_y: f32,
-    pop_w: f32,
-    pop_h: f32,
-    viewport_w: f32,
-    viewport_h: f32,
-    top_inset: f32,
-) -> (f32, f32) {
-    let min_x = 10.0;
-    let max_x = (viewport_w - pop_w - 14.0).max(min_x);
-    let left_x = (click_x - pop_w + 32.0).clamp(min_x, max_x);
-
-    let min_y = top_inset + 8.0;
-    let max_y = (viewport_h - pop_h - 14.0).max(min_y);
-    let raw_y = if click_y > viewport_h * 0.5 {
-        click_y - pop_h - 14.0
-    } else {
-        click_y + 12.0
-    };
-    let top_y = raw_y.clamp(min_y, max_y);
-    (left_x, top_y)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum PopoverVerticalAnchor {
     Top(f32),
@@ -62,22 +34,39 @@ pub(super) struct ConnectPopoverPlacement {
 
 /// Minimum bottom clearance (logical px) so bottom-anchored `ConnectPopover` never overlaps
 /// the active player bar / floating dock even if clicked on the bottom half of the Devices button.
-pub(super) fn connect_popover_bottom_clearance(
+pub(super) fn connect_popover_bottom_clearance_for_layout(
     fullscreen: bool,
     mode: noctune_cache::LayoutMode,
+    right_open: bool,
     ui_scale: f32,
 ) -> f32 {
     let s = |v: f32| v * ui_scale;
+    let show_bottom_player = mode == noctune_cache::LayoutMode::Classic
+        || (mode == noctune_cache::LayoutMode::RightPlayer && !right_open);
     if fullscreen && mode == noctune_cache::LayoutMode::LiquidGlass {
         // `fullscreen.rs` wraps `render_player_bar("fs", true)` (`80px * s`) inside `.pb_4()` (`16px * s`).
         s(96.0) + 10.0
-    } else if fullscreen || mode == noctune_cache::LayoutMode::Classic {
+    } else if fullscreen || show_bottom_player {
         s(80.0) + 10.0
     } else if mode == noctune_cache::LayoutMode::LiquidGlass {
         s(74.0) + 16.0 + 10.0
     } else {
         14.0
     }
+}
+
+#[cfg(test)]
+pub(super) fn connect_popover_bottom_clearance(
+    fullscreen: bool,
+    mode: noctune_cache::LayoutMode,
+    ui_scale: f32,
+) -> f32 {
+    connect_popover_bottom_clearance_for_layout(fullscreen, mode, true, ui_scale)
+}
+
+pub(super) fn is_valid_connect_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || noctune_cache::normalize_relay_http_base(trimmed).is_some()
 }
 
 /// Anchors `ConnectPopover` directly to its trigger button using bottom-edge CSS anchoring
@@ -264,21 +253,24 @@ impl NoctuneApp {
 
     pub(super) fn open_connect_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_connect_sheet_tab = ConnectSheetTab::Devices;
+        if !self.settings_open || self.settings_overlay != Some(SettingsOverlay::Connect) {
+            self.sync_connect_inputs_from_snapshot();
+        }
         self.open_settings(Some(SettingsOverlay::Connect), cx);
     }
 
     pub(super) fn sync_connect_inputs_from_snapshot(&mut self) {
+        let connect_devices_visible = self.settings_open
+            && self.settings_overlay == Some(SettingsOverlay::Connect)
+            && self.settings_connect_sheet_tab == ConnectSheetTab::Devices;
+        if connect_devices_visible {
+            return;
+        }
         let c = &self.ui.connect;
-        if self.active_field != ActiveField::ConnectDeviceName
-            && !c.self_device_name.is_empty()
-            && self.connect_device_name_input.is_empty()
-        {
+        if self.active_field != ActiveField::ConnectDeviceName && !c.self_device_name.is_empty() {
             self.connect_device_name_input = c.self_device_name.clone();
         }
-        if self.active_field != ActiveField::ConnectRelayUrl
-            && !c.private_relay_url.is_empty()
-            && self.connect_relay_url_input.is_empty()
-        {
+        if self.active_field != ActiveField::ConnectRelayUrl {
             self.connect_relay_url_input = c.private_relay_url.clone();
         }
     }
@@ -301,12 +293,22 @@ impl NoctuneApp {
 
     pub(super) fn submit_connect_relay_url(&mut self, cx: &mut Context<Self>) {
         let url = self.connect_relay_url_input.trim().to_string();
+        if !is_valid_connect_relay_url(&url) {
+            self.connect_relay_url_input = url;
+            self.show_toast("Некорректный адрес сервера Connect (нужен https:// или wss://)");
+            cx.notify();
+            return;
+        }
         self.active_field = ActiveField::None;
         self.connect_relay_url_input = url.clone();
         let mut cfg = self.core.connect_config();
         cfg.set_private_relay_url(&url);
         self.core.connect_set_config(cfg);
-        self.show_toast("Адрес сервера Connect сохранён");
+        self.show_toast(if url.is_empty() {
+            "Адрес сервера Connect очищен"
+        } else {
+            "Адрес сервера Connect сохранён"
+        });
         cx.notify();
     }
 
@@ -517,8 +519,12 @@ impl NoctuneApp {
         let accent = theme::accent_gold();
         let is_remote = c.target.is_remote();
         let pop_w = self.s(CONNECT_POPOVER_WIDTH).min((self.viewport_w - 20.0).max(260.0));
-        let bottom_chrome_clearance =
-            connect_popover_bottom_clearance(self.fullscreen, self.layout_mode(), self.ui_scale);
+        let bottom_chrome_clearance = connect_popover_bottom_clearance_for_layout(
+            self.fullscreen,
+            self.layout_mode(),
+            self.right_open,
+            self.ui_scale,
+        );
         let placement = compute_connect_popover_placement(
             pop.x,
             pop.y,
@@ -591,7 +597,12 @@ impl NoctuneApp {
         };
 
         let is_lg = self.is_liquid_glass();
-        let mut card = div()
+        let scroll_max_h = if is_lg {
+            placement.max_h
+        } else {
+            (placement.max_h - 2.0).max(120.0)
+        };
+        let card = div()
             .id("connect_pop_card")
             .when(!is_lg, |d| {
                 let d = d
@@ -603,20 +614,33 @@ impl NoctuneApp {
                     .bg(theme::bg_popover())
                     .border_1()
                     .border_color(rgba(0xffffff22))
-                    .shadow(soft_card_shadow());
+                    .shadow(soft_card_shadow())
+                    .overflow_hidden();
                 match placement.vertical {
                     PopoverVerticalAnchor::Top(top_y) => d.top(px(top_y)),
                     PopoverVerticalAnchor::Bottom(bottom_y) => d.bottom(px(bottom_y)),
                 }
             })
-            .when(is_lg, |d| d.w_full())
+            .when(is_lg, |d| {
+                d.w_full()
+                    .max_h(px(placement.max_h))
+                    .overflow_hidden()
+            })
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+
+        let mut body = div()
+            .id("connect_pop_scroll")
+            .w_full()
+            .max_h(px(scroll_max_h))
+            .overflow_y_scroll()
             .p_3p5()
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
@@ -814,7 +838,7 @@ impl NoctuneApp {
             );
 
         if let Some(ref err) = c.last_error {
-            card = card.child(
+            body = body.child(
                 div()
                     .px_3()
                     .py_2()
@@ -1062,7 +1086,7 @@ impl NoctuneApp {
                 );
             }
 
-            card = card.child(
+            body = body.child(
                 div()
                     .flex()
                     .flex_col()
@@ -1084,7 +1108,7 @@ impl NoctuneApp {
             } else {
                 "Пока нет других подключённых устройств. Отсканируй QR с телефона или введи 8-значный код в настройках."
             };
-            card = card.child(
+            body = body.child(
                 div()
                     .p_3()
                     .rounded(px(9.))
@@ -1126,7 +1150,7 @@ impl NoctuneApp {
                     ),
             );
         } else if !is_remote && !c.devices.iter().any(|d| !d.is_self && !d.is_active) {
-            card = card.child(
+            body = body.child(
                 div()
                     .p_2p5()
                     .rounded(px(8.))
@@ -1158,6 +1182,8 @@ impl NoctuneApp {
                     )),
             );
         }
+
+        let card = card.child(body);
 
         div()
             .id("connect_pop_backdrop")
@@ -1665,32 +1691,6 @@ mod tests {
     }
 
     #[test]
-    fn connect_popover_bounds_open_upward_from_bottom_and_clamp_in_right_panel() {
-        // Classic layout: click near bottom-right player bar (1200, 860) in 1280x900 viewport
-        let (lx, ty) = compute_connect_popover_bounds(
-            1200.0, 860.0, 340.0, 420.0, 1280.0, 900.0, 0.0,
-        );
-        assert!(lx + 340.0 <= 1280.0 - 14.0 + 0.01);
-        assert!(ty < 860.0);
-        assert!(ty >= 8.0);
-
-        // RightPlayer / MobileHub layout: click in right panel upper half (1150, 140)
-        let (lx2, ty2) = compute_connect_popover_bounds(
-            1150.0, 140.0, 340.0, 420.0, 1280.0, 900.0, 32.0,
-        );
-        assert!(lx2 + 340.0 <= 1280.0 - 14.0 + 0.01);
-        assert!(ty2 >= 40.0);
-        assert!(ty2 + 420.0 <= 900.0 - 14.0 + 0.01);
-
-        // Very narrow viewport clamping
-        let (lx3, ty3) = compute_connect_popover_bounds(
-            20.0, 500.0, 340.0, 420.0, 360.0, 480.0, 0.0,
-        );
-        assert_eq!(lx3, 10.0);
-        assert_eq!(ty3, 46.0);
-    }
-
-    #[test]
     fn connect_popover_placement_anchors_bottom_near_bottom_bar_and_top_near_top() {
         // Clicking the Devices button inside an 80px Classic bar (y=850..890 in 900px viewport)
         // must anchor the popover's bottom edge cleanly above the bar (90px) even if the user
@@ -1739,11 +1739,70 @@ mod tests {
             compute_connect_popover_placement(1100.0, 620.0, 340.0, 1280.0, 900.0, 0.0, 14.0);
         assert_eq!(p_mid.vertical, PopoverVerticalAnchor::Bottom(308.0));
 
+        // RightPlayer collapsed dock restores the 80px bottom bar, so clearance must match Classic.
+        assert_eq!(
+            connect_popover_bottom_clearance_for_layout(
+                false,
+                noctune_cache::LayoutMode::RightPlayer,
+                false,
+                1.0,
+            ),
+            90.0
+        );
+        assert_eq!(
+            connect_popover_bottom_clearance_for_layout(
+                false,
+                noctune_cache::LayoutMode::RightPlayer,
+                false,
+                1.5,
+            ),
+            130.0
+        );
+        assert_eq!(
+            connect_popover_bottom_clearance_for_layout(
+                false,
+                noctune_cache::LayoutMode::RightPlayer,
+                true,
+                1.0,
+            ),
+            14.0
+        );
+        assert_eq!(
+            connect_popover_bottom_clearance_for_layout(
+                false,
+                noctune_cache::LayoutMode::Classic,
+                true,
+                1.0,
+            ),
+            90.0
+        );
+
+        // Very narrow viewport clamps left_x cleanly.
+        let p_narrow =
+            compute_connect_popover_placement(20.0, 500.0, 340.0, 360.0, 480.0, 0.0, 90.0);
+        assert_eq!(p_narrow.left_x, 10.0);
+        assert!(p_narrow.max_h >= 160.0);
+
         // Clicking a button in the top half opens downward from top anchor.
         let p_top =
             compute_connect_popover_placement(1100.0, 120.0, 340.0, 1280.0, 900.0, 28.0, 90.0);
         assert_eq!(p_top.vertical, PopoverVerticalAnchor::Top(138.0));
         assert!(p_top.max_h > 600.0);
+    }
+
+    #[test]
+    fn connect_relay_url_validation_allows_empty_and_rejects_invalid() {
+        assert!(is_valid_connect_relay_url(""));
+        assert!(is_valid_connect_relay_url("   "));
+        assert!(is_valid_connect_relay_url("https://relay.example.com"));
+        assert!(is_valid_connect_relay_url("wss://relay.example.com/v1/ws"));
+        assert!(is_valid_connect_relay_url("http://127.0.0.1:8787"));
+        assert!(is_valid_connect_relay_url("localhost:8787"));
+        assert!(!is_valid_connect_relay_url("ftp://example.com"));
+        assert!(!is_valid_connect_relay_url("javascript:alert(1)"));
+        assert!(!is_valid_connect_relay_url("https://example.com/with space"));
+        assert!(!is_valid_connect_relay_url("https://user:pass@example.com"));
+        assert!(!is_valid_connect_relay_url("nas:notaport"));
     }
 
     #[test]

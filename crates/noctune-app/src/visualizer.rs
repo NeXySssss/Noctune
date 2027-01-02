@@ -187,11 +187,11 @@ pub fn render_eq_rta(state: &VisualizerState, accent: Hsla) -> impl IntoElement 
         move |bounds, _, window, _| {
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
-            if w < 24.0 || h < 20.0 {
+            if !w.is_finite() || !h.is_finite() || w < 24.0 || h < 20.0 {
                 return;
             }
-            let pad_x = 12.0;
-            let usable_w = (w - pad_x * 2.0).max(16.0);
+            let pad_x = 12.0f32.min(w * 0.25);
+            let usable_w = (w - pad_x * 2.0).max(0.0);
             let base_y = h - 4.0;
             let max_h = (h - 10.0).max(8.0);
             let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
@@ -263,12 +263,24 @@ fn paint_bars(ctx: &VizCanvas<'_>, window: &mut Window) {
     } = ctx;
     let pad_x = 6.0f32.min(w * 0.03);
     let pad_y = 4.0f32.min(h * 0.10);
-    let usable_w = (w - pad_x * 2.0).max(BAND_COUNT as f32 * 2.0);
-    let usable_h = (h - pad_y * 2.0).max(4.0);
+    let usable_w = (w - pad_x * 2.0).max(0.0);
+    let usable_h = (h - pad_y * 2.0).max(0.0);
+    if usable_w <= 0.0 || usable_h <= 0.0 {
+        return;
+    }
 
     let slot = usable_w / BAND_COUNT as f32;
-    let gap = (slot * 0.26).clamp(1.5, 6.0);
-    let bar_w = (slot - gap).max(2.0);
+    let gap = if slot >= 3.5 {
+        (slot * 0.26).clamp(1.5, 6.0)
+    } else if slot >= 1.5 {
+        (slot * 0.26).min(slot * 0.4)
+    } else {
+        0.0
+    };
+    let bar_w = ((usable_w - gap * (BAND_COUNT - 1) as f32) / BAND_COUNT as f32).max(0.0);
+    if bar_w <= 0.1 {
+        return;
+    }
     let total_w = bar_w * BAND_COUNT as f32 + gap * (BAND_COUNT - 1) as f32;
     let start_x = ((w - total_w) * 0.5).max(0.0);
 
@@ -455,7 +467,11 @@ fn paint_radial(ctx: &VizCanvas<'_>, window: &mut Window) {
     } = ctx;
     let cx = bounds.origin.x + bounds.size.width * 0.5;
     let cy = bounds.origin.y + bounds.size.height * 0.5;
-    let r_fit = (w.min(h) * 0.5 - 4.0).max(12.0);
+    let half_min = w.min(h) * 0.5;
+    let r_fit = (half_min - 4.0).max(half_min * 0.5).clamp(0.0, half_min);
+    if r_fit < 2.0 {
+        return;
+    }
     // Leaves inner core cleanly open so Fullscreen cover art sits unobstructed inside the halo
     let r_base = r_fit * 0.62;
     let r_spike_max = r_fit * 0.36;
@@ -504,7 +520,7 @@ fn paint_radial(ctx: &VizCanvas<'_>, window: &mut Window) {
         }
 
         if peak_val > 0.05 && i % 2 == 0 {
-            let pr = r_base + peak_val * r_spike_max + 2.0;
+            let pr = (r_base + peak_val * r_spike_max + 2.0).min((half_min - 1.25).max(0.0));
             let p_dot = Bounds::new(
                 point(cx + px(pr * theta.cos() - 1.25), cy + px(pr * theta.sin() - 1.25)),
                 size(px(2.5), px(2.5)),

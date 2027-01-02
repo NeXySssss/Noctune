@@ -5,11 +5,111 @@ use crate::icons::{icon, Icon};
 use crate::theme::{self};
 use crate::widgets::soft_card_shadow;
 use gpui::{
-    div, prelude::*, px,
+    canvas, div, prelude::*, px,
     Context, FontWeight, MouseButton, SharedString,
 };
-use std::collections::HashMap;
-use noctune_api::{Album, Track};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
+use noctune_api::{Album, Artist, Track};
+
+thread_local! {
+    /// Last measured rendered height (scaled px) of the playlist detail header stack
+    /// (`header` + wrapped `actions` + `filter_row` + sort/tag toolbar), keyed by `(owner_uid, kind)`.
+    static PLAYLIST_HEADER_HEIGHT: RefCell<Option<((u64, u64), f32)>> =
+        const { RefCell::new(None) };
+}
+
+fn bulk_offline_inflight() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct BulkOfflineInflightGuard(HashSet<String>);
+
+impl BulkOfflineInflightGuard {
+    fn new(ids: HashSet<String>) -> Self {
+        Self(ids)
+    }
+
+    fn release(&mut self, id: &str) {
+        if self.0.remove(id) {
+            let mut set = bulk_offline_inflight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set.remove(id);
+        }
+    }
+}
+
+impl Drop for BulkOfflineInflightGuard {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let mut set = bulk_offline_inflight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for id in self.0.drain() {
+                set.remove(&id);
+            }
+        }
+    }
+}
+
+fn partition_bulk_offline_tracks(
+    tracks: Vec<Track>,
+    offline_ids: &HashSet<String>,
+    inflight: &mut HashSet<String>,
+) -> (Vec<Track>, usize) {
+    let mut queued = Vec::new();
+    let mut seen_local = HashSet::new();
+    let mut already_inflight = 0usize;
+    for track in tracks {
+        if offline_ids.contains(&track.id) || !seen_local.insert(track.id.clone()) {
+            continue;
+        }
+        if inflight.insert(track.id.clone()) {
+            queued.push(track);
+        } else {
+            already_inflight += 1;
+        }
+    }
+    (queued, already_inflight)
+}
+
+fn playlist_source_pill(
+    owner_uid: u64,
+    has_ym_tracks: bool,
+    has_yt_tracks: bool,
+    has_yt_desc: bool,
+    is_yt_only: bool,
+) -> Option<(&'static str, bool)> {
+    if has_ym_tracks && has_yt_tracks {
+        Some(("Гибрид · YM + YT", false))
+    } else if (has_yt_tracks || has_yt_desc) && !has_ym_tracks {
+        if is_yt_only {
+            None
+        } else {
+            Some(("YouTube Music", true))
+        }
+    } else if owner_uid == 0 {
+        Some(("Локальный", false))
+    } else {
+        None
+    }
+}
+
+fn resolve_playlist_header_offset(
+    measured_scaled_px: Option<f32>,
+    ui_scale: f32,
+    fallback_unscaled: f32,
+) -> f32 {
+    match measured_scaled_px {
+        Some(h) if h.is_finite() && h > 0.0 && ui_scale.is_finite() && ui_scale > 0.01 => {
+            (h / ui_scale).max(0.0)
+        }
+        _ => fallback_unscaled,
+    }
+}
 
 impl NoctuneApp {
     // ─────────────────────────── Detail Views (Artist / Album / Playlist) ───────────────────────────
@@ -81,6 +181,171 @@ impl NoctuneApp {
                         .child("Повторить"),
                 ),
         )
+    }
+
+    pub(super) fn uses_artist_popular_album_list(&self) -> bool {
+        self.artist_album_sort == ArtistAlbumSort::Popular
+            && self.artist_popular_loaded
+            && !self.artist_popular_albums.is_empty()
+    }
+
+    fn load_more_artist_albums_synced(&mut self, cx: &mut Context<Self>) {
+        // Keep pagination aligned with `render_artist_detail` when the popular list loaded empty
+        // and the UI fell back to `info.albums` / `info.albums_pager`.
+        let popular_fallback_to_year = self.artist_album_sort == ArtistAlbumSort::Popular
+            && self.artist_popular_loaded
+            && self.artist_popular_albums.is_empty();
+        if !popular_fallback_to_year {
+            self.load_more_artist_albums(cx);
+            return;
+        }
+        let Some(ref info) = self.artist_detail else {
+            return;
+        };
+        if self.artist_albums_loading || self.artist_popular_loading {
+            return;
+        }
+        let Some(pager) = info.albums_pager.as_ref() else {
+            return;
+        };
+        if !pager.has_more() {
+            return;
+        }
+        let artist_id = info.artist.id.clone();
+        let next_page = pager.page.saturating_add(1);
+        self.artist_albums_loading = true;
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            c.load_artist_albums_page(artist_id, next_page, "year".to_string())
+                .await;
+        });
+        cx.notify();
+    }
+
+    fn queue_bulk_offline_download(&mut self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            self.show_toast("Нет треков для скачивания");
+            return;
+        }
+        let offline = self.core.state.read().offline_ids.clone();
+        let (to_download, already_inflight) = {
+            let mut inflight = bulk_offline_inflight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            partition_bulk_offline_tracks(tracks, &offline, &mut inflight)
+        };
+        if to_download.is_empty() {
+            if already_inflight > 0 {
+                self.show_toast("Выбранные треки уже скачиваются офлайн");
+            } else {
+                self.show_toast("Все треки уже скачаны офлайн");
+            }
+            return;
+        }
+        let total = to_download.len();
+        self.show_toast(format!(
+            "Скачиваю {} {} офлайн...",
+            total,
+            theme::plural_ru(total as i64, "трек", "трека", "треков")
+        ));
+        let guard =
+            BulkOfflineInflightGuard::new(to_download.iter().map(|t| t.id.clone()).collect());
+        let c = self.core.clone();
+        self.rt.spawn(async move {
+            let mut guard = guard;
+            let mut downloaded = 0usize;
+            let mut failed = 0usize;
+            for t in to_download {
+                let tid = t.id.clone();
+                if !c.state.read().offline_ids.contains(&tid) {
+                    c.download_offline_track(t).await;
+                    if c.state.read().offline_ids.contains(&tid) {
+                        downloaded += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+                guard.release(&tid);
+            }
+            if total > 1 && (failed > 0 || downloaded > 0) {
+                let msg = if failed > 0 {
+                    format!("Офлайн: скачано {downloaded} из {total} (ошибок: {failed})")
+                } else {
+                    format!(
+                        "Офлайн: скачано {downloaded} {}",
+                        theme::plural_ru(downloaded as i64, "трек", "трека", "треков")
+                    )
+                };
+                c.emit(noctune_core::CoreNotification::Toast(msg));
+            }
+        });
+    }
+
+    pub(super) fn render_artist_card(
+        &self,
+        id: SharedString,
+        artist: &Artist,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let aid = artist.id.clone();
+        let rmb_id = artist.id.clone();
+        let rmb_name = artist.name.clone();
+        let rmb_cov = artist.cover_url(300);
+        let is_yt = aid.starts_with(noctune_api::YT_ID_PREFIX);
+        let card_r = self.lg_card_radius(8.0);
+        let (art_pad, art_cov) = self.card_pad_and_cover(148.0);
+        div()
+            .id(id)
+            .w(self.spx(148.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .p(self.spx(art_pad))
+            .rounded(px(card_r))
+            .bg(theme::bg_card())
+            .hover(|s| s.bg(theme::bg_card_hover()))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_artist_context_menu(
+                        rmb_id.clone(),
+                        rmb_name.clone(),
+                        rmb_cov.clone(),
+                        ev.position,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate(Page::Artist(aid.clone()), cx);
+            }))
+            .child(self.cover_img(artist.cover_url(200), art_cov, art_cov * 0.5))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_center()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::white())
+                            .child(artist.name.clone()),
+                    )
+                    .when(is_yt && !self.is_youtube_only(), |d| {
+                        d.child(self.render_source_pill("YT", true, false))
+                    }),
+            )
     }
 
     pub(super) fn render_artist_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -160,6 +425,17 @@ impl NoctuneApp {
             );
         let header = self.lg_hero_band(self.cur_header_tint, header_inner);
 
+        let today = chrono::Local::now().date_naive();
+
+        // Spotlight card for the latest release: pick the strictly newest release across
+        // `last_releases` and `albums` by `release_sort_key()` (breaking ties in favor of `albums[0]`).
+        let latest_release = pick_latest_release(&info.last_releases, &info.albums);
+        let has_tracks = !info.popular_tracks.is_empty();
+        let fallback_album_id = (!has_tracks)
+            .then(|| latest_release.map(|a| a.id.clone()))
+            .flatten();
+        let can_play_artist = has_tracks || fallback_album_id.is_some();
+
         let actions = div()
             .flex()
             .flex_wrap()
@@ -173,14 +449,26 @@ impl NoctuneApp {
                     .size(self.spx(52.))
                     .rounded_full()
                     .bg(theme::accent_gold())
-                    .hover(|s| s.bg(theme::accent_gold_hover()))
-                    .cursor_pointer()
+                    .when(can_play_artist, |d| {
+                        let fallback_album_id = fallback_album_id.clone();
+                        d.hover(|s| s.bg(theme::accent_gold_hover()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_tracks {
+                                    this.play_source(TrackSource::ArtistPopular, 0, false, cx);
+                                } else if let Some(album_id) = fallback_album_id.clone() {
+                                    let c = this.core.clone();
+                                    this.rt.spawn(async move {
+                                        c.play_album_by_id(album_id).await;
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .when(!can_play_artist, |d| d.opacity(0.4))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.play_source(TrackSource::ArtistPopular, 0, false, cx);
-                    }))
                     .child(icon(Icon::Play, self.s(22.0), theme::text_on_accent())),
             )
             .child(
@@ -299,11 +587,6 @@ impl NoctuneApp {
                     }),
             );
 
-        let today = chrono::Local::now().date_naive();
-
-        // Spotlight card for the latest release: pick the strictly newest release across
-        // `last_releases` and `albums` by `release_sort_key()` (breaking ties in favor of `albums[0]`).
-        let latest_release = pick_latest_release(&info.last_releases, &info.albums);
         let latest_card = latest_release.map(|alb| {
             let aid = alb.id.clone();
             let is_yt_latest = aid.starts_with("yt:");
@@ -467,9 +750,7 @@ impl NoctuneApp {
             pop_list = pop_list.child(self.render_track_row(tr, i, TrackSource::ArtistPopular, None, cx));
         }
 
-        let use_rating_list = self.artist_album_sort == ArtistAlbumSort::Popular
-            && self.artist_popular_loaded
-            && !self.artist_popular_albums.is_empty();
+        let use_rating_list = self.uses_artist_popular_album_list();
         let active_albums_slice: &[Album] = if use_rating_list {
             &self.artist_popular_albums
         } else {
@@ -516,7 +797,6 @@ impl NoctuneApp {
             also_grid = also_grid.child(self.render_artist_album_card("art_also", i, alb, today, cx));
         }
 
-        let has_tracks = !info.popular_tracks.is_empty();
         let has_albums = !info.albums.is_empty() || !self.artist_popular_albums.is_empty();
         let has_also = !info.also_albums.is_empty();
 
@@ -710,17 +990,24 @@ impl NoctuneApp {
                             .h(self.spx(34.))
                             .rounded_full()
                             .bg(theme::bg_chip())
-                            .hover(|s| s.bg(theme::bg_chip_hover()))
-                            .active(|s| s.opacity(0.78))
-                            .cursor_pointer()
+                            .when(!active_loading, |d| {
+                                d.hover(|s| s.bg(theme::bg_chip_hover()))
+                                    .active(|s| s.opacity(0.78))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_artist_albums_synced(cx);
+                                    }))
+                            })
+                            .when(active_loading, |d| d.opacity(0.65))
                             .flex()
                             .items_center()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::white())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_more_artist_albums(cx);
-                            }))
+                            .text_color(if active_loading {
+                                theme::text_muted()
+                            } else {
+                                theme::white()
+                            })
                             .child(if active_loading {
                                 "Загружаю ещё...".to_string()
                             } else {
@@ -744,69 +1031,13 @@ impl NoctuneApp {
         }
         let has_similar = !info.similar_artists.is_empty();
         if has_similar {
-            let card_r = self.lg_card_radius(8.0);
-            let (sim_pad, sim_cov) = self.card_pad_and_cover(148.0);
             let mut sim_grid = div().px_6().flex().flex_wrap().gap_4();
             for (si, sim) in info.similar_artists.iter().take(12).enumerate() {
-                let sid = sim.id.clone();
-                let rmb_id = sim.id.clone();
-                let rmb_name = sim.name.clone();
-                let rmb_cov = sim.cover_url(300);
-                let sim_is_yt = sid.starts_with(noctune_api::YT_ID_PREFIX);
-                sim_grid = sim_grid.child(
-                    div()
-                        .id(SharedString::from(format!("art_sim_{si}")))
-                        .w(self.spx(148.))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .p(self.spx(sim_pad))
-                        .rounded(px(card_r))
-                        .bg(theme::bg_card())
-                        .hover(|s| s.bg(theme::bg_card_hover()))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_2()
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.open_artist_context_menu(
-                                    rmb_id.clone(),
-                                    rmb_name.clone(),
-                                    rmb_cov.clone(),
-                                    ev.position,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate(Page::Artist(sid.clone()), cx);
-                        }))
-                        .child(self.cover_img(sim.cover_url(200), sim_cov, sim_cov * 0.5))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_center()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::white())
-                                        .child(sim.name.clone()),
-                                )
-                                .when(sim_is_yt && !self.is_youtube_only(), |d| {
-                                    d.child(self.render_source_pill("YT", true, false))
-                                }),
-                        ),
-                );
+                sim_grid = sim_grid.child(self.render_artist_card(
+                    SharedString::from(format!("art_sim_{si}")),
+                    sim,
+                    cx,
+                ));
             }
             page = page
                 .child(
@@ -1372,19 +1603,7 @@ impl NoctuneApp {
                             .as_ref()
                             .map(|a| a.all_tracks())
                             .unwrap_or_default();
-                        this.show_toast(format!(
-                            "Скачиваю {} {} офлайн...",
-                            list.len(),
-                            theme::plural_ru(list.len() as i64, "трек", "трека", "треков")
-                        ));
-                        let c = this.core.clone();
-                        this.rt.spawn(async move {
-                            for t in list {
-                                if !c.state.read().offline_ids.contains(&t.id) {
-                                    c.download_offline_track(t).await;
-                                }
-                            }
-                        });
+                        this.queue_bulk_offline_download(list);
                         cx.notify();
                     }))
                     .child(icon(Icon::Offline, self.s(18.0), theme::white())),
@@ -1481,6 +1700,22 @@ impl NoctuneApp {
         let is_local_editable = self.is_editable_local_playlist(owner_uid, kind);
         let can_edit = (is_mine && kind != 3) || is_local_editable;
         let is_hybrid_or_yt = owner_uid == 0 || pl.is_hybrid_or_youtube();
+        let effective_has_yt = has_yt_tracks
+            || pl
+                .tracks
+                .iter()
+                .any(|entry| entry.id.starts_with(noctune_api::YT_ID_PREFIX));
+        let has_yt_desc = pl
+            .description
+            .as_deref()
+            .is_some_and(|d| d.contains("music.youtube.com") || d.contains("yt:"));
+        let source_pill = playlist_source_pill(
+            owner_uid,
+            has_ym_tracks,
+            effective_has_yt,
+            has_yt_desc,
+            self.is_youtube_only(),
+        );
         let pl_liked = self
             .ui
             .playlists
@@ -1527,23 +1762,9 @@ impl NoctuneApp {
                             .items_center()
                             .gap_2()
                             .child(div().text_xs().text_color(theme::white()).child("Плейлист"))
-                            .when(
-                                is_hybrid_or_yt
-                                    && ((has_ym_tracks && has_yt_tracks)
-                                        || !self.is_youtube_only()),
-                                |d| {
-                                    let is_mixed = has_ym_tracks && has_yt_tracks;
-                                    d.child(self.render_source_pill(
-                                        if is_mixed {
-                                            "Гибрид · YM + YT"
-                                        } else {
-                                            "YouTube Music"
-                                        },
-                                        !is_mixed,
-                                        false,
-                                    ))
-                                },
-                            ),
+                            .when_some(source_pill, |d, (label, is_yt)| {
+                                d.child(self.render_source_pill(label, is_yt, false))
+                            }),
                     )
                     .child(
                         div()
@@ -1862,19 +2083,7 @@ impl NoctuneApp {
                             .as_ref()
                             .map(|p| p.tracks.iter().filter_map(|e| e.track.clone()).collect())
                             .unwrap_or_default();
-                        this.show_toast(format!(
-                            "Скачиваю {} {} офлайн...",
-                            list.len(),
-                            theme::plural_ru(list.len() as i64, "трек", "трека", "треков")
-                        ));
-                        let c = this.core.clone();
-                        this.rt.spawn(async move {
-                            for t in list {
-                                if !c.state.read().offline_ids.contains(&t.id) {
-                                    c.download_offline_track(t).await;
-                                }
-                            }
-                        });
+                        this.queue_bulk_offline_download(list);
                         cx.notify();
                     }))
                     .child(icon(Icon::Offline, self.s(18.0), theme::text_secondary())),
@@ -2022,11 +2231,18 @@ impl NoctuneApp {
             )));
 
         let rem_kind = if can_edit { Some(kind) } else { None };
-        let header_offset = if is_lg {
+        let pl_key_id = (owner_uid, kind);
+        let fallback_header_offset = if is_lg {
             414.0 + self.lg_hero_extra_top_unscaled()
         } else {
             414.0
         };
+        let measured_header_h = PLAYLIST_HEADER_HEIGHT.with(|cell| {
+            cell.borrow()
+                .and_then(|(k, h)| (k == pl_key_id).then_some(h))
+        });
+        let header_offset =
+            resolve_playlist_header_offset(measured_header_h, self.ui_scale, fallback_header_offset);
         let list = self.render_virtual_tracks_transformed(
             &display_items,
             TrackSource::Playlist,
@@ -2036,13 +2252,35 @@ impl NoctuneApp {
             cx,
         );
 
-        div()
+        let header_stack = div()
+            .relative()
+            .w_full()
             .flex()
             .flex_col()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        let h = f32::from(bounds.size.height);
+                        if h.is_finite() && h > 0.0 {
+                            PLAYLIST_HEADER_HEIGHT.with(|cell| {
+                                *cell.borrow_mut() = Some((pl_key_id, h));
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(header)
             .child(actions)
             .child(filter_row)
-            .child(self.render_sort_tag_toolbar("pl", &filtered_refs, cx))
+            .child(self.render_sort_tag_toolbar("pl", &filtered_refs, cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(header_stack)
             .child(list)
     }
 
@@ -2124,5 +2362,56 @@ mod tests {
             ids,
             vec!["38108249", "27532032", "34322224", "unranked_hi", "unranked_lo"]
         );
+    }
+
+    #[test]
+    fn partition_bulk_offline_tracks_deduplicates_offline_and_inflight() {
+        let mk_track = |id: &str| Track {
+            id: id.into(),
+            title: id.into(),
+            ..Default::default()
+        };
+        let mut offline = HashSet::new();
+        offline.insert("t1".to_string());
+        let mut inflight = HashSet::new();
+        inflight.insert("t2".to_string());
+
+        let (queued, skipped_inflight) = partition_bulk_offline_tracks(
+            vec![
+                mk_track("t1"),
+                mk_track("t2"),
+                mk_track("t3"),
+                mk_track("t3"),
+                mk_track("t4"),
+            ],
+            &offline,
+            &mut inflight,
+        );
+        let q_ids: Vec<&str> = queued.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(q_ids, vec!["t3", "t4"]);
+        assert_eq!(skipped_inflight, 1);
+        assert!(inflight.contains("t3"));
+        assert!(inflight.contains("t4"));
+    }
+
+    #[test]
+    fn playlist_source_pill_distinguishes_local_ym_yt_and_hybrid() {
+        assert_eq!(playlist_source_pill(0, false, false, false, false), Some(("Локальный", false)));
+        assert_eq!(playlist_source_pill(0, true, false, false, false), Some(("Локальный", false)));
+        assert_eq!(playlist_source_pill(0, true, true, false, false), Some(("Гибрид · YM + YT", false)));
+        assert_eq!(playlist_source_pill(0, true, true, false, true), Some(("Гибрид · YM + YT", false)));
+        assert_eq!(playlist_source_pill(0, false, true, false, false), Some(("YouTube Music", true)));
+        assert_eq!(playlist_source_pill(0, false, true, false, true), None);
+        assert_eq!(playlist_source_pill(42, false, false, true, false), Some(("YouTube Music", true)));
+        assert_eq!(playlist_source_pill(42, true, false, false, false), None);
+    }
+
+    #[test]
+    fn resolve_playlist_header_offset_handles_scale_and_invalid_values() {
+        assert_eq!(resolve_playlist_header_offset(Some(600.0), 1.25, 414.0), 480.0);
+        assert_eq!(resolve_playlist_header_offset(None, 1.0, 414.0), 414.0);
+        assert_eq!(resolve_playlist_header_offset(Some(f32::NAN), 1.0, 414.0), 414.0);
+        assert_eq!(resolve_playlist_header_offset(Some(0.0), 1.0, 414.0), 414.0);
+        assert_eq!(resolve_playlist_header_offset(Some(500.0), 0.0, 414.0), 414.0);
     }
 }

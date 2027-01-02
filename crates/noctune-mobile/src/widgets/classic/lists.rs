@@ -68,6 +68,7 @@ script_mod! {
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
             Empty := mod.widgets.ClassicEmptyRow{}
+            BottomSpacer := View{ width: Fill height: 0 }
         }
     }
 
@@ -80,6 +81,7 @@ script_mod! {
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
             Empty := mod.widgets.ClassicEmptyRow{}
+            BottomSpacer := View{ width: Fill height: 0 }
         }
     }
 
@@ -92,6 +94,7 @@ script_mod! {
             Item := mod.widgets.ClassicFlatTrackRow{}
             ActiveItem := mod.widgets.ClassicActiveTrackRow{}
             Empty := mod.widgets.ClassicEmptyRow{}
+            BottomSpacer := View{ width: Fill height: 0 }
         }
     }
 
@@ -105,6 +108,7 @@ script_mod! {
             Line := mod.widgets.ClassicLyricsRow{}
             ActiveLine := mod.widgets.ClassicLyricsRow{}
             Empty := mod.widgets.ClassicEmptyRow{}
+            BottomSpacer := View{ width: Fill height: 0 }
         }
     }
 

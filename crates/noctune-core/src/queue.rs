@@ -1,7 +1,7 @@
 use crate::media_sync::track_to_compact;
 use crate::{CoreNotification, PlayerCore, PlayerUiState};
 use parking_lot::RwLock;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use noctune_api::Track;
 use noctune_audio::AudioCommand;
@@ -10,6 +10,7 @@ use noctune_connect_proto::{
     RemotePlaybackCmd,
 };
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_remote_play_track_list(
     tracks: &[Track],
@@ -20,6 +21,34 @@ pub(crate) fn build_remote_play_track_list(
     context: PlaybackContext,
     manifest_rev: u64,
     uncensor: Option<ConnectUncensorPolicy>,
+) -> (
+    RemotePlaybackCmd,
+    Option<(noctune_connect_proto::QueueManifest, noctune_connect_proto::QueueWindow)>,
+) {
+    build_remote_play_track_list_with_repeat(
+        tracks,
+        start_index,
+        shuffle,
+        smart_shuffle,
+        dj_mix,
+        context,
+        manifest_rev,
+        uncensor,
+        noctune_connect_proto::RepeatModeWire::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_remote_play_track_list_with_repeat(
+    tracks: &[Track],
+    start_index: usize,
+    shuffle: bool,
+    smart_shuffle: bool,
+    dj_mix: bool,
+    context: PlaybackContext,
+    manifest_rev: u64,
+    uncensor: Option<ConnectUncensorPolicy>,
+    repeat: noctune_connect_proto::RepeatModeWire,
 ) -> (
     RemotePlaybackCmd,
     Option<(noctune_connect_proto::QueueManifest, noctune_connect_proto::QueueWindow)>,
@@ -114,7 +143,7 @@ pub(crate) fn build_remote_play_track_list(
         items,
         active_item_id,
         shuffle_order: None,
-        repeat: noctune_connect_proto::RepeatModeWire::None,
+        repeat,
         context,
         ai_injected_ids: Vec::new(),
     };
@@ -126,12 +155,114 @@ pub(crate) fn build_remote_play_track_list(
             track: tr,
         })
         .collect();
-    let window = noctune_connect_proto::QueueWindow {
+    let mut window = noctune_connect_proto::QueueWindow {
         queue_rev: rev,
         center_item_id: active_item_id,
         tracks: win_tracks,
     };
+    let mut center_pos = adj_start.min(window.tracks.len().saturating_sub(1));
+    while window.tracks.len() > 1
+        && !serde_json::to_vec(&window).is_ok_and(|b| b.len() <= MAX_PLAY_TRACK_LIST_BYTES)
+    {
+        let dist_left = center_pos;
+        let dist_right = window
+            .tracks
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(center_pos);
+        if dist_right >= dist_left && dist_right > 0 {
+            window.tracks.pop();
+        } else if center_pos > 0 {
+            window.tracks.remove(0);
+            center_pos -= 1;
+        } else {
+            break;
+        }
+    }
     (cmd, Some((manifest, window)))
+}
+
+fn set_initial_current_track_if_empty(st: &mut PlayerUiState, track: &Track) {
+    if st.current_track.is_none() {
+        st.current_track = Some(track.clone());
+        st.duration_secs = track.duration_secs();
+        st.position_secs = 0.0;
+        st.is_playing = false;
+        st.is_buffering = false;
+    }
+}
+
+fn restore_unshuffled_queue(
+    current_queue: &[Track],
+    current_index: usize,
+    orig: Vec<Track>,
+    current_track: Option<&Track>,
+    ai_injected_ids: &HashSet<String>,
+) -> (Vec<Track>, usize) {
+    let mut live_counts: HashMap<&str, usize> = HashMap::new();
+    for tr in current_queue {
+        *live_counts.entry(tr.id.as_str()).or_insert(0) += 1;
+    }
+
+    let mut restored = Vec::with_capacity(orig.len().max(current_queue.len()));
+    let mut orig_kept_counts: HashMap<String, usize> = HashMap::new();
+    for tr in orig {
+        if current_queue.is_empty() {
+            restored.push(tr);
+        } else if let Some(cnt) = live_counts.get_mut(tr.id.as_str())
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            *orig_kept_counts.entry(tr.id.clone()).or_insert(0) += 1;
+            restored.push(tr);
+        }
+    }
+
+    let mut added_before = Vec::new();
+    let mut added_after = Vec::new();
+    let mut matched_left = orig_kept_counts;
+    for (i, tr) in current_queue.iter().enumerate() {
+        if let Some(cnt) = matched_left.get_mut(&tr.id)
+            && *cnt > 0
+        {
+            *cnt -= 1;
+            continue;
+        }
+        if ai_injected_ids.contains(&tr.id) {
+            continue;
+        }
+        if current_track.is_some_and(|c| c.id == tr.id) {
+            continue;
+        }
+        if i > current_index {
+            added_after.push(tr.clone());
+        } else {
+            added_before.push(tr.clone());
+        }
+    }
+
+    let mut cur_pos = if let Some(cur) = current_track {
+        if let Some(pos) = restored.iter().position(|t| t.id == cur.id) {
+            pos
+        } else {
+            restored.insert(0, cur.clone());
+            0
+        }
+    } else {
+        0
+    };
+
+    if !added_after.is_empty() {
+        let insert_at = (cur_pos + 1).min(restored.len());
+        restored.splice(insert_at..insert_at, added_after);
+    }
+    if !added_before.is_empty() {
+        let shift = added_before.len();
+        restored.splice(0..0, added_before);
+        cur_pos = cur_pos.saturating_add(shift);
+    }
+
+    (restored, cur_pos)
 }
 
 fn apply_enqueue_next(state: &RwLock<PlayerUiState>, track: Track) -> (bool, Option<QueueDelta>) {
@@ -142,6 +273,7 @@ fn apply_enqueue_next(state: &RwLock<PlayerUiState>, track: Track) -> (bool, Opt
     let (moved, op) = if st.queue.is_empty() {
         let qid = st.push_queue_track(track.clone());
         st.queue_index = 0;
+        set_initial_current_track_if_empty(&mut st, &track);
         (
             false,
             QueueDeltaOp::InsertAfter {
@@ -228,9 +360,15 @@ impl PlayerCore {
         dj_mix: bool,
         context: PlaybackContext,
     ) {
-        let next_rev = self.state.read().queue_revision.saturating_add(1).max(1);
+        let (next_rev, repeat) = {
+            let st = self.state.read();
+            (
+                st.queue_revision.saturating_add(1).max(1),
+                crate::media_sync::repeat_to_wire(st.repeat),
+            )
+        };
         let uncensor = Some(self.build_connect_uncensor_policy());
-        let (cmd, bulk_opt) = build_remote_play_track_list(
+        let (cmd, bulk_opt) = build_remote_play_track_list_with_repeat(
             tracks,
             start_index,
             shuffle,
@@ -239,6 +377,7 @@ impl PlayerCore {
             context,
             next_rev,
             uncensor,
+            repeat,
         );
         self.send_remote_cmd(cmd);
         if let Some((manifest, window)) = bulk_opt {
@@ -348,7 +487,6 @@ impl PlayerCore {
         if tracks.is_empty() {
             return;
         }
-        let orig = tracks.clone();
         let start_idx = {
             let mut x = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -368,7 +506,6 @@ impl PlayerCore {
             st.settings.smart_shuffle = false;
             self.save_settings_if_persistent(&st.settings);
         }
-        *self.unshuffled_queue.write() = Some(orig);
         self.play_queue_opts_local(tracks, start_idx, false, false)
             .await;
     }
@@ -433,58 +570,75 @@ impl PlayerCore {
             ));
             return;
         }
-        let (is_next, moved, in_window, delta_opt) = {
+        let (is_next, moved, already_at_tail, in_window, delta_opt) = {
             let mut st = self.state.write();
             st.ensure_queue_item_ids_sync();
             let base_rev = st.queue_revision;
+            let was_empty = st.queue.is_empty();
             let start = (st.queue_index + 1).min(st.queue.len());
             let mut moved = false;
+            let mut moved_from = None;
             let (target_idx, op) =
                 if let Some(rel) = st.queue[start..].iter().position(|t| t.id == track.id) {
                     let abs = start + rel;
-                    let moved_qid = st.queue_item_ids[abs];
                     let target_pos = st.queue.len().saturating_sub(1);
-                    let prev_tail_qid = st.queue_item_ids.get(target_pos).copied();
-                    st.move_queue_track(abs, target_pos);
-                    moved = true;
-                    (
-                        target_pos,
-                        QueueDeltaOp::MoveAfter {
-                            item_id: moved_qid,
-                            after_item_id: prev_tail_qid,
-                        },
-                    )
+                    if abs == target_pos {
+                        (target_pos, None)
+                    } else {
+                        let moved_qid = st.queue_item_ids[abs];
+                        let prev_tail_qid = st.queue_item_ids.get(target_pos).copied();
+                        st.move_queue_track(abs, target_pos);
+                        moved = true;
+                        moved_from = Some(abs);
+                        (
+                            target_pos,
+                            Some(QueueDeltaOp::MoveAfter {
+                                item_id: moved_qid,
+                                after_item_id: prev_tail_qid,
+                            }),
+                        )
+                    }
                 } else {
                     let prev_tail_qid = st.queue_item_ids.last().copied();
                     let qid = st.push_queue_track(track.clone());
+                    if was_empty {
+                        st.queue_index = 0;
+                        set_initial_current_track_if_empty(&mut st, &track);
+                    }
                     (
                         st.queue.len().saturating_sub(1),
-                        QueueDeltaOp::InsertAfter {
+                        Some(QueueDeltaOp::InsertAfter {
                             after_item_id: prev_tail_qid,
                             items: vec![QueueItemRef {
                                 queue_item_id: qid,
                                 track_id: track.id,
                             }],
-                        },
+                        }),
                     )
                 };
-            st.queue_revision = st.queue_revision.wrapping_add(1);
-            let new_rev = st.queue_revision;
-            let delta = (new_rev > base_rev).then_some(QueueDelta {
-                base_rev,
-                new_rev,
-                active_item_id: st.active_queue_item_id(),
-                op,
-            });
-            let in_window = !moved
-                && target_idx <= st.queue_index.saturating_add(noctune_connect_proto::QUEUE_WINDOW_AFTER);
-            (
-                st.queue.len() == st.queue_index + 2 || moved,
-                moved,
-                in_window,
-                delta,
-            )
+            if let Some(op) = op {
+                st.queue_revision = st.queue_revision.wrapping_add(1);
+                let new_rev = st.queue_revision;
+                let delta = (new_rev > base_rev).then_some(QueueDelta {
+                    base_rev,
+                    new_rev,
+                    active_item_id: st.active_queue_item_id(),
+                    op,
+                });
+                let in_window = !moved
+                    && target_idx
+                        <= st.queue_index.saturating_add(noctune_connect_proto::QUEUE_WINDOW_AFTER);
+                let is_next = (st.queue.len() == st.queue_index + 2)
+                    || (moved && moved_from == Some(st.queue_index + 1));
+                (is_next, moved, false, in_window, delta)
+            } else {
+                (false, false, true, false, None)
+            }
         };
+        if already_at_tail {
+            self.emit(CoreNotification::Toast("Уже в конце очереди".into()));
+            return;
+        }
         if let Some(delta) = delta_opt {
             self.publish_connect_queue_delta(delta);
             if in_window {
@@ -528,6 +682,9 @@ impl PlayerCore {
     }
 
     fn remove_queue_item(self: &Arc<Self>, index: usize, revision: Option<u64>) -> Option<Track> {
+        if self.guard_jam_guest_transport() {
+            return None;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             let (removed, qid_opt) = {
@@ -559,6 +716,9 @@ impl PlayerCore {
         index: usize,
         revision: Option<u64>,
     ) -> Option<Track> {
+        if self.guard_jam_guest_transport() {
+            return None;
+        }
         let (removed, was_next, delta_opt) = {
             let mut st = self.state.write();
             st.ensure_queue_item_ids_sync();
@@ -603,6 +763,9 @@ impl PlayerCore {
 
     /// Reorder a track in the upcoming queue (`from` and `to` must be `> queue_index`).
     pub fn move_queue_item(self: &Arc<Self>, from: usize, to: usize) -> bool {
+        if self.guard_jam_guest_transport() {
+            return false;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             let cmd_opt = {
@@ -642,6 +805,9 @@ impl PlayerCore {
     }
 
     pub(crate) fn move_queue_item_local(self: &Arc<Self>, from: usize, to: usize) -> bool {
+        if self.guard_jam_guest_transport() {
+            return false;
+        }
         let (affects_next, delta_opt) = {
             let mut st = self.state.write();
             st.ensure_queue_item_ids_sync();
@@ -696,6 +862,9 @@ impl PlayerCore {
         if upcoming.is_empty() {
             return;
         }
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             self.send_remote_cmd(RemotePlaybackCmd::RestoreUpcoming);
@@ -706,6 +875,9 @@ impl PlayerCore {
 
     pub(crate) fn restore_upcoming_queue_local(self: &Arc<Self>, upcoming: Vec<Track>) {
         if upcoming.is_empty() {
+            return;
+        }
+        if self.guard_jam_guest_transport() {
             return;
         }
         {
@@ -736,6 +908,9 @@ impl PlayerCore {
     }
 
     fn clear_upcoming_queue_impl(&self, expected: Option<(u64, usize)>) -> Option<Vec<Track>> {
+        if self.guard_jam_guest_transport() {
+            return None;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             let removed = {
@@ -745,7 +920,6 @@ impl PlayerCore {
                     st.queue_revision != revision
                         || st.queue_index != index
                         || index.saturating_add(1) >= st.queue.len()
-                        || st.jam.role == crate::JamRole::Guest
                 }) {
                     return None;
                 }
@@ -772,13 +946,16 @@ impl PlayerCore {
         &self,
         expected: Option<(u64, usize)>,
     ) -> Option<Vec<Track>> {
+        if self.guard_jam_guest_transport() {
+            return None;
+        }
         let (removed, exited_wave) = {
             let mut st = self.state.write();
             st.ensure_queue_item_ids_sync();
             if expected.is_some_and(|(revision, index)| {
-                st.queue_revision != revision || st.queue_index != index
+                st.queue_revision != revision
+                    || st.queue_index != index
                     || index.saturating_add(1) >= st.queue.len()
-                    || st.jam.role == crate::JamRole::Guest
             }) {
                 return None;
             }
@@ -816,6 +993,9 @@ impl PlayerCore {
     }
 
     pub async fn jump_to_queue_index(self: &Arc<Self>, index: usize) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             let qid_opt = {
@@ -832,6 +1012,9 @@ impl PlayerCore {
     }
 
     pub(crate) async fn jump_to_queue_index_local(self: &Arc<Self>, index: usize) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         let len = self.state.read().queue.len();
         if index < len {
             let delta_opt = {
@@ -861,6 +1044,9 @@ impl PlayerCore {
 
 
     pub fn set_shuffle(&self, val: bool) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             self.send_remote_cmd(RemotePlaybackCmd::SetShuffle { shuffle: val });
@@ -870,6 +1056,9 @@ impl PlayerCore {
     }
 
     pub(crate) fn set_shuffle_local(&self, val: bool) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         {
             let mut st = self.state.write();
             st.shuffle = val;
@@ -885,6 +1074,9 @@ impl PlayerCore {
 
     /// Spotify-style 3-mode Shuffle cycle: Off -> Shuffle -> Smart Shuffle (AI) -> Off.
     pub async fn cycle_shuffle_mode(self: &Arc<Self>, seed_hint: Option<String>) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         self.record_user_action();
         if self.playback_target().is_remote() {
             let hint_num = seed_hint
@@ -899,6 +1091,9 @@ impl PlayerCore {
     }
 
     pub(crate) async fn cycle_shuffle_mode_local(self: &Arc<Self>, seed_hint: Option<String>) {
+        if self.guard_jam_guest_transport() {
+            return;
+        }
         let (in_wave, next_mode) = {
             let st = self.state.read();
             let in_wave = st.wave_active || st.wave_generative_active;
@@ -973,15 +1168,17 @@ impl PlayerCore {
                     st.smart_shuffle = false;
                     st.settings.shuffle = false;
                     st.settings.smart_shuffle = false;
-                    let cur_id = st.current_track.as_ref().map(|t| t.id.clone());
                     if let Some(orig) = saved_orig
                         && !orig.is_empty()
                     {
-                        let new_idx = cur_id
-                            .as_deref()
-                            .and_then(|cid| orig.iter().position(|t| t.id == cid))
-                            .unwrap_or(0);
-                        st.set_queue_with_fresh_ids(orig);
+                        let (restored, new_idx) = restore_unshuffled_queue(
+                            &st.queue,
+                            st.queue_index,
+                            orig,
+                            st.current_track.as_ref(),
+                            &st.ai_injected_ids,
+                        );
+                        st.set_queue_with_fresh_ids(restored);
                         st.queue_index = new_idx;
                         st.queue_revision = st.queue_revision.wrapping_add(1);
                     } else {
@@ -1044,6 +1241,8 @@ impl PlayerCore {
         }
 
         let (
+            base_rev,
+            started_with_smart_shuffle,
             mut existing_ids,
             mut existing_keys,
             disliked,
@@ -1054,6 +1253,8 @@ impl PlayerCore {
             user_upcoming_count,
         ) = {
             let st = self.state.read();
+            let base_rev = st.queue_revision;
+            let started_with_smart_shuffle = st.smart_shuffle;
             let cur_idx = st.queue_index.min(st.queue.len().saturating_sub(1));
             let existing_ids: HashSet<String> = st.queue.iter().map(|t| t.id.clone()).collect();
             let existing_keys: HashSet<(String, String)> =
@@ -1114,6 +1315,8 @@ impl PlayerCore {
             }
 
             (
+                base_rev,
+                started_with_smart_shuffle,
                 existing_ids,
                 existing_keys,
                 disliked,
@@ -1251,9 +1454,25 @@ impl PlayerCore {
             }
         }
 
-        let added_count = candidates.len();
-        {
+        let added_count = {
             let mut st = self.state.write();
+            if st.wave_active
+                || st.wave_generative_active
+                || st.queue_revision != base_rev
+                || (started_with_smart_shuffle && !st.smart_shuffle)
+                || st.jam.role == crate::jam::JamRole::Guest
+            {
+                tracing::debug!(
+                    base_rev,
+                    current_rev = st.queue_revision,
+                    started_with_smart_shuffle,
+                    smart_shuffle = st.smart_shuffle,
+                    wave_active = st.wave_active,
+                    wave_generative_active = st.wave_generative_active,
+                    "Discarding stale Smart Shuffle injection results"
+                );
+                return;
+            }
             st.ensure_queue_item_ids_sync();
             let cur_idx = st.queue_index.min(st.queue.len().saturating_sub(1));
             let tail: Vec<Track> = if cur_idx + 1 < st.queue.len() {
@@ -1288,11 +1507,13 @@ impl PlayerCore {
                     user_tail.push(tr);
                 }
             }
+            let mut newly_added = 0usize;
             for tr in candidates {
                 let key = Self::track_dedup_key(&tr);
                 if seen_ids.insert(tr.id.clone()) && seen_keys.insert(key) {
                     st.ai_injected_ids.insert(tr.id.clone());
                     all_ai.push(tr);
+                    newly_added += 1;
                 }
             }
 
@@ -1326,6 +1547,11 @@ impl PlayerCore {
                 st.push_queue_track(tr);
             }
             st.queue_revision = st.queue_revision.wrapping_add(1);
+            newly_added
+        };
+
+        if added_count == 0 {
+            return;
         }
 
         self.publish_connect_queue_manifest();
@@ -1449,13 +1675,14 @@ impl PlayerCore {
             let mut st = self.state.write();
             st.set_queue_with_fresh_ids(tracks);
             st.queue_revision = st.queue_revision.wrapping_add(1);
-            if st.shuffle && !keep_rotor && st.queue.len() > 2 {
+            let need_smart_shuffle = allow_smart_shuffle && !keep_rotor && st.smart_shuffle;
+            if st.shuffle && !keep_rotor && st.queue.len() >= 2 {
                 st.swap_queue_tracks(0, idx);
                 st.queue_index = 0;
-                (true, allow_smart_shuffle && st.smart_shuffle)
+                (true, need_smart_shuffle)
             } else {
                 st.queue_index = idx;
-                (false, false)
+                (false, need_smart_shuffle)
             }
         };
         *self.unshuffled_queue.write() = if need_shuffle { orig_for_restore } else { None };
@@ -1490,13 +1717,16 @@ mod tests {
     fn enqueue_next_updates_queue_and_revision_without_rwlock_self_deadlock() {
         let state = RwLock::new(PlayerUiState::default());
 
-        // 1. Empty queue inserts at index 0 and bumps queue_revision
+        // 1. Empty queue inserts at index 0, sets current_track (paused at 0s), and bumps queue_revision
         assert!(!apply_enqueue_next(&state, dummy_track("a")).0);
         {
             let st = state.read();
             assert_eq!(st.queue.len(), 1);
             assert_eq!(st.queue_item_ids.len(), 1);
             assert_eq!(st.queue[0].id, "a");
+            assert_eq!(st.current_track.as_ref().map(|t| t.id.as_str()), Some("a"));
+            assert!(!st.is_playing);
+            assert_eq!(st.position_secs, 0.0);
             assert_eq!(st.queue_index, 0);
             assert_eq!(st.queue_revision, 1);
         }
@@ -1557,5 +1787,69 @@ mod tests {
             resolve_remote_play_context(true, &album_ctx, &st),
             PlaybackContext::MyWave { .. }
         ));
+    }
+
+    #[test]
+    fn restore_unshuffled_queue_preserves_ai_current_track_and_user_edits() {
+        let orig = vec![dummy_track("a"), dummy_track("b"), dummy_track("c")];
+
+        // 1. AI-injected current_track absent from `orig` stays at queue_index 0 ahead of `orig`
+        let ai_cur = dummy_track("ai1");
+        let cur_queue = vec![
+            dummy_track("b"),
+            ai_cur.clone(),
+            dummy_track("a"),
+            dummy_track("c"),
+        ];
+        let mut ai_ids = HashSet::new();
+        ai_ids.insert("ai1".into());
+        let (restored, idx) =
+            restore_unshuffled_queue(&cur_queue, 1, orig.clone(), Some(&ai_cur), &ai_ids);
+        let ids: Vec<&str> = restored.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["ai1", "a", "b", "c"]);
+        assert_eq!(idx, 0);
+
+        // 2. User removal of "b" and addition of "x" after current track are both preserved
+        let cur_a = dummy_track("a");
+        let edited_queue = vec![
+            dummy_track("a"),
+            dummy_track("x"),
+            dummy_track("ai1"),
+            dummy_track("c"),
+        ];
+        let (restored2, idx2) =
+            restore_unshuffled_queue(&edited_queue, 0, orig, Some(&cur_a), &ai_ids);
+        let ids2: Vec<&str> = restored2.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids2, vec!["a", "x", "c"]);
+        assert_eq!(idx2, 0);
+    }
+
+    #[test]
+    fn build_remote_play_track_list_with_repeat_propagates_repeat_and_bounds_window() {
+        let tracks: Vec<Track> = (0..1200)
+            .map(|i| Track {
+                id: format!("t{i}"),
+                title: format!("{} {i}", "Long".repeat(600)),
+                duration_ms: 180_000,
+                available: true,
+                ..Default::default()
+            })
+            .collect();
+        let (cmd, bulk) = build_remote_play_track_list_with_repeat(
+            &tracks,
+            600,
+            false,
+            false,
+            false,
+            PlaybackContext::None,
+            5,
+            None,
+            noctune_connect_proto::RepeatModeWire::Playlist,
+        );
+        assert!(serde_json::to_vec(&cmd).unwrap().len() <= 44 * 1024);
+        let (manifest, window) = bulk.expect("must emit bulk manifest and window");
+        assert_eq!(manifest.repeat, noctune_connect_proto::RepeatModeWire::Playlist);
+        assert!(serde_json::to_vec(&window).unwrap().len() <= 44 * 1024 || window.tracks.len() == 1);
+        assert!(window.tracks.iter().any(|t| t.queue_item_id == 601));
     }
 }

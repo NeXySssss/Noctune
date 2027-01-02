@@ -11,6 +11,18 @@ use crate::widgets::{contact, tapped, tint, tint_with_border};
 use makepad_widgets::*;
 use noctune_api::{AudioQuality, Track};
 use noctune_core::{JamRole, PlayerCore};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static LAST_HEADER_MINT: AtomicBool = AtomicBool::new(true);
+static WAVE_LAUNCHING: AtomicBool = AtomicBool::new(false);
+
+struct WaveLaunchGuard;
+
+impl Drop for WaveLaunchGuard {
+    fn drop(&mut self) {
+        WAVE_LAUNCHING.store(false, Ordering::Release);
+    }
+}
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -31,7 +43,7 @@ script_mod! {
                 max_lines: 1 text_overflow: Ellipsis
                 text: "Noctune"
                 draw_text.color: #xf3efe8
-                draw_text.text_style: theme.font_bold{font_size: 20.0}
+                draw_text.text_style: theme.font_bold{font_size: 17.25}
             }
             home_quality := View{
                 width: Fit height: Fit
@@ -643,6 +655,7 @@ pub(crate) fn sync(ui: &WidgetRef, cx: &mut Cx, state: &MobileState, core: Optio
     ui.label(cx, ids!(home_quality_lbl))
         .set_text(cx, header_qual);
     let palette = render_snapshot().read().palette;
+    LAST_HEADER_MINT.store(header_mint, Ordering::Relaxed);
     tint(
         cx,
         ui.widget(cx, ids!(home_quality_dot)),
@@ -770,7 +783,12 @@ pub(crate) fn apply_palette(ui: &WidgetRef, cx: &mut Cx, palette: &ThemePalette)
     ui.label(cx, ids!(brand)).set_text_color(cx, palette.ivory);
     ui.label(cx, ids!(home_quality_lbl))
         .set_text_color(cx, palette.text_secondary);
-    tint(cx, ui.widget(cx, ids!(home_quality_dot)), palette.mint);
+    let quality_dot_color = if LAST_HEADER_MINT.load(Ordering::Relaxed) {
+        palette.mint
+    } else {
+        palette.accent_primary
+    };
+    tint(cx, ui.widget(cx, ids!(home_quality_dot)), quality_dot_color);
     ui.label(cx, ids!(shortcut_stats_lbl))
         .set_text_color(cx, palette.ivory);
 
@@ -875,11 +893,15 @@ pub(crate) fn handle_actions(
     actions: &Actions,
     state: &mut MobileState,
 ) -> Vec<UiAction> {
+    if state.route != NavRoute::Home {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let core = runtime::get_core();
-    let is_guest = core
-        .as_ref()
-        .is_some_and(|c| c.state.read().jam.role == JamRole::Guest);
+    let is_guest = || {
+        core.as_ref()
+            .is_some_and(|c| c.state.read().jam.role == JamRole::Guest)
+    };
 
     if tapped(ui.widget(cx, ids!(shortcut_search)), actions, cx) {
         return vec![UiAction::Navigate(NavRoute::Search)];
@@ -926,13 +948,19 @@ pub(crate) fn handle_actions(
 
     if tapped(ui.widget(cx, ids!(btn_wave_like)), actions, cx) {
         if let (Some(core), Some(track)) = (core.as_ref(), state.wave_preview.clone()) {
-            if core.is_youtube_only()
-                || core.state.read().account.as_ref().map(|a| a.account.uid) == state.wave_owner
-            {
+            let can_like = core.is_youtube_only()
+                || track.is_youtube()
+                || state.wave_owner.is_none()
+                || core.state.read().account.as_ref().map(|a| a.account.uid) == state.wave_owner;
+            if can_like {
                 let c = core.clone();
                 runtime::spawn(async move {
                     c.toggle_like_track(track).await;
                 });
+            } else {
+                out.push(UiAction::ShowToast(
+                    "Трек из другого аккаунта — переключитесь, чтобы оценить".into(),
+                ));
             }
         }
         return out;
@@ -941,7 +969,7 @@ pub(crate) fn handle_actions(
     let wave_tapped = tapped(ui.widget(cx, ids!(btn_wave_resume)), actions, cx)
         || contact(ui.widget(cx, ids!(wave_pad)), actions) == Contact::Tap;
     if wave_tapped {
-        if is_guest {
+        if is_guest() {
             out.push(UiAction::ShowToast(
                 "Воспроизведением управляет ведущий Jam".into(),
             ));
@@ -952,17 +980,13 @@ pub(crate) fn handle_actions(
             if is_wave_active {
                 core.toggle_play_pause();
                 out.push(UiAction::SyncUi);
-            } else {
+            } else if WAVE_LAUNCHING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
                 runtime::spawn(async move {
-                    if core.is_youtube_only() && !core.state.read().wave_active {
-                        core.start_wave(
-                            vec!["user:onyourwave".into()],
-                            "Волна YouTube Music".into(),
-                        )
-                        .await;
-                    } else {
-                        core.resume_mobile_wave().await;
-                    }
+                    let _guard = WaveLaunchGuard;
+                    core.resume_mobile_wave().await;
                 });
             }
         }
@@ -970,7 +994,7 @@ pub(crate) fn handle_actions(
     }
 
     if tapped(ui.widget(cx, ids!(row_home_dj)), actions, cx) {
-        if is_guest {
+        if is_guest() {
             out.push(UiAction::ShowToast(
                 "Воспроизведением управляет ведущий Jam".into(),
             ));
@@ -993,7 +1017,7 @@ pub(crate) fn handle_actions(
     }
 
     if tapped(ui.widget(cx, ids!(row_home_smart)), actions, cx) {
-        if is_guest {
+        if is_guest() {
             out.push(UiAction::ShowToast(
                 "Воспроизведением управляет ведущий Jam".into(),
             ));
@@ -1016,24 +1040,22 @@ pub(crate) fn handle_actions(
         return out;
     }
 
-    let (nr_cards, chart_cards, ed_cards, pl_cards) = {
-        let snap = render_snapshot().read();
-        (
-            snap.new_release_cards.clone(),
-            snap.chart_track_cards.clone(),
-            snap.editorial_cards.clone(),
-            snap.playlist_cards.clone(),
-        )
-    };
-    for (carousel_id, cards) in [
-        (ids!(releases_carousel), nr_cards),
-        (ids!(chart_tracks_carousel), chart_cards),
-        (ids!(editorial_carousel), ed_cards),
-        (ids!(playlists_carousel), pl_cards),
+    for (carousel_id, kind) in [
+        (ids!(releases_carousel), 0u8),
+        (ids!(chart_tracks_carousel), 1),
+        (ids!(editorial_carousel), 2),
+        (ids!(playlists_carousel), 3),
     ] {
         let carousel = ui.widget(cx, carousel_id).portal_list(cx, ids!(list));
         for (item_id, item) in carousel.items_with_actions(actions) {
             if tapped(item, actions, cx) {
+                let snap = render_snapshot().read();
+                let cards = match kind {
+                    0 => &snap.new_release_cards,
+                    1 => &snap.chart_track_cards,
+                    2 => &snap.editorial_cards,
+                    _ => &snap.playlist_cards,
+                };
                 if let Some(card) = cards.get(item_id) {
                     out.push(UiAction::ExecuteEntry(card.action.clone()));
                 }

@@ -22,6 +22,22 @@ pub const DEFAULT_NOSTR_RELAYS: &[&str] = &[
 
 const DEDUP_CAP: usize = 512;
 const NOSTR_QUEUE_WINDOW: usize = 36;
+const NOSTR_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const NOSTR_WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const NOSTR_WS_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const NOSTR_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const NOSTR_PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const NOSTR_REQ_SINCE_SKEW_SECS: i64 = 60;
+
+async fn ws_send<S>(ws_tx: &mut S, msg: Message, timeout: Duration) -> bool
+where
+    S: SinkExt<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(timeout, ws_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
 
 /// Encrypted application envelope carried inside a kind-25410 Nostr ephemeral event.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +141,10 @@ impl EventDedup {
         }
     }
 
+    fn contains(&self, id: &str) -> bool {
+        self.seen.contains(id)
+    }
+
     /// Returns `true` if this event ID is new and has been recorded.
     fn insert(&mut self, id: String) -> bool {
         if !self.seen.insert(id.clone()) {
@@ -224,7 +244,9 @@ struct RelayWorkerCtx {
 
 async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
     let mut backoff_secs = 1u64;
-    let sub_id = format!("nj-{}", &ctx.crypto.room_tag()[..8]);
+    let tag = ctx.crypto.room_tag();
+    let sub_prefix = tag.get(..8).unwrap_or(tag);
+    let sub_id = format!("nj-{sub_prefix}");
 
     loop {
         if *ctx.shut_rx.borrow() {
@@ -232,7 +254,7 @@ async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
         }
 
         let connect_fut = tokio::time::timeout(
-            Duration::from_secs(6),
+            NOSTR_WS_CONNECT_TIMEOUT,
             tokio_tungstenite::connect_async(&ctx.url),
         );
         let ws_stream = tokio::select! {
@@ -255,11 +277,12 @@ async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
             }
         };
 
-        backoff_secs = 1;
         let mut publish_rx = ctx.publish_tx.subscribe();
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-        let since = chrono::Utc::now().timestamp().saturating_sub(15);
+        let since = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(NOSTR_REQ_SINCE_SKEW_SECS);
         let req_msg = serde_json::json!([
             "REQ",
             &sub_id,
@@ -271,42 +294,75 @@ async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
         ])
         .to_string();
 
-        if ws_tx.send(Message::Text(req_msg.into())).await.is_err() {
-            sleep_or_shutdown(&mut ctx.shut_rx, Duration::from_secs(2)).await;
+        if !ws_send(&mut ws_tx, Message::Text(req_msg.into()), NOSTR_WS_SEND_TIMEOUT).await {
+            sleep_or_shutdown(&mut ctx.shut_rx, Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs * 2).min(15);
             continue;
         }
 
-        let now_online = ctx.connected_relays.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = ctx.relay_count_tx.send(now_online);
+        backoff_secs = 1;
+        let mut now_online = 0usize;
+        ctx.relay_count_tx.send_modify(|c| {
+            *c = c.saturating_add(1);
+            ctx.connected_relays.store(*c, Ordering::SeqCst);
+            now_online = *c;
+        });
         tracing::debug!("Jam Nostr relay connected: {} (active: {now_online})", ctx.url);
 
-        let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+        let mut keepalive = tokio::time::interval(NOSTR_KEEPALIVE_INTERVAL);
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let _ = keepalive.tick().await;
+        let mut pong_deadline: Option<tokio::time::Instant> = None;
 
         loop {
             tokio::select! {
                 biased;
                 changed = ctx.shut_rx.changed() => {
                     if changed.is_err() || *ctx.shut_rx.borrow() {
-                        let _ = ws_tx.send(Message::Text(
-                            serde_json::json!(["CLOSE", &sub_id]).to_string().into()
-                        )).await;
-                        let _ = ws_tx.send(Message::Close(None)).await;
-                        let after = ctx.connected_relays.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
-                        let _ = ctx.relay_count_tx.send(after);
-                        return;
-                    }
-                }
-                _ = keepalive.tick() => {
-                    if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() {
+                        let _ = ws_send(
+                            &mut ws_tx,
+                            Message::Text(serde_json::json!(["CLOSE", &sub_id]).to_string().into()),
+                            NOSTR_WS_CLOSE_TIMEOUT,
+                        ).await;
+                        let _ = ws_send(&mut ws_tx, Message::Close(None), NOSTR_WS_CLOSE_TIMEOUT).await;
                         break;
                     }
+                }
+                _ = async {
+                    match pong_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    tracing::debug!("Jam Nostr relay {} pong timeout", ctx.url);
+                    break;
+                }
+                _ = keepalive.tick() => {
+                    if pong_deadline.is_some() {
+                        tracing::debug!("Jam Nostr relay {} missed pong", ctx.url);
+                        break;
+                    }
+                    if !ws_send(
+                        &mut ws_tx,
+                        Message::Ping(Vec::new().into()),
+                        NOSTR_WS_SEND_TIMEOUT,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    pong_deadline = Some(tokio::time::Instant::now() + NOSTR_PONG_TIMEOUT);
                 }
                 outgoing = publish_rx.recv() => {
                     match outgoing {
                         Ok(frame) => {
-                            if ws_tx.send(Message::Text(frame.into())).await.is_err() {
+                            if !ws_send(
+                                &mut ws_tx,
+                                Message::Text(frame.into()),
+                                NOSTR_WS_SEND_TIMEOUT,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
@@ -320,9 +376,12 @@ async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
                             handle_relay_text(&ctx, text.as_str());
                         }
                         Some(Ok(Message::Ping(payload))) => {
-                            if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            if !ws_send(&mut ws_tx, Message::Pong(payload), NOSTR_WS_SEND_TIMEOUT).await {
                                 break;
                             }
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            pong_deadline = None;
                         }
                         Some(Ok(Message::Close(_))) | None => break,
                         Some(Ok(_)) => {}
@@ -335,35 +394,64 @@ async fn run_relay_worker(mut ctx: RelayWorkerCtx) {
             }
         }
 
-        let after = ctx
-            .connected_relays
-            .fetch_sub(1, Ordering::SeqCst)
-            .saturating_sub(1);
-        let _ = ctx.relay_count_tx.send(after);
+        let mut after = 0usize;
+        ctx.relay_count_tx.send_modify(|c| {
+            *c = c.saturating_sub(1);
+            ctx.connected_relays.store(*c, Ordering::SeqCst);
+            after = *c;
+        });
         tracing::debug!("Jam Nostr relay disconnected: {} (active: {after})", ctx.url);
+
+        if *ctx.shut_rx.borrow() {
+            return;
+        }
 
         sleep_or_shutdown(&mut ctx.shut_rx, Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(15);
     }
 }
 
-fn handle_relay_text(ctx: &RelayWorkerCtx, raw: &str) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
-    };
-    let Some(arr) = val.as_array() else {
-        return;
-    };
-    if arr.first().and_then(|v| v.as_str()) != Some("EVENT") {
-        return;
+struct RelayEventMsg(Option<NostrEvent>);
+
+impl<'de> Deserialize<'de> for RelayEventMsg {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RelayEventMsg;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a NIP-01 relay message array")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let Some(kind) = seq.next_element::<String>()? else {
+                    return Ok(RelayEventMsg(None));
+                };
+                if kind != "EVENT" {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    return Ok(RelayEventMsg(None));
+                }
+                let _sub_id = seq.next_element::<serde::de::IgnoredAny>()?;
+                let ev = seq.next_element::<NostrEvent>()?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(RelayEventMsg(ev))
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
     }
-    let Some(ev_val) = arr.get(2) else {
+}
+
+fn handle_relay_text(ctx: &RelayWorkerCtx, raw: &str) {
+    let Ok(RelayEventMsg(Some(ev))) = serde_json::from_str::<RelayEventMsg>(raw) else {
         return;
     };
-    let Ok(ev) = serde_json::from_value::<NostrEvent>(ev_val.clone()) else {
-        return;
-    };
-    if !ctx.dedup.lock().insert(ev.id.clone()) {
+    if ctx.dedup.lock().contains(&ev.id) {
         return;
     }
     let Some(plaintext) = ctx.crypto.open_nostr_event(&ev) else {
@@ -372,6 +460,9 @@ fn handle_relay_text(ctx: &RelayWorkerCtx, raw: &str) {
     let Ok(envelope) = serde_json::from_slice::<NostrEnvelope>(&plaintext) else {
         return;
     };
+    if !ctx.dedup.lock().insert(ev.id) {
+        return;
+    }
     if envelope.sender_id() == ctx.self_sender_id {
         return;
     }
@@ -417,5 +508,33 @@ mod tests {
             }
             _ => panic!("expected SyncState"),
         }
+    }
+
+    #[test]
+    fn relay_event_msg_parses_event_and_skips_other_frames() {
+        let eose: RelayEventMsg = serde_json::from_str(r#"["EOSE","nj-12345678"]"#).expect("eose");
+        assert!(eose.0.is_none());
+
+        let notice: RelayEventMsg =
+            serde_json::from_str(r#"["NOTICE","rate limited"]"#).expect("notice");
+        assert!(notice.0.is_none());
+
+        let ok: RelayEventMsg = serde_json::from_str(r#"["OK","abcd",true,""]"#).expect("ok");
+        assert!(ok.0.is_none());
+
+        let ev_raw = r#" [ "EVENT", "nj-12345678", {"id":"deadbeef","pubkey":"00","created_at":1,"kind":25410,"tags":[],"content":"abc","sig":"11"} ] "#;
+        let parsed: RelayEventMsg = serde_json::from_str(ev_raw).expect("event");
+        let ev = parsed.0.expect("expected NostrEvent");
+        assert_eq!(ev.id, "deadbeef");
+        assert_eq!(ev.kind, 25410);
+    }
+
+    #[test]
+    fn dedup_contains_does_not_insert_or_evict() {
+        let mut dedup = EventDedup::new();
+        assert!(dedup.insert("valid-0".to_string()));
+        assert!(dedup.contains("valid-0"));
+        assert!(!dedup.contains("forged-1"));
+        assert!(dedup.contains("valid-0"));
     }
 }

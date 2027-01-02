@@ -264,17 +264,18 @@ pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out_len: usize) -> Resu
     let prk = Zeroizing::new(extractor.finalize().into_bytes());
 
     let mut okm = Vec::with_capacity(out_len);
-    let mut prev: Vec<u8> = Vec::new();
+    let mut prev: Zeroizing<[u8; 32]> = Zeroizing::new([0u8; 32]);
     let n = out_len.div_ceil(32);
     for counter in 1..=n {
         let mut expander = HmacSha256::new_from_slice(&prk)
             .map_err(|_| ProtoError::Crypto("HKDF expand init failed"))?;
-        expander.update(&prev);
+        if counter > 1 {
+            expander.update(prev.as_slice());
+        }
         expander.update(info);
         expander.update(&[counter as u8]);
-        let block = expander.finalize().into_bytes();
-        prev.clear();
-        prev.extend_from_slice(&block);
+        let block = Zeroizing::new(expander.finalize().into_bytes());
+        prev.copy_from_slice(&block);
         let take = (out_len - okm.len()).min(32);
         okm.extend_from_slice(&block[..take]);
     }
@@ -487,7 +488,7 @@ impl RoomIdentity {
         }
         manifest.manifest_seq = manifest.manifest_seq.saturating_add(1);
         manifest.min_key_epoch = new_key_epoch;
-        manifest.updated_at_ms = now_ms;
+        manifest.updated_at_ms = now_ms.max(manifest.updated_at_ms);
         self.sign_manifest(manifest)?;
 
         Ok((revoke, new_group_key, wrapped_keys))
@@ -1184,14 +1185,45 @@ pub struct RoomManifest {
     pub room_sig: Sig64,
 }
 
+fn validate_trusted_devices(
+    room_id: RoomId,
+    trusted_devices: &[TrustedDeviceEntry],
+    revoked_set: Option<&HashSet<PubKey32>>,
+) -> Result<()> {
+    let mut seen_pks = HashSet::with_capacity(trusted_devices.len());
+    for entry in trusted_devices {
+        if !seen_pks.insert(entry.device_pk) {
+            return Err(ProtoError::Validation(
+                "RoomManifest contains duplicate trusted device_pk".to_string(),
+            ));
+        }
+        if entry.cert.room_id != room_id || entry.cert.device_pk != entry.device_pk {
+            return Err(ProtoError::Validation(
+                "TrustedDeviceEntry cert does not match room/device".to_string(),
+            ));
+        }
+        if let Some(revoked) = revoked_set
+            && revoked.contains(&entry.device_pk)
+        {
+            return Err(ProtoError::Validation(
+                "RoomManifest lists a revoked key as trusted".to_string(),
+            ));
+        }
+        entry.cert.verify()?;
+    }
+    Ok(())
+}
+
 impl RoomManifest {
     pub fn new_signed(
         room: &RoomIdentity,
         initial_devices: Vec<TrustedDeviceEntry>,
         updated_at_ms: i64,
     ) -> Result<Self> {
+        let room_id = room.room_id();
+        validate_trusted_devices(room_id, &initial_devices, None)?;
         let mut manifest = Self {
-            room_id: room.room_id(),
+            room_id,
             manifest_seq: 1,
             min_key_epoch: 1,
             trusted_devices: initial_devices,
@@ -1210,19 +1242,7 @@ impl RoomManifest {
             ));
         }
         let revoked_set: HashSet<PubKey32> = self.revoked_pks.iter().copied().collect();
-        for entry in &self.trusted_devices {
-            if entry.cert.room_id != self.room_id || entry.cert.device_pk != entry.device_pk {
-                return Err(ProtoError::Validation(
-                    "TrustedDeviceEntry cert does not match room/device".to_string(),
-                ));
-            }
-            if revoked_set.contains(&entry.device_pk) {
-                return Err(ProtoError::Validation(
-                    "RoomManifest lists a revoked key as trusted".to_string(),
-                ));
-            }
-            entry.cert.verify()?;
-        }
+        validate_trusted_devices(self.room_id, &self.trusted_devices, Some(&revoked_set))?;
         let digest = room_manifest_digest(self);
         schnorr_verify_digest(self.room_id.as_pubkey(), &digest, &self.room_sig)
     }
@@ -1510,5 +1530,49 @@ mod tests {
             *r1.initial_group_key().unwrap().key,
             *r2.initial_group_key().unwrap().key
         );
+    }
+
+    #[test]
+    fn manifest_rejects_duplicate_trusted_devices_and_keeps_monotonic_updated_at() {
+        let room = RoomIdentity::generate().unwrap();
+        let dev_a = DeviceIdentity::generate().unwrap();
+        let dev_b = DeviceIdentity::generate().unwrap();
+        let entry_a = TrustedDeviceEntry {
+            device_pk: dev_a.device_pk,
+            device_name: "A".to_string(),
+            device_kind: DeviceKind::Desktop,
+            cert: room.sign_device_cert(dev_a.device_pk, 500).unwrap(),
+            added_at_ms: 500,
+        };
+        let entry_b = TrustedDeviceEntry {
+            device_pk: dev_b.device_pk,
+            device_name: "B".to_string(),
+            device_kind: DeviceKind::Android,
+            cert: room.sign_device_cert(dev_b.device_pk, 500).unwrap(),
+            added_at_ms: 500,
+        };
+
+        assert!(RoomManifest::new_signed(&room, vec![entry_a.clone(), entry_a.clone()], 500).is_err());
+
+        let mut dup_manifest = RoomManifest {
+            room_id: room.room_id(),
+            manifest_seq: 1,
+            min_key_epoch: 1,
+            trusted_devices: vec![entry_a.clone(), entry_a.clone()],
+            revoked_pks: Vec::new(),
+            updated_at_ms: 500,
+            room_sig: Sig64::default(),
+        };
+        room.sign_manifest(&mut dup_manifest).unwrap();
+        assert!(dup_manifest.verify().is_err());
+
+        let mut bad_cert_entry = entry_a.clone();
+        bad_cert_entry.cert.issued_at_ms += 1;
+        assert!(RoomManifest::new_signed(&room, vec![bad_cert_entry], 500).is_err());
+
+        let mut valid_manifest = RoomManifest::new_signed(&room, vec![entry_a, entry_b], 500).unwrap();
+        room.revoke_device_and_rotate(&mut valid_manifest, dev_b.device_pk, 2, 100)
+            .unwrap();
+        assert_eq!(valid_manifest.updated_at_ms, 500);
     }
 }

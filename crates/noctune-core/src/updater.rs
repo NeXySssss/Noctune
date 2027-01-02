@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::path::Path;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::path::PathBuf;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const GITHUB_REPO: &str = "NeXySssss/Noctune";
@@ -57,6 +58,123 @@ struct GhAsset {
     browser_download_url: String,
     #[serde(default)]
     size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const TRUSTED_UPDATE_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+fn asset_digest_cache() -> &'static parking_lot::Mutex<HashMap<(String, String), String>> {
+    static CACHE: OnceLock<parking_lot::Mutex<HashMap<(String, String), String>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn parse_sha256_digest(raw: Option<&str>) -> Option<String> {
+    let hex_str = raw?.trim().strip_prefix("sha256:")?;
+    if hex_str.len() == 64 && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex_str.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn record_asset_digest(tag: &str, asset: &GhAsset) {
+    if let Some(hex_digest) = parse_sha256_digest(asset.digest.as_deref()) {
+        asset_digest_cache()
+            .lock()
+            .insert((tag.to_string(), asset.name.clone()), hex_digest);
+    }
+}
+
+fn expected_asset_digest(tag: &str, asset_name: &str) -> Option<String> {
+    asset_digest_cache()
+        .lock()
+        .get(&(tag.to_string(), asset_name.to_string()))
+        .cloned()
+}
+
+fn is_trusted_update_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    TRUSTED_UPDATE_HOSTS.contains(&lower.as_str())
+}
+
+fn validate_update_download_url(raw_url: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw_url).context("Некорректный URL обновления")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!("URL обновления должен использовать HTTPS");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("URL обновления не должен содержать учётные данные");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("В URL обновления отсутствует хост"))?;
+    if !is_trusted_update_host(host) {
+        anyhow::bail!("Недоверенный хост обновления: {host}");
+    }
+    if host.eq_ignore_ascii_case("github.com") {
+        let expected_prefix = format!("/{GITHUB_REPO}/releases/download/").to_ascii_lowercase();
+        if !parsed.path().to_ascii_lowercase().starts_with(&expected_prefix) {
+            anyhow::bail!("URL обновления не относится к релизу {GITHUB_REPO}");
+        }
+    }
+    Ok(parsed)
+}
+
+fn sanitize_asset_filename(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        anyhow::bail!("Некорректное имя файла обновления: {name}");
+    }
+    let file_name = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| *s == name && *s != "." && *s != "..")
+        .ok_or_else(|| anyhow::anyhow!("Некорректное имя файла обновления: {name}"))?;
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".tar.gz") && !lower.ends_with(".zip") {
+        anyhow::bail!("Неподдерживаемый формат архива обновления: {file_name}");
+    }
+    Ok(file_name.to_string())
+}
+
+struct TempUpdateDir {
+    path: PathBuf,
+}
+
+impl Drop for TempUpdateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_unique_temp_update_dir() -> Result<TempUpdateDir> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let candidate = base.join(format!("noctune-update-{}", uuid::Uuid::new_v4().simple()));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Ok(TempUpdateDir { path: candidate });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("Не удалось создать временную директорию для обновления")
 }
 
 /// Remove `.old` / `.new` backup leftovers after a self-update on Windows/macOS.
@@ -68,12 +186,31 @@ pub fn cleanup_old_binary() {
     if old_exe.exists() {
         let _ = std::fs::remove_file(&old_exe);
     }
+    #[cfg(target_os = "windows")]
+    {
+        let new_exe = exe.with_extension("exe.new");
+        if new_exe.exists() {
+            let _ = std::fs::remove_file(&new_exe);
+        }
+        if let Some(exe_dir) = exe.parent() {
+            let named_new = exe_dir.join("noctune.exe.new");
+            if named_new.exists() {
+                let _ = std::fs::remove_file(&named_new);
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
-    if let Some(app_bundle) = find_macos_app_bundle(&exe) {
-        for ext in ["app.old", "app.new"] {
-            let leftover = app_bundle.with_extension(ext);
-            if leftover.exists() {
-                let _ = std::fs::remove_dir_all(&leftover);
+    {
+        let standalone_tmp = exe.with_extension("update.tmp");
+        if standalone_tmp.exists() {
+            let _ = std::fs::remove_file(&standalone_tmp);
+        }
+        if let Some(app_bundle) = find_macos_app_bundle(&exe) {
+            for ext in ["app.old", "app.new"] {
+                let leftover = app_bundle.with_extension(ext);
+                if leftover.exists() {
+                    let _ = std::fs::remove_dir_all(&leftover);
+                }
             }
         }
     }
@@ -110,10 +247,12 @@ fn version_key(tag: &str) -> Option<((u64, u64, u64), u8, u64)> {
     } else {
         (0, "")
     };
-    let number = number
-        .trim_start_matches(['.', '-', '_', ' '])
-        .parse()
-        .unwrap_or(0);
+    let trimmed = number.trim_start_matches(['.', '-', '_', ' ']);
+    let digit_len = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let number = trimmed[..digit_len].parse().unwrap_or(0);
     Some((core, stage, number))
 }
 
@@ -141,75 +280,69 @@ fn current_platform() -> TargetPlatform {
     }
 }
 
-fn pick_asset_for_platform(assets: &[GhAsset], platform: TargetPlatform) -> Option<&GhAsset> {
-    let matches = |a: &GhAsset, needle: &str, suffix: &str| {
-        let lower = a.name.to_ascii_lowercase();
-        lower.contains(needle) && lower.ends_with(suffix)
-    };
+fn is_app_asset_name(lower: &str) -> bool {
+    !lower.contains("relay") && !lower.contains("speaker")
+}
+
+fn matches_arch_token(lower: &str, arch: &str) -> bool {
+    match arch {
+        "x86_64" => lower.contains("x86_64") || lower.contains("x64") || lower.contains("amd64"),
+        "aarch64" => lower.contains("aarch64") || lower.contains("arm64"),
+        _ => false,
+    }
+}
+
+fn pick_asset_for_platform_and_arch<'a>(
+    assets: &'a [GhAsset],
+    platform: TargetPlatform,
+    arch: &str,
+) -> Option<&'a GhAsset> {
+    let candidates = stable_archive_names(platform, arch);
+    if let Some(exact) = candidates
+        .iter()
+        .find_map(|name| assets.iter().find(|a| a.name == *name))
+    {
+        return Some(exact);
+    }
     match platform {
-        TargetPlatform::Linux => assets
-            .iter()
-            .find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                matches(a, "linux", ".tar.gz")
-                    && !lower.contains("relay")
-                    && !lower.contains("speaker")
-            })
-            .or_else(|| {
-                assets.iter().find(|a| {
-                    let lower = a.name.to_ascii_lowercase();
-                    lower.contains("linux")
-                        && !lower.contains("relay")
-                        && !lower.contains("speaker")
-                })
-            }),
-        TargetPlatform::Windows => assets
-            .iter()
-            .find(|a| matches(a, "windows", ".zip"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            }),
-        TargetPlatform::MacOs => assets
-            .iter()
-            .find(|a| matches(a, "macos", ".zip"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().contains("macos"))
-            }),
+        TargetPlatform::Linux => assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.contains("linux")
+                && lower.ends_with(".tar.gz")
+                && is_app_asset_name(&lower)
+                && matches_arch_token(&lower, arch)
+        }),
+        TargetPlatform::Windows => assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.contains("windows")
+                && lower.ends_with(".zip")
+                && is_app_asset_name(&lower)
+                && matches_arch_token(&lower, arch)
+        }),
+        TargetPlatform::MacOs => assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.contains("macos")
+                && lower.ends_with(".zip")
+                && is_app_asset_name(&lower)
+                && (matches_arch_token(&lower, arch) || lower.contains("universal"))
+        }),
         TargetPlatform::Other => None,
     }
 }
 
 fn candidate_asset_names(platform: TargetPlatform) -> &'static [&'static str] {
-    match platform {
-        TargetPlatform::Linux => &[
-            "noctune-linux-x86_64.tar.gz",
-            "ym-native-linux-x86_64.tar.gz",
-        ],
-        TargetPlatform::Windows => &[
-            "noctune-windows-x64-portable.zip",
-            "ym-native-windows-x64-portable.zip",
-        ],
-        TargetPlatform::MacOs => &[
-            "noctune-macos-arm64.zip",
-            "ym-native-macos-arm64.zip",
-            "ym-native-macos-universal.zip",
-        ],
-        TargetPlatform::Other => &[],
-    }
+    stable_archive_names(platform, std::env::consts::ARCH)
 }
 
 fn clean_version(tag: &str) -> String {
     tag.trim().trim_start_matches(['v', 'V']).to_string()
 }
 
-fn select_best_release(
+fn select_best_release_for(
     releases: &[GhRelease],
     current: &str,
     platform: TargetPlatform,
+    arch: &str,
 ) -> UpdateCheckOutcome {
     let mut ranked: Vec<((u64, u64, u64), &GhRelease)> = releases
         .iter()
@@ -223,7 +356,8 @@ fn select_best_release(
         if !is_newer_version(&rel.tag_name, current) {
             break;
         }
-        if let Some(asset) = pick_asset_for_platform(&rel.assets, platform) {
+        if let Some(asset) = pick_asset_for_platform_and_arch(&rel.assets, platform, arch) {
+            record_asset_digest(&rel.tag_name, asset);
             return UpdateCheckOutcome::Available(UpdateInfo {
                 version: clean_version(&rel.tag_name),
                 tag: rel.tag_name.clone(),
@@ -243,12 +377,21 @@ fn select_best_release(
     }
 }
 
-/// The manual test channel only selects numbered GitHub pre-releases. The rolling
-/// `preview` tag has independently uploaded platform assets and no comparable version.
-fn select_best_prerelease(
+fn select_best_release(
     releases: &[GhRelease],
     current: &str,
     platform: TargetPlatform,
+) -> UpdateCheckOutcome {
+    select_best_release_for(releases, current, platform, std::env::consts::ARCH)
+}
+
+/// The manual test channel only selects numbered GitHub pre-releases. The rolling
+/// `preview` tag has independently uploaded platform assets and no comparable version.
+fn select_best_prerelease_for(
+    releases: &[GhRelease],
+    current: &str,
+    platform: TargetPlatform,
+    arch: &str,
 ) -> UpdateCheckOutcome {
     let mut ranked: Vec<_> = releases
         .iter()
@@ -257,16 +400,18 @@ fn select_best_prerelease(
         .collect();
     ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
 
+    let candidates = stable_archive_names(platform, arch);
     let mut newest_pending = None;
     for (_, rel) in ranked {
         if !is_newer_version(&rel.tag_name, current) {
             break;
         }
         // Only archives understood by the existing platform installer.
-        let asset = candidate_asset_names(platform)
+        let asset = candidates
             .iter()
             .find_map(|name| rel.assets.iter().find(|asset| asset.name == *name));
         if let Some(asset) = asset {
+            record_asset_digest(&rel.tag_name, asset);
             return UpdateCheckOutcome::Available(UpdateInfo {
                 version: clean_version(&rel.tag_name),
                 tag: rel.tag_name.clone(),
@@ -336,7 +481,7 @@ async fn check_via_github_api(
 
     let releases: Vec<GhRelease> = resp.json().await?;
     Ok(if prerelease {
-        select_best_prerelease(&releases, CURRENT_VERSION, platform)
+        select_best_prerelease_for(&releases, CURRENT_VERSION, platform, std::env::consts::ARCH)
     } else {
         select_best_release(&releases, CURRENT_VERSION, platform)
     })
@@ -458,8 +603,14 @@ pub enum StableRollbackTarget {
 
 fn stable_archive_names(platform: TargetPlatform, arch: &str) -> &'static [&'static str] {
     match (platform, arch) {
-        (TargetPlatform::Linux, "x86_64")
-        | (TargetPlatform::Windows, "x86_64") => candidate_asset_names(platform),
+        (TargetPlatform::Linux, "x86_64") => &[
+            "noctune-linux-x86_64.tar.gz",
+            "ym-native-linux-x86_64.tar.gz",
+        ],
+        (TargetPlatform::Windows, "x86_64") => &[
+            "noctune-windows-x64-portable.zip",
+            "ym-native-windows-x64-portable.zip",
+        ],
         (TargetPlatform::Linux, "aarch64") => &[
             "noctune-linux-aarch64.tar.gz",
             "noctune-linux-arm64.tar.gz",
@@ -510,7 +661,7 @@ fn select_stable_rollback(
     // GitHub prerelease/draft flags are authoritative for the target.
     let Some((_, release)) = releases
         .iter()
-        .filter(|r| !r.draft && !r.prerelease)
+        .filter(|r| !r.draft && !r.prerelease && !is_prerelease_tag(&r.tag_name))
         .filter_map(|r| version_key(&r.tag_name).map(|key| (key, r)))
         .max_by_key(|(key, _)| *key)
     else {
@@ -526,6 +677,7 @@ fn select_stable_rollback(
         return Some(StableRollbackTarget::PendingPlatformAsset { version });
     };
 
+    record_asset_digest(&release.tag_name, asset);
     Some(StableRollbackTarget::Available(UpdateInfo {
         version,
         tag: release.tag_name.clone(),
@@ -609,14 +761,31 @@ pub async fn download_and_install_update<F>(info: &UpdateInfo, on_progress: F) -
 where
     F: Fn(f32) + Send + Sync + 'static,
 {
+    let safe_asset_name = sanitize_asset_filename(&info.asset_name)?;
+    let validated_url = validate_update_download_url(&info.download_url)?;
+
     crate::init_tls_crypto_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Слишком много перенаправлений при скачивании обновления");
+            }
+            let next = attempt.url();
+            if next.scheme() != "https"
+                || !next.username().is_empty()
+                || next.password().is_some()
+                || !next.host_str().is_some_and(is_trusted_update_host)
+            {
+                return attempt.error("Перенаправление на недоверенный хост обновления");
+            }
+            attempt.follow()
+        }))
         .user_agent(format!("noctune/{CURRENT_VERSION}"))
         .build()?;
 
     let resp = client
-        .get(&info.download_url)
+        .get(validated_url)
         .send()
         .await
         .context("Ошибка скачивания обновления")?;
@@ -625,36 +794,81 @@ where
         anyhow::bail!("Не удалось скачать файл обновления (HTTP {})", resp.status());
     }
 
-    let total = resp.content_length().unwrap_or(info.size_bytes).max(1);
-    let tmp_dir = std::env::temp_dir().join(format!("noctune-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)?;
-    let archive_path = tmp_dir.join(&info.asset_name);
+    let expected_content_len = resp.content_length().filter(|&n| n > 0);
+    let total = expected_content_len.or_else(|| (info.size_bytes > 0).then_some(info.size_bytes));
+    if let Some(expected) = total
+        && expected > MAX_UPDATE_BYTES
+    {
+        anyhow::bail!("Файл обновления превышает допустимый размер");
+    }
 
+    let tmp_dir = tokio::task::spawn_blocking(create_unique_temp_update_dir)
+        .await
+        .context("Сбой создания временной директории обновления")??;
+    let archive_path = tmp_dir.path.join(&safe_asset_name);
+
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
     {
         use tokio::io::AsyncWriteExt;
-        let mut file = tokio::fs::File::create(&archive_path).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&archive_path)
+            .await
+            .context("Не удалось создать временный файл обновления")?;
         let mut stream = resp.bytes_stream();
-        let mut downloaded = 0u64;
         let mut last_pct = 0u32;
 
         while let Some(chunk) = stream.next().await {
             let data = chunk.context("Обрыв соединения при скачивании")?;
+            let next_total = downloaded.saturating_add(data.len() as u64);
+            if next_total > MAX_UPDATE_BYTES {
+                anyhow::bail!("Файл обновления превышает допустимый размер");
+            }
             file.write_all(&data).await?;
-            downloaded += data.len() as u64;
-            let frac = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
-            let pct = (frac * 100.0) as u32;
-            if pct != last_pct {
-                last_pct = pct;
-                on_progress(frac);
+            hasher.update(&data);
+            downloaded = next_total;
+            if let Some(total_bytes) = total
+                && total_bytes > 0
+            {
+                let frac = (downloaded as f32 / total_bytes as f32).clamp(0.0, 1.0);
+                if frac.is_finite() {
+                    let pct = (frac * 100.0) as u32;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_progress(frac);
+                    }
+                }
             }
         }
         file.flush().await?;
     }
+
+    if let Some(cl) = expected_content_len
+        && downloaded != cl
+    {
+        anyhow::bail!("Неполное скачивание обновления: {downloaded} из {cl} байт");
+    }
+    if info.size_bytes > 0 && downloaded != info.size_bytes {
+        anyhow::bail!(
+            "Размер скачанного обновления не совпадает: {downloaded} вместо {}",
+            info.size_bytes
+        );
+    }
+    if downloaded == 0 {
+        anyhow::bail!("Скачанный файл обновления пуст");
+    }
+    if let Some(expected_sha256) = expected_asset_digest(&info.tag, &info.asset_name) {
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if !actual_sha256.eq_ignore_ascii_case(&expected_sha256) {
+            anyhow::bail!("Контрольная сумма SHA-256 обновления не совпадает");
+        }
+    }
     on_progress(1.0);
 
     let archive_clone = archive_path.clone();
-    let tmp_clone = tmp_dir.clone();
+    let tmp_clone = tmp_dir.path.clone();
     tokio::task::spawn_blocking(move || apply_archive_and_relaunch(&archive_clone, &tmp_clone))
         .await
         .context("Сбой потока установки обновления")??;
@@ -684,6 +898,9 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
 
     for entry in tar.entries()? {
         let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
         let path = entry.path()?;
         if matches!(
             path.file_name().and_then(|s| s.to_str()),
@@ -701,15 +918,22 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
 
     // Write staged file inside the same directory as `exe` so `rename` is atomic on the same FS!
     let staged = exe_dir.join(format!(".noctune.update.{}", std::process::id()));
-    std::fs::copy(&new_bin, &staged).with_context(|| {
-        format!(
+    if let Err(e) = std::fs::copy(&new_bin, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(anyhow::Error::from(e).context(format!(
             "Нет прав на запись в {} (установи обновление вручную)",
             exe_dir.display()
-        )
-    })?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        )));
+    }
+    if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.into());
+    }
     // On Linux, atomic rename over a running ELF succeeds without ETXTBSY!
-    std::fs::rename(&staged, &exe).context("Не удалось заменить бинарник noctune")?;
+    if let Err(e) = std::fs::rename(&staged, &exe) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(anyhow::Error::from(e).context("Не удалось заменить бинарник noctune"));
+    }
     let _ = std::fs::remove_dir_all(tmp_dir);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -734,8 +958,19 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     let mut found = false;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
+        if !entry.is_file() {
+            continue;
+        }
         let name = entry.name()?.into_owned();
-        if name.ends_with("noctune.exe") || name.ends_with("ym-native.exe") {
+        let normalized = name.replace('\\', "/");
+        if matches!(
+            Path::new(&normalized)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("noctune.exe" | "ym-native.exe")
+        ) {
             let mut out = std::fs::File::create(&new_exe)?;
             std::io::copy(&mut entry, &mut out)?;
             found = true;
@@ -750,10 +985,17 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
     let old_exe = exe.with_extension("exe.old");
     let _ = std::fs::remove_file(&old_exe);
     let staged = exe_dir.join("noctune.exe.new");
-    std::fs::copy(&new_exe, &staged)?;
-    std::fs::rename(&exe, &old_exe).context("Не удалось переименовать текущий noctune.exe")?;
+    if let Err(e) = std::fs::copy(&new_exe, &staged) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.into());
+    }
+    if let Err(e) = std::fs::rename(&exe, &old_exe) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(anyhow::Error::from(e).context("Не удалось переименовать текущий noctune.exe"));
+    }
     if let Err(e) = std::fs::rename(&staged, &exe) {
         let _ = std::fs::rename(&old_exe, &exe);
+        let _ = std::fs::remove_file(&staged);
         return Err(e.into());
     }
     let _ = std::fs::remove_dir_all(tmp_dir);
@@ -833,13 +1075,23 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
             .arg(&cur_app)
             .status();
         let _ = std::fs::remove_dir_all(tmp_dir);
-        std::process::Command::new("/usr/bin/open")
-            .args(["-n"])
-            .arg(&cur_app)
-            .spawn()
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        cmd.args(["-n"]).arg(&cur_app);
+        if !args.is_empty() {
+            cmd.arg("--args").args(&args);
+        }
+        let open_status = cmd
+            .status()
             .context("Обновление установлено, но перезапуск не удался")?;
+        if !open_status.success() {
+            anyhow::bail!(
+                "Обновление установлено, но перезапуск не удался (/usr/bin/open: {open_status})"
+            );
+        }
     } else {
         // Standalone binary invocation (outside .app bundle)
+        use std::os::unix::fs::PermissionsExt;
         let modern_bin = new_app.join("Contents/MacOS/noctune");
         let new_bin = if modern_bin.exists() {
             modern_bin
@@ -847,10 +1099,24 @@ fn apply_archive_and_relaunch(archive_path: &Path, tmp_dir: &Path) -> Result<()>
             new_app.join("Contents/MacOS/ym-native")
         };
         let staged = exe.with_extension("update.tmp");
-        std::fs::copy(&new_bin, &staged)?;
-        std::fs::rename(&staged, &exe)?;
+        if let Err(e) = std::fs::copy(&new_bin, &staged) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&staged, &exe) {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e.into());
+        }
         let _ = std::fs::remove_dir_all(tmp_dir);
-        std::process::Command::new(&exe).spawn()?;
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::Command::new(&exe)
+            .args(&args)
+            .spawn()
+            .context("Обновление установлено, но перезапуск не удался")?;
     }
 
     Ok(())
@@ -865,6 +1131,7 @@ mod tests {
             name: name.to_string(),
             browser_download_url: format!("https://example.invalid/{name}"),
             size: 1234,
+            digest: None,
         }
     }
 
@@ -892,6 +1159,8 @@ mod tests {
     fn beta_versions_compare_by_stage_and_number() {
         assert!(is_newer_version("v0.9.4-(Beta2)", "0.9.4-(Beta1)"));
         assert!(is_newer_version("v0.9.4-beta10", "0.9.4-beta2"));
+        assert!(is_newer_version("v0.9.4-beta2-fix1", "0.9.4-beta1"));
+        assert!(is_newer_version("v0.9.4-beta.2+meta", "0.9.4-beta1"));
         assert!(is_newer_version("v0.9.4-rc1", "0.9.4-Beta3"));
         assert!(!is_newer_version("v0.9.4-beta1", "0.9.4-beta2"));
         assert!(!is_newer_version("v0.9.4-beta1", "0.9.4"));
@@ -933,15 +1202,15 @@ mod tests {
             },
         ];
         assert!(matches!(
-            select_best_prerelease(&releases, "0.9.3", TargetPlatform::Windows),
+            select_best_prerelease_for(&releases, "0.9.3", TargetPlatform::Windows, "x86_64"),
             UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.4-(Beta10)"
         ));
         assert_eq!(
-            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Windows),
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::Windows, "x86_64"),
             UpdateCheckOutcome::UpToDate,
         );
         assert!(matches!(
-            select_best_release(&releases, "0.9.3", TargetPlatform::Windows),
+            select_best_release_for(&releases, "0.9.3", TargetPlatform::Windows, "x86_64"),
             UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.6"
         ));
     }
@@ -969,19 +1238,79 @@ mod tests {
             },
         ];
         assert!(matches!(
-            select_best_prerelease(&releases, "0.9.4", TargetPlatform::MacOs),
-            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.5-beta1"
-        ));
-        assert!(matches!(
-            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Windows),
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::MacOs, "aarch64"),
             UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.5-beta1"
         ));
         assert_eq!(
-            select_best_prerelease(&releases, "0.9.4", TargetPlatform::Linux),
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::MacOs, "x86_64"),
             UpdateCheckOutcome::PendingPlatformAsset {
                 version: "0.9.5-beta2".into()
             }
         );
+        assert!(matches!(
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::Windows, "x86_64"),
+            UpdateCheckOutcome::Available(ref i) if i.tag == "v0.9.5-beta1"
+        ));
+        assert_eq!(
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::Linux, "x86_64"),
+            UpdateCheckOutcome::PendingPlatformAsset {
+                version: "0.9.5-beta2".into()
+            }
+        );
+        assert!(matches!(
+            select_best_prerelease_for(&releases, "0.9.4", TargetPlatform::Linux, "aarch64"),
+            UpdateCheckOutcome::Available(ref i)
+                if i.tag == "v0.9.5-beta2" && i.asset_name == "noctune-linux-aarch64.tar.gz"
+        ));
+    }
+
+    #[test]
+    fn pick_asset_enforces_arch_archive_format_and_excludes_speaker_relay() {
+        let linux_bad = vec![
+            mk_asset("noctune-linux-x86_64.tar.gz"),
+            mk_asset("noctune-linux-aarch64.deb"),
+            mk_asset("noctune-linux-aarch64.AppImage"),
+            mk_asset("noctune-linux-aarch64.tar.gz.sha256"),
+            mk_asset("noctune-relay-linux-aarch64.tar.gz"),
+            mk_asset("noctune-speaker-linux-aarch64.tar.gz"),
+        ];
+        assert!(pick_asset_for_platform_and_arch(&linux_bad, TargetPlatform::Linux, "aarch64").is_none());
+
+        let win_bad = vec![
+            mk_asset("noctune-speaker-windows-x64.zip"),
+            mk_asset("noctune-relay-windows-x64.zip"),
+            mk_asset("noctune-windows-x64.exe"),
+        ];
+        assert!(pick_asset_for_platform_and_arch(&win_bad, TargetPlatform::Windows, "x86_64").is_none());
+
+        let mac_bad = vec![
+            mk_asset("noctune-macos-arm64.zip"),
+            mk_asset("noctune-macos-x86_64.dmg"),
+        ];
+        assert!(pick_asset_for_platform_and_arch(&mac_bad, TargetPlatform::MacOs, "x86_64").is_none());
+    }
+
+    #[test]
+    fn url_and_filename_validation_reject_untrusted_sources() {
+        assert!(validate_update_download_url(
+            "https://github.com/NeXySssss/Noctune/releases/download/v0.9.5/noctune-linux-x86_64.tar.gz"
+        ).is_ok());
+        assert!(validate_update_download_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/123"
+        ).is_ok());
+        assert!(validate_update_download_url(
+            "http://github.com/NeXySssss/Noctune/releases/download/v0.9.5/noctune-linux-x86_64.tar.gz"
+        ).is_err());
+        assert!(validate_update_download_url(
+            "https://evil.example/noctune-linux-x86_64.tar.gz"
+        ).is_err());
+        assert!(validate_update_download_url(
+            "https://github.com/Other/Repo/releases/download/v1/noctune.tar.gz"
+        ).is_err());
+        assert!(sanitize_asset_filename("noctune-linux-x86_64.tar.gz").is_ok());
+        assert!(sanitize_asset_filename("../evil.tar.gz").is_err());
+        assert!(sanitize_asset_filename("sub/dir.zip").is_err());
+        assert!(sanitize_asset_filename("installer.exe").is_err());
     }
 
     #[test]
@@ -1029,14 +1358,14 @@ mod tests {
         ];
 
         // macOS user on v0.5.0 must still see v0.7.4 even while v0.8.0 lacks macOS asset!
-        let from_05 = select_best_release(&releases, "0.5.0", TargetPlatform::MacOs);
+        let from_05 = select_best_release_for(&releases, "0.5.0", TargetPlatform::MacOs, "aarch64");
         assert!(
             matches!(from_05, UpdateCheckOutcome::Available(ref i) if i.version == "0.7.4"),
             "expected v0.7.4 fallback for macOS v0.5.0, got {from_05:?}"
         );
 
         // macOS user already on v0.7.4 must be told v0.8.0 build is pending, NOT "up to date"!
-        let from_074 = select_best_release(&releases, "0.7.4", TargetPlatform::MacOs);
+        let from_074 = select_best_release_for(&releases, "0.7.4", TargetPlatform::MacOs, "aarch64");
         assert_eq!(
             from_074,
             UpdateCheckOutcome::PendingPlatformAsset {
@@ -1045,7 +1374,7 @@ mod tests {
         );
 
         // Linux user on v0.5.0 gets v0.8.0 directly (and ignores draft v0.9.0)
-        let linux_05 = select_best_release(&releases, "0.5.0", TargetPlatform::Linux);
+        let linux_05 = select_best_release_for(&releases, "0.5.0", TargetPlatform::Linux, "x86_64");
         assert!(
             matches!(linux_05, UpdateCheckOutcome::Available(ref i) if i.version == "0.8.0"),
             "expected v0.8.0 for Linux, got {linux_05:?}"
@@ -1053,7 +1382,7 @@ mod tests {
 
         // Linux user on v0.8.0 is genuinely up to date
         assert_eq!(
-            select_best_release(&releases, "0.8.0", TargetPlatform::Linux),
+            select_best_release_for(&releases, "0.8.0", TargetPlatform::Linux, "x86_64"),
             UpdateCheckOutcome::UpToDate
         );
     }
@@ -1064,6 +1393,8 @@ mod tests {
             {"tag_name": "v0.9.9", "draft": true, "prerelease": false},
             {"tag_name": "v0.9.8", "draft": false, "prerelease": true,
              "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/beta"}]},
+            {"tag_name": "v0.9.7-beta1", "draft": false, "prerelease": false,
+             "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/tag-beta"}]},
             {"tag_name": "v0.9.3", "draft": false, "prerelease": false,
              "assets": [{"name": "noctune-windows-x64-portable.zip", "browser_download_url": "https://example.invalid/stable"}]},
             {"tag_name": "v0.9.2", "draft": false, "prerelease": false,
