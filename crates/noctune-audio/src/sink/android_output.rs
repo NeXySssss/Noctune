@@ -15,7 +15,7 @@ use jni::sys::jint;
 #[cfg(target_os = "android")]
 use jni::JNIEnv;
 #[cfg(target_os = "android")]
-use ringbuf::traits::Observer;
+use ringbuf::traits::{Observer, Split};
 #[cfg(target_os = "android")]
 use ringbuf::HeapCons;
 #[cfg(target_os = "android")]

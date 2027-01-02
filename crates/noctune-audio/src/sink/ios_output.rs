@@ -5,6 +5,7 @@ use crate::dsp::OUTPUT_SAMPLE_RATE;
 use anyhow::Result;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
+use ringbuf::traits::Split;
 use ringbuf::HeapCons;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
